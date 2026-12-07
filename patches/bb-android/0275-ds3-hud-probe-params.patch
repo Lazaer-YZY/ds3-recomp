@@ -1,0 +1,145 @@
+diff --git a/src/runtime_hud.c b/src/runtime_hud.c
+index 7c8b591..59da417 100755
+--- a/src/runtime_hud.c
++++ b/src/runtime_hud.c
+@@ -11,6 +11,12 @@
+  * Also (0274), once per player object: the head of the SoloParamRepository singleton (its instance at the .bss slot
+  * +0x4ae5258, which 18 of its FD4Singleton assert sites load) as a snapshot, with the objects it points to, for
+  * the param lookups (item -> icon id) of build step 6.
++ * Also (0275), once per player object: the param tables. From SoloParamRepository +0x70, entries every 0x48 bytes
++ * hold a ParamResCap (round 2); each has its name as a wide string (pointer +0x18, length +0x28). For the
++ * equipment params (EquipParamWeapon, EquipParamProtector, EquipParamAccessory, EquipParamGoods, Magic) the probe
++ * looks one and two pointers deep for the param file (a block whose first 0x80 bytes hold "_ST" or "PARAM"), logs
++ * its header, and logs the rows (0x40 + 0x18 * i: id, data offset) of the items the player has equipped (PlayerGameData
++ * +0x32c..+0x37c) with their first 0x100 bytes of row data, for the icon id's offset.
+  * Method (the skill's "one thing changed"): for the first 15 s after the player is found nobody touches the pad
+  * (the probe route starts with an idle) and every 32-bit word that changes then is muted (timers, animation). After
+  * that, every 200 ms each word is compared with its last value; changes are merged per word over one second and
+@@ -218,6 +224,119 @@ static void dump_solo_param(double t) {
+     }
+ }
+ 
++/* ---- the param tables (0275) ---- */
++static int block_is_param(const unsigned char *b, uint32_t n) {
++    for (uint32_t i = 0; i + 3 <= n; ++i)
++        if ((b[i] == '_' && b[i + 1] == 'S' && b[i + 2] == 'T') ||
++            (i + 5 <= n && !memcmp(b + i, "PARAM", 5)))
++            return 1;
++    return 0;
++}
++
++static void hex_line(const char *tag, const unsigned char *b, uint32_t n) {
++    for (uint32_t o = 0; o < n; o += 32) {
++        char hex[100];
++        int k = 0;
++        for (uint32_t j = 0; j < 32 && o + j < n; ++j) k += snprintf(hex + k, sizeof(hex) - (size_t)k, "%02x", b[o + j]);
++        printf("HUD probe: %s+%04x %s\n", tag, o, hex);
++    }
++}
++
++/* Rows of a param file whose id is in ids[] (rows: 0x40 + 0x18 * i: u32 id, u32 pad, u64 data offset). */
++static void param_rows(const char *name, uint64_t file, const int32_t *ids, int nids) {
++    unsigned char head[0x40];
++    if (!heap_read(file, head, sizeof(head))) return;
++    uint16_t rows;
++    memcpy(&rows, head + 0x0a, 2);
++    if (!rows || rows > 30000) { printf("HUD probe: param %s: row count %u implausible\n", name, rows); return; }
++    for (uint32_t r = 0; r < rows; ++r) {
++        unsigned char e[0x18];
++        if (!heap_read(file + 0x40 + 0x18u * r, e, sizeof(e))) return;
++        int32_t id;
++        uint64_t off;
++        memcpy(&id, e, 4);
++        memcpy(&off, e + 8, 8);
++        for (int k = 0; k < nids; ++k) {
++            if (ids[k] != id) continue;
++            unsigned char d[0x100];
++            if (off > 0x4000000u || !heap_read(file + off, d, sizeof(d))) {
++                printf("HUD probe: param %s row %d: data offset %#" PRIx64 " not readable\n", name, id, off);
++                break;
++            }
++            printf("HUD probe: param %s row %d (index %u, data +%#" PRIx64 ")\n", name, id, r, off);
++            char tag[48];
++            snprintf(tag, sizeof(tag), "row %s %d ", name, id);
++            hex_line(tag, d, sizeof(d));
++            break;
++        }
++    }
++}
++
++static void dump_params(uint64_t game) {
++    uint64_t inst = 0;
++    if (!static_read(SoloParamSlot, &inst, 8) || !inst) return;
++    int32_t ids[40];
++    int nids = 0;
++    for (uint32_t o = 0x32c; o < 0x380 && nids < 34 && game; o += 4) {
++        int32_t v;
++        if (heap_read(game + o, &v, 4) && v > 0) {
++            ids[nids++] = v;
++            if (v >= 10000 && v % 10000) ids[nids++] = v - v % 10000; /* the base row of an upgraded weapon */
++        }
++    }
++    for (int32_t g = 200; g <= 203 && nids < 40; ++g) ids[nids++] = g; /* Estus Flask levels (PC ids) */
++    for (int i = 0; i < 200; ++i) {
++        uint64_t cap = 0;
++        if (!heap_read(inst + 0x78 + 0x48u * i, &cap, 8) || !object_vt(cap)) break;
++        unsigned char c[0x100];
++        if (!heap_read(cap, c, sizeof(c))) break;
++        uint64_t np, nlen;
++        memcpy(&np, c + 0x18, 8);
++        memcpy(&nlen, c + 0x28, 8);
++        char name[65] = "?";
++        if (nlen > 0 && nlen < 64) {
++            uint16_t w[64];
++            const int inl = !(np > 0x10000u && heap_read(np, w, (uint32_t)(nlen * 2 + 7) & ~7u));
++            if (inl) memcpy(w, c + 0x18, 16);
++            for (uint64_t k = 0; k < nlen && k < (inl ? 8u : 64u); ++k) name[k] = w[k] < 128 ? (char)w[k] : '?';
++            name[nlen < 64 ? nlen : 64] = 0;
++        }
++        const int want = !strcmp(name, "EquipParamWeapon") || !strcmp(name, "EquipParamProtector") ||
++                         !strcmp(name, "EquipParamAccessory") || !strcmp(name, "EquipParamGoods") ||
++                         !strcmp(name, "Magic");
++        printf("HUD probe: param %d %s ResCap %#" PRIx64 "%s\n", i, name, cap, want ? " (wanted)" : "");
++        if (!want) continue;
++        hex_line(name, c, sizeof(c));
++        uint64_t file = 0;
++        for (uint32_t o = 0; o + 8 <= sizeof(c) && !file; o += 8) {
++            uint64_t p;
++            unsigned char b[0x80];
++            memcpy(&p, c + o, 8);
++            if (p < 0x10000u || (p & 7u) || !heap_read(p, b, sizeof(b))) continue;
++            if (block_is_param(b, sizeof(b))) { file = p; printf("HUD probe: param %s file at ResCap+%#x -> %#" PRIx64 "\n", name, o, p); break; }
++            for (uint32_t q = 0; q + 8 <= sizeof(b); q += 8) {
++                uint64_t p2;
++                unsigned char b2[0x80];
++                memcpy(&p2, b + q, 8);
++                if (p2 < 0x10000u || (p2 & 7u) || !heap_read(p2, b2, sizeof(b2))) continue;
++                if (block_is_param(b2, sizeof(b2))) {
++                    file = p2;
++                    printf("HUD probe: param %s file at [ResCap+%#x]+%#x -> %#" PRIx64 "\n", name, o, q, p2);
++                    break;
++                }
++            }
++        }
++        if (!file) { printf("HUD probe: param %s: no param file found\n", name); continue; }
++        unsigned char h[0x100];
++        if (heap_read(file, h, sizeof(h))) {
++            char tag[48];
++            snprintf(tag, sizeof(tag), "file %s ", name);
++            hex_line(tag, h, sizeof(h));
++        }
++        param_rows(name, file, ids, nids);
++    }
++}
++
+ static void *hud_probe_thread(void *arg) {
+     (void)arg;
+     cpu_set_t little;
+@@ -253,6 +372,7 @@ static void *hud_probe_thread(void *arg) {
+             for (int k = 0; k < NREG; ++k) regions[k].valid = 0;
+             list_bag(c.modules);
+             dump_solo_param(tb);
++            dump_params(c.game);
+             fflush(stdout);
+         }
+         int lines = 0;

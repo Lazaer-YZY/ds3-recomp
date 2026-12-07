@@ -1,0 +1,255 @@
+From ebc9a67e6ade4de40af433504844f078eb89e4b1 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Sun, 29 Nov 2026 21:52:20 +0800
+Subject: [PATCH] DS3 port (0291): the cluster cull clusters kept on disk by
+ mesh content (ds3-clusters.bin; clusters-only mode; capped at 384 MB;
+ DS3_CLUSTER_STORE=0 off)
+
+---
+ .../renderer_vulkan/vk_ds3_lod_gen.cpp        | 216 +++++++++++++++++-
+ 1 file changed, 215 insertions(+), 1 deletion(-)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
+index 9bd0ed1..8e3561a 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
+@@ -21,6 +21,11 @@
+ #include <unistd.h>
+ #include <xxhash.h>
+ 
++#include <filesystem>
++#include <unordered_map>
++#include <vector>
++
++#include "common/path_util.h"
+ #include "meshoptimizer.h"
+ #include "video_core/renderer_vulkan/vk_cull_bounds.h"
+ #include "video_core/renderer_vulkan/vk_ds3_cluster_math.h"
+@@ -115,6 +120,202 @@ std::string SlowerCores(cpu_set_t& set) {
+     }
+     return list;
+ }
++// ---- DS3 port (0291): the clusters on disk, by mesh content ----
++// File: a 16-byte header (magic, format, sizeof(Cluster), the GPU cull's cluster order on/off), then records: u64
++// content, u32 payload bytes, payload. Payload: u32 rejected, vertices, distinct; float extent[3], low[3]; u32 fits16;
++// u32 clusters, the Cluster records; u32 order count, u32 width (2 or 4), the order relative to vmin. Read and written
++// by the worker thread only.
++class ClusterStore {
++public:
++    static constexpr u32 Magic = 0x43335344; // "DS3C"
++    static constexpr u32 Format = 1;
++    static constexpr u64 MaxBytes = 384ull << 20;
++
++    void Open(bool order, u32 cluster_bytes) {
++        if (opened) {
++            return;
++        }
++        opened = true;
++        const char* env = std::getenv("DS3_CLUSTER_STORE");
++        if (env && env[0] == '0') {
++            std::printf("Cluster store: off (DS3_CLUSTER_STORE=0): every mesh is clustered again\n");
++            return;
++        }
++        path = (Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / "ds3-clusters.bin").string();
++        cluster_size = cluster_bytes;
++        const u32 want[4] = {Magic, Format, cluster_bytes, order ? 1u : 0u};
++        file = std::fopen(path.c_str(), "r+b");
++        bool fresh = file == nullptr;
++        if (file) {
++            u32 have[4] = {};
++            if (std::fread(have, sizeof(have), 1, file) != 1 || std::memcmp(have, want, sizeof(want)) != 0) {
++                std::fclose(file);
++                file = nullptr;
++                fresh = true;
++            }
++        }
++        if (fresh) {
++            file = std::fopen(path.c_str(), "w+b");
++            if (!file || std::fwrite(want, sizeof(want), 1, file) != 1) {
++                std::printf("Cluster store: cannot write %s: off\n", path.c_str());
++                if (file) {
++                    std::fclose(file);
++                }
++                file = nullptr;
++                return;
++            }
++        }
++        // The index: every whole record; a record cut short (the game was stopped while appending) ends the file.
++        u64 at = sizeof(want);
++        for (;;) {
++            u64 content = 0;
++            u32 bytes = 0;
++            if (std::fseek(file, long(at), SEEK_SET) != 0 || std::fread(&content, 8, 1, file) != 1 ||
++                std::fread(&bytes, 4, 1, file) != 1) {
++                break;
++            }
++            if (std::fseek(file, long(at + 12 + bytes - 1), SEEK_SET) != 0) {
++                break;
++            }
++            unsigned char last;
++            if (std::fread(&last, 1, 1, file) != 1) {
++                break;
++            }
++            index[content] = at + 12;
++            at += 12 + bytes;
++        }
++        end = at;
++        if (ftruncate(fileno(file), off_t(end)) != 0) {
++            // a cut record stays behind the index's end: harmless, written over by the next append
++        }
++        std::printf("Cluster store: %zu meshes on file (%.1f MB, %s; DS3_CLUSTER_STORE=0: off)\n", index.size(),
++                    double(end) / 1e6, fresh ? "new" : "kept");
++        std::fflush(stdout);
++    }
++
++    /// R: Ds3LodGen::Result (a template: the worker's private type is never named here).
++    template <typename R>
++    bool Find(u64 content, u32 vmin, R& out) {
++        if (!file) {
++            return false;
++        }
++        const auto it = index.find(content);
++        if (it == index.end()) {
++            return false;
++        }
++        std::fseek(file, long(it->second - 4), SEEK_SET);
++        u32 bytes = 0;
++        if (std::fread(&bytes, 4, 1, file) != 1) {
++            return false;
++        }
++        buffer.resize(bytes);
++        if (bytes == 0 || std::fread(buffer.data(), bytes, 1, file) != 1) {
++            return false;
++        }
++        size_t at = 0;
++        bool ok = true;
++        const auto take = [&](void* to, size_t n) {
++            if (!ok || at + n > buffer.size()) {
++                ok = false;
++                return;
++            }
++            std::memcpy(to, buffer.data() + at, n);
++            at += n;
++        };
++        u32 fits16 = 0, clusters = 0, order = 0, width = 0;
++        take(&out.rejected, 4);
++        take(&out.vertices, 4);
++        take(&out.distinct, 4);
++        take(out.extent.data(), 12);
++        take(out.low.data(), 12);
++        take(&fits16, 4);
++        take(&clusters, 4);
++        if (!ok || clusters > (64u << 20) / cluster_size) {
++            return false;
++        }
++        out.clusters.resize(clusters);
++        take(out.clusters.data(), size_t(clusters) * cluster_size);
++        take(&order, 4);
++        take(&width, 4);
++        if (!ok || (width != 2 && width != 4) || size_t(order) * width != buffer.size() - at) {
++            out.clusters.clear();
++            return false;
++        }
++        out.cluster_order.resize(order);
++        for (u32 i = 0; i < order; ++i) {
++            u32 v = 0;
++            std::memcpy(&v, buffer.data() + at + size_t(i) * width, width);
++            out.cluster_order[i] = v + vmin;
++        }
++        out.fits16 = fits16 != 0;
++        ++hits;
++        return true;
++    }
++
++    template <typename R>
++    void Add(u64 content, u32 vmin, const R& r) {
++        if (!file || end >= MaxBytes || index.contains(content)) {
++            return;
++        }
++        u32 high = 0;
++        for (const u32 v : r.cluster_order) {
++            high = std::max(high, v - vmin);
++        }
++        const u32 width = high < 0x10000 ? 2 : 4;
++        buffer.clear();
++        const auto put = [&](const void* from, size_t n) {
++            const auto* b = static_cast<const unsigned char*>(from);
++            buffer.insert(buffer.end(), b, b + n);
++        };
++        const u32 fits16 = r.fits16 ? 1 : 0, clusters = u32(r.clusters.size()), order = u32(r.cluster_order.size());
++        put(&r.rejected, 4);
++        put(&r.vertices, 4);
++        put(&r.distinct, 4);
++        put(r.extent.data(), 12);
++        put(r.low.data(), 12);
++        put(&fits16, 4);
++        put(&clusters, 4);
++        put(r.clusters.data(), r.clusters.size() * cluster_size);
++        put(&order, 4);
++        put(&width, 4);
++        for (const u32 v : r.cluster_order) {
++            const u32 rel = v - vmin;
++            put(&rel, width); // little-endian: the low bytes
++        }
++        const u32 bytes = u32(buffer.size());
++        if (std::fseek(file, long(end), SEEK_SET) != 0 || std::fwrite(&content, 8, 1, file) != 1 ||
++            std::fwrite(&bytes, 4, 1, file) != 1 || std::fwrite(buffer.data(), bytes, 1, file) != 1 ||
++            std::fflush(file) != 0) {
++            std::printf("Cluster store: write failed: off for this session\n");
++            std::fclose(file);
++            file = nullptr;
++            return;
++        }
++        index[content] = end + 12;
++        end += 12 + bytes;
++        ++added;
++    }
++
++    void Say() {
++        if (file && ((hits + added) % 500) == 0 && hits + added != said) {
++            said = hits + added;
++            std::printf("Cluster store: %llu meshes from the file, %llu clustered and added; %zu on file (%.1f MB)\n",
++                        (unsigned long long)hits, (unsigned long long)added, index.size(), double(end) / 1e6);
++            std::fflush(stdout);
++        }
++    }
++
++private:
++    bool opened = false;
++    u32 cluster_size = 1;
++    std::string path;
++    std::FILE* file = nullptr;
++    std::unordered_map<u64, u64> index; ///< content -> the payload's offset
++    u64 end = 0;
++    u64 hits = 0, added = 0, said = 0;
++    std::vector<unsigned char> buffer;
++};
++ClusterStore cluster_store;
+ } // namespace
+ 
+ Ds3LodGen::Mode Ds3LodGen::Setting() noexcept {
+@@ -326,7 +527,20 @@ void Ds3LodGen::Worker() {
+                 result.reuse = known.contains(result.content);
+             }
+             if (!result.reuse) {
+-                Build(work, result);
++                // DS3 port (0291): clusters only: from the file when this content was clustered before.
++                const bool storable = cluster && (!make_levels || work.clusters_only);
++                if (storable) {
++                    cluster_store.Open(cluster_gpu, u32(sizeof(Cluster)));
++                }
++                if (!storable || !cluster_store.Find(result.content, work.vmin, result)) {
++                    Build(work, result);
++                    if (storable) {
++                        cluster_store.Add(result.content, work.vmin, result);
++                    }
++                }
++                if (storable) {
++                    cluster_store.Say();
++                }
+             }
+         }
+         result.ns = NowNs() - begin;
+-- 
+2.43.0
+

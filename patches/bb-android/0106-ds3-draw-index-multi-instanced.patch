@@ -1,0 +1,316 @@
+diff --git a/gpu/cp/cp_decoder.cpp b/gpu/cp/cp_decoder.cpp
+index 140937d..f95c875 100644
+--- a/gpu/cp/cp_decoder.cpp
++++ b/gpu/cp/cp_decoder.cpp
+@@ -63,6 +63,15 @@ bool Decoder::ApplyRegisters(const Packet& packet) {
+         write(Reg::VgtNumIndices, packet.Word(0));
+         write(Reg::VgtDrawInitiator, packet.Word(1));
+         break;
++    case Op::DrawIndexMultiInst:
++        // DS3 port: index count (also the max size), base low, base high (8 bits), then the object ids (not
++        // registers), draw initiator.
++        write(Reg::VgtDmaMaxSize, packet.Word(0));
++        write(Reg::VgtDmaBase, packet.Word(1));
++        noted(Reg::VgtDmaBaseHi, registers.WriteBits(Reg::VgtDmaBaseHi, packet.Word(2), 0xFF));
++        write(Reg::VgtNumIndices, packet.Word(0));
++        write(Reg::VgtDrawInitiator, packet.Word(7));
++        break;
+     case Op::NumInstances:
+         write(Reg::VgtNumInstances, packet.Word(0));
+         break;
+diff --git a/gpu/cp/cp_pm4.h b/gpu/cp/cp_pm4.h
+index b394242..f4085f2 100644
+--- a/gpu/cp/cp_pm4.h
++++ b/gpu/cp/cp_pm4.h
+@@ -42,6 +42,7 @@ enum class Op : std::uint8_t {
+     WriteData = 0x37,
+     DrawIndexIndirectMulti = 0x38,
+     MemSemaphore = 0x39,
++    DrawIndexMultiInst = 0x3A, // DS3 port: sceGnmDrawIndexMultiInstanced
+     WaitRegMem = 0x3C,
+     IndirectBuffer = 0x3F,
+     CopyData = 0x40,
+diff --git a/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp b/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp
+index 8f392be..000b37c 100644
+--- a/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp
++++ b/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp
+@@ -724,25 +724,39 @@ int PS4_SYSV_ABI sceGnmDrawIndexIndirectMulti(u32* cmdbuf, u32 size, u32 data_of
+     return -1;
+ }
+ 
+-// bbport: no reference implementation exists (shadPS4 aborts here). The arguments are as Dark Souls III passes
+-// them (size 13; index count, instance count, index buffer, per-instance object id buffer, modifier). The space
+-// the game reserved becomes one NOP packet: the draw is skipped, the command buffer stays valid.
++// DS3 port: shadPS4 has no implementation (it aborts here). The arguments and the 13 dwords are those Dark Souls
++// III's libGnm wrappers pass (DrawCommandBuffer::drawIndexMultiInstanced: index count, instance count, index
++// buffer, object id buffer, modifier). As the other draw builders here: one draw packet, then a 4-dword trailing
++// NOP. The packet is DRAW_INDEX_MULTI_INST (opcode 0x3A in AMD's CI/VI opcode table) with 8 body dwords, laid out
++// as the PS5's libSceAgc writes it (sceAgcDcbDrawIndexMultiInstanced): index count, index base lo/hi, object id
++// count (at least 1), object id base lo/hi, instance count, draw initiator (bit 7: multi-instance). The decoder
++// (liverpool.cpp) draws instance i with the 32-bit object id i as its instance index.
+ int PS4_SYSV_ABI sceGnmDrawIndexMultiInstanced(u32* cmdbuf, u32 size, u32 index_count,
+                                                u32 instance_count, uintptr_t index_addr,
+                                                uintptr_t object_id_addr, u32 flags) {
++    LOG_TRACE(Lib_GnmDriver, "called");
++
++    if (cmdbuf && (size == 13) && (index_addr & 1) == 0 && (object_id_addr & 3) == 0 &&
++        (flags & 0x1ffffffe) == 0) {
++        const auto predicate = flags & 1 ? PM4Predicate::PredEnable : PM4Predicate::PredDisable;
++        cmdbuf = WriteHeader<PM4ItOpcode::DrawIndexMultiInst>(
++            cmdbuf, 8, PM4ShaderType::ShaderGraphics, predicate);
++        cmdbuf = WriteBody(cmdbuf, index_count, u32(index_addr), u32(index_addr >> 32),
++                           instance_count == 0 ? 1u : instance_count, u32(object_id_addr),
++                           u32(object_id_addr >> 32), instance_count,
++                           (sceKernelIsNeoMode() ? flags & 0xe0000000u : 0u) | 0x80u);
++        WriteTrailingNop<3>(cmdbuf);
++        return ORBIS_OK;
++    }
+     static std::atomic<u32> told{0};
+     if (told.fetch_add(1, std::memory_order_relaxed) < 4) {
+         std::fprintf(stderr,
+-                     "sceGnmDrawIndexMultiInstanced: not implemented, draw skipped (size %u, %u indices, "
++                     "sceGnmDrawIndexMultiInstanced: arguments refused (size %u, 13 expected; %u indices, "
+                      "%u instances, indices %#llx, object ids %#llx, flags %#x)\n",
+                      size, index_count, instance_count, static_cast<unsigned long long>(index_addr),
+                      static_cast<unsigned long long>(object_id_addr), flags);
+     }
+-    if (!cmdbuf || size < 2) {
+-        return -1;
+-    }
+-    WriteTrailingNop(cmdbuf, size - 1);
+-    return ORBIS_OK;
++    return -1;
+ }
+ 
+ s32 PS4_SYSV_ABI sceGnmDrawIndexOffset(u32* cmdbuf, u32 size, u32 index_offset, u32 index_count,
+diff --git a/gpu/shadps4/video_core/amdgpu/liverpool.cpp b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+index 394c645..808d8ec 100644
+--- a/gpu/shadps4/video_core/amdgpu/liverpool.cpp
++++ b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+@@ -1008,6 +1008,20 @@ void Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header,
+         regs.draw_initiator = draw_index->draw_initiator;
+         break;
+     }
++    case PM4ItOpcode::DrawIndexMultiInst: {
++        // DS3 port: the index buffer as DRAW_INDEX_2 sets it; the instances are drawn by ProcessGraphics.
++        const auto* draw = reinterpret_cast<const PM4CmdDrawIndexMultiInst*>(header);
++        regs.max_index_size = draw->index_count;
++        regs.index_base_address.base_addr_lo = draw->index_base_lo;
++        regs.index_base_address.base_addr_hi = draw->index_base_hi;
++        regs.num_indices = draw->index_count;
++        regs.draw_initiator = draw->draw_initiator;
++        mark_field(regs.max_index_size);
++        mark_field(regs.index_base_address);
++        mark_field(regs.num_indices);
++        mark_field(regs.draw_initiator);
++        break;
++    }
+     case PM4ItOpcode::NumInstances:
+         regs.num_instances.num_instances =
+             reinterpret_cast<const PM4CmdDrawNumInstances*>(header)->num_instances;
+@@ -1064,6 +1078,7 @@ bool IsDrawOpcode(PM4ItOpcode op) {
+     case PM4ItOpcode::DrawIndex2:
+     case PM4ItOpcode::DrawIndexOffset2:
+     case PM4ItOpcode::DrawIndexAuto:
++    case PM4ItOpcode::DrawIndexMultiInst:
+     case PM4ItOpcode::DrawIndirect:
+     case PM4ItOpcode::DrawIndirectMulti:
+     case PM4ItOpcode::DrawIndirectCountMulti:
+@@ -1769,6 +1784,46 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+                                         [&] { rasterizer->Draw(false, 0, prepared); });
+                 break;
+             }
++            case PM4ItOpcode::DrawIndexMultiInst: {
++                // DS3 port (sceGnmDrawIndexMultiInstanced): instance i is drawn with the 32-bit object id
++                // ids[i] as its instance index (the instance VGPRs and the per-instance fetches see it);
++                // each run of consecutive ids is one instanced draw (first instance = the run's first id).
++                // Not a pipelined opcode: the draw pipe has run dry, so the ids are read as the GPU left
++                // them (SyncForCpuRead). The draws are not prepared ahead (vk_draw_prep.cpp).
++                const auto* draw = reinterpret_cast<const PM4CmdDrawIndexMultiInst*>(header);
++                if (DebugState.DumpingCurrentReg()) {
++                    DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
++                }
++                if (!rasterizer || PredicationSkips(header)) {
++                    break;
++                }
++                const u32 id_count =
++                    std::min(draw->instance_count, std::max(draw->max_object_ids, 1u));
++                const VAddr ids_address = draw->ObjectIdAddress();
++                if (id_count == 0 || ids_address == 0) {
++                    break;
++                }
++                SyncForCpuRead(ids_address, u64(id_count) * sizeof(u32));
++                const auto* ids = reinterpret_cast<const u32*>(ids_address);
++                const auto saved_instances = regs.num_instances;
++                const auto cmd_address = reinterpret_cast<const void*>(header);
++                rasterizer->ScopeMarker(
++                    "gfx:{}:DrawIndexMultiInst", fmt::make_format_args(cmd_address), [&] {
++                        for (u32 i = 0; i < id_count;) {
++                            u32 run = 1;
++                            while (i + run < id_count && ids[i + run] == ids[i] + run) {
++                                ++run;
++                            }
++                            regs.num_instances.num_instances = run;
++                            pipe_dirty.MarkField(regs, regs.num_instances);
++                            rasterizer->Draw(true, 0, nullptr, ids[i]);
++                            i += run;
++                        }
++                    });
++                regs.num_instances = saved_instances;
++                pipe_dirty.MarkField(regs, regs.num_instances);
++                break;
++            }
+             case PM4ItOpcode::DrawIndirect: {
+                 if (PredicationSkips(header)) {
+                     break;
+diff --git a/gpu/shadps4/video_core/amdgpu/pm4_cmds.h b/gpu/shadps4/video_core/amdgpu/pm4_cmds.h
+index 84dde25..86a1cb5 100644
+--- a/gpu/shadps4/video_core/amdgpu/pm4_cmds.h
++++ b/gpu/shadps4/video_core/amdgpu/pm4_cmds.h
+@@ -306,6 +306,24 @@ struct PM4CmdDrawIndex2 {
+     u32 draw_initiator; ///< written to the VGT_DRAW_INITIATOR register
+ };
+ 
++// DS3 port: DRAW_INDEX_MULTI_INST as sceGnmDrawIndexMultiInstanced writes it (gnmdriver.cpp): instance_count
++// instances of the indexed draw, instance i with the 32-bit object id object_ids[i] as its instance index.
++struct PM4CmdDrawIndexMultiInst {
++    PM4Type3Header header;
++    u32 index_count;    ///< VGT_NUM_INDICES (and the index buffer's max size)
++    u32 index_base_lo;  ///< index buffer address [31:1]
++    u32 index_base_hi;  ///< index buffer address [39:32]
++    u32 max_object_ids; ///< object ids the buffer holds (at least 1)
++    u32 object_ids_lo;  ///< object id buffer address [31:2]
++    u32 object_ids_hi;  ///< object id buffer address [39:32]
++    u32 instance_count; ///< object ids read, one instance each
++    u32 draw_initiator; ///< VGT_DRAW_INITIATOR; bit 7 marks the multi-instance draw
++
++    u64 ObjectIdAddress() const {
++        return u64(object_ids_lo & ~3u) | (u64(object_ids_hi & 0xFF) << 32);
++    }
++};
++
+ struct PM4CmdDrawIndexType {
+     PM4Type3Header header;
+     union {
+diff --git a/gpu/shadps4/video_core/amdgpu/pm4_opcodes.h b/gpu/shadps4/video_core/amdgpu/pm4_opcodes.h
+index 6678afd..559f752 100644
+--- a/gpu/shadps4/video_core/amdgpu/pm4_opcodes.h
++++ b/gpu/shadps4/video_core/amdgpu/pm4_opcodes.h
+@@ -37,6 +37,7 @@ enum class PM4ItOpcode : u32 {
+     WriteData = 0x37,
+     DrawIndexIndirectMulti = 0x38,
+     MemSemaphore = 0x39,
++    DrawIndexMultiInst = 0x3A, // DS3 port: sceGnmDrawIndexMultiInstanced
+     WaitRegMem = 0x3c,
+     IndirectBuffer = 0x3F,
+     CondIndirectBuffer = 0x3F,
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index b59e13c..56a7a4e 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -839,7 +839,7 @@ struct DrawPacket {
+     std::array<AmdGpu::CbDbExtent, AmdGpu::NUM_COLOR_BUFFERS> cb_extent;
+     AmdGpu::CbDbExtent db_extent;
+     u32 num_vsharps; ///< V#s of the vertex streams, after the indirect arguments
+-    u32 pad;
++    u32 instance_base; ///< DS3 port: added to a direct draw's first instance (DrawRecord)
+     u64 ring_end; ///< constant ring position after this packet's copies
+ };
+ struct PacketStage {
+@@ -1070,7 +1070,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
+ 
+ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_prepared,
+                           bool is_indexed, u32 index_offset, const AmdGpu::ComputeProgram* cs,
+-                          const IndirectDraw* indirect) {
++                          const IndirectDraw* indirect, u32 instance_base) {
+     auto& dirty = liverpool->pipe_dirty;
+     if (!pipe_synced) {
+         // Stage B has not run yet: its register copy starts as this one.
+@@ -1287,6 +1287,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
+     packet.db_extent = liverpool->last_db_extent;
+     packet.ring_end = constant_ring ? constant_ring->Position() : 0;
+     packet.num_vsharps = static_cast<u32>(vsharps.size());
++    packet.instance_base = instance_base;
+     out += sizeof(DrawPacket);
+     std::memcpy(out, blocks.data(), num_blocks * sizeof(u16));
+     out += AlignPacket(num_blocks * sizeof(u16));
+@@ -1518,7 +1519,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
+                                 packet.is_indexed, *indirect);
+     } else {
+         self.DrawRecord(static_cast<const GraphicsPipeline*>(packet.pipeline), packet.prepared,
+-                        packet.is_indexed, packet.index_offset);
++                        packet.is_indexed, packet.index_offset, packet.instance_base);
+     }
+     Shader::Info::num_ud_snapshots = 0;
+     self.num_ring_stages = 0;
+@@ -1642,7 +1643,8 @@ bool Rasterizer::FilterDrawPasses() const {
+     return !(mode == Mode::Disable && (depth_copy || stencil_copy));
+ }
+ 
+-void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* prepared) {
++void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* prepared,
++                      u32 instance_base) {
+     RENDERER_TRACE;
+     BbStats::draws.fetch_add(1, std::memory_order_relaxed);
+ 
+@@ -1673,14 +1675,14 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
+         return;
+     }
+     if (pipelined && FilterDrawPasses()) {
+-        PostDraw(pipeline, used_prepared, is_indexed, index_offset);
++        PostDraw(pipeline, used_prepared, is_indexed, index_offset, nullptr, nullptr, instance_base);
+         return;
+     }
+-    DrawRecord(pipeline, used_prepared, is_indexed, index_offset);
++    DrawRecord(pipeline, used_prepared, is_indexed, index_offset, instance_base);
+ }
+ 
+ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
+-                            bool is_indexed, u32 index_offset) {
++                            bool is_indexed, u32 index_offset, u32 instance_base) {
+     BB_SECTION(DrawRecord);
+     buffer_cache.NewPacket();
+     const u64 merges = buffer_cache.ArenaMerges(); // DS3 port: see RebaseMergedBindings
+@@ -1932,7 +1934,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     const u32 num_indices = regs.num_indices;
+     const u32 num_instances = regs.num_instances.NumInstances();
+     const u32 first_vertex = vertex_offset;
+-    const u32 first_instance = instance_offset;
++    const u32 first_instance = instance_offset + instance_base;
+     const auto* ps_info = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+     const Breadcrumbs::Crumb crumb{
+         .kind = is_indexed ? Breadcrumbs::Kind::DrawIndexed : Breadcrumbs::Kind::Draw,
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 6bf7535..046ee01 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -61,7 +61,10 @@ public:
+         return texture_cache;
+     }
+ 
+-    void Draw(bool is_indexed, u32 index_offset = 0, const PreparedDraw* prepared = nullptr);
++    /// DS3 port: `instance_base` is added to the draw's first instance (DRAW_INDEX_MULTI_INST: the run's
++    /// first object id).
++    void Draw(bool is_indexed, u32 index_offset = 0, const PreparedDraw* prepared = nullptr,
++              u32 instance_base = 0);
+ 
+     /// bbport: draw preparation workers (vk_draw_prep.h), fed and consumed by Liverpool.
+     DrawPreparation& GetDrawPreparation() {
+@@ -347,7 +350,7 @@ private:
+     bool FilterDrawPasses() const;
+     /// Everything of a direct draw after the pipeline selection (GPU thread or stage B).
+     void DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
+-                    bool is_indexed, u32 index_offset);
++                    bool is_indexed, u32 index_offset, u32 instance_base = 0);
+     static bool DrawPipeWanted();
+     bool UseDrawPipe() const;
+     bool OnStageA() const;
+@@ -366,7 +369,7 @@ private:
+     /// Hands a draw (or, with `cs`, a dispatch) to the recording thread.
+     void PostDraw(const Pipeline* pipeline, const PreparedDraw* used_prepared, bool is_indexed,
+                   u32 index_offset, const AmdGpu::ComputeProgram* cs = nullptr,
+-                  const IndirectDraw* indirect = nullptr);
++                  const IndirectDraw* indirect = nullptr, u32 instance_base = 0);
+     /// Everything of a direct dispatch after the pipeline selection (GPU thread or stage B).
+     void DispatchRecord(const ComputePipeline* pipeline);
+     /// The compute registers of the dispatch being recorded.

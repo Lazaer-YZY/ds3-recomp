@@ -1,0 +1,937 @@
+From c8efed0cf0105e43fb2ccffe6b1930e360083960 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Wed, 2 Dec 2026 15:45:24 +0800
+Subject: [PATCH] DS3 port (0412): DS3_COPY_CENSUS=1|2 and
+ DS3_COPY_SKIP=<sites> (measurement only, nothing when unset)
+
+DS3_COPY_CENSUS=1: every image copy, resolve and clear recorded through Runtime and the presenter's clear and blit,
+counted per site (Resolve, DepthStencilCopy, ComputeImageCopy, ComputeImageClear, EliminateFastClear, DmaImageCopy,
+CopyShaderImageOver, DepthOverlap, OverlapRebuild, ExpandImage, FilledClear, Presenter, Other) and source and
+destination image; each destination followed to its first read (texture or storage binding, loaded attachment, copy
+source, download, presenter source) or whole overwrite (next copy or clear, upload, clearing pass); a "Copy census:"
+line per entry every 5 s. =2: each gets a GPU profiler label of its own ("image copy <site> <format> <w>x<h>").
+DS3_COPY_SKIP: those sites' operations are not recorded (a GPU-time ceiling; pictures may be wrong). Issue #22.
+---
+ .../renderer_vulkan/vk_presenter.cpp          |  44 +-
+ .../renderer_vulkan/vk_rasterizer.cpp         |  14 +
+ .../video_core/renderer_vulkan/vk_runtime.cpp | 110 +++++
+ .../texture_cache/texture_cache.cpp           |   6 +
+ gpu/shim/ds3_copy_census.h                    | 429 ++++++++++++++++++
+ 5 files changed, 590 insertions(+), 13 deletions(-)
+ create mode 100644 gpu/shim/ds3_copy_census.h
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+index 99d03c8..2e80e4f 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+@@ -12,6 +12,7 @@
+ #include "video_core/buffer_cache/buffer.h"
+ #include "video_core/renderdoc.h"
+ #include "video_core/renderer_vulkan/vk_ds3_pass_audit.h"
++#include "ds3_copy_census.h" // DS3 port (0412)
+ #include "video_core/renderer_vulkan/vk_platform.h"
+ #include "bbport_game_menu.h"
+ #include "bbport_overlay.h"
+@@ -213,6 +214,18 @@ void NotePresentLean(int cleared, int overlay) {
+     st = {};
+ }
+ 
++/// DS3 port (0412, DS3_COPY_CENSUS / DS3_COPY_SKIP; ds3_copy_census.h): the presenter's clear or blit of a
++/// presentation image (a host image: counted, not followed), and whether DS3_COPY_SKIP leaves it out.
++bool CensusPresenterSkips(Ds3CopyCensus::Kind kind, vk::Extent2D extent) {
++    if (!Ds3CopyCensus::On()) [[likely]] {
++        return false;
++    }
++    return Ds3CopyCensus::OpAt(Ds3CopyCensus::Site::Presenter, kind, nullptr,
++                               Ds3CopyCensus::Image{.width = extent.width,
++                                                    .height = extent.height,
++                                                    .format_name = "presentation image"});
++}
++
+ /// The blit's rectangle in a target of `extent` covers all of it (no bars for a clear to make black).
+ bool BlitCovers(u32 frame_width, u32 frame_height, vk::Extent2D extent) {
+     const vk::Rect2D fit = FitImage(s32(frame_width), s32(frame_height), s32(extent.width), s32(extent.height));
+@@ -750,6 +763,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
+             upscaler.DumpPresented(image.GetImage(), image_size.width, image_size.height,
+                                    view_info.format);
+         }
++        Ds3CopyCensus::Read(&image, image.info.guest_address); // DS3 port (0412, DS3_COPY_CENSUS)
+         runtime.Transit(&image, vk::ImageLayout::eShaderReadOnlyOptimal,
+                         vk::PipelineStageFlagBits2::eFragmentShader,
+                         vk::AccessFlagBits2::eShaderRead);
+@@ -1186,7 +1200,7 @@ bool Presenter::SubmitToSwapchain(const PresentSource& source) {
+         // leaves; the blit writes every pixel of its rectangle.
+         const bool lean = Ds3PresentLean() != 0;
+         const bool clear = !lean || !BlitCovers(source.width, source.height, extent);
+-        if (clear) {
++        if (clear && !CensusPresenterSkips(Ds3CopyCensus::Kind::Clear, extent)) { // DS3 port (0412)
+             const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
+             Ds3PassAudit::TagNext(cmdbuf, "presenter clear"); // DS3 port (0259, DS3_PASS_AUDIT)
+             cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black, color_range);
+@@ -1197,11 +1211,13 @@ bool Presenter::SubmitToSwapchain(const PresentSource& source) {
+             cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
+                                    vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
+         }
+-        Ds3PassAudit::TagNext(cmdbuf, "presenter blit"); // DS3 port (0259, DS3_PASS_AUDIT)
+-        cmdbuf.blitImage(source.image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
+-                         vk::ImageLayout::eTransferDstOptimal,
+-                         MakeImageBlitFit(source.width, source.height, extent.width, extent.height),
+-                         vk::Filter::eLinear);
++        if (!CensusPresenterSkips(Ds3CopyCensus::Kind::Blit, extent)) [[likely]] { // DS3 port (0412)
++            Ds3PassAudit::TagNext(cmdbuf, "presenter blit"); // DS3 port (0259, DS3_PASS_AUDIT)
++            cmdbuf.blitImage(source.image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
++                             vk::ImageLayout::eTransferDstOptimal,
++                             MakeImageBlitFit(source.width, source.height, extent.width, extent.height),
++                             vk::Filter::eLinear);
++        }
+         // bbport: the settings menu / FPS counter over the frame, at display resolution.
+         BbGameMenu::Poll(); // the port's pages in the game's System menu
+         const bool overlay = BbOverlay::Visible();
+@@ -1394,7 +1410,7 @@ void Presenter::RecordPrerotated(vk::CommandBuffer cmdbuf, const PresentSource&
+         // picture's extent).
+         const bool clear = Ds3PresentLean() == 0 || !BlitCovers(source.width, source.height, extent);
+         lean_cleared = clear ? 1 : 0;
+-        if (clear) {
++        if (clear && !CensusPresenterSkips(Ds3CopyCensus::Kind::Clear, extent)) { // DS3 port (0412)
+             const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
+             Ds3PassAudit::TagNext(cmdbuf, "presenter clear (prerotated)"); // DS3 port (0259, DS3_PASS_AUDIT)
+             cmdbuf.clearColorImage(target, vk::ImageLayout::eTransferDstOptimal, black, color_range);
+@@ -1405,12 +1421,14 @@ void Presenter::RecordPrerotated(vk::CommandBuffer cmdbuf, const PresentSource&
+             cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
+                                    vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
+         }
+-        Ds3PassAudit::TagNext(cmdbuf, "presenter blit (prerotated)"); // DS3 port (0259, DS3_PASS_AUDIT)
+-        cmdbuf.blitImage(source.image, vk::ImageLayout::eTransferSrcOptimal, target,
+-                         vk::ImageLayout::eTransferDstOptimal,
+-                         MakeImageBlitFit(s32(source.width), s32(source.height), s32(extent.width),
+-                                          s32(extent.height)),
+-                         vk::Filter::eLinear);
++        if (!CensusPresenterSkips(Ds3CopyCensus::Kind::Blit, extent)) [[likely]] { // DS3 port (0412)
++            Ds3PassAudit::TagNext(cmdbuf, "presenter blit (prerotated)"); // DS3 port (0259, DS3_PASS_AUDIT)
++            cmdbuf.blitImage(source.image, vk::ImageLayout::eTransferSrcOptimal, target,
++                             vk::ImageLayout::eTransferDstOptimal,
++                             MakeImageBlitFit(s32(source.width), s32(source.height), s32(extent.width),
++                                              s32(extent.height)),
++                             vk::Filter::eLinear);
++        }
+         const std::array post_barriers{
+             vk::ImageMemoryBarrier{
+                 .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 379ac2a..3cab0e1 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -44,6 +44,7 @@
+ #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+ #include "video_core/renderer_vulkan/vk_rasterizer.h"
+ #include "ds3_range_watch.h" // DS3 port (0322)
++#include "ds3_copy_census.h" // DS3 port (0412)
+ #include "ds3_gbuf_prime.h" // DS3 port (0323)
+ #include "video_core/renderer_vulkan/vk_ds3_shader_tests.h"
+ #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+@@ -2357,6 +2358,7 @@ void Rasterizer::EliminateFastClear() {
+     ScopeMarkerBegin(fmt::format("EliminateFastClear:MRT={:#x}:M={:#x}", col_buf.Address(),
+                                  col_buf.CmaskAddress()));
+     const Ds3PassAudit::CallerScope audit_caller{"EliminateFastClear"}; // DS3 port (0259)
++    const Ds3CopyCensus::Scope census_site{Ds3CopyCensus::Site::EliminateFastClear}; // DS3 port (0412)
+     runtime.ClearImage(&image, desc.view_info.range, clear_value);
+     ScopeMarkerEnd();
+ }
+@@ -7188,6 +7190,7 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline, bool dry_run) {
+         return false;
+     }
+     const Ds3PassAudit::CallerScope audit_caller{"IsComputeImageCopy"}; // DS3 port (0259)
++    const Ds3CopyCensus::Scope census_site{Ds3CopyCensus::Site::ComputeImageCopy}; // DS3 port (0412)
+     runtime.CopyColorAndDepth(&src_image, &dst_image);
+     if (const u64 tail = buf0.GetSize() - image_size) {
+         const VAddr src_tail = src_image.info.guest_address + image_size;
+@@ -7267,6 +7270,7 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
+                   : VideoCore::SubresourceRange{.base = {.level = 0, .layer = 0},
+                                                 .extent = image1.info.resources};
+     const Ds3PassAudit::CallerScope audit_caller{"IsComputeImageClear"}; // DS3 port (0259)
++    const Ds3CopyCensus::Scope census_site{Ds3CopyCensus::Site::ComputeImageClear}; // DS3 port (0412)
+     runtime.ClearImage(&image1, range, clear);
+     return true;
+ }
+@@ -8093,6 +8097,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
+                         vk::AccessFlagBits2::eShaderRead, desc.view_info.range);
+                 }
+             }
++            // DS3 port (0412, DS3_COPY_CENSUS): read by the shader (storage images counted as read too).
++            Ds3CopyCensus::Read(&image, image.info.guest_address);
+             image.usage.storage |= is_storage;
+             if (is_storage) {
+                 image.NoteGpuWritten(); // bbport BB_UMA
+@@ -8305,6 +8311,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
+         image.binding.is_bound = 1u;
+         bound_images.emplace_back(entry.id);
+         image.usage.texture = 1u;
++        Ds3CopyCensus::Read(&image, image.info.guest_address); // DS3 port (0412, DS3_COPY_CENSUS)
+         if (entry.proxy) {
+             image_infos.emplace_back(VK_NULL_HANDLE, entry.view,
+                                      scene_targets->PrepareSample(image, entry.range.base.level));
+@@ -8494,6 +8501,8 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
+         const auto& col_buf = regs.color_buffers[cb];
+         const bool is_clear = texture_cache.IsMetaCleared(col_buf.CmaskAddress(), slice);
+         texture_cache.TouchMeta(col_buf.CmaskAddress(), slice, false);
++        // DS3 port (0412, DS3_COPY_CENSUS): a target the pass clears is overwritten, one it loads is read.
++        Ds3CopyCensus::Attach(image, image->info.guest_address, is_clear);
+ 
+         // DS3 port (0257, DS3_DISPLAY_DIRECT=1; vk_ds3_display_direct.h): the game's display pass draws straight
+         // into a presentation frame when the presenter's pass would copy it unchanged. The display buffer is not
+@@ -8634,6 +8643,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
+             texture_cache.IsMetaCleared(htile_address, slice);
+         const bool is_stencil_clear = regs.depth_render_control.stencil_clear_enable;
+         texture_cache.TouchMeta(htile_address, slice, false);
++        Ds3CopyCensus::Attach(&image, image.info.guest_address, is_depth_clear); // DS3 port (0412)
+         ASSERT(desc.view_info.range.extent.levels == 1 && !image.binding.needs_rebind);
+ 
+         const bool has_stencil = image.info.props.has_stencil;
+@@ -8826,6 +8836,7 @@ void Rasterizer::Resolve() {
+                                  Regs().color_buffers[0].Address(),
+                                  Regs().color_buffers[1].Address()));
+     const Ds3PassAudit::CallerScope audit_caller{"Resolve"}; // DS3 port (0259)
++    const Ds3CopyCensus::Scope census_site{Ds3CopyCensus::Site::Resolve}; // DS3 port (0412)
+     runtime.ResolveImage(&mrt0_image, &mrt1_image, mrt0_desc.view_info.range,
+                          mrt1_desc.view_info.range);
+     ScopeMarkerEnd();
+@@ -8854,6 +8865,7 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
+         regs.depth_buffer.StencilWriteAddress()));
+ 
+     const Ds3PassAudit::CallerScope audit_caller{"DepthStencilCopy"}; // DS3 port (0259)
++    const Ds3CopyCensus::Scope census_site{Ds3CopyCensus::Site::DepthStencilCopy}; // DS3 port (0412)
+     runtime.CopyDepthStencil(&read_image, &write_image, sub_range);
+ 
+     ScopeMarkerEnd();
+@@ -8997,6 +9009,7 @@ bool TryDmaImageCopy(VideoCore::TextureCache& texture_cache, Runtime& runtime,
+         return false;
+     }
+     const Ds3PassAudit::CallerScope audit_caller{"TryDmaImageCopy"}; // DS3 port (0259)
++    const Ds3CopyCensus::Scope census_site{Ds3CopyCensus::Site::DmaImageCopy}; // DS3 port (0412)
+     runtime.CopyColorAndDepth(&src_image, &dst_image); // GPU-modified, nothing dirty
+     if (const u64 tail = num_bytes - s.guest_size) {
+         const VAddr src_tail = src + s.guest_size;
+@@ -12581,6 +12594,7 @@ void Rasterizer::NoteFrameStart() {
+     if (Ds3PassAudit::On()) {
+         Ds3PassAudit::FrameStart(); // DS3 port (0256): frame order restarts; the window's report
+     }
++    Ds3CopyCensus::FrameStart(); // DS3 port (0412, DS3_COPY_CENSUS): the 5 s report
+     if (MeasureSkip::On()) {
+         MeasureSkip::Report(); // DS3 port (measurement only): every 300 frames
+     }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+index b7a87bb..dfc1b3a 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+@@ -4,6 +4,9 @@
+ #include <cstdio>
+ #include <memory>
+ #include <vector>
++#include <mutex>
++#include <string>
++#include <unordered_map>
+ #include <boost/container/small_vector.hpp>
+ #include "bbport_toggles.h"
+ #include "video_core/buffer_cache/buffer.h"
+@@ -14,6 +17,7 @@
+ #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+ #include "video_core/renderer_vulkan/vk_ds3_depth1080.h"
+ #include "video_core/renderer_vulkan/vk_ds3_pass_audit.h"
++#include "ds3_copy_census.h" // DS3 port (0412)
+ #include "video_core/renderer_vulkan/vk_scene_resolution.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+ #include "video_core/texture_cache/blit_helper.h"
+@@ -67,6 +71,59 @@ void AuditOp(Scheduler& scheduler, const char* site, const VideoCore::Image* src
+         Ds3PassAudit::NextOp(static_cast<VkCommandBuffer>(cmdbuf), tag);
+     });
+ }
++
++/// DS3 port (0412, DS3_COPY_CENSUS / DS3_COPY_SKIP; ds3_copy_census.h): a format's name for the census lines (one
++/// string per format for the process's life).
++const char* CensusFormatName(vk::Format format) {
++    static std::mutex mutex;
++    static std::unordered_map<u32, std::string> names;
++    std::scoped_lock lk{mutex};
++    const auto [it, fresh] = names.try_emplace(u32(format));
++    if (fresh) {
++        it->second = vk::to_string(format);
++    }
++    return it->second.c_str();
++}
++
++Ds3CopyCensus::Image CensusImage(const VideoCore::Image& image) {
++    return {.key = &image,
++            .address = image.info.guest_address,
++            .format = u32(image.info.pixel_format),
++            .width = image.info.size.width,
++            .height = image.info.size.height,
++            .format_name = CensusFormatName(image.info.pixel_format)};
++}
++
++/// DS3 port (0412): an image operation about to be recorded, counted by the census, and whether DS3_COPY_SKIP
++/// leaves it out. Then nothing of it is recorded (no pass end, no barrier) and only the destination's flags change
++/// as the operation leaves them, so that the texture cache does not refresh the image from memory in its place.
++bool CensusSkips(Runtime& runtime, Ds3CopyCensus::Kind kind, const VideoCore::Image* src,
++                 VideoCore::Image& dst) {
++    if (!Ds3CopyCensus::On()) [[likely]] {
++        return false;
++    }
++    // The texture binding helper first: its reads of earlier draws are counted before this operation.
++    runtime.BeforeImageAccess();
++    const Ds3CopyCensus::Image to = CensusImage(dst);
++    const Ds3CopyCensus::Image from = src ? CensusImage(*src) : Ds3CopyCensus::Image{};
++    if (!Ds3CopyCensus::Op(kind, src ? &from : nullptr, to)) {
++        return false;
++    }
++    using K = Ds3CopyCensus::Kind;
++    if (kind == K::ClearAsUpload) {
++        // As ClearImageAsUpload: not GPU-modified afterwards.
++    } else if (src && (kind == K::Copy || kind == K::CopyViaBuffer || kind == K::CopyMip)) {
++        dst.flags |= (src->flags & VideoCore::ImageFlagBits::GpuModified);
++        if (True(src->flags & VideoCore::ImageFlagBits::GpuModified)) {
++            dst.NoteGpuWritten(); // bbport BB_UMA
++        }
++    } else {
++        dst.flags |= VideoCore::ImageFlagBits::GpuModified;
++        dst.NoteGpuWritten(); // bbport BB_UMA
++    }
++    dst.flags &= ~VideoCore::ImageFlagBits::Dirty;
++    return true;
++}
+ } // namespace
+ 
+ static vk::ImageType ConvertImageType(AmdGpu::ImageType type) noexcept {
+@@ -378,6 +435,7 @@ static void Ds3Depth1080Transfer(const char* what, const VideoCore::Image* src,
+ 
+ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
+                           std::span<const vk::BufferImageCopy> upload_copies) {
++    Ds3CopyCensus::Overwrite(dst, dst->info.guest_address); // DS3 port (0412, DS3_COPY_CENSUS)
+     Ds3Depth1080Transfer("image upload", nullptr, dst);
+     SetBackingSamples(dst, dst->info.num_samples, false);
+     scheduler.EndRendering();
+@@ -427,6 +485,7 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
+ 
+ void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
+                             std::span<const vk::BufferImageCopy> download_copies) {
++    Ds3CopyCensus::Read(src, src->info.guest_address); // DS3 port (0412, DS3_COPY_CENSUS)
+     SetBackingSamples(src, src->info.num_samples);
+     scheduler.EndRendering();
+     const TransferMark mark{*this, "image download", *src};
+@@ -460,6 +519,9 @@ void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
+ }
+ 
+ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
++    if (CensusSkips(*this, Ds3CopyCensus::Kind::Copy, src, *dst)) [[unlikely]] {
++        return; // DS3 port (0412, DS3_COPY_SKIP): measurement only
++    }
+     Ds3Depth1080Transfer("image copy", src, dst);
+     const u32 num_mips = std::min(src->info.resources.levels, dst->info.resources.levels);
+ 
+@@ -540,6 +602,11 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
+     }
+ 
+     scheduler.EndRendering();
++    // DS3 port (0412, DS3_COPY_CENSUS=2 with BB_GPU_PROFILE): a profiler label of its own.
++    std::optional<TransferMark> census_mark;
++    if (const char* label = Ds3CopyCensus::Label(Ds3CopyCensus::Kind::Copy)) [[unlikely]] {
++        census_mark.emplace(*this, label, *dst);
++    }
+ 
+     bool needs_flush =
+         Transit(src, vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eCopy,
+@@ -566,6 +633,9 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
+ 
+ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
+                                   const VideoCore::Buffer* buffer, u64 offset) {
++    if (CensusSkips(*this, Ds3CopyCensus::Kind::CopyViaBuffer, src, *dst)) [[unlikely]] {
++        return; // DS3 port (0412, DS3_COPY_SKIP): measurement only
++    }
+     Ds3Depth1080Transfer("image copy through a buffer", src, dst);
+     const u32 num_mips = std::min(src->info.resources.levels, dst->info.resources.levels);
+     const u32 num_layers = std::min(src->info.resources.layers, dst->info.resources.layers);
+@@ -590,6 +660,11 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
+     const auto copy_size = BufferImageCopySize(buffer_copy, src->info.pixel_format);
+ 
+     scheduler.EndRendering();
++    // DS3 port (0412, DS3_COPY_CENSUS=2 with BB_GPU_PROFILE): a profiler label of its own.
++    std::optional<TransferMark> census_mark;
++    if (const char* label = Ds3CopyCensus::Label(Ds3CopyCensus::Kind::CopyViaBuffer)) [[unlikely]] {
++        census_mark.emplace(*this, label, *dst);
++    }
+ 
+     bool needs_flush =
+         Transit(src, vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eCopy,
+@@ -632,6 +707,9 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
+ }
+ 
+ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32 slice) {
++    if (CensusSkips(*this, Ds3CopyCensus::Kind::CopyMip, src, *dst)) [[unlikely]] {
++        return; // DS3 port (0412, DS3_COPY_SKIP): measurement only
++    }
+     const auto dst_dim = dst->info.props.is_block ? 2 : 0;
+     const auto mip_block_w = std::max(dst->info.size.width >> (mip + dst_dim), 1u);
+     const auto mip_block_h = std::max(dst->info.size.height >> (mip + dst_dim), 1u);
+@@ -665,6 +743,11 @@ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32
+     SetBackingSamples(src, src->info.num_samples);
+ 
+     scheduler.EndRendering();
++    // DS3 port (0412, DS3_COPY_CENSUS=2 with BB_GPU_PROFILE): a profiler label of its own.
++    std::optional<TransferMark> census_mark;
++    if (const char* label = Ds3CopyCensus::Label(Ds3CopyCensus::Kind::CopyMip)) [[unlikely]] {
++        census_mark.emplace(*this, label, *dst);
++    }
+ 
+     bool needs_flush =
+         Transit(src, vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eCopy,
+@@ -727,8 +810,16 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
+ 
+ void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst,
+                                const VideoCore::SubresourceRange& sub_range) {
++    if (CensusSkips(*this, Ds3CopyCensus::Kind::DepthStencil, src, *dst)) [[unlikely]] {
++        return; // DS3 port (0412, DS3_COPY_SKIP): measurement only
++    }
+     Ds3Depth1080Transfer("depth-stencil copy", src, dst);
+     scheduler.EndRendering();
++    // DS3 port (0412, DS3_COPY_CENSUS=2 with BB_GPU_PROFILE): a profiler label of its own.
++    std::optional<TransferMark> census_mark;
++    if (const char* label = Ds3CopyCensus::Label(Ds3CopyCensus::Kind::DepthStencil)) [[unlikely]] {
++        census_mark.emplace(*this, label, *dst);
++    }
+ 
+     bool needs_flush =
+         Transit(src, vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eCopy,
+@@ -774,9 +865,17 @@ void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst,
+ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
+                            const VideoCore::SubresourceRange& src_range,
+                            const VideoCore::SubresourceRange& dst_range) {
++    if (CensusSkips(*this, Ds3CopyCensus::Kind::Resolve, src, *dst)) [[unlikely]] {
++        return; // DS3 port (0412, DS3_COPY_SKIP): measurement only
++    }
+     Ds3Depth1080Transfer("image resolve", src, dst);
+     SetBackingSamples(dst, 1, false);
+     scheduler.EndRendering();
++    // DS3 port (0412, DS3_COPY_CENSUS=2 with BB_GPU_PROFILE): a profiler label of its own.
++    std::optional<TransferMark> census_mark;
++    if (const char* label = Ds3CopyCensus::Label(Ds3CopyCensus::Kind::Resolve)) [[unlikely]] {
++        census_mark.emplace(*this, label, *dst);
++    }
+ 
+     const bool needs_resolve = src->backing->num_samples != 1;
+     const auto dst_stage =
+@@ -848,8 +947,16 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
+ 
+ void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRange& range,
+                          const vk::ClearValue& clear_value) {
++    if (CensusSkips(*this, Ds3CopyCensus::Kind::Clear, nullptr, *dst)) [[unlikely]] {
++        return; // DS3 port (0412, DS3_COPY_SKIP): measurement only
++    }
+     Ds3Depth1080Transfer("image clear", nullptr, dst, true);
+     scheduler.EndRendering();
++    // DS3 port (0412, DS3_COPY_CENSUS=2 with BB_GPU_PROFILE): a profiler label of its own.
++    std::optional<TransferMark> census_mark;
++    if (const char* label = Ds3CopyCensus::Label(Ds3CopyCensus::Kind::Clear)) [[unlikely]] {
++        census_mark.emplace(*this, label, *dst);
++    }
+ 
+     // DS3 port: levels cleared whole (color: every layer) replace any newer proxy content.
+     if (scene_targets && dst->scene_proxy && range.base.layer == 0 &&
+@@ -888,6 +995,9 @@ void Runtime::ClearImageAsUpload(VideoCore::Image* dst, const vk::ClearColorValu
+     // UploadImage's steps with a clear for its copy: every texel is written (the backing's
+     // content is not carried over), the layout and its barrier from the image's last use.
+     // TextureCache::ClearFilledImage takes no image with a scene proxy.
++    if (CensusSkips(*this, Ds3CopyCensus::Kind::ClearAsUpload, nullptr, *dst)) [[unlikely]] {
++        return; // DS3 port (0412, DS3_COPY_SKIP): measurement only
++    }
+     SetBackingSamples(dst, dst->info.num_samples, false);
+     scheduler.EndRendering();
+     const TransferMark mark{*this, "image fill clear", *dst};
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index a4738f8..50267c2 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -34,6 +34,7 @@
+ #include "video_core/texture_cache/host_compatibility.h"
+ #include "video_core/texture_cache/texture_cache.h"
+ #include "ds3_range_watch.h" // DS3 port (0322)
++#include "ds3_copy_census.h" // DS3 port (0412)
+ #include "video_core/texture_cache/tile_manager.h"
+ 
+ namespace VideoCore {
+@@ -524,6 +525,7 @@ TextureCache::FillClear TextureCache::ClearFilledOne(ImageId image_id, u64 size,
+                                    std::chrono::steady_clock::now().time_since_epoch())
+                                    .count()) | 1u;
+     const Ds3PassAudit::CallerScope audit_caller{"ClearFilledOne"}; // DS3 port (0259)
++    const Ds3CopyCensus::Scope census_site{Ds3CopyCensus::Site::FilledClear}; // DS3 port (0412)
+     runtime.ClearImageAsUpload(&image, color);
+     return FillClear::Cleared;
+ }
+@@ -877,6 +879,7 @@ TextureCache::ImageCopy TextureCache::Ds3CopyImageOver(VAddr src, VAddr dst, u64
+                        : seed ? "copied from an image in place of a memory copy, hash seeded (DS3_DEPTH_IMAGE_COPY=2)"
+                               : "copied from an image in place of a memory copy (DS3_DEPTH_IMAGE_COPY=2)");
+     const Ds3PassAudit::CallerScope audit_caller{"Ds3CopyImageOver"};
++    const Ds3CopyCensus::Scope census_site{Ds3CopyCensus::Site::CopyShaderImageOver}; // DS3 port (0412)
+     // A GPU profile label of its own (BB_GPU_PROFILE), the one before it resumed after.
+     scheduler.EndRendering();
+     const Vulkan::Runtime::TransferMark mark{
+@@ -998,6 +1001,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
+         // When creating a depth buffer through overlap resolution don't clear it on first use.
+         new_image.info.meta_info.htile_clear_mask = 0;
+         const Ds3PassAudit::CallerScope audit_caller{"ResolveDepthOverlap"}; // DS3 port (0259)
++        const Ds3CopyCensus::Scope census_site{Ds3CopyCensus::Site::DepthOverlap}; // DS3 port (0412)
+         runtime.CopyColorAndDepth(&cache_image, &new_image);
+ 
+         // Free the cache image.
+@@ -1230,6 +1234,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
+                 if (merged_image_id) {
+                     auto& merged_image = slot_images[merged_image_id];
+                     const Ds3PassAudit::CallerScope audit_caller{"ResolveOverlap"}; // DS3 port (0259)
++                    const Ds3CopyCensus::Scope census_site{Ds3CopyCensus::Site::OverlapRebuild}; // DS3 port (0412)
+                     runtime.CopyMip(&cache_image, &merged_image, mip, slice);
+                     FreeImage(cache_image_id);
+                 }
+@@ -1249,6 +1254,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
+ 
+     RefreshImage(new_image);
+     const Ds3PassAudit::CallerScope audit_caller{"ExpandImage"}; // DS3 port (0259)
++    const Ds3CopyCensus::Scope census_site{Ds3CopyCensus::Site::ExpandImage}; // DS3 port (0412)
+     runtime.CopyImage(&src_image, &new_image);
+ 
+     if (src_image.binding.is_bound || src_image.binding.is_target) {
+diff --git a/gpu/shim/ds3_copy_census.h b/gpu/shim/ds3_copy_census.h
+new file mode 100644
+index 0000000..08089b1
+--- /dev/null
++++ b/gpu/shim/ds3_copy_census.h
+@@ -0,0 +1,429 @@
++// DS3 port (0412, measurement only; issue #22): DS3_COPY_CENSUS and DS3_COPY_SKIP. Nothing is done when both are
++// unset (a cached environment read and a branch at each hook).
++//
++// Why: ~7 image-to-image copies of a 720p image and ~10 image clears run every frame between passes, ~1.0-1.2 ms on
++// the Thor at the vista (out/analysis/fable_audit_and_push.md 1.1-1.2, docs/analysis/post_pass_table_2026-12-01.md
++// 3-5). Before any of them is thinned: which path issues each, on which images, and whether its result is read.
++//
++//   DS3_COPY_CENSUS=1: every image copy, resolve and clear the renderer records through Runtime (CopyImage,
++//     CopyImageWithBuffer, CopyMip, CopyDepthStencil, ResolveImage, ClearImage, ClearImageAsUpload), and the
++//     presenter's clear and blit, are counted per (site, operation, source and destination image: guest address,
++//     format, size). The site is the path that asked for it (Site below; Scope at the callers). Each destination is
++//     then followed until one of:
++//       - read: sampled or bound as a storage image (the rasterizer's texture binding, both the memoized set and
++//         the full path), loaded as a colour or depth attachment (a pass that does not clear it), the source of a
++//         later copy, downloaded to the game's memory, or the presenter's source;
++//       - overwritten unread: the next copy or clear into it, an upload into it, or a pass that clears it;
++//     whichever comes first. Every 5 s (at the display pass's frame start, as the pass audit's window) one
++//     "Copy census:" line per entry: operations a frame and, of them, read / overwritten unread a frame, and how
++//     many were still open at the window's end (neither yet; they stay followed into the next window).
++//   DS3_COPY_CENSUS=2: the same, and with BB_GPU_PROFILE(_ALL)=1 each such copy and clear gets a GPU profiler label
++//     of its own, "image copy <site> <dst format> <w>x<h>" (Runtime::TransferMark; before, the label of the pass
++//     ahead of it held it). One more timestamp each: compare with a =1 run, not with an unlabelled profile.
++//   DS3_COPY_SKIP=<site>[,<site>...]: a GPU-time ceiling, pictures may be wrong. The operations of those sites are
++//     not recorded at all (no barrier, no pass end); the destination's flags change as after the operation, so the
++//     texture cache does not refresh it from memory instead. Site names as SiteName prints them; "all" for every
++//     site. The skipped sites are printed once at start. Works with or without the census (the census marks
++//     skipped entries).
++//
++// Not covered (reads are missed there, so "overwritten unread" can be too high for their images): the scene proxy
++// paths of a reduced scene resolution (a proxy sampled in place of the native image), the upscalers' and the
++// temporal paths' own reads of game images, the render-state memo when it keeps a pass's targets bound with no
++// BeginRendering, and buffer views of an image's memory (texel buffers) read without a download. Storage-image
++// bindings count as reads even when the shader only writes them.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <string>
++#include <tuple>
++#include <unordered_map>
++#include <vector>
++
++namespace Ds3CopyCensus {
++
++/// The path that asked for an operation (the innermost Scope on the thread; Other without one).
++enum class Site : std::uint8_t {
++    Other = 0,           ///< no Scope (Runtime operations of other paths)
++    Resolve,             ///< Rasterizer::Resolve (the game's CB resolve: ResolveImage)
++    DepthStencilCopy,    ///< Rasterizer::DepthStencilCopy (a depth/stencil override copy draw)
++    ComputeImageCopy,    ///< Rasterizer::IsComputeImageCopy (the copy-shader recogniser: CopyColorAndDepth)
++    ComputeImageClear,   ///< Rasterizer::IsComputeImageClear (the clear-shader recogniser: ClearImage)
++    EliminateFastClear,  ///< Rasterizer::EliminateFastClear (a CMASK fast clear made real: ClearImage)
++    DmaImageCopy,        ///< TryDmaImageCopy (a DMA between two images' memory as an image copy)
++    CopyShaderImageOver, ///< TextureCache::Ds3CopyImageOver (the copy shader's pieces as one depth image copy)
++    DepthOverlap,        ///< the texture cache's depth overlap rebuild (CopyColorAndDepth into a new image)
++    OverlapRebuild,      ///< the texture cache's overlap rebuild (CopyMip into a larger image)
++    ExpandImage,         ///< TextureCache::ExpandImage (CopyImage into a larger image)
++    FilledClear,         ///< TextureCache's clear of a filled image (DS3_COPY_HLE2_CLEAR: ClearImageAsUpload)
++    Presenter,           ///< the presenter's clear and blit of the presentation image
++    Count,
++};
++
++inline const char* SiteName(Site site) {
++    static constexpr std::array<const char*, std::size_t(Site::Count)> names{
++        "Other",          "Resolve",      "DepthStencilCopy",    "ComputeImageCopy", "ComputeImageClear",
++        "EliminateFastClear", "DmaImageCopy", "CopyShaderImageOver", "DepthOverlap",  "OverlapRebuild",
++        "ExpandImage",    "FilledClear",  "Presenter",
++    };
++    return names[std::size_t(site)];
++}
++
++/// What the operation records.
++enum class Kind : std::uint8_t {
++    Copy = 0,      ///< vkCmdCopyImage (Runtime::CopyImage)
++    CopyViaBuffer, ///< a download and an upload through a staging buffer (Runtime::CopyImageWithBuffer)
++    CopyMip,       ///< vkCmdCopyImage into one level and layer (Runtime::CopyMip)
++    DepthStencil,  ///< vkCmdCopyImage of depth and stencil (Runtime::CopyDepthStencil)
++    Resolve,       ///< vkCmdResolveImage, or a copy of one sample (Runtime::ResolveImage)
++    Clear,         ///< vkCmdClearColorImage (Runtime::ClearImage, the presenter's clear)
++    ClearAsUpload, ///< vkCmdClearColorImage in place of an upload (Runtime::ClearImageAsUpload)
++    Blit,          ///< vkCmdBlitImage (the presenter)
++    Count,
++};
++
++inline const char* KindName(Kind kind) {
++    static constexpr std::array<const char*, std::size_t(Kind::Count)> names{
++        "copy", "copy via buffer", "copy mip", "depth-stencil copy", "resolve", "clear", "clear as upload", "blit",
++    };
++    return names[std::size_t(kind)];
++}
++
++/// An image as the census sees it. `key` identifies it while it lives (the texture cache's Image; null: a host
++/// image, not followed); `format_name` is a static string or one that lives as long as the process.
++struct Image {
++    const void* key = nullptr;
++    std::uint64_t address = 0;
++    std::uint32_t format = 0;
++    std::uint32_t width = 0, height = 0;
++    const char* format_name = "";
++};
++
++namespace Detail {
++
++inline int ReadMode() {
++    const char* env = std::getenv("DS3_COPY_CENSUS");
++    const int mode = env && (env[0] == '1' || env[0] == '2') ? env[0] - '0' : 0;
++    if (mode != 0) {
++        std::printf("Copy census (0412, DS3_COPY_CENSUS=%d): image copies, resolves and clears by site, "
++                    "every 5 s%s\n",
++                    mode, mode == 2 ? "; each with a GPU profiler label of its own (BB_GPU_PROFILE)" : "");
++    }
++    return mode;
++}
++
++inline std::uint32_t ReadSkipMask() {
++    const char* env = std::getenv("DS3_COPY_SKIP");
++    if (!env || !*env) {
++        return 0;
++    }
++    std::uint32_t mask = 0;
++    std::string list{env};
++    for (std::size_t at = 0; at <= list.size();) {
++        std::size_t end = list.find(',', at);
++        if (end == std::string::npos) {
++            end = list.size();
++        }
++        const std::string name = list.substr(at, end - at);
++        at = end + 1;
++        if (name.empty()) {
++            continue;
++        }
++        if (name == "all") {
++            mask = (1u << std::uint32_t(Site::Count)) - 1;
++            continue;
++        }
++        bool known = false;
++        for (std::uint32_t s = 0; s < std::uint32_t(Site::Count); ++s) {
++            if (name == SiteName(Site(s))) {
++                mask |= 1u << s;
++                known = true;
++            }
++        }
++        if (!known) {
++            std::printf("Copy census (0412): DS3_COPY_SKIP names no site \"%s\" (ignored)\n", name.c_str());
++        }
++    }
++    std::printf("Copy census (0412, DS3_COPY_SKIP, measurement only: pictures may be wrong): skipped sites:");
++    for (std::uint32_t s = 0; s < std::uint32_t(Site::Count); ++s) {
++        if (mask & (1u << s)) {
++            std::printf(" %s", SiteName(Site(s)));
++        }
++    }
++    std::printf("%s\n", mask ? "" : " none");
++    return mask;
++}
++
++} // namespace Detail
++
++/// DS3_COPY_CENSUS: 0 off (default), 1 the census, 2 also the profiler labels.
++inline int Mode() {
++    static const int mode = Detail::ReadMode();
++    return mode;
++}
++inline bool CensusOn() {
++    static const bool on = Mode() != 0;
++    return on;
++}
++/// DS3_COPY_SKIP's sites, a bit each.
++inline std::uint32_t SkipMask() {
++    static const std::uint32_t mask = Detail::ReadSkipMask();
++    return mask;
++}
++/// Either switch: the hooks that name sites and see operations work.
++inline bool On() {
++    static const bool on = CensusOn() || SkipMask() != 0;
++    return on;
++}
++
++inline thread_local Site current_site = Site::Other;
++
++/// While it lives, the Runtime operations this thread records are `site`'s (the innermost one wins).
++class Scope {
++public:
++    explicit Scope(Site site) noexcept {
++        if (On()) [[unlikely]] {
++            previous = current_site;
++            current_site = site;
++            active = true;
++        }
++    }
++    ~Scope() {
++        if (active) {
++            current_site = previous;
++        }
++    }
++    Scope(const Scope&) = delete;
++    Scope& operator=(const Scope&) = delete;
++
++private:
++    Site previous = Site::Other;
++    bool active = false;
++};
++
++namespace Detail {
++
++struct Key {
++    std::uint8_t site, kind, skipped;
++    std::uint64_t src_address, dst_address;
++    std::uint32_t src_format, dst_format, src_w, src_h, dst_w, dst_h;
++    auto operator<=>(const Key&) const = default;
++};
++struct Entry {
++    std::uint64_t ops = 0, read = 0, overwritten = 0;
++    const char* src_format_name = "";
++    const char* dst_format_name = "";
++};
++/// A destination written by an operation and not yet read or overwritten.
++struct Pending {
++    Key key;
++    std::uint64_t address = 0; ///< the image's guest address then (a slot reused by another image: dropped)
++    const char* src_format_name = "";
++    const char* dst_format_name = "";
++};
++
++struct State {
++    std::mutex mutex;
++    std::map<Key, Entry> entries;
++    std::unordered_map<const void*, Pending> pending;
++    std::atomic<std::size_t> pending_count{0};
++    std::uint64_t frames = 0;
++    std::chrono::steady_clock::time_point window_start = std::chrono::steady_clock::now();
++};
++inline State& Get() {
++    static State state;
++    return state;
++}
++
++/// Under the lock: the outcome of `pending`'s operation (read or overwritten), counted in its entry (made again if
++/// a report cleared it meanwhile).
++inline void Close(State& s, const Pending& p, bool read) {
++    auto& entry = s.entries[p.key];
++    entry.src_format_name = p.src_format_name;
++    entry.dst_format_name = p.dst_format_name;
++    ++(read ? entry.read : entry.overwritten);
++}
++
++/// Under the lock: `key`'s image was read (true) or overwritten whole (false).
++inline void Touch(State& s, const void* key, std::uint64_t address, bool read) {
++    const auto it = s.pending.find(key);
++    if (it == s.pending.end()) {
++        return;
++    }
++    if (it->second.address == address) {
++        Close(s, it->second, read);
++    }
++    s.pending.erase(it);
++    s.pending_count.store(s.pending.size(), std::memory_order_relaxed);
++}
++
++inline void Follow(const void* key, std::uint64_t address, bool read) {
++    if (!CensusOn() || key == nullptr) [[likely]] {
++        return;
++    }
++    State& s = Get();
++    if (s.pending_count.load(std::memory_order_relaxed) == 0) {
++        return;
++    }
++    std::scoped_lock lk{s.mutex};
++    Touch(s, key, address, read);
++}
++
++} // namespace Detail
++
++/// An image read on the GPU (sampled, a storage image, a copy's source, downloaded, presented).
++inline void Read(const void* key, std::uint64_t address) {
++    Detail::Follow(key, address, true);
++}
++/// An image overwritten whole (an upload).
++inline void Overwrite(const void* key, std::uint64_t address) {
++    Detail::Follow(key, address, false);
++}
++/// An image attached to a pass: cleared by it (overwritten) or loaded (read).
++inline void Attach(const void* key, std::uint64_t address, bool cleared) {
++    Detail::Follow(key, address, !cleared);
++}
++
++/// An operation of `site` about to be recorded: counted (with the census), and whether DS3_COPY_SKIP leaves it
++/// out (the caller then records nothing).
++inline bool OpAt(Site site, Kind kind, const Image* src, const Image& dst) {
++    if (!On()) [[likely]] {
++        return false;
++    }
++    const bool skipped = (SkipMask() >> std::uint32_t(site)) & 1u;
++    if (!CensusOn()) {
++        return skipped;
++    }
++    Detail::State& s = Detail::Get();
++    std::scoped_lock lk{s.mutex};
++    if (src && src->key && !skipped) {
++        Detail::Touch(s, src->key, src->address, true);
++    }
++    if (dst.key && !skipped) {
++        Detail::Touch(s, dst.key, dst.address, false);
++    }
++    const Detail::Key key{
++        .site = std::uint8_t(site),
++        .kind = std::uint8_t(kind),
++        .skipped = std::uint8_t(skipped),
++        .src_address = src ? src->address : 0,
++        .dst_address = dst.address,
++        .src_format = src ? src->format : 0,
++        .dst_format = dst.format,
++        .src_w = src ? src->width : 0,
++        .src_h = src ? src->height : 0,
++        .dst_w = dst.width,
++        .dst_h = dst.height,
++    };
++    auto& entry = s.entries[key];
++    ++entry.ops;
++    entry.src_format_name = src ? src->format_name : "";
++    entry.dst_format_name = dst.format_name;
++    if (dst.key && !skipped) {
++        s.pending[dst.key] = Detail::Pending{key, dst.address, entry.src_format_name, entry.dst_format_name};
++        s.pending_count.store(s.pending.size(), std::memory_order_relaxed);
++    }
++    return skipped;
++}
++inline bool Op(Kind kind, const Image* src, const Image& dst) {
++    if (!On()) [[likely]] {
++        return false;
++    }
++    return OpAt(current_site, kind, src, dst);
++}
++
++/// DS3_COPY_CENSUS=2: the profiler label text of an operation of the current site ("image copy <site>", a
++/// string that lives as long as the process: the profiler keys labels by its address), or null for none. The
++/// copy shader's image copy (Ds3CopyImageOver) has a label of its own already.
++inline const char* Label(Kind kind) {
++    static const bool labels = Mode() == 2;
++    if (!labels) [[likely]] {
++        return nullptr;
++    }
++    const Site site = current_site;
++    if (site == Site::CopyShaderImageOver) {
++        return nullptr;
++    }
++    static const auto texts = [] {
++        std::array<std::array<std::string, std::size_t(Site::Count)>, std::size_t(Kind::Count)> out;
++        for (std::size_t k = 0; k < out.size(); ++k) {
++            for (std::size_t s = 0; s < out[k].size(); ++s) {
++                const Kind kd = Kind(k);
++                const char* op = kd == Kind::Clear || kd == Kind::ClearAsUpload ? "image clear"
++                                 : kd == Kind::Resolve                          ? "image resolve"
++                                 : kd == Kind::Blit                             ? "image blit"
++                                                                                : "image copy";
++                out[k][s] = std::string{op} + " " + SiteName(Site(s));
++            }
++        }
++        return out;
++    }();
++    return texts[std::size_t(kind)][std::size_t(site)].c_str();
++}
++
++/// The display pass's frame start (Rasterizer::NoteFrameStart), GPU thread: every 5 s, the report.
++inline void FrameStart() {
++    if (!CensusOn()) [[likely]] {
++        return;
++    }
++    Detail::State& s = Detail::Get();
++    std::scoped_lock lk{s.mutex};
++    ++s.frames;
++    const auto now = std::chrono::steady_clock::now();
++    const double seconds = std::chrono::duration<double>(now - s.window_start).count();
++    if (seconds < 5.0) {
++        return;
++    }
++    std::map<Detail::Key, std::uint64_t> open;
++    for (const auto& [image, p] : s.pending) {
++        ++open[p.key];
++    }
++    std::vector<std::pair<Detail::Key, Detail::Entry>> rows(s.entries.begin(), s.entries.end());
++    std::stable_sort(rows.begin(), rows.end(),
++                     [](const auto& a, const auto& b) { return a.second.ops > b.second.ops; });
++    const double frames = double(std::max<std::uint64_t>(s.frames, 1));
++    std::uint64_t total = 0;
++    for (const auto& row : rows) {
++        total += row.second.ops;
++    }
++    std::printf("Copy census: %llu frames in %.1f s, %.2f operations a frame in %zu entries, %zu destinations "
++                "open\n",
++                (unsigned long long)s.frames, seconds, double(total) / frames, rows.size(), s.pending.size());
++    // "src -" for an operation with no source (a clear); a host image (the presentation image) has no address.
++    const auto describe = [](char* out, std::size_t size, std::uint64_t address, const char* format, std::uint32_t w,
++                             std::uint32_t h) {
++        if (w == 0 && address == 0) {
++            std::snprintf(out, size, "-");
++        } else if (address == 0) {
++            std::snprintf(out, size, "host %s %ux%u", format, w, h);
++        } else {
++            std::snprintf(out, size, "%#llx %s %ux%u", (unsigned long long)address, format, w, h);
++        }
++    };
++    for (const auto& [key, entry] : rows) {
++        const auto it = open.find(key);
++        const std::uint64_t still_open = it == open.end() ? 0 : it->second;
++        char src[96], dst[96];
++        describe(src, sizeof(src), key.src_address, entry.src_format_name, key.src_w, key.src_h);
++        describe(dst, sizeof(dst), key.dst_address, entry.dst_format_name, key.dst_w, key.dst_h);
++        std::printf("Copy census: %s %s%s: src %s -> dst %s: %.2f a frame; dst read %.2f, overwritten unread %.2f a "
++                    "frame; open at window end %llu\n",
++                    SiteName(Site(key.site)), KindName(Kind(key.kind)), key.skipped ? " (SKIPPED)" : "", src, dst,
++                    double(entry.ops) / frames, double(entry.read) / frames, double(entry.overwritten) / frames,
++                    (unsigned long long)still_open);
++    }
++    std::fflush(stdout);
++    s.entries.clear();
++    s.frames = 0;
++    s.window_start = now;
++}
++
++} // namespace Ds3CopyCensus
+-- 
+2.43.0
+

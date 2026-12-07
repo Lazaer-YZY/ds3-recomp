@@ -1,0 +1,275 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Tue, 01 Dec 2026 19:00:00 +0800
+Subject: [PATCH] DS3 port (0368): BB_WAKE_ONE=1 (off by default): the vblank wake only with a waiter and after the unlock; the event queue wake only with a matching event and a waiter; a finished zlib request wakes one waiter after the unlock; a line a minute
+
+---
+diff --git a/gpu/shim/bbport_wake_one.h b/gpu/shim/bbport_wake_one.h
+new file mode 100644
+index 0000000..daa63e0
+--- /dev/null
++++ b/gpu/shim/bbport_wake_one.h
+@@ -0,0 +1,72 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0368): BB_WAKE_ONE=1 (default off). Wake-ups the inherited code makes for nobody, and wake-ups made
++// while the waiter's lock is still held (the woken thread then blocks on that lock at once). Sites:
++//   vblank   (videoout/driver.cpp, video_out.cpp): the vblank thread wakes the sceVideoOutWaitVblank waiters at every
++//            refresh, whatever the frame cap. Every waiter must see each vblank, so it stays a wake of all; with the
++//            switch it is skipped when no thread waits (waiters counted under vo_mutex) and made after the unlock.
++//   equeue   (kernel/equeue.cpp): TriggerEvent wakes one WaitForEvents waiter (as before); with the switch it is
++//            skipped when no event matched (nothing a waiter could take changed) or no thread waits (counted under
++//            the queue's mutex). Already after the unlock.
++//   zlib     (src/runtime_zlib.c, its own line): one finished inflate wakes every sceZlibWaitForDone waiter; one
++//            waiter can take it, so one is woken (each finished task signals once), after the unlock.
++// Correctness: a waiter registers under the same mutex the notifier holds while it changes the state, so a notifier
++// that sees no waiter knows a later waiter will find the new state before it sleeps.
++// Lines: at the first use "Wake one: on (BB_WAKE_ONE=1: ...)"; a minute (the vblank thread)
++// "Wake one (BB_WAKE_ONE): vblank ..., equeue ... in 60 s".
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++
++namespace BbWakeOne {
++
++inline bool On() {
++    static const bool on = [] {
++        const char* e = std::getenv("BB_WAKE_ONE");
++        const bool v = e && e[0] == '1' && e[1] == 0;
++        if (v) {
++            std::printf("Wake one: on (BB_WAKE_ONE=1: the vblank wake skipped with no waiter and made after the "
++                        "unlock; the event queue wake skipped with no matching event or no waiter; a line a minute)\n");
++            std::fflush(stdout);
++        }
++        return v;
++    }();
++    return on;
++}
++
++enum Site { VblankWake, VblankSkip, EqueueWake, EqueueNoEvent, EqueueNoWaiter, SiteCount };
++
++inline std::atomic<std::uint64_t> g_counts[SiteCount];
++
++inline void Count(Site s) {
++    g_counts[s].fetch_add(1, std::memory_order_relaxed);
++}
++
++/// Called by the vblank thread at each refresh: the minute line.
++inline void Tick() {
++    if (!On()) {
++        return;
++    }
++    using Clock = std::chrono::steady_clock;
++    static Clock::time_point next = Clock::now() + std::chrono::seconds(60);
++    const auto now = Clock::now();
++    if (now < next) {
++        return;
++    }
++    next = now + std::chrono::seconds(60);
++    std::uint64_t c[SiteCount];
++    for (int i = 0; i < SiteCount; ++i) {
++        c[i] = g_counts[i].exchange(0, std::memory_order_relaxed);
++    }
++    std::printf("Wake one (BB_WAKE_ONE): vblank %llu wakes, %llu skipped (no waiter); equeue %llu wakes, %llu skipped "
++                "(no matching event), %llu skipped (no waiter) in 60 s\n",
++                (unsigned long long)c[VblankWake], (unsigned long long)c[VblankSkip],
++                (unsigned long long)c[EqueueWake], (unsigned long long)c[EqueueNoEvent],
++                (unsigned long long)c[EqueueNoWaiter]);
++    std::fflush(stdout);
++}
++
++} // namespace BbWakeOne
+diff --git a/gpu/shadps4/core/libraries/kernel/equeue.h b/gpu/shadps4/core/libraries/kernel/equeue.h
+index acedd42..78cff29 100644
+--- a/gpu/shadps4/core/libraries/kernel/equeue.h
++++ b/gpu/shadps4/core/libraries/kernel/equeue.h
+@@ -186,6 +186,7 @@ private:
+     std::mutex m_mutex;
+     std::vector<EqueueEvent> m_events;
+     std::condition_variable m_cond;
++    unsigned m_waiters = 0; ///< DS3 port (0368): threads in WaitForEvents' m_cond wait (under m_mutex)
+     std::unordered_map<u64, SmallTimer> m_small_timers;
+ };
+ 
+diff --git a/gpu/shadps4/core/libraries/kernel/equeue.cpp b/gpu/shadps4/core/libraries/kernel/equeue.cpp
+index c4aa0cb..8f1b609 100644
+--- a/gpu/shadps4/core/libraries/kernel/equeue.cpp
++++ b/gpu/shadps4/core/libraries/kernel/equeue.cpp
+@@ -11,6 +11,7 @@
+ #include <string>
+ #include <vector>
+ #include <magic_enum/magic_enum.hpp>
++#include "bbport_wake_one.h" // DS3 port (0368)
+ 
+ #include "common/assert.h"
+ #include "common/debug.h"
+@@ -199,14 +200,19 @@ int EqueueInternal::WaitForEvents(OrbisKernelEvent* ev, int num, const OrbisKern
+         return count > 0;
+     };
+ 
++    // DS3 port (0368): waiters counted for BB_WAKE_ONE (TriggerEvent skips the wake with none).
+     if (micros == 0) {
+         // Wait indefinitely for events
+         std::unique_lock lock{m_mutex};
++        ++m_waiters;
+         m_cond.wait(lock, predicate);
++        --m_waiters;
+     } else {
+         // Wait up until the timeout value
+         std::unique_lock lock{m_mutex};
++        ++m_waiters;
+         m_cond.wait_for(lock, std::chrono::microseconds(micros), predicate);
++        --m_waiters;
+     }
+ 
+     return count;
+@@ -214,6 +220,7 @@ int EqueueInternal::WaitForEvents(OrbisKernelEvent* ev, int num, const OrbisKern
+ 
+ bool EqueueInternal::TriggerEvent(u64 ident, s16 filter, void* trigger_data) {
+     bool has_found = false;
++    bool wake = true; // DS3 port (0368)
+     {
+         std::scoped_lock lock{m_mutex};
+         for (auto& event : m_events) {
+@@ -231,8 +238,18 @@ bool EqueueInternal::TriggerEvent(u64 ident, s16 filter, void* trigger_data) {
+                 has_found = true;
+             }
+         }
++        if (BbWakeOne::On()) {
++            // DS3 port (0368): no matching event changes nothing a waiter could take; with no waiter (counted under
++            // m_mutex) nobody sleeps, and a later waiter finds the event before it waits.
++            wake = has_found && m_waiters != 0;
++            BbWakeOne::Count(!has_found ? BbWakeOne::EqueueNoEvent
++                             : wake     ? BbWakeOne::EqueueWake
++                                        : BbWakeOne::EqueueNoWaiter);
++        }
++    }
++    if (wake) {
++        m_cond.notify_one();
+     }
+-    m_cond.notify_one();
+     return has_found;
+ }
+ 
+diff --git a/gpu/shadps4/core/libraries/videoout/driver.h b/gpu/shadps4/core/libraries/videoout/driver.h
+index d6bc63f..6ea9d14 100644
+--- a/gpu/shadps4/core/libraries/videoout/driver.h
++++ b/gpu/shadps4/core/libraries/videoout/driver.h
+@@ -35,6 +35,7 @@ struct VideoOutPort {
+     std::mutex port_mutex;
+     std::condition_variable vo_cv;
+     std::condition_variable vblank_cv;
++    unsigned vblank_waiters = 0; ///< DS3 port (0368): threads in sceVideoOutWaitVblank (under vo_mutex)
+     int flip_rate = 0;
+     int prev_index = -1;
+     // bbport: flips submitted but not yet processed by the present thread, per buffer. The flip
+diff --git a/gpu/shadps4/core/libraries/videoout/driver.cpp b/gpu/shadps4/core/libraries/videoout/driver.cpp
+index 310b2cd..636bb01 100644
+--- a/gpu/shadps4/core/libraries/videoout/driver.cpp
++++ b/gpu/shadps4/core/libraries/videoout/driver.cpp
+@@ -25,6 +25,7 @@ extern "C" void runtime_memory_lock_stats(uint64_t* protect_wait_ns, uint64_t* p
+ #include "bbport_fault.h"
+ #include "bbport_heap_sites.h"
+ #include "bbport_wait_trace.h"
++#include "bbport_wake_one.h" // DS3 port (0368)
+ #include "video_core/renderer_vulkan/vk_frame_capture.h"
+ #include "video_core/buffer_cache/buffer.h"
+ #include "common/debug.h"
+@@ -1407,6 +1408,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
+             }
+         }
+ 
++        bool vblank_wake = false; // DS3 port (0368): BB_WAKE_ONE, the wake after the unlock
+         {
+             // Needs lock here as can be concurrently read by `sceVideoOutGetVblankStatus`
+             std::scoped_lock lock{main_port.vo_mutex};
+@@ -1428,8 +1430,19 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
+             vblank_status.count++;
+             vblank_status.process_time = Libraries::Kernel::sceKernelGetProcessTime();
+             vblank_status.tsc = Libraries::Kernel::sceKernelReadTsc();
++            if (BbWakeOne::On()) {
++                // DS3 port (0368): every waiter must see this vblank, so all are woken, but only when one waits
++                // (counted under vo_mutex by sceVideoOutWaitVblank), and after the unlock.
++                vblank_wake = main_port.vblank_waiters != 0;
++                BbWakeOne::Count(vblank_wake ? BbWakeOne::VblankWake : BbWakeOne::VblankSkip);
++            } else {
++                main_port.vblank_cv.notify_all();
++            }
++        }
++        if (vblank_wake) {
+             main_port.vblank_cv.notify_all();
+         }
++        BbWakeOne::Tick();
+ 
+         if (!immediate_flips || main_port.flip_rate != 0) {
+             timer.End();
+diff --git a/gpu/shadps4/core/libraries/videoout/video_out.cpp b/gpu/shadps4/core/libraries/videoout/video_out.cpp
+index 5bad52c..c97228e 100644
+--- a/gpu/shadps4/core/libraries/videoout/video_out.cpp
++++ b/gpu/shadps4/core/libraries/videoout/video_out.cpp
+@@ -413,7 +413,9 @@ s32 PS4_SYSV_ABI sceVideoOutWaitVblank(s32 handle) {
+ 
+     std::unique_lock lock{port->vo_mutex};
+     const auto prev_counter = port->vblank_status.count;
++    ++port->vblank_waiters; // DS3 port (0368): BB_WAKE_ONE skips the vblank wake with no waiter
+     port->vblank_cv.wait(lock, [&]() { return prev_counter != port->vblank_status.count; });
++    --port->vblank_waiters;
+     return ORBIS_OK;
+ }
+ 
+diff --git a/src/runtime_zlib.c b/src/runtime_zlib.c
+index 5e505c4..d69f3d3 100644
+--- a/src/runtime_zlib.c
++++ b/src/runtime_zlib.c
+@@ -36,6 +36,30 @@ static int running, stopping;
+ static pthread_t worker;
+ static uint64_t inflates;
+ 
++/* DS3 port (0368): BB_WAKE_ONE=1 (default off; gpu/shim/bbport_wake_one.h has the other sites). A finished request
++ * used to wake every sceZlibWaitForDone waiter while the worker held the lock; each waiter takes one finished id, so
++ * one wake per finished request suffices, made after the unlock (each finished request signals once; a waiter that
++ * timed out at the same moment still takes the id when one is there). Lines: the first finished request, then at
++ * most one a minute (the worker thread). */
++static int zlib_wake_one(void) {
++    static int on=-1;
++    if (on<0) {
++        const char *e=getenv("BB_WAKE_ONE");
++        on=e && e[0]=='1' && !e[1];
++    }
++    return on;
++}
++static void zlib_wake_note(void) {
++    static uint64_t wakes;
++    static time_t next;
++    ++wakes;
++    const time_t now=time(NULL);
++    if (now<next) return;
++    printf("Runtime: Zlib (BB_WAKE_ONE): %llu finished requests woke one waiter each, after the unlock%s\n",
++           (unsigned long long)wakes,next ? " in the last minute" : " (the first)");
++    fflush(stdout);
++    wakes=0; next=now+60;
++}
+ static void *zlib_thread(void *unused) {
+     (void)unused;
+     pthread_setname_np(pthread_self(),"bb:zlib");
+@@ -63,7 +87,14 @@ static void *zlib_thread(void *unused) {
+             ++inflates;
+         } else { free(result); free(finished); }
+         free(task);
+-        pthread_cond_broadcast(&done_cv);
++        if (zlib_wake_one()) { /* DS3 port (0368): one finished request, one waiter can take it: wake one, unlocked */
++            pthread_mutex_unlock(&lock);
++            pthread_cond_signal(&done_cv);
++            zlib_wake_note();
++            pthread_mutex_lock(&lock);
++        } else {
++            pthread_cond_broadcast(&done_cv);
++        }
+     }
+     pthread_mutex_unlock(&lock);
+     return NULL;
+-- 
+2.43.0

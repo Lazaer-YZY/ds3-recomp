@@ -1,0 +1,235 @@
+From a022ec815e3d880ee65805a0c07958e34f279cdc Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Sun, 29 Nov 2026 21:48:37 +0800
+Subject: [PATCH] DS3 port (0290): the driver pipeline cache is kept between
+ starts (made before the preload from saved data checked against this GPU and
+ driver; saved in the background after new pipelines, at most every 30 s;
+ DS3_DRIVER_CACHE=0 off)
+
+---
+ .../renderer_vulkan/vk_pipeline_cache.cpp     | 168 +++++++++++++++++-
+ 1 file changed, 162 insertions(+), 6 deletions(-)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 18477b6..dc74828 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -6,7 +6,9 @@
+ #include <condition_variable>
+ #include <cstdlib>
+ #include <cstring>
++#include <cstdio>
+ #include <deque>
++#include <filesystem>
+ #include <functional>
+ #include <mutex>
+ #include <ranges>
+@@ -352,6 +354,133 @@ struct PipelineCache::PendingPipeline {
+     std::array<vk::ShaderModule, MaxShaderStages> modules{};
+ };
+ 
++// ---- DS3 port (0290): the driver's pipeline cache, kept between starts ----
++namespace Ds3DriverCache {
++namespace {
++std::atomic<bool> saving{false};
++std::atomic<u32> unsaved{0};
++std::atomic<s64> last_save_ns{0};
++std::atomic<u32> saves{0};
++bool enabled = true;
++vk::Device device;
++vk::PipelineCache cache;
++
++s64 NowNs() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(
++               std::chrono::steady_clock::now().time_since_epoch())
++        .count();
++}
++std::filesystem::path FilePath() {
++    return Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / "vk-driver-pipeline-cache.bin";
++}
++} // namespace
++
++/// The saved data when its header (VkPipelineCacheHeaderVersionOne) names this GPU and driver; else empty.
++std::vector<u8> Load(const vk::PhysicalDeviceProperties& props, const char** why) {
++    const char* env = std::getenv("DS3_DRIVER_CACHE");
++    enabled = !(env && env[0] == '0');
++    std::vector<u8> data;
++    if (!enabled) {
++        *why = "off (DS3_DRIVER_CACHE=0)";
++        return data;
++    }
++    std::FILE* f = std::fopen(FilePath().string().c_str(), "rb");
++    if (!f) {
++        *why = "none saved yet";
++        return data;
++    }
++    std::fseek(f, 0, SEEK_END);
++    const long size = std::ftell(f);
++    std::fseek(f, 0, SEEK_SET);
++    if (size > 32) {
++        data.resize(size_t(size));
++        if (std::fread(data.data(), 1, data.size(), f) != data.size()) {
++            data.clear();
++        }
++    }
++    std::fclose(f);
++    u32 header[4] = {};
++    if (data.size() > 32) {
++        std::memcpy(header, data.data(), sizeof(header));
++    }
++    if (data.size() <= 32 || header[0] < 32 || header[1] != 1 || header[2] != props.vendorID ||
++        header[3] != props.deviceID ||
++        std::memcmp(data.data() + 16, props.pipelineCacheUUID.data(), VK_UUID_SIZE) != 0) {
++        *why = data.empty() ? "unreadable: starting empty" : "made by another GPU or driver: starting empty";
++        data.clear();
++        return data;
++    }
++    *why = "loaded";
++    return data;
++}
++
++void Attach(vk::Device d, vk::PipelineCache c) {
++    device = d;
++    cache = c;
++    last_save_ns = NowNs();
++}
++
++/// Saves on a thread of its own when `force`, or when pipelines were added and 30 s passed since the last save.
++void MaybeSave(bool force) {
++    if (!enabled || !cache || (!force && unsaved.load(std::memory_order_relaxed) == 0)) {
++        return;
++    }
++    const s64 now = NowNs();
++    if (!force && now - last_save_ns.load(std::memory_order_relaxed) < 30'000'000'000LL) {
++        return;
++    }
++    if (saving.exchange(true)) {
++        return;
++    }
++    last_save_ns = now;
++    const u32 added = unsaved.exchange(0);
++    std::thread([added] {
++        const s64 t0 = NowNs();
++        size_t size = 0;
++        std::vector<u8> data;
++        if (device.getPipelineCacheData(cache, &size, nullptr) == vk::Result::eSuccess && size > 32) {
++            data.resize(size);
++            if (device.getPipelineCacheData(cache, &size, data.data()) != vk::Result::eSuccess) {
++                data.clear();
++            }
++            data.resize(std::min(size, data.size()));
++        }
++        bool ok = false;
++        if (!data.empty()) {
++            const auto path = FilePath();
++            const auto tmp = path.string() + ".tmp";
++            if (std::FILE* f = std::fopen(tmp.c_str(), "wb")) {
++                ok = std::fwrite(data.data(), 1, data.size(), f) == data.size();
++                ok = std::fflush(f) == 0 && ok;
++                ok = std::fclose(f) == 0 && ok;
++                ok = ok && std::rename(tmp.c_str(), path.string().c_str()) == 0;
++            }
++        }
++        const u32 n = ++saves;
++        if (n <= 3 || (n % 20) == 0 || !ok) {
++            std::printf("Driver pipeline cache: %s %.1f MiB (%u new pipelines) in %.0f ms (save %u)\n",
++                        ok ? "saved" : "could not save", double(data.size()) / (1024.0 * 1024.0), added,
++                        double(NowNs() - t0) / 1e6, n);
++            std::fflush(stdout);
++        }
++        saving = false;
++    }).detach();
++}
++
++void NoteNew() {
++    unsaved.fetch_add(1, std::memory_order_relaxed);
++    MaybeSave(false);
++}
++
++/// Waits for a save in progress (the cache it reads is about to go).
++void Finish() {
++    while (saving.load()) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(5));
++    }
++    cache = vk::PipelineCache{};
++}
++} // namespace Ds3DriverCache
++
+ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+                              AmdGpu::Liverpool* liverpool_, u32 sparse_page_shift)
+     : instance{instance_}, scheduler{scheduler_}, liverpool{liverpool_},
+@@ -484,17 +613,41 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+     }
+     // DS3 port (0203): BB_FS_WAVE, BB_FS_WAVE_STATS and DS3_GEOM_TEST (vk_ds3_shader_tests.h).
+     Ds3ShaderTests::LogSettings(instance.IsSubgroupSize64Supported(vk::ShaderStageFlagBits::eFragment));
++    // DS3 port (0290): the driver's cache first (from the saved data), so the preload compiles through it.
++    const char* why = "";
++    const std::vector<u8> saved = Ds3DriverCache::Load(instance.GetPhysicalDevice().getProperties(), &why);
++    {
++        auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique(
++            {.initialDataSize = saved.size(), .pInitialData = saved.empty() ? nullptr : saved.data()});
++        if (cache_result != vk::Result::eSuccess && !saved.empty()) {
++            why = "rejected by the driver: starting empty";
++            auto [empty_result, empty] = instance.GetDevice().createPipelineCacheUnique({});
++            cache_result = empty_result;
++            cache = std::move(empty);
++        }
++        ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
++                   vk::to_string(cache_result));
++        pipeline_cache = std::move(cache);
++    }
++    Ds3DriverCache::Attach(instance.GetDevice(), *pipeline_cache);
++    const auto warm_start = std::chrono::steady_clock::now();
+     WarmUp();
++    const double warm_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - warm_start).count();
++    std::printf("Driver pipeline cache: %s (%.1f MiB; DS3_DRIVER_CACHE=0: off); the preload of %zu graphics and %zu "
++                "compute pipelines took %.0f ms\n",
++                why, double(saved.size()) / (1024.0 * 1024.0), graphics_pipelines.size(), compute_pipelines.size(),
++                warm_ms);
++    std::fflush(stdout);
++    if (saved.empty() && !graphics_pipelines.empty()) {
++        Ds3DriverCache::MaybeSave(true); // the preload's work, for the next start
++    }
+     Ds3ShaderTests::LogWaveSummary("the pipelines of the pipeline cache preload; then every 100 more");
+-
+-    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
+-    ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
+-               vk::to_string(cache_result));
+-    pipeline_cache = std::move(cache);
+ }
+ 
+ 
+-PipelineCache::~PipelineCache() = default;
++PipelineCache::~PipelineCache() {
++    Ds3DriverCache::Finish(); // DS3 port (0290)
++}
+ 
+ // bbport: shader/pipeline compile time on the GPU thread, reported by BB_FRAME_STATS.
+ std::atomic<u64> g_bb_compile_ns;
+@@ -770,6 +923,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
+ 
+         RegisterPipelineData(sel.graphics_key, pipeline_hash, sdata);
+         ++num_new_pipelines;
++        Ds3DriverCache::NoteNew(); // DS3 port (0290)
+ 
+         if (EmulatorSettings.IsShaderCollect()) {
+             for (auto stage = 0; stage < MaxShaderStages; ++stage) {
+@@ -801,6 +955,7 @@ const GraphicsPipeline* PipelineCache::FinishPipeline(const GraphicsPipelineKey&
+     const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(key);
+     RegisterPipelineData(key, pipeline_hash, job.sdata);
+     ++num_new_pipelines;
++    Ds3DriverCache::NoteNew(); // DS3 port (0290)
+     if (EmulatorSettings.IsShaderCollect()) {
+         for (const vk::ShaderModule module : job.modules) {
+             if (module) {
+@@ -907,6 +1062,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
+                                                        sel.modules[0], sdata, false);
+         RegisterPipelineData(compute_key, sdata);
+         ++num_new_pipelines;
++        Ds3DriverCache::NoteNew(); // DS3 port (0290)
+ 
+         if (EmulatorSettings.IsShaderCollect()) {
+             auto& m = sel.modules[0];
+-- 
+2.43.0
+

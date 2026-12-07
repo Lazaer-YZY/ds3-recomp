@@ -1,0 +1,1828 @@
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index 0d6d38f..c7dcdf1 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -152,6 +152,8 @@ add_host_shader_stage(gsr2_upscale.comp gsr2_upscale_ds3_frag frag DS3_OUTPUT=1
+ add_host_shader(gsr2_convert.comp gsr2_convert_ds3_comp DS3_REJECT=1)
+ # DS3 port (0213): the reactive mask of blended effects (vk_ds3_temporal.cpp).
+ add_host_shader(ds3_reactive.comp ds3_reactive_comp)
++# DS3 port (0219): the hidden-draw skip's depth tiles (vk_ds3_hidden.cpp).
++add_host_shader(ds3_hidden_pyramid.comp ds3_hidden_pyramid_comp)
+ add_host_shader(post_process.frag post_process_frag)
+ add_host_shader(camera_motion.comp camera_motion_comp)
+ add_host_shader(upscale_merge.comp upscale_merge_comp)
+diff --git a/gpu/shadps4/video_core/host_shaders/ds3_hidden_pyramid.comp b/gpu/shadps4/video_core/host_shaders/ds3_hidden_pyramid.comp
+new file mode 100644
+index 0000000..bf19808
+--- /dev/null
++++ b/gpu/shadps4/video_core/host_shaders/ds3_hidden_pyramid.comp
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0219, DS3_HIDDEN_SKIP; vk_ds3_hidden.h): the hidden-draw test's depth tiles. One invocation per 8x8 pixel
++// tile of the scene depth's view rectangle writes the smallest and the largest depth in it (raw depth values, as the
++// depth target holds them) into a host-visible buffer the CPU reads a frame or two later. Pixels past the
++// rectangle's edge are left out (edge tiles are partial).
++
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++
++layout(local_size_x = 8, local_size_y = 8) in;
++
++layout(binding = 0) uniform texture2D depth_tex; // the scene depth's depth aspect (General)
++layout(binding = 1, std430) writeonly buffer Tiles {
++    vec2 tiles[]; // x: the smallest depth, y: the largest
++};
++
++layout(push_constant) uniform Constants {
++    uvec2 origin; // the view rectangle's corner in the depth image
++    uvec2 size;   // its size (pixels)
++    uvec2 count;  // tiles across and down
++} pc;
++
++void main() {
++    const uvec2 tile = gl_GlobalInvocationID.xy;
++    if (tile.x >= pc.count.x || tile.y >= pc.count.y) {
++        return;
++    }
++    float lo = 3.0e38;
++    float hi = -3.0e38;
++    for (uint y = 0u; y < 8u; ++y) {
++        for (uint x = 0u; x < 8u; ++x) {
++            const uvec2 p = tile * 8u + uvec2(x, y);
++            if (p.x < pc.size.x && p.y < pc.size.y) {
++                float d = texelFetch(depth_tex, ivec2(pc.origin + p), 0).r;
++                if (isnan(d)) {
++                    d = 3.0e38; // (never expected) a pixel nobody can vouch for: as far as can be
++                }
++                lo = min(lo, d);
++                hi = max(hi, d);
++            }
++        }
++    }
++    tiles[tile.y * pc.count.x + tile.x] = vec2(lo, hi);
++}
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
+index b02e456..0c87ed4 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
+@@ -13,6 +13,7 @@
+ #include "video_core/host_shaders/cull_proxy_vert.h"
+ #include "video_core/renderer_vulkan/vk_cull_bounds.h"
+ #include "video_core/renderer_vulkan/vk_ds3_geometry_stats.h"
++#include "video_core/renderer_vulkan/vk_ds3_hidden.h"
+ #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_platform.h"
+@@ -44,7 +45,9 @@ void CullBounds::Init() {
+     const u32 skip = skip_env && (skip_env[0] == '1' || skip_env[0] == '2') ? u32(skip_env[0] - '0')
+                                                                              : 0;
+     // 0207: the geometry statistics (vk_ds3_geometry_stats.h, made first) need EvaluateCull too.
+-    if (!oracle && !skip && !Ds3GeometryStats::Get()) {
++    // 0219: and DS3_HIDDEN_SKIP (vk_ds3_hidden.h) the boxes.
++    if (!oracle && !skip && !Ds3GeometryStats::Get() &&
++        Ds3HiddenSkip::Setting() == Ds3HiddenSkip::Mode::Off) {
+         return;
+     }
+     auto* bounds = new CullBounds();
+@@ -796,6 +799,132 @@ CullResult::Status CullBounds::EvaluateInstances(const MeshInputs& in, const Vie
+     return CullResult::Ok;
+ }
+ 
++CullResult::Status CullBounds::WorldCorners(const MeshInputs& in, const ViewInputs& view,
++                                            std::span<const u32> bases, u32 frame, bool validate,
++                                            const std::function<bool(VAddr, u64)>& gpu_written,
++                                            std::vector<std::array<double, 3>>& out, u32& per_base) {
++    // DS3 port (0219): as EvaluateInstances (the lookup and the analysis), then Evaluate's full checks when
++    // `validate`, then the corners without the camera.
++    out.clear();
++    per_base = 0;
++    std::scoped_lock lock{mutex};
++    if (frame != budget_frame) {
++        budget_frame = frame;
++        budget_left = analysis_budget;
++    }
++    if (ring_head.load(std::memory_order_relaxed) - drained > RingSize / 2) {
++        DrainNotes(frame);
++    }
++    const Key key{in.index_address,
++                  in.position_address,
++                  in.matrix_index_address,
++                  in.count,
++                  in.index_size,
++                  in.vertex_offset,
++                  in.position_stride,
++                  in.matrix_index_stride,
++                  u32(in.restart)};
++    const u64 index_bytes = u64(in.count) * in.index_size;
++    auto it = meshes.find(key);
++    if (it == meshes.end()) {
++        if (meshes.size() >= 16384) {
++            meshes.clear();
++        }
++        DrainNotes(frame);
++        auto mesh = std::make_unique<Mesh>();
++        mesh->checked = drained;
++        mesh->checked_frame = frame;
++        it = meshes.emplace(key, std::move(mesh)).first;
++    }
++    Mesh& mesh = *it->second;
++    if (mesh.state == Mesh::State::Analysing) {
++        if (budget_left == 0) {
++            return CullResult::Pending;
++        }
++        if (gpu_written(in.index_address, index_bytes) ||
++            gpu_written(in.position_address, u64(in.vertex_limit) * in.position_stride) ||
++            gpu_written(in.matrix_index_address, u64(in.vertex_limit) * in.matrix_index_stride)) {
++            return CullResult::GpuWritten;
++        }
++        const u64 begin = NowNs();
++        const bool usable = Analyse(key, in, mesh, budget_left);
++        stats.analysis_ns += NowNs() - begin;
++        if (!usable) {
++            mesh.state = Mesh::State::Unusable;
++            mesh.seen = {};
++            mesh.boxes = {};
++            ++stats.meshes_unusable;
++        } else if (mesh.state == Mesh::State::Analysing) {
++            return CullResult::Pending;
++        }
++    }
++    if (mesh.state == Mesh::State::Unusable) {
++        return CullResult::Unusable;
++    }
++    if (validate) {
++        // Evaluate's full checks (0196), untimed.
++        ++stats.validated;
++        DrainNotes(frame);
++        const std::array<std::pair<VAddr, VAddr>, 3> ranges{{
++            {in.index_address, in.index_address + index_bytes},
++            {in.position_address + u64(mesh.vmin) * in.position_stride,
++             in.position_address + u64(mesh.vmax) * in.position_stride + 12},
++            {in.matrix_index_address + u64(mesh.vmin) * in.matrix_index_stride,
++             in.matrix_index_address + u64(mesh.vmax) * in.matrix_index_stride + 1},
++        }};
++        const bool written = WrittenSince(mesh.checked, ranges);
++        mesh.checked = drained;
++        if (written) {
++            meshes.erase(it);
++            ++stats.changed_by_write;
++            return CullResult::Changed;
++        }
++        const VAddr streams_begin = std::min(ranges[1].first, ranges[2].first);
++        const VAddr streams_end = std::max(ranges[1].second, ranges[2].second);
++        const bool interleaved = streams_end - streams_begin <=
++                                 (ranges[1].second - ranges[1].first) +
++                                     (ranges[2].second - ranges[2].first) + 4096;
++        const bool streams_written =
++            gpu_written(in.index_address, index_bytes) ||
++            (interleaved ? gpu_written(streams_begin, streams_end - streams_begin)
++                         : gpu_written(ranges[1].first, ranges[1].second - ranges[1].first) ||
++                               gpu_written(ranges[2].first, ranges[2].second - ranges[2].first));
++        if (streams_written) {
++            return CullResult::GpuWritten;
++        }
++        if (Sample(key, mesh.vmin, mesh.vmax) != mesh.hash) {
++            meshes.erase(it);
++            ++stats.changed_by_hash;
++            return CullResult::Changed;
++        }
++        mesh.checked_frame = frame;
++    }
++    if (mesh.boxes.empty()) {
++        return CullResult::Unusable;
++    }
++    out.reserve(bases.size() * mesh.boxes.size() * 8);
++    for (const u32 base : bases) {
++        for (const Box& box : mesh.boxes) {
++            const u64 index = u64(base) + box.matrix;
++            if (index >= view.matrix_count) {
++                out.clear();
++                return CullResult::Unusable;
++            }
++            const float* m = view.matrices + index * 12;
++            for (u32 corner = 0; corner < 8; ++corner) {
++                const double x = (corner & 1) ? box.high[0] : box.low[0];
++                const double y = (corner & 2) ? box.high[1] : box.low[1];
++                const double z = (corner & 4) ? box.high[2] : box.low[2];
++                out.push_back({double(m[0]) * x + double(m[1]) * y + double(m[2]) * z + double(m[3]),
++                               double(m[4]) * x + double(m[5]) * y + double(m[6]) * z + double(m[7]),
++                               double(m[8]) * x + double(m[9]) * y + double(m[10]) * z + double(m[11])});
++            }
++        }
++    }
++    per_base = u32(mesh.boxes.size() * 8);
++    return CullResult::Ok;
++}
++
+ // ---- BB_CULL_ORACLE: proxy rectangle pipelines ----
+ 
+ struct CullProxy::Entry {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
+index ae81680..4e3c537 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
+@@ -46,6 +46,7 @@
+ // BB_GPU_PROFILE_ALL=1 and BB_OCCLUSION_STATS=1|2, two proxy rectangles before each G-buffer draw).
+ // 0207: also made for the geometry statistics (vk_ds3_geometry_stats.h), which want bounds on their
+ // measured frames only (Rasterizer::EvaluateCull).
++// 0219: also made for DS3_HIDDEN_SKIP (vk_ds3_hidden.h), which takes the boxes' world-space corners (WorldCorners).
+ // DS3_FRUSTUM_SKIP=1 (bb-android 0188, off by default): a draw whose bounds lie wholly outside a plane
+ // its pipeline clips at, and that writes no memory, is not recorded (Rasterizer::DrawRecord):
+ // the clipper would drop all of it, so the frame is the same. On the CPU only (no indirect draws,
+@@ -213,6 +214,16 @@ public:
+                                          std::span<const u32> bases, u32 frame,
+                                          const std::function<bool(VAddr, u64)>& gpu_written,
+                                          std::vector<CullResult>& out);
++    /// DS3 port (0219, DS3_HIDDEN_SKIP; vk_ds3_hidden.h): the world-space corners of a mesh's boxes through the
++    /// matrices from each of `bases` (added to the vertices' matrix indices, as EvaluateInstances; vs 612549bc:
++    /// one, its matrix base): 8 per box, the boxes of one base after another, the camera not subtracted (double),
++    /// into `out`, with `per_base` = 8 x its boxes. A mesh not analysed yet is analysed (the frame's budget).
++    /// `validate`: Evaluate's full checks first (write notes, GPU-written ranges, the sample): a draw may be left
++    /// out only on an Ok from a validated call. Otherwise the mesh's status and `out` empty.
++    CullResult::Status WorldCorners(const MeshInputs& mesh, const ViewInputs& view, std::span<const u32> bases,
++                                    u32 frame, bool validate,
++                                    const std::function<bool(VAddr, u64)>& gpu_written,
++                                    std::vector<std::array<double, 3>>& out, u32& per_base);
+ 
+     /// A write to guest memory the renderer heard of (any thread, never blocks).
+     void NoteWrite(VAddr address, u64 size) noexcept;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_hidden.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_hidden.cpp
+new file mode 100644
+index 0000000..1d72fb7
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_hidden.cpp
+@@ -0,0 +1,835 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0219): DS3_HIDDEN_SKIP, the hidden-draw skip (vk_ds3_hidden.h).
++
++#include "video_core/renderer_vulkan/vk_ds3_hidden.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <limits>
++#include <string>
++
++#include "video_core/host_shaders/ds3_hidden_pyramid_comp.h"
++#include "video_core/renderer_vulkan/vk_ds3_temporal.h"
++#include "video_core/renderer_vulkan/vk_instance.h"
++#include "video_core/renderer_vulkan/vk_platform.h"
++#include "video_core/renderer_vulkan/vk_scheduler.h"
++
++#include <vk_mem_alloc.h>
++
++namespace Vulkan {
++
++namespace {
++
++constexpr u32 kTile = 8; ///< pixels per tile side (ds3_hidden_pyramid.comp)
++constexpr double kInfinity = std::numeric_limits<double>::infinity();
++
++/// The pyramid shader's push constants.
++struct Push {
++    std::array<u32, 2> origin, size, count, pad;
++};
++static_assert(sizeof(Push) == 32);
++
++double Length3(const double* r) {
++    return std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
++}
++
++float EnvFloat(const char* name, float fallback, float low, float high) {
++    const char* env = std::getenv(name);
++    if (!env || !env[0]) {
++        return fallback;
++    }
++    const float value = float(std::atof(env));
++    return std::isfinite(value) ? std::clamp(value, low, high) : fallback;
++}
++
++u32 EnvU32(const char* name, u32 fallback, u32 low, u32 high) {
++    const char* env = std::getenv(name);
++    if (!env || !env[0]) {
++        return fallback;
++    }
++    return std::clamp<u32>(u32(std::strtoul(env, nullptr, 10)), low, high);
++}
++
++/// The horizontal and vertical field of view (degrees) of clip rows (for a cut between two snapshots).
++std::array<double, 2> FieldOfView(const std::array<double, 16>& c) {
++    const double w = Length3(&c[12]), x = Length3(&c[0]), y = Length3(&c[4]);
++    constexpr double degrees = 180.0 / 3.14159265358979323846;
++    if (!(x > 0.0) || !(y > 0.0)) {
++        return {0.0, 0.0};
++    }
++    return {2.0 * std::atan(w / x) * degrees, 2.0 * std::atan(w / y) * degrees};
++}
++
++} // namespace
++
++bool Ds3HiddenSkip::Eye(const std::array<double, 3>& position, const std::array<double, 16>& c,
++                        std::array<double, 3>& eye) {
++    // Rows x, y and w (their xyz) times d = -(their constants), by Cramer's rule.
++    const double a[3][3] = {{c[0], c[1], c[2]}, {c[4], c[5], c[6]}, {c[12], c[13], c[14]}};
++    const double r[3] = {-c[3], -c[7], -c[15]};
++    const auto det3 = [](const double m[3][3]) {
++        return m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
++               m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
++    };
++    const double det = det3(a);
++    if (!(std::abs(det) > 1e-30) || !std::isfinite(det)) {
++        return false;
++    }
++    for (u32 col = 0; col < 3; ++col) {
++        double m[3][3];
++        for (u32 row = 0; row < 3; ++row) {
++            for (u32 k = 0; k < 3; ++k) {
++                m[row][k] = k == col ? r[row] : a[row][k];
++            }
++        }
++        eye[col] = position[col] + det3(m) / det;
++    }
++    return std::isfinite(eye[0]) && std::isfinite(eye[1]) && std::isfinite(eye[2]);
++}
++
++Ds3HiddenSkip::Mode Ds3HiddenSkip::Setting() noexcept {
++    static const Mode setting = [] {
++        const char* env = std::getenv("DS3_HIDDEN_SKIP");
++        if (env && env[0] == '1') {
++            return Mode::Skip;
++        }
++        if (env && env[0] == '2') {
++            return Mode::Measure;
++        }
++        return Mode::Off;
++    }();
++    return setting;
++}
++
++Ds3HiddenSkip::Ds3HiddenSkip(const Instance& instance_, Scheduler& scheduler_, Mode mode_)
++    : instance{instance_}, scheduler{scheduler_}, mode{mode_} {
++    gap_px = EnvFloat("DS3_HIDDEN_GAP_PX", 0.5f, 0.0f, 8.0f);
++    max_age = EnvU32("DS3_HIDDEN_MAX_AGE", 3, 1, 3);
++    arm_frames = EnvU32("DS3_HIDDEN_ARM", 8, 1, 600);
++    reset_m = Ds3Temporal::ResetDistance();
++    std::printf("Hidden skip: DS3_HIDDEN_SKIP=%u: world G-buffer draws of vs 612549bc and fd44ce67 (never characters) "
++                "whose bounds lie wholly behind an earlier frame's world depth %s; on the CPU at record time against "
++                "8x8-pixel depth tiles read back from the GPU (at most %u frames old, DS3_HIDDEN_MAX_AGE), tested in "
++                "that frame's own view, with the camera's move since bounded (occluders parting by at most %.2f "
++                "pixels, DS3_HIDDEN_GAP_PX); not after a camera cut or a load (%u frames in a row first, "
++                "DS3_HIDDEN_ARM; cuts over %.1f m); a \"Hidden skip:\" line every 600 frames\n",
++                u32(mode), mode == Mode::Skip ? "are not recorded" : "are counted only (still drawn)", max_age,
++                double(gap_px), arm_frames, double(reset_m));
++}
++
++Ds3HiddenSkip::~Ds3HiddenSkip() {
++    bool pending = false;
++    for (const auto& slot : slots) {
++        pending |= slot.state == Slot::State::Pending;
++    }
++    if (pending) {
++        scheduler.Finish();
++    }
++    for (auto& slot : slots) {
++        if (slot.buffer) {
++            vmaDestroyBuffer(instance.GetAllocator(), VkBuffer(slot.buffer), slot.allocation);
++        }
++    }
++    for (auto& entry : views) {
++        if (entry.view) {
++            instance.GetDevice().destroyImageView(entry.view);
++        }
++    }
++}
++
++bool Ds3HiddenSkip::MakePipeline() {
++    if (pipeline) {
++        return true;
++    }
++    if (pipeline_failed) {
++        return false;
++    }
++    pipeline_failed = true;
++    const vk::Device device = instance.GetDevice();
++    const std::array<vk::DescriptorSetLayoutBinding, 2> bindings{{
++        {.binding = 0,
++         .descriptorType = vk::DescriptorType::eSampledImage,
++         .descriptorCount = 1,
++         .stageFlags = vk::ShaderStageFlagBits::eCompute},
++        {.binding = 1,
++         .descriptorType = vk::DescriptorType::eStorageBuffer,
++         .descriptorCount = 1,
++         .stageFlags = vk::ShaderStageFlagBits::eCompute},
++    }};
++    auto set = device.createDescriptorSetLayoutUnique({
++        .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
++        .bindingCount = u32(bindings.size()),
++        .pBindings = bindings.data(),
++    });
++    if (set.result != vk::Result::eSuccess) {
++        return false;
++    }
++    set_layout = std::move(set.value);
++    const vk::PushConstantRange range{vk::ShaderStageFlagBits::eCompute, 0, sizeof(Push)};
++    auto layout = device.createPipelineLayoutUnique({
++        .setLayoutCount = 1,
++        .pSetLayouts = &*set_layout,
++        .pushConstantRangeCount = 1,
++        .pPushConstantRanges = &range,
++    });
++    if (layout.result != vk::Result::eSuccess) {
++        return false;
++    }
++    pipeline_layout = std::move(layout.value);
++    const std::span<const u32> code(DS3_HIDDEN_PYRAMID_COMP);
++    auto module = device.createShaderModuleUnique({
++        .codeSize = code.size_bytes(),
++        .pCode = code.data(),
++    });
++    if (module.result != vk::Result::eSuccess) {
++        return false;
++    }
++    auto made = device.createComputePipelineUnique(
++        {}, vk::ComputePipelineCreateInfo{
++                .stage = {.stage = vk::ShaderStageFlagBits::eCompute, .module = *module.value, .pName = "main"},
++                .layout = *pipeline_layout,
++            });
++    if (made.result != vk::Result::eSuccess) {
++        std::printf("Hidden skip: the depth tiles' pipeline could not be made (%s): nothing is tested this run\n",
++                    vk::to_string(made.result).c_str());
++        return false;
++    }
++    pipeline = std::move(made.value);
++    pipeline_failed = false;
++    return true;
++}
++
++bool Ds3HiddenSkip::EnsureSlot(Slot& slot, u64 bytes) {
++    if (slot.buffer && slot.bytes >= bytes) {
++        return true;
++    }
++    if (slot.buffer) {
++        // Free: the GPU is done with it (TakeNewest saw its tick pass).
++        vmaDestroyBuffer(instance.GetAllocator(), VkBuffer(slot.buffer), slot.allocation);
++        slot.buffer = vk::Buffer{};
++        slot.allocation = nullptr;
++        slot.mapped = nullptr;
++        slot.bytes = 0;
++    }
++    const VkBufferCreateInfo buffer_ci{
++        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++        .size = bytes,
++        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
++        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++    };
++    const VmaAllocationCreateInfo alloc_ci{
++        .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
++        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
++    };
++    VkBuffer buffer{};
++    VmaAllocation allocation{};
++    VmaAllocationInfo info{};
++    if (vmaCreateBuffer(instance.GetAllocator(), &buffer_ci, &alloc_ci, &buffer, &allocation, &info) !=
++            VK_SUCCESS ||
++        !info.pMappedData) {
++        if (buffer) {
++            vmaDestroyBuffer(instance.GetAllocator(), buffer, allocation);
++        }
++        return false;
++    }
++    slot.buffer = vk::Buffer{buffer};
++    slot.allocation = allocation;
++    slot.mapped = info.pMappedData;
++    slot.bytes = bytes;
++    return true;
++}
++
++void Ds3HiddenSkip::BeginDraw(u32 new_frame) {
++    if (new_frame == frame) {
++        return;
++    }
++    if (window_start == ~0u) {
++        window_start = new_frame;
++    } else if (new_frame - window_start >= 600) {
++        PrintWindow(new_frame);
++        counts = {};
++        window_start = new_frame;
++    }
++    frame = new_frame;
++    world = {};
++    TakeNewest();
++    ++counts.frames;
++    if (!pyramid.valid) {
++        ++counts.ages[0];
++    } else {
++        ++counts.ages[std::clamp<u32>(frame - pyramid.frame, 1, 4)];
++    }
++}
++
++void Ds3HiddenSkip::TakeNewest() {
++    Slot* newest = nullptr;
++    std::array<Slot*, 4> finished{};
++    u32 count = 0;
++    for (auto& slot : slots) {
++        if (slot.state == Slot::State::Pending && scheduler.IsFree(slot.tick)) {
++            finished[count++] = &slot;
++            if (!newest || s32(slot.frame - newest->frame) > 0) {
++                newest = &slot;
++            }
++        }
++    }
++    if (!newest) {
++        return;
++    }
++    // Only the newest is read; the older ones are done with.
++    for (u32 i = 0; i < count; ++i) {
++        finished[i]->state = Slot::State::Free;
++    }
++    if (pyramid.valid && s32(newest->frame - pyramid.frame) <= 0) {
++        return;
++    }
++    Pyramid p{};
++    p.frame = newest->frame;
++    p.streak = newest->streak;
++    p.view = newest->view;
++    p.size = newest->size;
++    vmaInvalidateAllocation(instance.GetAllocator(), newest->allocation, 0, VK_WHOLE_SIZE);
++    Level base{};
++    base.width = newest->tiles[0];
++    base.height = newest->tiles[1];
++    base.tiles.resize(size_t(base.width) * base.height);
++    std::memcpy(base.tiles.data(), newest->mapped, base.tiles.size() * sizeof(base.tiles[0]));
++    p.levels.push_back(std::move(base));
++    while (p.levels.back().width > 1 || p.levels.back().height > 1) {
++        const Level& below = p.levels.back();
++        Level up{};
++        up.width = (below.width + 1) / 2;
++        up.height = (below.height + 1) / 2;
++        up.tiles.assign(size_t(up.width) * up.height, {std::numeric_limits<float>::max(),
++                                                       std::numeric_limits<float>::lowest()});
++        for (u32 y = 0; y < below.height; ++y) {
++            for (u32 x = 0; x < below.width; ++x) {
++                const auto& from = below.tiles[size_t(y) * below.width + x];
++                auto& to = up.tiles[size_t(y / 2) * up.width + x / 2];
++                // (NaN, never expected: the shader made it 3e38; comparisons keep the larger as the far one.)
++                to[0] = std::min(to[0], from[0]);
++                to[1] = std::max(to[1], from[1]);
++            }
++        }
++        p.levels.push_back(std::move(up));
++    }
++    // The view's derived facts: the z row against the w row (z = k w + b along any ray), the rows' lengths.
++    const auto& c = p.view.clip;
++    const double* rx = &c[0];
++    const double* ry = &c[4];
++    const double* rz = &c[8];
++    const double* rw = &c[12];
++    const double ww = rw[0] * rw[0] + rw[1] * rw[1] + rw[2] * rw[2];
++    p.row_x = Length3(rx);
++    p.row_y = Length3(ry);
++    p.row_w = Length3(rw);
++    bool valid = ww > 0.0 && p.row_x > 0.0 && p.row_y > 0.0;
++    if (valid) {
++        p.k = (rz[0] * rw[0] + rz[1] * rw[1] + rz[2] * rw[2]) / ww;
++        p.b = rz[3] - p.k * rw[3];
++        // A perspective z row (its direction the w row's): else the depth is not a function of w alone.
++        const double residual = std::sqrt((rz[0] - p.k * rw[0]) * (rz[0] - p.k * rw[0]) +
++                                          (rz[1] - p.k * rw[1]) * (rz[1] - p.k * rw[1]) +
++                                          (rz[2] - p.k * rw[2]) * (rz[2] - p.k * rw[2]));
++        valid = residual <= 1e-4 * std::max(Length3(rz), 1e-30) && std::isfinite(p.k) && std::isfinite(p.b);
++        // The depth must grow with the distance (LESS tests): zscale * b < 0.
++        valid = valid && double(p.view.zscale) * p.b < 0.0;
++    }
++    valid = valid && Eye(p.view.position, p.view.clip, p.eye);
++    const auto& v = p.view.viewport;
++    p.px_x = std::abs(double(v[0]));
++    p.px_y = std::abs(double(v[2]));
++    p.left = double(v[1]) - p.px_x;
++    p.top = double(v[3]) - p.px_y;
++    p.valid = valid;
++    static bool said = false;
++    if (!valid && !said) {
++        said = true;
++        std::printf("Hidden skip: the camera's depth is not a growing function of the distance (a z row not along "
++                    "the w row, or reversed depth): nothing is tested with it\n");
++    }
++    if (valid || !pyramid.valid || s32(p.frame - pyramid.frame) > 0) {
++        pyramid = std::move(p);
++    }
++}
++
++bool Ds3HiddenSkip::SnapshotDue() {
++    if (!world.open || world.snapshot) {
++        return false;
++    }
++    if (!world.consistent || !world.camera) {
++        world.snapshot = true; // not this frame
++        ++(world.consistent ? counts.no_camera : counts.inconsistent);
++        last_snapshot = false;
++        return false;
++    }
++    return true;
++}
++
++void Ds3HiddenSkip::NoteWorld(VideoCore::ImageId depth_id, u64 depth_uid, u32 depth_width, u32 depth_height,
++                              const std::array<float, 4>& viewport, float zscale, float zoffset,
++                              const Ds3Camera* camera) {
++    if (world.snapshot) {
++        return; // (a world draw after the snapshot: the next frame's are noted after the flip)
++    }
++    if (!world.open) {
++        world.open = true;
++        world.depth_id = depth_id;
++        world.depth_uid = depth_uid;
++        world.depth_width = depth_width;
++        world.depth_height = depth_height;
++        world.view.viewport = viewport;
++        world.view.zscale = zscale;
++        world.view.zoffset = zoffset;
++    } else if (world.depth_id != depth_id || world.depth_uid != depth_uid || world.view.viewport != viewport ||
++               world.view.zscale != zscale || world.view.zoffset != zoffset) {
++        world.consistent = false;
++    }
++    if (!camera) {
++        return;
++    }
++    std::array<double, 3> position{camera->position[0], camera->position[1], camera->position[2]};
++    std::array<double, 16> clip{};
++    for (u32 i = 0; i < 16; ++i) {
++        clip[i] = camera->clip[i];
++    }
++    if (!world.camera) {
++        world.camera = true;
++        world.view.position = position;
++        world.view.clip = clip;
++        return;
++    }
++    // Another camera than the frame's first (beyond float noise: 1 mm, 1e-5 of the rows' scale): another view.
++    double scale = 0.0, row_change = 0.0, move = 0.0;
++    for (u32 i = 0; i < 16; ++i) {
++        scale = std::max(scale, std::abs(world.view.clip[i]));
++        row_change = std::max(row_change, std::abs(world.view.clip[i] - clip[i]));
++    }
++    for (u32 i = 0; i < 3; ++i) {
++        move = std::max(move, std::abs(world.view.position[i] - position[i]));
++    }
++    if (move > 1e-3 || row_change > 1e-5 * scale) {
++        world.consistent = false;
++        static u32 lines = 0;
++        if (++lines <= 4) {
++            std::printf("Hidden skip: a world G-buffer draw with another camera than the frame's first (moved %.4g, "
++                        "rows changed %.3g of %.3g): no depth tiles this frame\n",
++                        move, row_change, scale);
++        }
++    }
++}
++
++void Ds3HiddenSkip::SnapshotRefused(const char* why) {
++    world.snapshot = true;
++    last_snapshot = false;
++    ++counts.refused;
++    counts.refused_why = why;
++}
++
++bool Ds3HiddenSkip::RecordSnapshot(vk::Image depth, u64 uid, vk::Format format) {
++    world.snapshot = true;
++    if (!MakePipeline()) {
++        SnapshotRefused("no pipeline");
++        return false;
++    }
++    // The view rectangle (window = offset + scale * ndc), in whole pixels inside the depth image.
++    const auto& v = world.view.viewport;
++    const double left = double(v[1]) - std::abs(double(v[0])), top = double(v[3]) - std::abs(double(v[2]));
++    const double width = 2.0 * std::abs(double(v[0])), height = 2.0 * std::abs(double(v[2]));
++    const auto whole = [](double value) { return std::abs(value - std::round(value)) < 0.01; };
++    if (!whole(left) || !whole(top) || !whole(width) || !whole(height) || left < -0.01 || top < -0.01 ||
++        width < kTile || height < kTile || left + width > world.depth_width + 0.01 ||
++        top + height > world.depth_height + 0.01) {
++        SnapshotRefused("the viewport is not a whole-pixel rectangle inside the scene depth");
++        return false;
++    }
++    Slot* slot = nullptr;
++    for (auto& candidate : slots) {
++        if (candidate.state == Slot::State::Free) {
++            slot = &candidate;
++            break;
++        }
++    }
++    if (!slot) {
++        world.snapshot = true;
++        last_snapshot = false;
++        ++counts.no_slot;
++        return false;
++    }
++    const std::array<u32, 2> origin{u32(std::lround(left)), u32(std::lround(top))};
++    const std::array<u32, 2> size{u32(std::lround(width)), u32(std::lround(height))};
++    const std::array<u32, 2> tiles{(size[0] + kTile - 1) / kTile, (size[1] + kTile - 1) / kTile};
++    const u64 bytes = u64(tiles[0]) * tiles[1] * 2 * sizeof(float);
++    if (!EnsureSlot(*slot, bytes)) {
++        SnapshotRefused("no host-visible buffer");
++        return false;
++    }
++    // The depth-aspect view (cached per image).
++    vk::ImageView view{};
++    for (const auto& entry : views) {
++        if (entry.view && entry.image == depth && entry.uid == uid && entry.format == format) {
++            view = entry.view;
++        }
++    }
++    if (!view) {
++        auto& entry = views[view_next];
++        view_next = (view_next + 1) % u32(views.size());
++        if (entry.view) {
++            scheduler.DeferOperation(
++                [device = instance.GetDevice(), old = entry.view] { device.destroyImageView(old); });
++            entry = {};
++        }
++        auto made = instance.GetDevice().createImageView({
++            .image = depth,
++            .viewType = vk::ImageViewType::e2D,
++            .format = format,
++            .subresourceRange = {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1},
++        });
++        if (made.result != vk::Result::eSuccess) {
++            SnapshotRefused("no depth view");
++            return false;
++        }
++        entry = {depth, uid, format, made.value};
++        view = entry.view;
++    }
++    // The streak of frames in a row with a snapshot and no cut between them (the arming).
++    u32 streak = 1;
++    if (last_snapshot && last_snapshot_frame + 1 == frame) {
++        const auto& a = world.view.position;
++        const auto& b = last_view.position;
++        const double jump = std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) +
++                                      (a[2] - b[2]) * (a[2] - b[2]));
++        const auto fa = FieldOfView(world.view.clip), fb = FieldOfView(last_view.clip);
++        const bool cut = !(jump <= reset_m) || std::abs(fa[0] - fb[0]) > 3.0 || std::abs(fa[1] - fb[1]) > 3.0 ||
++                         world.view.viewport != last_view.viewport || world.view.zscale != last_view.zscale ||
++                         world.view.zoffset != last_view.zoffset;
++        streak = cut ? 1 : last_streak + 1;
++    }
++    last_snapshot = true;
++    last_snapshot_frame = frame;
++    last_streak = streak;
++    last_view = world.view;
++
++    slot->frame = frame;
++    slot->streak = streak;
++    slot->view = world.view;
++    slot->origin = origin;
++    slot->size = size;
++    slot->tiles = tiles;
++    const Push push{.origin = origin, .size = size, .count = tiles, .pad = {}};
++    scheduler.Record([pipeline = *pipeline, layout = *pipeline_layout, view, buffer = slot->buffer, bytes,
++                      push](vk::CommandBuffer cmd) {
++        const vk::DescriptorImageInfo depth_info{.imageView = view, .imageLayout = vk::ImageLayout::eGeneral};
++        const vk::DescriptorBufferInfo tiles_info{.buffer = buffer, .offset = 0, .range = bytes};
++        const std::array<vk::WriteDescriptorSet, 2> writes{{
++            {.dstBinding = 0,
++             .descriptorCount = 1,
++             .descriptorType = vk::DescriptorType::eSampledImage,
++             .pImageInfo = &depth_info},
++            {.dstBinding = 1,
++             .descriptorCount = 1,
++             .descriptorType = vk::DescriptorType::eStorageBuffer,
++             .pBufferInfo = &tiles_info},
++        }};
++        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
++        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
++        cmd.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
++        cmd.dispatch((push.count[0] + 7) / 8, (push.count[1] + 7) / 8, 1);
++        // Read by the CPU once the submission is done (Scheduler::IsFree).
++        const vk::MemoryBarrier2 to_host{
++            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
++            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
++            .dstStageMask = vk::PipelineStageFlagBits2::eHost,
++            .dstAccessMask = vk::AccessFlagBits2::eHostRead,
++        };
++        cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &to_host});
++    });
++    slot->tick = scheduler.CurrentTick();
++    slot->state = Slot::State::Pending;
++    ++counts.made;
++    static bool said = false;
++    if (!said) {
++        said = true;
++        std::printf("Hidden skip: first depth tiles: %ux%u pixels at %u,%u of the scene depth (%s), %ux%u tiles of "
++                    "%u pixels\n",
++                    size[0], size[1], origin[0], origin[1], vk::to_string(format).c_str(), tiles[0], tiles[1],
++                    kTile);
++    }
++    return true;
++}
++
++Ds3HiddenSkip::Doubt Ds3HiddenSkip::Usable() const noexcept {
++    if (!pyramid.valid) {
++        return Doubt::NoPyramid;
++    }
++    if (pyramid.streak < arm_frames) {
++        return Doubt::Arming;
++    }
++    if (frame - pyramid.frame > max_age) {
++        return Doubt::Old;
++    }
++    return Doubt::None;
++}
++
++double Ds3HiddenSkip::Linear(const Pyramid& p, double depth) {
++    // depth = zoffset + zscale * z / w, z = k w + b: w = b / (ndc z - k), of b's sign (else past infinity).
++    const double ndc = (depth - double(p.view.zoffset)) / double(p.view.zscale);
++    // At the far plane (z / w = 1 in either clip space): the clear value, or geometry clamped there, which a
++    // LESS_EQUAL draw clamped there too would pass: nothing that hides.
++    if (!(ndc < 1.0 - 1e-6)) {
++        return kInfinity;
++    }
++    const double den = ndc - p.k;
++    if (!(den != 0.0) || (den < 0.0) != (p.b < 0.0)) {
++        return kInfinity;
++    }
++    const double w = p.b / den;
++    return std::isfinite(w) && w > 0.0 ? w : kInfinity;
++}
++
++std::array<float, 2> Ds3HiddenSkip::Query(const Pyramid& p, double x0, double y0, double x1, double y1) const {
++    const u32 ix0 = u32(std::floor(x0)), iy0 = u32(std::floor(y0));
++    const u32 ix1 = u32(std::floor(x1)), iy1 = u32(std::floor(y1));
++    u32 level = 0, side = kTile;
++    while (level + 1 < p.levels.size() && (ix1 / side - ix0 / side >= 4 || iy1 / side - iy0 / side >= 4)) {
++        ++level;
++        side *= 2;
++    }
++    const Level& l = p.levels[level];
++    const u32 tx1 = std::min(ix1 / side, l.width - 1), ty1 = std::min(iy1 / side, l.height - 1);
++    float lo = std::numeric_limits<float>::max(), hi = std::numeric_limits<float>::lowest();
++    for (u32 ty = std::min(iy0 / side, ty1); ty <= ty1; ++ty) {
++        for (u32 tx = std::min(ix0 / side, tx1); tx <= tx1; ++tx) {
++            const auto& t = l.tiles[size_t(ty) * l.width + tx];
++            lo = std::min(lo, t[0]);
++            hi = std::isnan(t[1]) ? std::numeric_limits<float>::max() : std::max(hi, t[1]);
++        }
++    }
++    return {lo, hi};
++}
++
++Ds3HiddenSkip::Verdict Ds3HiddenSkip::Test(std::span<const std::array<double, 3>> corners, u32 per_instance,
++                                           const std::array<float, 3>& camera, const std::array<float, 16>& clip,
++                                           Doubt& why) const {
++    why = Doubt::None;
++    const Pyramid& p = pyramid;
++    const View& v = p.view;
++    const auto& c = v.clip;
++    // The eye's move since the pyramid's frame, and how much any point's clip w (in its view) can change with it.
++    std::array<double, 16> rows{};
++    for (u32 i = 0; i < 16; ++i) {
++        rows[i] = clip[i];
++    }
++    std::array<double, 3> eye{};
++    if (!Eye({double(camera[0]), double(camera[1]), double(camera[2])}, rows, eye)) {
++        why = Doubt::Cut;
++        return Verdict::Doubt;
++    }
++    const double mx = eye[0] - p.eye[0], my = eye[1] - p.eye[1], mz = eye[2] - p.eye[2];
++    const double t = std::sqrt(mx * mx + my * my + mz * mz);
++    if (!(t <= reset_m)) {
++        why = Doubt::Cut;
++        return Verdict::Doubt;
++    }
++    const double tw = t * p.row_w;
++    // Pixels a point at clip w (and |ndc| up to n) moves on the pyramid's screen with the camera's move.
++    const auto shift = [&](double w, double n_x, double n_y) -> std::array<double, 2> {
++        if (t == 0.0) {
++            return {0.0, 0.0};
++        }
++        const double room = w - tw;
++        return {p.px_x * t * (p.row_x + n_x * p.row_w) / room, p.px_y * t * (p.row_y + n_y * p.row_w) / room};
++    };
++    const auto inside_view = [&](double x0, double y0, double x1, double y1) {
++        return x0 >= 0.0 && y0 >= 0.0 && x1 < double(p.size[0]) && y1 < double(p.size[1]);
++    };
++    if (per_instance == 0 || corners.size() % per_instance != 0) {
++        why = Doubt::Bounds;
++        return Verdict::Doubt;
++    }
++    Verdict result = Verdict::Hidden;
++    for (size_t first = 0; first < corners.size(); first += per_instance) {
++        const auto box = corners.subspan(first, per_instance);
++        Doubt doubt = Doubt::None;
++        // A camera (now, or the pyramid's) inside the bounds, grown by the move.
++        std::array<double, 3> lo{kInfinity, kInfinity, kInfinity}, hi{-kInfinity, -kInfinity, -kInfinity};
++        for (const auto& corner : box) {
++            for (u32 i = 0; i < 3; ++i) {
++                lo[i] = std::min(lo[i], corner[i]);
++                hi[i] = std::max(hi[i], corner[i]);
++            }
++        }
++        const double grow_m = t + 0.05;
++        const auto inside = [&](double x, double y, double z) {
++            return x >= lo[0] - grow_m && x <= hi[0] + grow_m && y >= lo[1] - grow_m && y <= hi[1] + grow_m &&
++                   z >= lo[2] - grow_m && z <= hi[2] + grow_m;
++        };
++        if (inside(eye[0], eye[1], eye[2]) || inside(p.eye[0], p.eye[1], p.eye[2])) {
++            doubt = Doubt::Inside;
++        }
++        // Its corners in the pyramid's view: the window rectangle, the nearest clip w.
++        double x0 = kInfinity, y0 = kInfinity, x1 = -kInfinity, y1 = -kInfinity, w_near = kInfinity;
++        double n_x = 0.0, n_y = 0.0;
++        for (const auto& corner : box) {
++            if (doubt != Doubt::None) {
++                break;
++            }
++            const double rx = corner[0] - v.position[0], ry = corner[1] - v.position[1],
++                         rz = corner[2] - v.position[2];
++            const double cx = c[0] * rx + c[1] * ry + c[2] * rz + c[3];
++            const double cy = c[4] * rx + c[5] * ry + c[6] * rz + c[7];
++            const double cw = c[12] * rx + c[13] * ry + c[14] * rz + c[15];
++            if (!(cw > tw + 1e-3)) {
++                doubt = Doubt::Behind;
++                break;
++            }
++            const double nx = cx / cw, ny = cy / cw;
++            const double px = double(v.viewport[1]) + double(v.viewport[0]) * nx - p.left;
++            const double py = double(v.viewport[3]) + double(v.viewport[2]) * ny - p.top;
++            x0 = std::min(x0, px);
++            x1 = std::max(x1, px);
++            y0 = std::min(y0, py);
++            y1 = std::max(y1, py);
++            n_x = std::max(n_x, std::abs(nx));
++            n_y = std::max(n_y, std::abs(ny));
++            w_near = std::min(w_near, cw);
++        }
++        if (doubt == Doubt::None) {
++            // Grown by its own parallax and 2 pixels (raster rules, the jitter of either frame); with the eye moved,
++            // also by the parallax of the occluders under it (at their nearest depth there), grown again until that
++            // margin covers its own rectangle's occluders (three rounds at most).
++            const auto own = shift(w_near, n_x, n_y);
++            double grow = 2.0 + std::max(own[0], own[1]);
++            std::array<float, 2> q{};
++            if (!inside_view(x0 - grow, y0 - grow, x1 + grow, y1 + grow)) {
++                doubt = Doubt::OffView;
++            } else {
++                q = Query(p, x0 - grow, y0 - grow, x1 + grow, y1 + grow);
++            }
++            for (u32 round = 0; doubt == Doubt::None && t > 0.0; ++round) {
++                if (!std::isfinite(Linear(p, q[1]))) {
++                    break; // the sky or the far plane under it: visible below
++                }
++                const double near_w = Linear(p, q[0]);
++                if (!(near_w > tw + 1e-3)) {
++                    doubt = Doubt::Parallax;
++                    break;
++                }
++                const auto occ = shift(near_w, n_x + grow / p.px_x, n_y + grow / p.px_y);
++                const double need = 2.0 + std::max(own[0], own[1]) + std::max(occ[0], occ[1]);
++                if (need <= grow) {
++                    // No gap may open between the occluders: their parallax from the nearest to the farthest.
++                    const double far_w = Linear(p, q[1]);
++                    const double part = 1.0 / (near_w - tw) - 1.0 / (far_w + tw);
++                    const double ex = n_x + grow / p.px_x, ey = n_y + grow / p.px_y;
++                    const double gap_x = p.px_x * t * (p.row_x + ex * p.row_w) * part;
++                    const double gap_y = p.px_y * t * (p.row_y + ey * p.row_w) * part;
++                    if (std::max(gap_x, gap_y) > double(gap_px)) {
++                        doubt = Doubt::Parallax;
++                    }
++                    break;
++                }
++                if (round == 3) {
++                    doubt = Doubt::Parallax;
++                    break;
++                }
++                grow = need;
++                if (!inside_view(x0 - grow, y0 - grow, x1 + grow, y1 + grow)) {
++                    doubt = Doubt::OffView;
++                    break;
++                }
++                q = Query(p, x0 - grow, y0 - grow, x1 + grow, y1 + grow);
++            }
++            if (doubt == Doubt::None) {
++                // Hidden when its nearest corner lies beyond the farthest occluder under it (the sky or the far plane
++                // there: not covered).
++                const double far_w = Linear(p, q[1]);
++                const bool hidden = std::isfinite(far_w) && w_near > far_w * 1.001 + 1e-3;
++                if (!hidden) {
++                    return Verdict::Visible; // one instance that may show: the draw is drawn
++                }
++                continue;
++            }
++        }
++        // Doubt for this instance: the draw is drawn, unless another instance shows (Visible) anyway.
++        if (result == Verdict::Hidden) {
++            result = Verdict::Doubt;
++            why = doubt;
++        }
++    }
++    return result;
++}
++
++void Ds3HiddenSkip::NoteVerdict(Verdict verdict, Doubt why, u64 vertices, u64 ns) {
++    ++counts.tested;
++    counts.tested_vertices += vertices;
++    ++counts.verdicts[u32(verdict)];
++    counts.verdict_vertices[u32(verdict)] += vertices;
++    if (verdict == Verdict::Doubt) {
++        ++counts.doubts[u32(why)];
++        counts.doubt_vertices[u32(why)] += vertices;
++    }
++    counts.test_ns += ns;
++}
++
++void Ds3HiddenSkip::NoteUntested(Untested why, u64 vs_hash, u64 vertices) {
++    ++counts.untested[u32(why)];
++    counts.untested_vertices[u32(why)] += vertices;
++    if (why != Untested::NotDecoded) {
++        return;
++    }
++    for (auto& entry : counts.undecoded) {
++        if (entry.first == vs_hash) {
++            entry.second += vertices;
++            return;
++        }
++    }
++    if (counts.undecoded.size() < 64) {
++        counts.undecoded.emplace_back(vs_hash, vertices);
++    }
++}
++
++void Ds3HiddenSkip::PrintWindow(u32 now) {
++    const auto& n = counts;
++    const double frames = double(std::max<u32>(n.frames, 1));
++    const auto per = [&](u64 value) { return double(value) / frames; };
++    const auto mv = [&](u64 value) { return double(value) / frames / 1e6; };
++    auto top = n.undecoded;
++    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
++    std::string largest;
++    for (size_t i = 0; i < top.size() && i < 3; ++i) {
++        char text[64];
++        std::snprintf(text, sizeof(text), "%svs %08llx %.2f M", i ? ", " : "; the largest: ",
++                      static_cast<unsigned long long>(top[i].first & 0xffffffffull), mv(top[i].second));
++        largest += text;
++    }
++    const auto doubt = [&](Doubt d) { return per(n.doubts[u32(d)]); };
++    const u32 hidden = u32(Verdict::Hidden), visible = u32(Verdict::Visible), kept = u32(Verdict::Doubt);
++    std::printf(
++        "Hidden skip: last %u frames (DS3_HIDDEN_SKIP=%u%s): world G-buffer draws a frame: tested %.1f (%.2f M "
++        "vertices); hidden %.1f (%.2f M) %s; visible %.1f (%.2f M); kept because of doubt %.1f (%.2f M: no pyramid "
++        "%.1f, arming %.1f, old %.1f, cut %.1f, behind the old eye %.1f, camera inside %.1f, off the old view %.1f, "
++        "parallax %.1f, bounds %.1f); not tested: not decoded %.1f (%.2f M%s), characters %.1f (%.2f M), state "
++        "%.1f (%.2f M), inputs %.1f (%.2f M); depth tiles: %u made, %u refused%s%s%s, %u frames inconsistent, %u "
++        "without a camera, %u without a free buffer; frames by the tiles' age: none %u, 1 %u, 2 %u, 3 %u, older %u; "
++        "%.2f us a tested draw (CPU)\n",
++        now - window_start, u32(mode), mode == Mode::Measure ? ", measuring: nothing skipped" : "",
++        per(n.tested), mv(n.tested_vertices), per(n.verdicts[hidden]), mv(n.verdict_vertices[hidden]),
++        mode == Mode::Skip ? "skipped" : "would be skipped", per(n.verdicts[visible]),
++        mv(n.verdict_vertices[visible]), per(n.verdicts[kept]), mv(n.verdict_vertices[kept]),
++        doubt(Doubt::NoPyramid), doubt(Doubt::Arming), doubt(Doubt::Old), doubt(Doubt::Cut), doubt(Doubt::Behind),
++        doubt(Doubt::Inside), doubt(Doubt::OffView), doubt(Doubt::Parallax), doubt(Doubt::Bounds),
++        per(n.untested[u32(Untested::NotDecoded)]), mv(n.untested_vertices[u32(Untested::NotDecoded)]),
++        largest.c_str(), per(n.untested[u32(Untested::Character)]),
++        mv(n.untested_vertices[u32(Untested::Character)]), per(n.untested[u32(Untested::State)]),
++        mv(n.untested_vertices[u32(Untested::State)]), per(n.untested[u32(Untested::Inputs)]),
++        mv(n.untested_vertices[u32(Untested::Inputs)]), n.made, n.refused, n.refused ? " (last: " : "",
++        n.refused ? n.refused_why : "", n.refused ? ")" : "", n.inconsistent, n.no_camera, n.no_slot, n.ages[0],
++        n.ages[1], n.ages[2], n.ages[3], n.ages[4], n.tested ? double(n.test_ns) / double(n.tested) / 1000.0 : 0.0);
++    std::fflush(stdout);
++}
++
++} // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_hidden.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_hidden.h
+new file mode 100644
+index 0000000..0702bc6
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_hidden.h
+@@ -0,0 +1,247 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0219): DS3_HIDDEN_SKIP, whole G-buffer draws left out before any vertex work when an earlier frame's
++// scene depth shows them wholly behind static world geometry (the DS3 repo's docs/design/ds3_occlusion_culling.md,
++// option D, made conservative; ds3_geometry_reduction.md item 5). At the heavy view the G-buffer is bound by vertex
++// work (about 1.1 ms per million vertex-shader invocations on the Thor) and a third of its vertices are hidden.
++//
++// Switch (read once): DS3_HIDDEN_SKIP=0 off (the default), 1 skip, 2 measure only (every decision made and counted,
++// nothing skipped). A "Hidden skip:" line every 600 frames: world G-buffer draws and vertices a frame tested, hidden
++// (skipped, or would be), visible, kept because of doubt (by reason), not tested (by reason; the largest undecoded
++// vertex shaders by vertices), the pyramids made and their age, the CPU time per tested draw.
++//
++// Where the test runs: on the CPU, at record time (Rasterizer::DrawRecord, after the frustum skip), from a small depth
++// pyramid read back from the GPU. The bounds exist only on the CPU (vk_cull_bounds.h: per-mesh boxes through each
++// draw's own matrices), the renderer has no look-ahead, and leaving a draw out there costs nothing on the GPU (no
++// indirect arguments, no conditional rendering, no extra pass: the GPU options need both).
++//
++// The pyramid (the occluders). At the end of a frame's world G-buffer, the first draw into other targets (DS3 draws
++// the skinned characters afterwards in their own 6-target pass, then the lighting), the scene depth is reduced on the
++// GPU (host_shaders/ds3_hidden_pyramid.comp, one dispatch over the view rectangle) to the smallest and largest depth
++// of each 8x8 pixel tile, into a host-visible buffer (four in a ring). Taken there, it holds the world only: the player,
++// enemies and NPCs are never occluders. The CPU takes the newest buffer the GPU has finished at each frame's first
++// draw (Scheduler::IsFree; never waited for), copies it and builds coarser levels (2x2 min/max) for O(1) rectangle
++// queries. How late: the pyramid of frame N-1 when the GPU has finished it before frame N's G-buffer is recorded,
++// else N-2 (the ring's age is in the log); older than DS3_HIDDEN_MAX_AGE frames (3): not used.
++//
++// The test (Test), per draw (per instance of an instanced draw; a draw is skipped only when every instance is
++// hidden), with the pyramid's own camera K (position, clip rows, viewport and depth mapping of its frame):
++//   - the draw's current bounds (its boxes' 8 world-space corners through this frame's matrices) are projected
++//     with K's camera, not this frame's: the old depth is compared in the view it was made in. A camera that only
++//     turned or zoomed sees along the same rays from the same eye, so then nothing changes but the sample grid;
++//   - the camera's move t since K bounds the parallax: every point at clip depth w moves on K's screen by at most
++//     |scale| t (|row x or y| + |ndc| |row w|) / (w - t |row w|) pixels. The rectangle is grown by the draw's own
++//     bound plus the occluders' (at their nearest depth in it), plus 2 pixels (raster rules and the up to half-pixel
++//     jitter); and the occluders under it must not part by more than DS3_HIDDEN_GAP_PX (0.5) from their nearest to
++//     their farthest depth, so no gap opens between them through which the draw could show (a disocclusion);
++//   - hidden when the draw's nearest corner (clip w in K's view) lies beyond the farthest occluder depth under the
++//     grown rectangle (raw depth back to w through K's depth mapping and its z row = k w + b) by 0.1% + 1 mm + 2 t:
++//     every fragment then fails the draw's LESS / LESS_EQUAL test against geometry that is still there.
++//   - doubt, and the draw is drawn: no pyramid; before DS3_HIDDEN_ARM (8) frames in a row each with a pyramid and
++//     the camera moving under DS3_TEMPORAL_RESET_M (2 m) and 3 degrees of field of view between them (a camera cut,
++//     the first frames after a load, menus without the scene); a pyramid too old; the camera moved more than 2 m
++//     since it; a corner at or behind K's eye (or within the move of it); this frame's or K's camera inside the
++//     bounds (grown by the move); the grown rectangle not wholly inside K's view; the parallax rules above; bounds
++//     pending, changed or GPU-written (the full checks of vk_cull_bounds.h run before any draw is left out).
++// What is tested: world G-buffer draws (5 colour targets and a depth) of the decoded static shaders only, vs 612549bc
++// (the map pieces) and vs fd44ce67 (the instanced objects), with LESS or LESS_EQUAL depth and none of the occlusion
++// blockers of vk_cull_bounds.h (depth writes or tests off, stencil written when hidden, stores, depth export or bias,
++// clip off, the game's queries). Never characters: the character pass has 6 targets, and ps 9ff7883f is excluded
++// as the owner's rule says even on those shaders. Undecoded shaders (the 222,756-index mesh's vs 99bab602 and
++// b4e3f294 among them) are counted, not tested.
++//
++// Not exact in these cases (why it is an opt-in): an occluder of the world G-buffer that moved since K (a door, a
++// lift, a flag or leaves in the wind) and uncovers a draw within the pyramid's age; a draw seen only through gaps
++// narrower than a pixel between occluders (a fence, foliage) while the sample grid moves (the temporal upscaler's
++// jitter, or the camera); occluders streamed out since K. Each shows as a draw missing for one or two frames.
++#pragma once
++
++#include <array>
++#include <span>
++#include <vector>
++
++#include "common/types.h"
++#include "video_core/renderer_vulkan/vk_common.h"
++#include "video_core/texture_cache/types.h"
++
++struct VmaAllocation_T;
++
++namespace Vulkan {
++
++class Instance;
++class Scheduler;
++struct Ds3Camera;
++
++class Ds3HiddenSkip {
++public:
++    enum class Mode : u8 { Off = 0, Skip = 1, Measure = 2 };
++    /// DS3_HIDDEN_SKIP (read once).
++    [[nodiscard]] static Mode Setting() noexcept;
++
++    Ds3HiddenSkip(const Instance& instance, Scheduler& scheduler, Mode mode);
++    ~Ds3HiddenSkip();
++    Ds3HiddenSkip(const Ds3HiddenSkip&) = delete;
++    Ds3HiddenSkip& operator=(const Ds3HiddenSkip&) = delete;
++
++    [[nodiscard]] Mode GetMode() const noexcept {
++        return mode;
++    }
++
++    /// Every draw first, with BbStats' frame number: a new frame closes the last one (its pyramid's streak, the
++    /// log) and takes the newest finished pyramid.
++    void BeginDraw(u32 frame);
++
++    /// A world G-buffer draw (5 colour targets and a depth): its depth target (texture cache id and uid, size),
++    /// its viewport registers (x scale, x offset, y scale, y offset; z scale, z offset) and, for a decoded shader,
++    /// its camera (else null). The first gives the frame's; a later one that differs makes the frame's snapshot
++    /// unusable.
++    void NoteWorld(VideoCore::ImageId depth_id, u64 depth_uid, u32 depth_width, u32 depth_height,
++                   const std::array<float, 4>& viewport, float zscale, float zoffset, const Ds3Camera* camera);
++    /// Whether the frame's world G-buffer is open and a snapshot of it is wanted (a draw into other targets
++    /// follows; a frame whose world draws disagreed or gave no camera is counted and refused here), and its depth.
++    [[nodiscard]] bool SnapshotDue();
++    [[nodiscard]] VideoCore::ImageId SnapshotDepthId() const noexcept {
++        return world.depth_id;
++    }
++    [[nodiscard]] u64 SnapshotDepthUid() const noexcept {
++        return world.depth_uid;
++    }
++    /// Records the pyramid of the frame's world from `depth` (its image, D32 or D32S8, sampled; in General after
++    /// the caller's barrier for compute reads; the caller ended the render pass). False (counted) when it cannot.
++    bool RecordSnapshot(vk::Image depth, u64 uid, vk::Format format);
++    /// The snapshot could not be taken (counted by reason).
++    void SnapshotRefused(const char* why);
++
++    enum class Verdict : u8 { Hidden, Visible, Doubt };
++    enum class Doubt : u8 {
++        None,
++        NoPyramid, ///< none ready
++        Arming,    ///< after a cut, a load or frames without the scene
++        Old,       ///< older than DS3_HIDDEN_MAX_AGE frames
++        Cut,       ///< the camera moved more than DS3_TEMPORAL_RESET_M since its frame
++        Behind,    ///< a corner at or behind its eye
++        Inside,    ///< a camera inside the bounds
++        OffView,   ///< the grown rectangle leaves its view
++        Parallax,  ///< the camera's move parts the occluders or outruns the margin
++        Bounds,    ///< pending, changed, GPU-written or unusable bounds
++        Count,
++    };
++    enum class Untested : u8 { NotDecoded, Character, State, Inputs, Count };
++
++    /// Whether a pyramid may be used this frame at all (else the reason).
++    [[nodiscard]] Doubt Usable() const noexcept;
++    /// The test of a draw's corners (8 world-space corners per box, `per_instance` corners per instance) with its
++    /// camera this frame (buffer 2's position and clip rows: its eye is where the rows put clip x = y = w = 0).
++    Verdict Test(std::span<const std::array<double, 3>> corners, u32 per_instance,
++                 const std::array<float, 3>& camera, const std::array<float, 16>& clip, Doubt& why) const;
++
++    /// Counting (the 600-frame line): a tested draw's verdict, its vertices, the CPU time of its test.
++    void NoteVerdict(Verdict verdict, Doubt why, u64 vertices, u64 ns);
++    /// A world G-buffer draw not tested.
++    void NoteUntested(Untested why, u64 vs_hash, u64 vertices);
++
++private:
++    struct View {
++        std::array<double, 3> position{};
++        std::array<double, 16> clip{};
++        std::array<float, 4> viewport{}; ///< x scale, x offset, y scale, y offset
++        float zscale = 1.0f, zoffset = 0.0f;
++    };
++    struct Slot {
++        vk::Buffer buffer{};
++        VmaAllocation_T* allocation = nullptr;
++        void* mapped = nullptr;
++        u64 bytes = 0;
++        enum class State : u8 { Free, Pending } state = State::Free;
++        u64 tick = 0;
++        u32 frame = 0, streak = 0;
++        View view{};
++        std::array<u32, 2> origin{}, size{}, tiles{};
++    };
++    struct Level {
++        u32 width = 0, height = 0;
++        std::vector<std::array<float, 2>> tiles; ///< min, max
++    };
++    struct Pyramid {
++        bool valid = false;
++        u32 frame = 0, streak = 0;
++        View view{};
++        std::array<u32, 2> size{};
++        std::vector<Level> levels;
++        // Derived from the view: rows' lengths, the z row against the w row (z = k w + b), pixels per NDC unit.
++        double k = 0.0, b = 0.0;
++        double row_x = 0.0, row_y = 0.0, row_w = 0.0;
++        double px_x = 0.0, px_y = 0.0; ///< |x scale|, |y scale|
++        double left = 0.0, top = 0.0;  ///< the view rectangle's corner (window pixels)
++        std::array<double, 3> eye{};   ///< the eye (clip x = y = w = 0)
++    };
++    /// The eye of a camera: its position plus d with rows x, y, w times d = -(their constants); false if singular.
++    static bool Eye(const std::array<double, 3>& position, const std::array<double, 16>& clip,
++                    std::array<double, 3>& eye);
++
++    bool MakePipeline();
++    bool EnsureSlot(Slot& slot, u64 bytes);
++    void TakeNewest();
++    /// The smallest and largest raw depth over a pixel rectangle (relative to the view's corner; inclusive).
++    std::array<float, 2> Query(const Pyramid& p, double x0, double y0, double x1, double y1) const;
++    /// Raw depth to K's clip w (infinity at or past the far plane's direction).
++    static double Linear(const Pyramid& p, double depth);
++    void PrintWindow(u32 frame);
++
++    const Instance& instance;
++    Scheduler& scheduler;
++    const Mode mode;
++    // Tunables (read once).
++    float gap_px = 0.5f;
++    u32 max_age = 3, arm_frames = 8;
++    float reset_m = 2.0f;
++
++    vk::UniqueDescriptorSetLayout set_layout;
++    vk::UniquePipelineLayout pipeline_layout;
++    vk::UniquePipeline pipeline;
++    bool pipeline_failed = false;
++    struct ViewEntry {
++        vk::Image image{};
++        u64 uid = 0;
++        vk::Format format{};
++        vk::ImageView view{};
++    };
++    std::array<ViewEntry, 3> views{};
++    u32 view_next = 0;
++
++    std::array<Slot, 4> slots{};
++    Pyramid pyramid{};
++
++    // This frame's world G-buffer.
++    u32 frame = ~0u;
++    struct World {
++        bool open = false;       ///< a world draw this frame
++        bool consistent = true;  ///< every world draw had the first's depth, viewport and (decoded) camera
++        bool camera = false;     ///< a decoded draw gave the camera
++        bool snapshot = false;   ///< taken (or refused) this frame
++        VideoCore::ImageId depth_id{};
++        u64 depth_uid = 0;
++        u32 depth_width = 0, depth_height = 0;
++        View view{};
++    } world{};
++    // The last snapshot (its frame, streak and view: the streak's continuity).
++    bool last_snapshot = false;
++    u32 last_snapshot_frame = 0, last_streak = 0;
++    View last_view{};
++
++    // The 600-frame window.
++    struct Counts {
++        u32 frames = 0;
++        u64 tested = 0, tested_vertices = 0;
++        std::array<u64, 3> verdicts{}, verdict_vertices{};
++        std::array<u64, u32(Doubt::Count)> doubts{}, doubt_vertices{};
++        std::array<u64, u32(Untested::Count)> untested{}, untested_vertices{};
++        u64 test_ns = 0;
++        u32 made = 0, refused = 0, inconsistent = 0, no_camera = 0, no_slot = 0;
++        const char* refused_why = "";
++        std::array<u32, 5> ages{}; ///< frames by the age of their pyramid: none, 1, 2, 3, older
++        std::vector<std::pair<u64, u64>> undecoded; ///< vs hash, vertices
++    } counts{};
++    u32 window_start = ~0u;
++};
++
++} // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index d7caa3e..6c60398 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -49,6 +49,7 @@
+ #include "video_core/renderer_vulkan/vk_ds3_temporal.h"
+ #include "video_core/renderer_vulkan/vk_ds3_geometry_stats.h"
+ #include "video_core/renderer_vulkan/vk_ds3_depth1080.h"
++#include "video_core/renderer_vulkan/vk_ds3_hidden.h"
+ #include "bbport_settings.h"
+ #include "bbport_overlay.h" // 0202: the FPS counter's upscaler label (Ds3UpscaleFollow)
+ #include <sys/stat.h>
+@@ -107,6 +108,10 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
+     if (CullBounds::Get() && GpuProfiler::Get() && GpuProfiler::Get()->CullOracle()) {
+         cull_proxy = std::make_unique<CullProxy>(instance);
+     }
++    // DS3 port (0219): DS3_HIDDEN_SKIP=1|2 (vk_ds3_hidden.h), on the bounds above.
++    if (const auto hidden = Ds3HiddenSkip::Setting(); hidden != Ds3HiddenSkip::Mode::Off && CullBounds::Get()) {
++        ds3_hidden = std::make_unique<Ds3HiddenSkip>(instance, scheduler, hidden);
++    }
+     if (DrawPipeWanted()) {
+         constant_ring = std::make_unique<ConstantRing>(instance, scheduler);
+         draw_pipe = std::make_unique<DrawPipe>(&RunDrawPacket, this);
+@@ -2336,6 +2341,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
+ CullDraw Rasterizer::EvaluateCull(const GraphicsPipeline* pipeline, const RenderState& state,
+                                   const PreparedDraw* prepared, bool is_indexed, u32 index_offset) {
+     CullDraw cull{};
++    ds3_hidden_inputs = false; // 0219: set below for a decoded map piece draw
+     auto* bounds = CullBounds::Get();
+     if (!bounds) {
+         return cull;
+@@ -2445,10 +2451,13 @@ CullDraw Rasterizer::EvaluateCull(const GraphicsPipeline* pipeline, const Render
+ 
+     // DS3 port (0207): wanted only by the geometry statistics, the bounds are worked out on their measured
+     // frames (vk_ds3_geometry_stats.h), as BB_CULL_ORACLE and DS3_FRUSTUM_SKIP want them on every frame.
++    // 0219: DS3_HIDDEN_SKIP wants every map piece draw's inputs (Ds3HiddenDraw tests them), not this frame's bounds.
++    bool want_bounds = true;
+     if (!bounds->Oracle() && !bounds->FrustumSkip()) {
+         const auto* geometry = Ds3GeometryStats::Get();
+-        if (!geometry ||
+-            !geometry->SizeFrame(BbStats::frame_number.load(std::memory_order_relaxed))) {
++        want_bounds =
++            geometry && geometry->SizeFrame(BbStats::frame_number.load(std::memory_order_relaxed));
++        if (!want_bounds && !ds3_hidden) {
+             return cull;
+         }
+     }
+@@ -2568,6 +2577,16 @@ CullDraw Rasterizer::EvaluateCull(const GraphicsPipeline* pipeline, const Render
+                          (view.minus_w_to_w ? CullViewMinusWToW : 0) |
+                          (instance.IsDepthClipEnableSupported() ? CullViewClipExt : 0));
+     cull.view_flags = view.view_flags;
++    // 0219: the inputs for DS3_HIDDEN_SKIP's test of this draw (Ds3HiddenDraw, right after this; the matrices are
++    // read from the game's memory there, before the merge check).
++    if (ds3_hidden) {
++        ds3_hidden_mesh = mesh;
++        ds3_hidden_view = view;
++        ds3_hidden_inputs = true;
++    }
++    if (!want_bounds) {
++        return cull;
++    }
+     // 0196: BB_CULL_ORACLE checks every bound in full; otherwise only where one is acted on.
+     cull.bounds = bounds->Evaluate(mesh, view,
+                                    BbStats::frame_number.load(std::memory_order_relaxed),
+@@ -2652,15 +2671,16 @@ void Rasterizer::RecordCullProxy(const GraphicsPipeline* pipeline, CullDraw& cul
+     }
+ }
+ 
+-CullResult::Status Rasterizer::Ds3InstanceBounds(const GraphicsPipeline* pipeline,
++CullResult::Status Rasterizer::Ds3InstanceInputs(const GraphicsPipeline* pipeline,
+                                                  const PreparedDraw* prepared, u32 index_offset,
+-                                                 u32 first_instance, u32 instances) {
++                                                 u32 first_instance, u32 instances,
++                                                 CullBounds::MeshInputs& mesh, CullBounds::ViewInputs& view) {
+     // DS3 port (0207): vs fd44ce67, the instanced objects (the DS3 repo's docs/design/ds3_occlusion_culling.md
+     // section 4, checked against its dump): position = attribute 0 xyz, matrix index = byte 3 of attribute 1
+     // (as vs 612549bc); instance i's record cb0[0] + InstanceId (gl_InstanceIndex: firstInstance + i) in buffer
+     // 3, 272 bytes apart, its matrix base at word 20; the 3x4 matrices in buffer 4, 48 bytes apart; the
+     // camera at words 12..14 and the projection rows at words 96..111 of buffer 2.
+-    ds3_instance_bounds.clear();
++    // (0219: the inputs alone, for Ds3InstanceBounds and DS3_HIDDEN_SKIP's corners; the bases in ds3_instance_bases.)
+     auto* bounds = CullBounds::Get();
+     const auto& regs = Regs();
+     const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
+@@ -2675,7 +2695,7 @@ CullResult::Status Rasterizer::Ds3InstanceBounds(const GraphicsPipeline* pipelin
+     const auto gpu_written = [this](VAddr address, u64 bytes) {
+         return buffer_cache.IsRegionGpuModified(address, bytes);
+     };
+-    CullBounds::MeshInputs mesh{};
++    mesh = {};
+     mesh.vertex_limit = ~0u;
+     for (u32 i = 0; i < fetch->attributes.size(); ++i) {
+         const auto& attrib = fetch->attributes[i];
+@@ -2747,7 +2767,7 @@ CullResult::Status Rasterizer::Ds3InstanceBounds(const GraphicsPipeline* pipelin
+         return CullResult::NotDecoded;
+     }
+     mesh.vertex_offset = GetDrawOffsets(regs, vs, fetch).first;
+-    CullBounds::ViewInputs view{};
++    view = {};
+     view.matrix_base = 0;
+     view.matrices = reinterpret_cast<const float*>(constants[4].base_address);
+     view.matrix_count = constants[4].GetSize() / 48;
+@@ -2772,9 +2792,26 @@ CullResult::Status Rasterizer::Ds3InstanceBounds(const GraphicsPipeline* pipelin
+         std::memcpy(&base, reinterpret_cast<const u8*>(constants[3].base_address) + record * 272 + 80, 4);
+         ds3_instance_bases.push_back(base);
+     }
+-    return bounds->EvaluateInstances(mesh, view, ds3_instance_bases,
+-                                     BbStats::frame_number.load(std::memory_order_relaxed), gpu_written,
+-                                     ds3_instance_bounds);
++    return CullResult::Ok;
++}
++
++CullResult::Status Rasterizer::Ds3InstanceBounds(const GraphicsPipeline* pipeline,
++                                                 const PreparedDraw* prepared, u32 index_offset,
++                                                 u32 first_instance, u32 instances) {
++    ds3_instance_bounds.clear();
++    CullBounds::MeshInputs mesh{};
++    CullBounds::ViewInputs view{};
++    const CullResult::Status status =
++        Ds3InstanceInputs(pipeline, prepared, index_offset, first_instance, instances, mesh, view);
++    if (status != CullResult::Ok) {
++        return status;
++    }
++    const auto gpu_written = [this](VAddr address, u64 bytes) {
++        return buffer_cache.IsRegionGpuModified(address, bytes);
++    };
++    return CullBounds::Get()->EvaluateInstances(mesh, view, ds3_instance_bases,
++                                                BbStats::frame_number.load(std::memory_order_relaxed),
++                                                gpu_written, ds3_instance_bounds);
+ }
+ 
+ void Rasterizer::Ds3FadeNote(const GraphicsPipeline* pipeline, const PreparedDraw* prepared,
+@@ -2997,6 +3034,15 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     }
+     // DS3 port: the view stretch (DS3_VIEW_STRETCH), before anything of the draw is bound.
+     const bool ds3_view_draw = Ds3ViewDraw(pipeline);
++    // DS3 port (0219, DS3_HIDDEN_SKIP; vk_ds3_hidden.h): the frame's world G-buffer (5 colour targets) ends at the
++    // first draw into other targets (DS3's character pass, 6 targets, comes next): its depth tiles are taken there,
++    // before anything of this draw is bound.
++    if (ds3_hidden) {
++        ds3_hidden->BeginDraw(BbStats::frame_number.load(std::memory_order_relaxed));
++        if (std::popcount(pipeline->GetGraphicsKey().mrt_mask) != 5 && ds3_hidden->SnapshotDue()) {
++            Ds3HiddenSnapshot(pipeline);
++        }
++    }
+     // bbport (BB_PREUPLOAD): once a frame, guest GPU memory the CPU wrote and then left alone is
+     // uploaded ahead of its use, BB_PREUPLOAD_MB (16) at most per frame.
+     if (const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
+@@ -3115,6 +3161,16 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+                 no_pass = !StateClears(state);
+             }
+         }
++        // DS3 port (0219, DS3_HIDDEN_SKIP=1; vk_ds3_hidden.h): a world G-buffer draw wholly behind an earlier frame's
++        // world depth is not recorded either, as a frustum skip (its pass begins only when that clears a target);
++        // =2 decides and counts only.
++        if (ds3_hidden && !cull.skip &&
++            Ds3HiddenDraw(pipeline, draw_prepared, is_indexed, index_offset, instance_base, cull)) {
++            cull.skip = true;
++            cull.proxy = false;
++            no_effect = true;
++            no_pass = !StateClears(state);
++        }
+         // DS3 port (0207-0209, measurement only; vk_ds3_geometry_stats.h): the G-buffer draw's size, fade and
+         // mesh, here, before the merge check below (they read the game's memory too).
+         if (!cull.skip) {
+@@ -3126,6 +3182,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     if (ds3_gbuffer_draw) {
+         Ds3NoteCamera(pipeline, draw_prepared);
+     }
++    // DS3 port (0219): a world G-buffer draw's depth target, viewport and camera, for the frame's depth tiles.
++    if (ds3_hidden && db_desc.first && std::popcount(pipeline->GetGraphicsKey().mrt_mask) == 5) {
++        Ds3HiddenNoteWorld(pipeline, draw_prepared);
++    }
+     // DS3 port: every buffer of the draw is resolved now and nothing of it is recorded yet: a
+     // merge since the packet began moves the bindings taken before it to the merged arena.
+     if (buffer_cache.ArenaMerges() != merges) {
+@@ -9111,21 +9171,10 @@ void Rasterizer::Ds3NoteJitterDraw(const GraphicsPipeline* pipeline, bool scene_
+     }
+ }
+ 
+-void Rasterizer::Ds3NoteCamera(const GraphicsPipeline* pipeline, const PreparedDraw* prepared) {
+-    if (ds3_temporal && ds3_temporal->HasFrameCamera() && !Ds3Temporal::CameraLog()) {
+-        return; // the frame's camera is known
+-    }
++const char* Rasterizer::Ds3ReadCamera(const GraphicsPipeline* pipeline, const PreparedDraw* prepared,
++                                      Ds3Camera& camera, VAddr& address, u32& size) {
++    // DS3 port (0219: out of Ds3NoteCamera, for DS3_HIDDEN_SKIP's depth tiles too).
+     const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
+-    if ((vs.pgm_hash != 0x612549bcull && vs.pgm_hash != 0xfd44ce67ull) || vs.buffers.size() < 3 ||
+-        vs.buffers[2].IsSpecial() || !db_desc.first) {
+-        return;
+-    }
+-    // A pass of the scene's size (a smaller G-buffer would be another view's).
+-    const ViewStretch& view = Ds3ViewStretch();
+-    const auto& depth = texture_cache.GetImage(db_desc.first);
+-    if (depth.info.size.width < u32(view.w) || depth.info.size.height < u32(view.h)) {
+-        return;
+-    }
+     // Buffer 2 as the draw binds it (BindBuffers: the prepared sharps if any), as EvaluateCull.
+     const PreparedStage* prepared_vs = nullptr;
+     if (prepared && !BbToggle::Disabled(BbToggle::PreparedResources)) {
+@@ -9141,7 +9190,8 @@ void Rasterizer::Ds3NoteCamera(const GraphicsPipeline* pipeline, const PreparedD
+     const AmdGpu::Buffer sharp =
+         prepared_vs ? prepared_vs->buffer_sharps[2] : vs.buffers[2].GetSharp(vs);
+     constexpr u64 bytes = 112 * 4;
+-    const VAddr address = sharp.base_address;
++    address = sharp.base_address;
++    size = u32(sharp.GetSize());
+     const char* problem = nullptr;
+     if (sharp.GetSize() < bytes) {
+         problem = "is smaller than 112 words";
+@@ -9151,7 +9201,7 @@ void Rasterizer::Ds3NoteCamera(const GraphicsPipeline* pipeline, const PreparedD
+     } else if (buffer_cache.IsRegionGpuModified(address, bytes)) {
+         problem = "is written by the GPU";
+     }
+-    Ds3Camera camera{};
++    camera = {};
+     if (!problem) {
+         const auto* words = reinterpret_cast<const float*>(address);
+         std::memcpy(camera.position.data(), words + 12, sizeof(camera.position));
+@@ -9177,17 +9227,40 @@ void Rasterizer::Ds3NoteCamera(const GraphicsPipeline* pipeline, const PreparedD
+             problem = "holds no camera (not finite, no w row, or no viewport)";
+         }
+     }
+-    if (problem) {
++    if (!problem) {
++        camera.valid = true;
++    }
++    return problem;
++}
++
++void Rasterizer::Ds3NoteCamera(const GraphicsPipeline* pipeline, const PreparedDraw* prepared) {
++    if (ds3_temporal && ds3_temporal->HasFrameCamera() && !Ds3Temporal::CameraLog()) {
++        return; // the frame's camera is known
++    }
++    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
++    if ((vs.pgm_hash != 0x612549bcull && vs.pgm_hash != 0xfd44ce67ull) || vs.buffers.size() < 3 ||
++        vs.buffers[2].IsSpecial() || !db_desc.first) {
++        return;
++    }
++    // A pass of the scene's size (a smaller G-buffer would be another view's).
++    const ViewStretch& view = Ds3ViewStretch();
++    const auto& depth = texture_cache.GetImage(db_desc.first);
++    if (depth.info.size.width < u32(view.w) || depth.info.size.height < u32(view.h)) {
++        return;
++    }
++    Ds3Camera camera{};
++    VAddr address = 0;
++    u32 size = 0;
++    if (const char* problem = Ds3ReadCamera(pipeline, prepared, camera, address, size)) {
+         static u32 lines = 0;
+         if (++lines <= 8 || lines % 1000 == 0) {
+             std::printf("Temporal camera: buffer 2 of vs %016llx (%#llx, %u bytes) %s: not read (%u so "
+                         "far)\n",
+                         static_cast<unsigned long long>(vs.pgm_hash),
+-                        static_cast<unsigned long long>(address), u32(sharp.GetSize()), problem, lines);
++                        static_cast<unsigned long long>(address), size, problem, lines);
+         }
+         return;
+     }
+-    camera.valid = true;
+     if (!ds3_temporal) {
+         ds3_temporal = std::make_unique<Ds3Temporal>(instance, scheduler);
+     }
+@@ -9206,6 +9279,156 @@ void Rasterizer::Ds3NoteCamera(const GraphicsPipeline* pipeline, const PreparedD
+     ds3_temporal->NoteCamera(camera);
+ }
+ 
++void Rasterizer::Ds3HiddenNoteWorld(const GraphicsPipeline* pipeline, const PreparedDraw* prepared) {
++    // DS3 port (0219, DS3_HIDDEN_SKIP; vk_ds3_hidden.h).
++    const auto& regs = Regs();
++    const auto& vp = regs.viewports[0];
++    const auto& ctl = regs.viewport_control;
++    const std::array<float, 4> viewport{ctl.xscale_enable ? vp.xscale : 1.0f, ctl.xoffset_enable ? vp.xoffset : 0.0f,
++                                        ctl.yscale_enable ? vp.yscale : 1.0f, ctl.yoffset_enable ? vp.yoffset : 0.0f};
++    const float zscale = ctl.zscale_enable ? vp.zscale : 1.0f;
++    const float zoffset = ctl.zoffset_enable ? vp.zoffset : 0.0f;
++    const auto& depth = texture_cache.GetImage(db_desc.first);
++    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
++    Ds3Camera camera{};
++    bool decoded = false;
++    if ((vs.pgm_hash == 0x612549bcull || vs.pgm_hash == 0xfd44ce67ull) && vs.buffers.size() >= 3 &&
++        !vs.buffers[2].IsSpecial()) {
++        VAddr address = 0;
++        u32 size = 0;
++        decoded = Ds3ReadCamera(pipeline, prepared, camera, address, size) == nullptr;
++    }
++    ds3_hidden->NoteWorld(db_desc.first, depth.image_uid, depth.info.size.width, depth.info.size.height, viewport,
++                          zscale, zoffset, decoded ? &camera : nullptr);
++}
++
++void Rasterizer::Ds3HiddenSnapshot(const GraphicsPipeline* next) {
++    // DS3 port (0219, DS3_HIDDEN_SKIP; vk_ds3_hidden.h): the scene depth of the frame's world G-buffer, read by a
++    // compute pass outside any render pass (the next draw's pass begins again; its BeginRendering puts the depth
++    // back in its attachment layout).
++    auto& hidden = *ds3_hidden;
++    VideoCore::Image* depth = texture_cache.TryGetImage(hidden.SnapshotDepthId(), hidden.SnapshotDepthUid());
++    const char* problem = nullptr;
++    vk::Format format{};
++    if (!depth || !(depth->flags & VideoCore::ImageFlagBits::Registered) || !depth->backing ||
++        depth->backing->num_samples != 1) {
++        problem = "the scene depth is gone";
++    } else if (format = depth->backing->image.image_ci.format;
++               format != vk::Format::eD32Sfloat && format != vk::Format::eD32SfloatS8Uint) {
++        problem = "the scene depth is not a 32-bit float depth";
++    } else if (!(depth->usage_flags & vk::ImageUsageFlagBits::eSampled)) {
++        problem = "the scene depth cannot be sampled";
++    }
++    if (problem) {
++        hidden.SnapshotRefused(problem);
++        return;
++    }
++    static u32 lines = 0;
++    if (++lines <= 3) {
++        const auto& vs = next->GetStage(Shader::SwStage::Vertex);
++        const auto* ps = next->GetStages()[u32(Shader::SwStage::Fragment)];
++        std::printf("Hidden skip: the world G-buffer's depth tiles taken before a draw of vs %016llx ps %016llx "
++                    "into %u colour targets\n",
++                    static_cast<unsigned long long>(vs.pgm_hash),
++                    static_cast<unsigned long long>(ps ? ps->pgm_hash : 0),
++                    u32(std::popcount(next->GetGraphicsKey().mrt_mask)));
++    }
++    scheduler.EndRendering();
++    const Runtime::TransferMark mark{runtime, "hidden skip: depth tiles", *depth};
++    runtime.Transit(depth, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
++                    vk::AccessFlagBits2::eShaderRead);
++    runtime.FlushBarriers();
++    hidden.RecordSnapshot(depth->GetImage(), depth->image_uid, format);
++}
++
++bool Rasterizer::Ds3HiddenDraw(const GraphicsPipeline* pipeline, const PreparedDraw* prepared, bool is_indexed,
++                               u32 index_offset, u32 instance_base, const CullDraw& cull) {
++    // DS3 port (0219, DS3_HIDDEN_SKIP; vk_ds3_hidden.h): world G-buffer draws (5 colour targets and a depth) only.
++    auto& hidden = *ds3_hidden;
++    const auto& regs = Regs();
++    if (std::popcount(pipeline->GetGraphicsKey().mrt_mask) != 5 || !db_desc.first) {
++        return false;
++    }
++    using Untested = Ds3HiddenSkip::Untested;
++    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
++    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++    const u32 instances = std::max<u32>(regs.num_instances.NumInstances(), 1);
++    const u64 vertices = u64(regs.num_indices) * instances;
++    // Never a character (the owner's rule): their pixel shader even on a static vertex shader.
++    if (ps && ps->pgm_hash == 0x9ff7883full) {
++        hidden.NoteUntested(Untested::Character, vs.pgm_hash, vertices);
++        return false;
++    }
++    const bool map_piece = vs.pgm_hash == 0x612549bcull;
++    if ((!map_piece && vs.pgm_hash != 0xfd44ce67ull) || !is_indexed) {
++        hidden.NoteUntested(Untested::NotDecoded, vs.pgm_hash, vertices);
++        return false;
++    }
++    // Hidden fragments must change nothing, and fail a LESS / LESS_EQUAL test against the depth tiles.
++    const auto op = LiverpoolToVK::CompareOp(regs.depth_control.depth_func);
++    if ((cull.blockers & CullOcclusionBlockers) ||
++        (op != vk::CompareOp::eLess && op != vk::CompareOp::eLessOrEqual)) {
++        hidden.NoteUntested(Untested::State, vs.pgm_hash, vertices);
++        return false;
++    }
++    const auto begin = std::chrono::steady_clock::now();
++    const auto elapsed = [&] {
++        return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin)
++                       .count());
++    };
++    using Verdict = Ds3HiddenSkip::Verdict;
++    using Doubt = Ds3HiddenSkip::Doubt;
++    if (const Doubt why = hidden.Usable(); why != Doubt::None) {
++        hidden.NoteVerdict(Verdict::Doubt, why, vertices, elapsed());
++        return false;
++    }
++    // Its inputs: EvaluateCull's for a map piece (one matrix base), the per-instance bases for the instanced objects.
++    CullBounds::MeshInputs mesh{};
++    CullBounds::ViewInputs view{};
++    if (map_piece) {
++        if (!ds3_hidden_inputs) {
++            hidden.NoteUntested(Untested::Inputs, vs.pgm_hash, vertices);
++            return false;
++        }
++        mesh = ds3_hidden_mesh;
++        view = ds3_hidden_view;
++        ds3_instance_bases.assign(1, view.matrix_base);
++    } else {
++        const auto offsets = GetDrawOffsets(regs, vs, pipeline->GetFetchShader());
++        if (Ds3InstanceInputs(pipeline, prepared, index_offset, offsets.second + instance_base, instances, mesh,
++                              view) != CullResult::Ok) {
++            hidden.NoteUntested(Untested::Inputs, vs.pgm_hash, vertices);
++            return false;
++        }
++    }
++    const auto gpu_written = [this](VAddr address, u64 bytes) {
++        return buffer_cache.IsRegionGpuModified(address, bytes);
++    };
++    auto* bounds = CullBounds::Get();
++    const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
++    u32 per_instance = 0;
++    Doubt why = Doubt::None;
++    // The cached boxes first; a draw found hidden is tested again on fully checked ones.
++    Verdict verdict = Verdict::Doubt;
++    if (bounds->WorldCorners(mesh, view, ds3_instance_bases, frame, false, gpu_written, ds3_hidden_corners,
++                             per_instance) != CullResult::Ok) {
++        why = Doubt::Bounds;
++    } else {
++        verdict = hidden.Test(ds3_hidden_corners, per_instance, view.camera, view.projection, why);
++        if (verdict == Verdict::Hidden) {
++            if (bounds->WorldCorners(mesh, view, ds3_instance_bases, frame, true, gpu_written,
++                                     ds3_hidden_corners, per_instance) != CullResult::Ok) {
++                verdict = Verdict::Doubt;
++                why = Doubt::Bounds;
++            } else {
++                verdict = hidden.Test(ds3_hidden_corners, per_instance, view.camera, view.projection, why);
++            }
++        }
++    }
++    hidden.NoteVerdict(verdict, why, vertices, elapsed());
++    return verdict == Verdict::Hidden && hidden.GetMode() == Ds3HiddenSkip::Mode::Skip;
++}
++
+ const char* Rasterizer::Ds3PrepareMotion(u32 w, u32 h, Ds3MotionInputs& out, bool gsr2) {
+     if (!ds3_temporal) {
+         return "no camera seen yet";
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 3dc802e..03c4aa4 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -39,6 +39,7 @@ namespace Vulkan {
+ 
+ class GraphicsPipeline;
+ class Runtime;
++struct Ds3Camera; // DS3 port (0219): vk_ds3_temporal.h
+ 
+ class Rasterizer {
+ public:
+@@ -364,6 +365,10 @@ private:
+     /// ds3_instance_bounds; the status of the draw (NotDecoded: its inputs are not as decoded).
+     CullResult::Status Ds3InstanceBounds(const GraphicsPipeline* pipeline, const PreparedDraw* prepared,
+                                          u32 index_offset, u32 first_instance, u32 instances);
++    /// 0219: its inputs alone (the bases into ds3_instance_bases): Ok when complete.
++    CullResult::Status Ds3InstanceInputs(const GraphicsPipeline* pipeline, const PreparedDraw* prepared,
++                                         u32 index_offset, u32 first_instance, u32 instances,
++                                         CullBounds::MeshInputs& mesh, CullBounds::ViewInputs& view);
+     std::vector<CullResult> ds3_instance_bounds;
+     std::vector<u32> ds3_instance_bases;
+     /// 0208: a draw of a fade-capable pixel shader (ps 5d7ff7d7, cdf0da35): its fade and opacity per record.
+@@ -682,6 +687,24 @@ private:
+     /// A G-buffer draw (DrawRecord): the frame's camera from its vertex shader's buffer 2, when the shader
+     /// is one whose layout is decoded (vs 612549bc, fd44ce67) and its depth at least the view's size.
+     void Ds3NoteCamera(const GraphicsPipeline* pipeline, const PreparedDraw* prepared);
++    /// 0219: a decoded G-buffer draw's camera (buffer 2 and the viewport registers): null, or why not (`address`
++    /// and `size`: buffer 2's, for the line).
++    const char* Ds3ReadCamera(const GraphicsPipeline* pipeline, const PreparedDraw* prepared, Ds3Camera& camera,
++                              VAddr& address, u32& size);
++    /// DS3 port (0219, DS3_HIDDEN_SKIP; vk_ds3_hidden.h): the hidden-draw skip (made when the switch is on, with
++    /// the bounds); a map piece draw's inputs EvaluateCull built for its test; the corners of a test.
++    std::unique_ptr<class Ds3HiddenSkip> ds3_hidden;
++    bool ds3_hidden_inputs = false;
++    CullBounds::MeshInputs ds3_hidden_mesh{};
++    CullBounds::ViewInputs ds3_hidden_view{};
++    std::vector<std::array<double, 3>> ds3_hidden_corners;
++    /// A world G-buffer draw (DrawRecord, its targets known): its depth, viewport and camera for the depth tiles.
++    void Ds3HiddenNoteWorld(const GraphicsPipeline* pipeline, const PreparedDraw* prepared);
++    /// The world G-buffer ended (before the draw of `next`, into other targets): its depth tiles.
++    void Ds3HiddenSnapshot(const GraphicsPipeline* next);
++    /// The test of a draw after the frustum skip: true when it is left out (DS3_HIDDEN_SKIP=1 and hidden).
++    bool Ds3HiddenDraw(const GraphicsPipeline* pipeline, const PreparedDraw* prepared, bool is_indexed,
++                       u32 index_offset, u32 instance_base, const CullDraw& cull);
+     /// At the stretch: the scene depth, its view and this frame's reprojection (Ds3StretchView).
+     struct Ds3MotionInputs;
+     /// Null when they are ready (0206: with GSR 2's pipelines, `gsr2`), else why not.
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 94586a1..3b7f1ad 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -835,6 +835,12 @@ if [ -n "$ds3_geometry_switches" ]; then
+     rm -f "$DS3_GEOMETRY_STATS_FILE" "$(dirname "$DS3_GEOMETRY_STATS_FILE")/mesh_audit.tsv"
+     echo "Geometry stats:$ds3_geometry_switches to $DS3_GEOMETRY_STATS_FILE"
+ fi
++# DS3 port (0219): DS3_HIDDEN_SKIP=1|2 (bionic-local.sh or the environment; off by default, vk_ds3_hidden.h): world
++# G-buffer draws of the decoded static shaders wholly behind an earlier frame's world depth are left out (1) or only
++# counted (2, nothing changes); never characters; a "Hidden skip:" line every 600 frames in the game's log.
++if [ -n "${DS3_HIDDEN_SKIP:-}" ] && [ "${DS3_HIDDEN_SKIP}" != 0 ]; then
++    echo "Hidden skip: DS3_HIDDEN_SKIP=$DS3_HIDDEN_SKIP ($([ "$DS3_HIDDEN_SKIP" = 1 ] && echo "hidden world draws left out" || echo "measured only, nothing left out"))"
++fi
+ 
+ # The Bionic libraries only: the app's own environment has no library path.
+ LD_LIBRARY_PATH="$bionic/lib"; export LD_LIBRARY_PATH

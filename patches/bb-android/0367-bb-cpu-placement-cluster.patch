@@ -1,0 +1,514 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Tue, 01 Dec 2026 19:00:00 +0800
+Subject: [PATCH] DS3 port (0367): BB_CPU_PLACEMENT=cluster (off by default): threads placed by CPU tier from the cpufreq policies found at run time (middle tier; BB_LITTLE_THREADS on the little one; main, DrawRec, GpuComm on middle + prime only while a busy rule from the pacer watch holds); a keeper re-places reset masks once a second; a line a minute
+
+---
+diff --git a/src/runtime.h b/src/runtime.h
+index e5132ce..2d3f232 100644
+--- a/src/runtime.h
++++ b/src/runtime.h
+@@ -267,6 +267,9 @@ void runtime_thread_attach_host(const char *name);
+ /* DS3 port (0235): BB_LITTLE_THREADS / BB_BIG_THREADS placement of thread `tid` (0: the caller), just named `name`
+  * (runtime_thread.c); also called by the GPU library's SetCurrentThreadName. */
+ void runtime_thread_place(int tid, const char *name);
++/* DS3 port (0367): BB_CPU_PLACEMENT=cluster's busy rule, a game frame's main-thread work, interval and the pacer's
++ * target (us), from the frame pacer's watch on the main thread (runtime_pacer.c). */
++void runtime_thread_frame(int64_t work_us, int64_t interval_us, int64_t target_us);
+ /* DS3 port: the guest threads not finished yet (runtime_thread.c), for the frame-stall watchdog (runtime_stall.c). */
+ typedef struct { char name[32]; int tid; } RuntimeThreadInfo;
+ int runtime_thread_list(RuntimeThreadInfo *out, int max);
+diff --git a/src/runtime_pacer.c b/src/runtime_pacer.c
+index 980565c..ad693b8 100644
+--- a/src/runtime_pacer.c
++++ b/src/runtime_pacer.c
+@@ -21,7 +21,10 @@
+  * of a frame (a new start time at flipper+0x20) is where the main thread's frame work ends and its pacing starts,
+  * so poll time - start time is the main thread's work in that frame (runtime_pacer_frame_work). With
+  * BB_PACER_NAP too, it is measured before the nap. runtime_pacer_nap_on is then set for either switch; the nap
+- * itself and its stats line need BB_PACER_NAP. */
++ * itself and its stats line need BB_PACER_NAP.
++ *
++ * DS3 port (0367): BB_CPU_PLACEMENT=cluster uses the same watch for its busy rule (runtime_thread_frame: the work,
++ * the interval between two frames' start times, and the pacer's target), napping only with BB_PACER_NAP. */
+ #define _GNU_SOURCE
+ #include "runtime.h"
+ #include "guest_cpu.h"
+@@ -36,6 +39,7 @@
+ 
+ int runtime_pacer_nap_on;
+ static int pacer_nap_enabled, pacer_watch; /* 0365: BB_PACER_NAP, BB_ADPF_WORK=pacer */
++static int pacer_place; /* 0367: BB_CPU_PLACEMENT=cluster's busy rule */
+ static uint64_t watch_last_start, watch_seq, watch_work_us; /* main thread writes; seq/work read by the ADPF */
+ 
+ #define PACER_CODE_LO   0x17fea50u            /* movq [+0x4bee8e8],r14 ... */
+@@ -63,8 +67,12 @@ void runtime_pacer_nap_setup(unsigned char *image, uint64_t image_size) {
+     const char *adpf_work = getenv("BB_ADPF_WORK"); /* 0365 */
+     pacer_watch = adpf_work && !strcmp(adpf_work, "pacer");
+     pacer_nap_enabled = env && *env && strcmp(env, "0");
+-    if (!pacer_nap_enabled && !pacer_watch) return;
+-    if (!pacer_nap_enabled) env = "unset; BB_ADPF_WORK=pacer";
++    const char *place = getenv("BB_CPU_PLACEMENT"); /* 0367 */
++    pacer_place = place && !strcmp(place, "cluster");
++    if (!pacer_nap_enabled && !pacer_watch && !pacer_place) return;
++    const char *why = pacer_watch && pacer_place ? "BB_ADPF_WORK=pacer, BB_CPU_PLACEMENT=cluster"
++                    : pacer_watch ? "BB_ADPF_WORK=pacer" : "BB_CPU_PLACEMENT=cluster";
++    if (!pacer_nap_enabled) env = pacer_watch ? "unset; BB_ADPF_WORK=pacer" : "unset; BB_CPU_PLACEMENT=cluster";
+     char *end = NULL;
+     const long v = strtol(env, &end, 10);
+     if (end && !*end && v >= 20 && v <= 5000) pacer_margin_us = v;
+@@ -83,9 +91,11 @@ void runtime_pacer_nap_setup(unsigned char *image, uint64_t image_size) {
+     pacer_ret[1] = (uintptr_t)image + PACER_RET_SLEEP;
+     __atomic_store_n(&runtime_pacer_nap_on, 1, __ATOMIC_RELEASE);
+     if (!pacer_nap_enabled) {
+-        printf("Pacer watch: on (BB_ADPF_WORK=pacer): the frame pacer's first gettimeofday poll of a frame (returns +%#x, "
+-               "+%#x) gives the main thread's work in that frame to the ADPF session; no nap (BB_PACER_NAP unset)\n",
+-               PACER_RET_SPIN, PACER_RET_SLEEP);
++        printf("Pacer watch: on (%s): the frame pacer's first gettimeofday poll of a frame (returns +%#x, "
++               "+%#x) gives the main thread's work in that frame to %s; no nap (BB_PACER_NAP unset)\n",
++               why, PACER_RET_SPIN, PACER_RET_SLEEP,
++               pacer_watch && pacer_place ? "the ADPF session and the CPU placement's busy rule"
++               : pacer_watch ? "the ADPF session" : "the CPU placement's busy rule");
+         return;
+     }
+     printf("Pacer nap: on (BB_PACER_NAP=%s): the frame pacer's gettimeofday polls (returns +%#x, +%#x) sleep to "
+@@ -113,14 +123,17 @@ void runtime_pacer_nap(const void *tv, uintptr_t native_return) {
+     memcpy(&flipper, pacer_image + PACER_FLIPPER, 8);
+     float target_s;
+     memcpy(&target_s, (const unsigned char *)tv - 8, 4);
+-    if (pacer_watch && flipper) { /* 0365: the main thread's frame work, before any nap */
++    if ((pacer_watch || pacer_place) && flipper) { /* 0365: the main thread's frame work, before any nap */
+         const uint64_t start = __atomic_load_n((const uint64_t *)(uintptr_t)(flipper + 0x20), __ATOMIC_RELAXED);
+         if (start != watch_last_start) {
++            const uint64_t last = watch_last_start; /* 0367: the previous measured frame's start */
+             watch_last_start = start;
+             const int64_t work = tv_now_us() - (int64_t)start;
+             if (work > 0 && work < 1000000) {
+                 __atomic_store_n(&watch_work_us, (uint64_t)work, __ATOMIC_RELAXED);
+                 __atomic_fetch_add(&watch_seq, 1, __ATOMIC_RELEASE);
++                if (pacer_place && last && start > last && target_s > 0.0f && target_s <= 0.1f) /* 0367 */
++                    runtime_thread_frame(work, (int64_t)(start - last), (int64_t)((double)target_s * 1e6));
+             }
+         }
+     }
+diff --git a/src/runtime_thread.c b/src/runtime_thread.c
+index 0caefd9..079d848 100644
+--- a/src/runtime_thread.c
++++ b/src/runtime_thread.c
+@@ -17,6 +17,9 @@
+ #include <unistd.h>
+ #include <sys/syscall.h>
+ #include <sys/mman.h>
++#include <dirent.h>       /* 0367 */
++#include <sys/resource.h>
++#include <time.h>
+ #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
+ #define ATTR_MAGIC UINT32_C(0x41545452)
+ #define STACK_MARGIN (256*1024)
+@@ -335,7 +338,389 @@ static void *place_watch(void *unused) {
+     }
+     return NULL;
+ }
++/* DS3 port (0367): BB_CPU_PLACEMENT=cluster (default off), placement by CPU cluster, from the topology found at run
++ * time (any phone): the cpufreq policies (/sys/devices/system/cpu/cpufreq/policy*: related_cpus, cpuinfo_max_freq),
++ * else each CPU's cpuinfo_max_freq; policies with one maximum clock are one tier. Tiers by maximum clock:
++ *   little  the slowest tier;
++ *   prime   the fastest tier when there are three or more, it has at most 2 CPUs and the tiers between keep 4 or more
++ *           (else it joins the middle);
++ *   middle  every tier between (with fewer than 4 CPUs there: placement off, as on 2 fast + 6 slow designs, or one
++ *           tier only).
++ * Every thread named through runtime_thread_place (guest threads, the port's named threads) runs on the middle CPUs,
++ * except: names in BB_LITTLE_THREADS (default here FMOD,Nexus: audio and network, off the frame's path) on the little
++ * CPUs, and the frame's critical threads, BB_PRIME_THREADS (default main,bb:DrawRec,shadPS4:GpuComm), on the middle
++ * CPUs plus the prime ones while the busy rule holds. Ported from the DS2 port on a 3 + 4 + 1 CPU layout
++ * (its DECISIONS 2026-11-18/19): every game thread on the middle tier, the main thread off the prime core (-0.2 W,
++ * -2 C at 60 fps; prime + middle +1.1 W, +5.5 C standing); helper threads allowed on the little tier changed nothing;
++ * worker threads there stretched the frame (the LR port; here q104's Havok workers). BB_BIG_THREADS is not used.
++ * BB_CPU_PRIME: 1 (default) the busy rule, 2 always prime + middle, 0 never.
++ * The busy rule (DS2's prime-core governor), per game frame on the main thread, from the frame pacer's watch
++ * (runtime_pacer.c: the main thread's work before its pacing starts, and the frame's interval): on after one frame
++ * whose interval is over 1.5x the pacer's target or a 6-frame work average over 84% of it; off after 10 s of
++ * 6-frame averages under 69%. With no pacer measurement (another build of the game) it never switches on.
++ * Limit: the work is wall time, so a main thread waiting on the GPU counts as busy (DS2 subtracted its GPU waits).
++ * The keeper (thread bb:Placement, nice 10, on the little CPUs) looks once a second at every thread of the process:
++ * a mask that spans the little and the faster CPUs (Android resets masks to the cpuset's CPUs when it moves the app
++ * between cpusets) is set again by name; a mask of middle + prime on a thread outside the busy rule (inherited from
++ * a governed thread) goes back to the middle CPUs. Threads named in BB_CPU_PLACEMENT_SKIP (default ds3-lod-gen,
++ * which places itself) and a thread whose mask changed again three scans in a row (another placer) are left alone.
++ * Lines: at start "CPU placement: ..."; each placement while fewer than 64; each switch of the busy rule while
++ * fewer than 20; a minute "CPU placement (BB_CPU_PLACEMENT=cluster): ...". */
++#ifndef PLACE_SYSFS_CPUFREQ
++#define PLACE_SYSFS_CPUFREQ PLACE_SYSFS_CPU "/cpufreq"
++#endif
++#define CL_TIERS 16
++#define CL_PRIME_MAX 16
++#define CL_FIGHT_MAX 64
++typedef struct { long khz; cpu_set_t cpus; } ClTier;
++static int cl_on, cl_governor, cl_split;
++static cpu_set_t cl_little, cl_mid, cl_mid_prime;
++static char cl_little_list[96], cl_mid_list[96], cl_prime_list[96], cl_mid_prime_list[96];
++static const char *cl_little_names, *cl_prime_names, *cl_skip_names;
++static int cl_prime_tids[CL_PRIME_MAX], cl_prime_count; /* place_lock */
++static int cl_prime_on;                                 /* atomic: the busy rule's state */
++static unsigned cl_placed_lines, cl_switch_lines;
++static uint64_t cl_frames, cl_frames_on, cl_switches, cl_repins; /* atomics */
++typedef struct { int tid; int streak; int ignored; } ClFight;
++static ClFight cl_fight[CL_FIGHT_MAX]; /* keeper thread only */
++
++/* "0-2", "0 1 2", "0,1,2" or a mix; 0 when nothing is read. */
++static int cl_parse_cpus(const char *text,cpu_set_t *set) {
++    CPU_ZERO(set);
++    for (const char *p=text;*p;) {
++        if (*p<'0' || *p>'9') { ++p; continue; }
++        char *end;
++        long a=strtol(p,&end,10), b=a;
++        if (*end=='-') b=strtol(end+1,&end,10);
++        for (long c=a;c<=b && c>=0 && c<CPU_SETSIZE;++c) CPU_SET((int)c,set);
++        p=end;
++    }
++    return CPU_COUNT(set)>0;
++}
++static int cl_read_text(const char *path,char *out,size_t size) {
++    FILE *f=fopen(path,"r");
++    if (!f) return 0;
++    const int ok=fgets(out,(int)size,f)!=NULL;
++    fclose(f);
++    if (ok) out[strcspn(out,"\n")]=0;
++    return ok;
++}
++static void cl_add_tier(ClTier *t,int *n,long khz,const cpu_set_t *cpus) {
++    for (int i=0;i<*n;++i) if (t[i].khz==khz) { CPU_OR(&t[i].cpus,&t[i].cpus,cpus); return; }
++    if (*n>=CL_TIERS) return;
++    t[*n].khz=khz; t[*n].cpus=*cpus; ++*n;
++}
++/* The tiers, slowest first; `how` says where they came from. */
++static int cl_read_tiers(ClTier *t,const char **how) {
++    int n=0;
++    DIR *d=opendir(PLACE_SYSFS_CPUFREQ);
++    if (d) {
++        struct dirent *e;
++        while ((e=readdir(d))) {
++            if (strncmp(e->d_name,"policy",6)) continue;
++            char path[256], text[256];
++            cpu_set_t cpus;
++            snprintf(path,sizeof(path),PLACE_SYSFS_CPUFREQ "/%s/related_cpus",e->d_name);
++            if (!cl_read_text(path,text,sizeof(text)) || !cl_parse_cpus(text,&cpus)) continue;
++            snprintf(path,sizeof(path),PLACE_SYSFS_CPUFREQ "/%s/cpuinfo_max_freq",e->d_name);
++            if (!cl_read_text(path,text,sizeof(text))) continue;
++            const long khz=strtol(text,NULL,10);
++            if (khz>0) cl_add_tier(t,&n,khz,&cpus);
++        }
++        closedir(d);
++        *how="cpufreq policies";
++    }
++    if (!n) {
++        long cpus=sysconf(_SC_NPROCESSORS_CONF);
++        if (cpus>CPU_SETSIZE) cpus=CPU_SETSIZE;
++        for (int c=0;c<cpus;++c) {
++            const long khz=cpu_value(c,"cpufreq/cpuinfo_max_freq");
++            if (khz<=0) continue;
++            cpu_set_t one; CPU_ZERO(&one); CPU_SET(c,&one);
++            cl_add_tier(t,&n,khz,&one);
++        }
++        *how="each CPU's cpuinfo_max_freq";
++    }
++    for (int i=1;i<n;++i) for (int j=i;j>0 && t[j].khz<t[j-1].khz;--j) { ClTier x=t[j]; t[j]=t[j-1]; t[j-1]=x; }
++    return n;
++}
++static int cl_spans(const cpu_set_t *mask) {
++    cpu_set_t a, b;
++    CPU_AND(&a,mask,&cl_little);
++    CPU_AND(&b,mask,&cl_mid_prime);
++    return CPU_COUNT(&a)>0 && CPU_COUNT(&b)>0;
++}
++static int cl_prime_listed_tid(int tid) {
++    for (int i=0;i<cl_prime_count;++i) if (cl_prime_tids[i]==tid) return 1;
++    return 0;
++}
++static const cpu_set_t *cl_prime_mask(void) {
++    return cl_governor==2 || __atomic_load_n(&cl_prime_on,__ATOMIC_ACQUIRE) ? &cl_mid_prime : &cl_mid;
++}
++/* The mask for a thread of this name (place_lock held). */
++static const cpu_set_t *cl_want(int tid,const char *name,const char **what) {
++    if (prefix_listed(cl_little_names,name)) { *what="little"; return &cl_little; }
++    if (cl_prime_listed_tid(tid)) {
++        const cpu_set_t *m=cl_prime_mask();
++        *what=m==&cl_mid_prime ? "middle + prime" : "middle";
++        return m;
++    }
++    *what="middle";
++    return &cl_mid;
++}
++static void cl_place(int tid,const char *name) {
++    if (!tid) tid=(int)gettid();
++    pthread_mutex_lock(&place_lock);
++    const int prime=!prefix_listed(cl_little_names,name) && prefix_listed(cl_prime_names,name);
++    int slot=-1;
++    for (int i=0;i<cl_prime_count;++i) if (cl_prime_tids[i]==tid) slot=i;
++    if (prime && slot<0 && cl_prime_count<CL_PRIME_MAX) cl_prime_tids[cl_prime_count++]=tid;
++    if (!prime && slot>=0) cl_prime_tids[slot]=cl_prime_tids[--cl_prime_count]; /* renamed */
++    const char *what;
++    const cpu_set_t *set=cl_want(tid,name,&what);
++    const int refused=sched_setaffinity(tid,sizeof(*set),set)!=0;
++    if (cl_placed_lines<64) {
++        ++cl_placed_lines;
++        char list[96];
++        cpu_list(set,list,sizeof(list));
++        printf("CPU placement: %s (tid %d) on the %s CPUs %s%s%s\n",name,tid,what,list,prime ? " (busy rule)" : "",
++               refused ? ": refused" : "");
++    }
++    pthread_mutex_unlock(&place_lock);
++}
++/* The busy rule's switch: every governed thread to `on`'s mask (main thread; place_lock taken here). */
++static void cl_switch(int on,const char *why) {
++    __atomic_store_n(&cl_prime_on,on,__ATOMIC_RELEASE);
++    __atomic_fetch_add(&cl_switches,1,__ATOMIC_RELAXED);
++    pthread_mutex_lock(&place_lock);
++    const cpu_set_t *m=on ? &cl_mid_prime : &cl_mid;
++    int placed=0;
++    for (int i=0;i<cl_prime_count;++i) placed+=sched_setaffinity(cl_prime_tids[i],sizeof(*m),m)==0;
++    const int count=cl_prime_count;
++    pthread_mutex_unlock(&place_lock);
++    if (cl_switch_lines<20) {
++        ++cl_switch_lines;
++        printf("CPU placement: prime CPUs %s for the busy rule's threads (%s); %d of %d on CPUs %s%s\n",on ? "on" : "off",
++               why,placed,count,on ? cl_mid_prime_list : cl_mid_list,cl_switch_lines==20 ? "; further switches only counted" : "");
++    }
++}
++void runtime_thread_frame(int64_t work_us,int64_t interval_us,int64_t target_us) {
++    if (!cl_on || cl_governor!=1 || target_us<=0 || interval_us<=0 || interval_us>1000000) return;
++    static double recent[6], calm_ms;
++    static unsigned pos;
++    const double target=target_us/1e3, work=work_us/1e3, interval=interval_us/1e3;
++    recent[pos++%6]=work;
++    double avg=0;
++    for (int i=0;i<6;++i) avg+=recent[i];
++    avg/=6.0;
++    __atomic_fetch_add(&cl_frames,1,__ATOMIC_RELAXED);
++    if (!__atomic_load_n(&cl_prime_on,__ATOMIC_RELAXED)) {
++        if (pos>=6 && (interval>1.5*target || avg>0.84*target)) {
++            char why[128];
++            snprintf(why,sizeof(why),"frame %.1f ms, work %.1f ms, 6-frame work %.1f ms, target %.1f ms",interval,work,avg,target);
++            cl_switch(1,why);
++            calm_ms=0;
++        }
++        return;
++    }
++    __atomic_fetch_add(&cl_frames_on,1,__ATOMIC_RELAXED);
++    calm_ms=avg<0.69*target ? calm_ms+interval : 0;
++    if (calm_ms>=10000.0) {
++        char why[128];
++        snprintf(why,sizeof(why),"6-frame work under %.1f ms for 10 s",0.69*target);
++        cl_switch(0,why);
++        calm_ms=0;
++    }
++}
++static ClFight *cl_fight_slot(int tid) {
++    ClFight *free_slot=NULL;
++    for (int i=0;i<CL_FIGHT_MAX;++i) {
++        if (cl_fight[i].tid==tid) return &cl_fight[i];
++        if (!cl_fight[i].tid && !free_slot) free_slot=&cl_fight[i];
++    }
++    if (free_slot) { free_slot->tid=tid; free_slot->streak=0; free_slot->ignored=0; }
++    return free_slot;
++}
++static void *cl_keep(void *unused) {
++    (void)unused;
++    pthread_setname_np(pthread_self(),"bb:Placement");
++    setpriority(PRIO_PROCESS,(id_t)gettid(),10);
++    sched_setaffinity(0,sizeof(cl_little),&cl_little);
++    char cpuset[96]="";
++    cl_read_text("/proc/self/cpuset",cpuset,sizeof(cpuset));
++    struct timespec t0;
++    clock_gettime(CLOCK_MONOTONIC,&t0);
++    double next_log=t0.tv_sec+60.0;
++    uint64_t minute_repins=0, total_repins=0;
++    unsigned reset_lines=0, alone_lines=0;
++    for (int pass=0;;++pass) {
++        const struct timespec nap={1,0};
++        nanosleep(&nap,NULL);
++        char now_set[96]="";
++        if (cl_read_text("/proc/self/cpuset",now_set,sizeof(now_set)) && strcmp(now_set,cpuset)) {
++            printf("CPU placement: cpuset %s -> %s\n",cpuset[0] ? cpuset : "?",now_set);
++            snprintf(cpuset,sizeof(cpuset),"%s",now_set);
++        }
++        /* The cpuset's own CPUs: a mask equal to them was reset by Android (always placed again). */
++        cpu_set_t cs;
++        int cs_ok=0;
++        {
++            char path[160], text[96];
++            snprintf(path,sizeof(path),"/dev/cpuset%s/cpus",cpuset);
++            cs_ok=cpuset[0]=='/' && cl_read_text(path,text,sizeof(text)) && cl_parse_cpus(text,&cs);
++        }
++        int fixed=0;
++        char names[160]="";
++        DIR *d=opendir("/proc/self/task");
++        if (d) {
++            struct dirent *e;
++            int seen[CL_FIGHT_MAX], seen_n=0;
++            pthread_mutex_lock(&place_lock);
++            while ((e=readdir(d))) {
++                if (e->d_name[0]<'0' || e->d_name[0]>'9') continue;
++                const int tid=atoi(e->d_name);
++                if (tid==(int)gettid()) continue;
++                cpu_set_t mask;
++                CPU_ZERO(&mask);
++                if (sched_getaffinity(tid,sizeof(mask),&mask)) continue;
++                const int governed=cl_prime_listed_tid(tid);
++                const int spans=cl_spans(&mask);
++                const int inherited=cl_split && !governed && CPU_EQUAL(&mask,&cl_mid_prime);
++                const int stale=governed && !CPU_EQUAL(&mask,cl_prime_mask()) &&
++                                (CPU_EQUAL(&mask,&cl_mid) || CPU_EQUAL(&mask,&cl_mid_prime));
++                if (!spans && !inherited && !stale) continue;
++                char comm[16];
++                if (!read_comm(tid,comm)) continue;
++                if (prefix_listed(cl_skip_names,comm)) continue;
++                const int reset=cs_ok && CPU_EQUAL(&mask,&cs);
++                ClFight *f=reset ? NULL : cl_fight_slot(tid);
++                if (f && f->ignored) continue;
++                if (f && pass>0) {
++                    if (seen_n<CL_FIGHT_MAX) seen[seen_n++]=tid;
++                    if (++f->streak>=3) {
++                        f->ignored=1;
++                        if (++alone_lines<=10) printf("CPU placement: %s (tid %d) left alone: its CPUs changed again three times in a row "
++                               "(another placer)\n",comm,tid);
++                        continue;
++                    }
++                }
++                const char *what;
++                const cpu_set_t *want=cl_want(tid,comm,&what);
++                if (!sched_setaffinity(tid,sizeof(*want),want)) {
++                    ++fixed;
++                    const size_t n=strlen(names);
++                    if (n<sizeof(names)-20) snprintf(names+n,sizeof(names)-n,"%s%s",n ? ", " : "",comm);
++                }
++            }
++            pthread_mutex_unlock(&place_lock);
++            closedir(d);
++            /* A streak counts scans in a row: threads not fixed this pass start again. */
++            for (int i=0;i<CL_FIGHT_MAX;++i) {
++                if (!cl_fight[i].tid || cl_fight[i].ignored) continue;
++                int hit=0;
++                for (int k=0;k<seen_n && !hit;++k) hit=seen[k]==cl_fight[i].tid;
++                if (!hit) cl_fight[i].tid=0;
++            }
++        }
++        if (pass==0) {
++            if (fixed) printf("CPU placement: keeper placed %d threads named before it started: %s\n",fixed,names);
++        } else if (fixed) {
++            minute_repins+=(uint64_t)fixed; total_repins+=(uint64_t)fixed;
++            __atomic_fetch_add(&cl_repins,(uint64_t)fixed,__ATOMIC_RELAXED);
++            if (reset_lines<10) {
++                ++reset_lines;
++                printf("CPU placement: %d thread masks had been reset (cpuset %s), placed again: %s\n",fixed,
++                       cpuset[0] ? cpuset : "?",names);
++            }
++        }
++        struct timespec t;
++        clock_gettime(CLOCK_MONOTONIC,&t);
++        if (t.tv_sec>=next_log) {
++            next_log+=60.0;
++            const uint64_t frames=__atomic_exchange_n(&cl_frames,0,__ATOMIC_RELAXED);
++            const uint64_t on=__atomic_exchange_n(&cl_frames_on,0,__ATOMIC_RELAXED);
++            const uint64_t sw=__atomic_exchange_n(&cl_switches,0,__ATOMIC_RELAXED);
++            char rule[160];
++            if (!cl_split) snprintf(rule,sizeof(rule),"no prime CPUs apart");
++            else if (cl_governor==0) snprintf(rule,sizeof(rule),"prime CPUs never (BB_CPU_PRIME=0)");
++            else if (cl_governor==2) snprintf(rule,sizeof(rule),"prime CPUs always (BB_CPU_PRIME=2)");
++            else if (!frames) snprintf(rule,sizeof(rule),"busy rule: no frame measured (no pacer watch), prime CPUs off");
++            else snprintf(rule,sizeof(rule),"busy rule: prime CPUs on for %.1f%% of %llu frames, %llu switches, now %s",
++                          100.0*(double)on/(double)frames,(unsigned long long)frames,(unsigned long long)sw,
++                          __atomic_load_n(&cl_prime_on,__ATOMIC_RELAXED) ? "on" : "off");
++            printf("CPU placement (BB_CPU_PLACEMENT=cluster): %llu masks placed again in 60 s (%llu so far); %s; cpuset %s\n",
++                   (unsigned long long)minute_repins,(unsigned long long)total_repins,rule,cpuset[0] ? cpuset : "?");
++            fflush(stdout);
++            minute_repins=0;
++        }
++    }
++    return NULL;
++}
++/* 1: cluster placement is on (runtime_thread_place uses it); 0: off, the 0235 lists apply. */
++static int cl_init(void) {
++    const char *mode=getenv("BB_CPU_PLACEMENT");
++    if (!mode || !*mode || !strcmp(mode,"0") || !strcmp(mode,"off")) return 0;
++    if (strcmp(mode,"cluster")) {
++        printf("CPU placement: off (BB_CPU_PLACEMENT=%s is not a mode; cluster is)\n",mode);
++        return 0;
++    }
++    ClTier t[CL_TIERS];
++    const char *how="";
++    const int n=cl_read_tiers(t,&how);
++    char tiers[256]="";
++    for (int i=0;i<n;++i) {
++        char list[64];
++        cpu_list(&t[i].cpus,list,sizeof(list));
++        const size_t k=strlen(tiers);
++        snprintf(tiers+k,sizeof(tiers)-k,"%s%s @ %.2f GHz",k ? ", " : "",list,t[i].khz/1e6);
++    }
++    if (n<2) {
++        printf("CPU placement: off (BB_CPU_PLACEMENT=cluster: %s; one tier only: %s)\n",how,n ? tiers : "none read");
++        return 0;
++    }
++    CPU_ZERO(&cl_little); CPU_ZERO(&cl_mid); CPU_ZERO(&cl_mid_prime);
++    cl_little=t[0].cpus;
++    int middle=0;
++    for (int i=1;i<n-1;++i) middle+=CPU_COUNT(&t[i].cpus);
++    cl_split=n>=3 && CPU_COUNT(&t[n-1].cpus)<=2 && middle>=4;
++    for (int i=1;i<(cl_split ? n-1 : n);++i) CPU_OR(&cl_mid,&cl_mid,&t[i].cpus);
++    CPU_OR(&cl_mid_prime,&cl_mid,&t[n-1].cpus);
++    if (CPU_COUNT(&cl_mid)<4) {
++        printf("CPU placement: off (BB_CPU_PLACEMENT=cluster: %s: %s; only %d CPUs above the slowest tier)\n",how,tiers,
++               CPU_COUNT(&cl_mid));
++        return 0;
++    }
++    cpu_set_t prime;
++    CPU_ZERO(&prime);
++    if (cl_split) prime=t[n-1].cpus;
++    cpu_list(&cl_little,cl_little_list,sizeof(cl_little_list));
++    cpu_list(&cl_mid,cl_mid_list,sizeof(cl_mid_list));
++    cpu_list(&prime,cl_prime_list,sizeof(cl_prime_list));
++    cpu_list(&cl_mid_prime,cl_mid_prime_list,sizeof(cl_mid_prime_list));
++    cl_little_names=getenv("BB_LITTLE_THREADS");
++    if (!cl_little_names) cl_little_names="FMOD,Nexus";
++    cl_prime_names=getenv("BB_PRIME_THREADS");
++    if (!cl_prime_names) cl_prime_names="main,bb:DrawRec,shadPS4:GpuComm";
++    cl_skip_names=getenv("BB_CPU_PLACEMENT_SKIP");
++    if (!cl_skip_names) cl_skip_names="ds3-lod-gen";
++    const char *p=getenv("BB_CPU_PRIME");
++    cl_governor=!cl_split ? 0 : p && p[0]=='0' ? 0 : p && p[0]=='2' ? 2 : 1;
++    printf("CPU placement: on (BB_CPU_PLACEMENT=cluster; tiers by %s: %s): little CPUs %s, middle %s, prime %s; "
++           "threads on the middle CPUs, BB_LITTLE_THREADS=%s on the little ones, BB_PRIME_THREADS=%s %s; keeper once a "
++           "second (BB_CPU_PLACEMENT_SKIP=%s); a line a minute%s\n",
++           how,tiers,cl_little_list,cl_mid_list,cl_split ? cl_prime_list : "none apart (joined the middle)",
++           cl_little_names,cl_prime_names,
++           !cl_split ? "on the middle CPUs" : cl_governor==2 ? "on middle + prime always (BB_CPU_PRIME=2)"
++           : cl_governor==0 ? "never on prime (BB_CPU_PRIME=0)" : "on middle + prime only while the busy rule holds",
++           cl_skip_names,
++           getenv("BB_BIG_THREADS") ? "; BB_BIG_THREADS is not used in this mode" : "");
++    cl_on=1;
++    pthread_t keeper;
++    if (!pthread_create(&keeper,NULL,cl_keep,NULL)) pthread_detach(keeper);
++    return 1;
++}
+ static void place_init(void) {
++    if (cl_init()) return; /* DS3 port (0367): BB_CPU_PLACEMENT=cluster */
+     place_little_env=getenv("BB_LITTLE_THREADS");
+     place_big_env=getenv("BB_BIG_THREADS");
+     if (place_little_env && !*place_little_env) place_little_env=NULL;
+@@ -380,6 +765,7 @@ static void place_init(void) {
+ }
+ void runtime_thread_place(int tid,const char *name) {
+     pthread_once(&place_once,place_init);
++    if (cl_on) { if (name) cl_place(tid,name); return; } /* DS3 port (0367) */
+     if (!place_on || !name) return;
+     if (!tid) tid=(int)gettid();
+     const int little=place_little_env && prefix_listed(place_little_env,name);
+@@ -628,5 +1014,6 @@ int runtime_thread_list(RuntimeThreadInfo *out, int max) { (void)out; (void)max;
+ void runtime_thread_report(void) {}
+ void runtime_thread_attach_main(void) {}
+ void runtime_thread_place(int tid,const char *name) { (void)tid; (void)name; }
++void runtime_thread_frame(int64_t work_us,int64_t interval_us,int64_t target_us) { (void)work_us; (void)interval_us; (void)target_us; }
+ void runtime_set_main_tls(const void *d,uint64_t f,uint64_t m,uint64_t a) { (void)d;(void)f;(void)m;(void)a; }
+ #endif
+-- 
+2.43.0

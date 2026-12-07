@@ -1,0 +1,226 @@
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
+@@ -128,6 +128,8 @@
+ struct CullDraw {
+     bool evaluated = false;
+     bool gbuffer = false;   ///< depth and 5 or more colour targets (as BB_OCCLUSION_STATS)
++    bool depth_only = false; ///< 0424: depth and no colour target (shadow and depth passes)
++    u16 target_w = 0, target_h = 0; ///< 0424: the pass's size (DS3_MESH_AUDIT_DEPTH)
+     u16 blockers = 0;       ///< CullBlock bits
+     u64 signature = 0;      ///< its depth, stencil and blend state (BB_CULL_ORACLE census)
+     CullResult bounds{};
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_geometry_stats.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_geometry_stats.cpp
+@@ -33,7 +33,8 @@
+     if (const char* dump = std::getenv("DS3_MESH_DUMP")) {
+         dump_count = u32(std::clamp(std::atol(dump), 0l, 200l));
+     }
+-    const bool audit = Flag("DS3_MESH_AUDIT") || dump_count != 0;
++    const bool audit_depth = Flag("DS3_MESH_AUDIT_DEPTH"); // 0424
++    const bool audit = Flag("DS3_MESH_AUDIT") || dump_count != 0 || audit_depth;
+     if (!size && !fade && !audit) {
+         return;
+     }
+@@ -41,6 +42,7 @@
+     stats->size = size;
+     stats->fade = fade;
+     stats->audit = audit;
++    stats->audit_depth = audit_depth;
+     stats->dump_count = dump_count;
+     if (const char* mb = std::getenv("DS3_MESH_DUMP_MB")) {
+         stats->dump_cap = u64(std::clamp(std::atol(mb), 1l, 4096l)) << 20;
+@@ -232,8 +234,10 @@
+     struct Key {
+         VAddr index_address, position_address;
+         u32 count, index_size, vertex_offset, position_stride;
+-    } key{d.index_address, d.position_address, d.count, d.index_size, d.vertex_offset, d.position_stride};
+-    static_assert(sizeof(Key) == 32);
++        u32 pass, pass_size; // 0424: a mesh in a depth-only pass is a row of its own
++    } key{d.index_address, d.position_address, d.count, d.index_size, d.vertex_offset, d.position_stride,
++          d.pass, u32(d.pass_w) | u32(d.pass_h) << 16};
++    static_assert(sizeof(Key) == 40);
+     const u64 id = XXH3_64bits(&key, sizeof(key)) | 1; // never 0 (0: none)
+     std::scoped_lock lock{mutex};
+     auto& m = meshes[id];
+@@ -249,6 +253,22 @@
+         m.vs = d.vs;
+         m.ps = d.ps;
+         m.cls = cls;
++        // 0424: the layout, once: per stream semantic:stride:data format.number format:byte offset from the
++        // position stream (or the first):step rate:components loaded:dst_sel (octal xyzw), comma-separated.
++        m.pass = d.pass;
++        m.pass_w = d.pass_w;
++        m.pass_h = d.pass_h;
++        const VAddr origin = d.position_address != 0 ? d.position_address
++                             : d.num_streams != 0   ? d.streams[0].address
++                                                    : 0;
++        for (u32 i = 0; i < d.num_streams; ++i) {
++            const auto& s = d.streams[i];
++            char item[96];
++            std::snprintf(item, sizeof(item), "%s%u:%u:%u.%u:%lld:%u:%u:%04o", i ? "," : "", s.semantic, s.stride,
++                          s.data_format, s.number_format, static_cast<long long>(s.address - origin), s.rate,
++                          s.num_elements, s.dst_sel);
++            m.layout += item;
++        }
+     }
+     // Drawn as a character (or skinned) anywhere: never a candidate.
+     if (cls == MeshClass::Character || (cls == MeshClass::Skinned && m.cls != MeshClass::Character)) {
+@@ -272,7 +292,7 @@
+             CountDistinct(m, safe);
+         }
+     }
+-    if (m.dump_wanted && !m.dumped && m.distinct_state == 1) {
++    if (m.dump_wanted && !m.dumped && m.distinct_state == 1 && m.pass == 0) {
+         Dump(m, id, d, safe);
+     }
+     return id;
+@@ -511,10 +531,11 @@
+         if (FILE* f = std::fopen(tsv.c_str(), "w")) {
+             std::fprintf(f, "id\tinvocations_per_frame\tsource\tdraws_per_frame\tinstances_per_frame\tindices\t"
+                             "vertices_used\tindex_bytes\tclass\tlod_candidate\tsize_min_px\tsize_max_px\tvs\tps\t"
+-                            "index_address\tposition_address\tposition_stride\tvertex_offset\tgpu_draws\n");
++                            "index_address\tposition_address\tposition_stride\tvertex_offset\tgpu_draws\tpass\tpass_w\t"
++                            "pass_h\tlayout\n"); // 0424: the last four
+             for (const auto& row : rows) {
+                 const auto& m = meshes[row.id];
+-                std::fprintf(f, "%llx\t%.0f\t%c\t%.3f\t%.3f\t%u\t%u\t%u\t%s\t%s\t%.2f\t%.2f\t%llx\t%llx\t%#llx\t%#llx\t%u\t%u\t%llu\n",
++                std::fprintf(f, "%llx\t%.0f\t%c\t%.3f\t%.3f\t%u\t%u\t%u\t%s\t%s\t%.2f\t%.2f\t%llx\t%llx\t%#llx\t%#llx\t%u\t%u\t%llu\t%s\t%u\t%u\t%s\n",
+                              static_cast<unsigned long long>(row.id), row.invocations, row.source,
+                              double(m.draws) / frames, double(m.instances) / frames, m.count,
+                              m.distinct_state == 1 ? m.distinct : 0, m.index_size,
+@@ -524,7 +545,9 @@
+                              static_cast<unsigned long long>(m.ps),
+                              static_cast<unsigned long long>(m.index_address),
+                              static_cast<unsigned long long>(m.position_address), m.position_stride,
+-                             m.vertex_offset, static_cast<unsigned long long>(m.gpu_draws));
++                             m.vertex_offset, static_cast<unsigned long long>(m.gpu_draws),
++                             m.pass == 0 ? "gbuffer" : "depth", u32(m.pass_w), u32(m.pass_h),
++                             m.layout.empty() ? "-" : m.layout.c_str());
+             }
+             std::fclose(f);
+         }
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_geometry_stats.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_geometry_stats.h
+@@ -44,6 +44,12 @@
+ // n static rigid meshes, once each, to DS3_MESH_DUMP_DIR (run-bionic.sh: logs/meshes in the app's files; game
+ // data: never copied into a repository) as mesh_<vs>_<index address>_<count>.bin (a header, the indices, each
+ // vertex stream over the used vertices), written by a thread of their own, DS3_MESH_DUMP_MB (256) in all.
++//
++// DS3 port (0424) DS3_MESH_AUDIT_DEPTH=1 (implies the audit; measurement only, for the vertex re-pack census in the
++// DS3 repo's docs/analysis/vertex_repack_design.md): indexed draws of depth-only passes (shadow maps, depth
++// pre-passes) join the audit as rows of their own (never dumped), and mesh_audit.tsv gains the columns pass
++// (gbuffer|depth), pass_w, pass_h and layout: each stream the fetch shader loads, as semantic:stride:data format.
++// number format:byte offset from the position stream:step rate:components loaded:dst_sel, comma-separated.
+ #pragma once
+ 
+ #include <array>
+@@ -125,6 +131,10 @@
+     [[nodiscard]] bool Audit() const noexcept {
+         return audit;
+     }
++    /// 0424: DS3_MESH_AUDIT_DEPTH=1 (implies the audit): depth-only passes' indexed draws too.
++    [[nodiscard]] bool AuditDepth() const noexcept {
++        return audit_depth;
++    }
+     /// What a mesh is, by its shaders (the owner's rule: characters never get generated LODs).
+     enum class MeshClass : u8 {
+         StaticRigid, ///< vs 612549bc, fd44ce67: one 3x4 matrix a vertex, no weights (LOD candidates)
+@@ -141,6 +151,8 @@
+         u32 data_format = 0, number_format = 0;
+         u32 semantic = 0;
+         u32 dst_sel = 0; ///< x | y << 3 | z << 6 | w << 9
++        u32 rate = 0;    ///< 0424: the fetch's step rate (0 per vertex, 1/2 over a step rate, 3 per instance)
++        u32 dest_vgpr = 0, num_elements = 0; ///< 0424: what the fetch shader loads of it
+     };
+     /// A G-buffer draw's mesh (indexed draws only).
+     struct MeshDraw {
+@@ -155,6 +167,8 @@
+         float size_min = -1.0f, size_max = -1.0f; ///< its bounds this frame (DS3_SIZE_STATS), px
+         const MeshStream* streams = nullptr;
+         u32 num_streams = 0;
++        u8 pass = 0;                ///< 0424: 0 the G-buffer, 1 a depth-only pass (DS3_MESH_AUDIT_DEPTH)
++        u16 pass_w = 0, pass_h = 0; ///< 0424: the pass's size
+     };
+     /// Notes a draw's mesh; returns its id (for the GPU profiler's per-draw invocation counts). `safe`:
+     /// whether a range is readable and not GPU-written (the indices are read once per mesh, its streams for
+@@ -230,6 +244,7 @@
+ 
+     // 0209: DS3_MESH_AUDIT, DS3_MESH_DUMP.
+     bool audit = false;
++    bool audit_depth = false;    ///< 0424: DS3_MESH_AUDIT_DEPTH
+     u32 dump_count = 0;          ///< DS3_MESH_DUMP: the top this many static rigid meshes
+     u64 dump_cap = 256ull << 20; ///< DS3_MESH_DUMP_MB
+     u64 dump_written = 0;
+@@ -248,6 +263,9 @@
+         float size_min = -1.0f, size_max = -1.0f;   ///< its bounds at the last measured frame
+         u32 last_frame = 0;
+         bool dump_wanted = false, dumped = false;
++        u8 pass = 0;                ///< 0424: 0 the G-buffer, 1 depth only
++        u16 pass_w = 0, pass_h = 0; ///< 0424
++        std::string layout;         ///< 0424: its streams, as the first draw bound them (TSV column `layout`)
+     };
+     std::unordered_map<u64, MeshAudit> meshes;
+     u32 distinct_frame = ~0u;
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -3452,6 +3452,9 @@
+         colors += state.color_attachments[i].image_view ? 1 : 0;
+     }
+     cull.gbuffer = state.depth_stencil_attachment.image_view && colors >= 5;
++    cull.depth_only = state.depth_stencil_attachment.image_view && colors == 0; // 0424
++    cull.target_w = state.width;
++    cull.target_h = state.height;
+ 
+     // What of its state a cull must respect (vk_cull_bounds.h, CullBlock).
+     u16 blockers = 0;
+@@ -4058,7 +4061,11 @@
+                                  bool is_indexed, u32 index_offset, u32 instance_base,
+                                  const CullDraw& cull) {
+     auto* stats = Ds3GeometryStats::Get();
+-    if (!stats || !cull.evaluated || !cull.gbuffer) {
++    if (!stats || !cull.evaluated) {
++        return;
++    }
++    // 0424 (DS3_MESH_AUDIT_DEPTH=1): depth-only passes (shadow maps, depth pre-passes) join the mesh audit only.
++    if (!cull.gbuffer && !(cull.depth_only && stats->AuditDepth())) {
+         return;
+     }
+     const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
+@@ -4067,7 +4074,7 @@
+     const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+     const u64 vs_hash = vs.pgm_hash, ps_hash = ps ? ps->pgm_hash : 0;
+     // 0208: DS3_FADE_STATS, every frame.
+-    if (stats->Fade() && (ps_hash == 0x5d7ff7d7ull || ps_hash == 0xcdf0da35ull)) {
++    if (cull.gbuffer && stats->Fade() && (ps_hash == 0x5d7ff7d7ull || ps_hash == 0xcdf0da35ull)) {
+         Ds3FadeNote(pipeline, prepared, instance_base, frame);
+     }
+     const auto& regs = Regs();
+@@ -4080,7 +4087,7 @@
+             size_max = std::max(size_max, px);
+         }
+     };
+-    if (stats->SizeFrame(frame)) {
++    if (cull.gbuffer && stats->SizeFrame(frame)) {
+         const auto begin = std::chrono::steady_clock::now();
+         const auto& vp = regs.viewports[0];
+         const auto& ctl = regs.viewport_control;
+@@ -4129,6 +4136,9 @@
+         draw.instances = instances;
+         draw.size_min = size_min;
+         draw.size_max = size_max;
++        draw.pass = cull.gbuffer ? 0 : 1; // 0424
++        draw.pass_w = cull.target_w;
++        draw.pass_h = cull.target_h;
+         std::array<Ds3GeometryStats::MeshStream, 16> streams{};
+         u32 num_streams = 0;
+         if (fetch && cull_vsharps.size() == fetch->attributes.size()) {
+@@ -4143,6 +4153,9 @@
+                 s.semantic = fetch->attributes[i].semantic;
+                 s.dst_sel = u32(sharp.dst_sel_x) | u32(sharp.dst_sel_y) << 3 | u32(sharp.dst_sel_z) << 6 |
+                             u32(sharp.dst_sel_w) << 9;
++                s.rate = u32(fetch->attributes[i].GetStepRate()); // 0424
++                s.dest_vgpr = fetch->attributes[i].dest_vgpr;
++                s.num_elements = fetch->attributes[i].num_elements;
+                 if (s.semantic == 0 &&
+                     fetch->attributes[i].GetStepRate() == Shader::Gcn::VertexAttribute::None) {
+                     draw.position_address = s.address;

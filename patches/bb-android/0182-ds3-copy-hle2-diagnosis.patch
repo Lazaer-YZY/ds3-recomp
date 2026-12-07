@@ -1,0 +1,201 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index ca166f5..8c375e4 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -264,9 +264,11 @@ bool Ds3CopyHle2On() {
+     return on;
+ }
+ 
++template <class Readable>
+ Ds3CopyPlan Ds3PlanCopy(const Shader::Info& cs, const AmdGpu::ComputeProgram& program,
+                         std::span<const vk::DescriptorBufferInfo> infos,
+-                        const Shader::PushData& push, const ConstantRing* ring) {
++                        const Shader::PushData& push, const ConstantRing* ring,
++                        VideoCore::BufferCache& buffer_cache, Readable&& readable) {
+     Ds3CopyPlan plan;
+     const bool plain = cs.pgm_hash == 0x12b159b3ull;
+     const bool masked = cs.pgm_hash == 0xdbb5dd3eull;
+@@ -276,7 +278,16 @@ Ds3CopyPlan Ds3PlanCopy(const Shader::Info& cs, const AmdGpu::ComputeProgram& pr
+     // Per shader, every 5 s: what ran as copies and what was left to the shader.
+     struct Stats {
+         u64 copies = 0, bytes = 0, regions = 0, left = 0;
++        // (0182, diagnosis) why a dispatch was left to the shader, and what the masked one saw.
++        std::array<u64, 7> why{};
++        u64 seen_words = 0, seen_mask = 0, seen_limit = 0;
++        // (0182, measurement) a study window: each plain copy against the previous copy of the
++        // same source and destination.
++        u64 study = 0, first = 0, unchanged = 0, changed = 0, gpu_source = 0, unreadable = 0;
++        u64 unchanged_bytes = 0, changed_bytes = 0, gpu_bytes = 0;
++        u64 pairs = 0;
+     };
++    enum Why { Shape, Binding, NoRing, Mask, Range, Overlap, Regions };
+     static std::array<Stats, 2> stats;
+     static u32 printed = 0;
+     Stats& stat = stats[masked ? 1 : 0];
+@@ -287,17 +298,38 @@ Ds3CopyPlan Ds3PlanCopy(const Shader::Info& cs, const AmdGpu::ComputeProgram& pr
+         }
+         printed = now;
+         for (u32 i = 0; i < 2; ++i) {
++            const auto& st = stats[i];
+             std::printf("Copy HLE 2: cs %s in 5 s: %llu dispatches as copies (%llu regions, %.2f "
+-                        "MiB), %llu left to the shader\n",
+-                        i ? "dbb5dd3e" : "12b159b3", (unsigned long long)stats[i].copies,
+-                        (unsigned long long)stats[i].regions,
+-                        double(stats[i].bytes) / (1024.0 * 1024.0),
+-                        (unsigned long long)stats[i].left);
++                        "MiB), %llu left to the shader (shape %llu, binding %llu, constants not "
++                        "from the ring %llu, mask %llu, range %llu, overlap %llu, over 16 regions "
++                        "%llu; last seen: %llu words, mask %#llx, limit %llu)\n",
++                        i ? "dbb5dd3e" : "12b159b3", (unsigned long long)st.copies,
++                        (unsigned long long)st.regions, double(st.bytes) / (1024.0 * 1024.0),
++                        (unsigned long long)st.left, (unsigned long long)st.why[0],
++                        (unsigned long long)st.why[1], (unsigned long long)st.why[2],
++                        (unsigned long long)st.why[3], (unsigned long long)st.why[4],
++                        (unsigned long long)st.why[5], (unsigned long long)st.why[6],
++                        (unsigned long long)st.seen_words, (unsigned long long)st.seen_mask,
++                        (unsigned long long)st.seen_limit);
++            if (st.study != 0) {
++                const double mib = 1024.0 * 1024.0;
++                std::printf("Copy HLE 2: cs %s study: %llu copies against the previous copy of "
++                            "the same source and destination (%llu pairs): %llu first seen, "
++                            "%llu source unchanged (%.2f MiB), %llu changed (%.2f MiB), %llu "
++                            "source GPU-written (%.2f MiB, not compared), %llu not readable\n",
++                            i ? "dbb5dd3e" : "12b159b3", (unsigned long long)st.study,
++                            (unsigned long long)st.pairs, (unsigned long long)st.first,
++                            (unsigned long long)st.unchanged, double(st.unchanged_bytes) / mib,
++                            (unsigned long long)st.changed, double(st.changed_bytes) / mib,
++                            (unsigned long long)st.gpu_source, double(st.gpu_bytes) / mib,
++                            (unsigned long long)st.unreadable);
++            }
+             stats[i] = {};
+         }
+     };
+-    const auto leave = [&] {
++    const auto leave = [&](Why why) {
+         ++stat.left;
++        ++stat.why[why];
+         report();
+         return Ds3CopyPlan{};
+     };
+@@ -305,14 +337,14 @@ Ds3CopyPlan Ds3PlanCopy(const Shader::Info& cs, const AmdGpu::ComputeProgram& pr
+     const auto user_data = cs.UserData();
+     if (program.dim_y != 1 || program.dim_z != 1 || user_data.size() <= 6 ||
+         cs.buffers.size() <= dst_index || infos.size() < cs.buffers.size()) {
+-        return leave();
++        return leave(Shape);
+     }
+     for (u32 i = 0; i <= dst_index; ++i) {
+         const auto& desc = cs.buffers[i];
+         if (desc.IsSpecial() || desc.IsUniform() || desc.is_written != (i == dst_index) ||
+             !infos[i].buffer ||
+             Shader::IsPagedBuffer(VideoCore::BufferCache::LayerPagedActive(), desc.GetSharp(cs))) {
+-            return leave();
++            return leave(Binding);
+         }
+     }
+     u64 words = std::min<u64>(user_data[6], u64(program.dim_x) * 64);
+@@ -320,15 +352,18 @@ Ds3CopyPlan Ds3PlanCopy(const Shader::Info& cs, const AmdGpu::ComputeProgram& pr
+     if (masked) {
+         // The two constants, as the dispatch was decoded with them: the constant ring's copy.
+         if (!ring || infos[0].buffer != ring->Handle() || infos[0].range < 8) {
+-            return leave();
++            return leave(NoRing);
+         }
+         u32 constants[2];
+         std::memcpy(constants, const_cast<ConstantRing*>(ring)->Data(infos[0].offset + push.buf_offsets[0]),
+                     sizeof(constants));
+         words = std::min<u64>(words, constants[0]);
+         const u64 mask = constants[1];
++        stat.seen_words = words;
++        stat.seen_mask = mask;
++        stat.seen_limit = constants[0];
+         if ((mask & (mask + 1)) != 0) {
+-            return leave();
++            return leave(Mask);
+         }
+         pattern = mask + 1;
+     }
+@@ -338,15 +373,15 @@ Ds3CopyPlan Ds3PlanCopy(const Shader::Info& cs, const AmdGpu::ComputeProgram& pr
+     if (infos[src_index].range == VK_WHOLE_SIZE || infos[dst_index].range == VK_WHOLE_SIZE ||
+         src_words * 4 + push.buf_offsets[src_index] > infos[src_index].range ||
+         words * 4 + push.buf_offsets[dst_index] > infos[dst_index].range) {
+-        return leave();
++        return leave(Range);
+     }
+     if (infos[src_index].buffer == infos[dst_index].buffer && src_offset < dst_offset + words * 4 &&
+         dst_offset < src_offset + src_words * 4) {
+-        return leave();
++        return leave(Overlap);
+     }
+     const u64 num_regions = words == 0 ? 0 : (words + src_words - 1) / src_words;
+     if (num_regions > plan.regions.size()) {
+-        return leave();
++        return leave(Regions);
+     }
+     plan.active = true;
+     plan.src = infos[src_index].buffer;
+@@ -362,6 +397,51 @@ Ds3CopyPlan Ds3PlanCopy(const Shader::Info& cs, const AmdGpu::ComputeProgram& pr
+     }
+     ++stat.copies;
+     stat.regions += num_regions;
++    // (0182, measurement only) Is this the same data copied again? About 20 frames of copies
++    // out of every 340: the source bytes of each plain copy hashed from the game's memory and
++    // compared with the previous copy of the same source and destination.
++    if (plain && words != 0) {
++        static u64 counter = 0;
++        static std::map<std::tuple<u64, u64, u64>, u64> last;
++        const u64 phase = counter++ % (512 * 16);
++        if (phase == 0) {
++            last.clear();
++        }
++        if (phase < 512) {
++            const u64 src_address = cs.buffers[src_index].GetSharp(cs).base_address;
++            const u64 dst_address = cs.buffers[dst_index].GetSharp(cs).base_address;
++            const u64 bytes = words * 4;
++            ++stat.study;
++            if (buffer_cache.IsRegionGpuModified(src_address, bytes)) {
++                ++stat.gpu_source;
++                stat.gpu_bytes += bytes;
++            } else if (!readable(src_address, bytes)) {
++                ++stat.unreadable;
++            } else {
++                u64 hash = 0xcbf29ce484222325ull;
++                const u8* data = reinterpret_cast<const u8*>(src_address);
++                for (u64 at = 0; at + 8 <= bytes; at += 8) {
++                    u64 value;
++                    std::memcpy(&value, data + at, 8);
++                    hash = (hash ^ value) * 0x100000001b3ull;
++                    hash ^= hash >> 29;
++                }
++                const auto [it, fresh] = last.try_emplace(
++                    std::tuple<u64, u64, u64>{src_address, dst_address, bytes}, hash);
++                if (fresh) {
++                    ++stat.first;
++                    ++stat.pairs;
++                } else if (it->second == hash) {
++                    ++stat.unchanged;
++                    stat.unchanged_bytes += bytes;
++                } else {
++                    ++stat.changed;
++                    stat.changed_bytes += bytes;
++                    it->second = hash;
++                }
++            }
++        }
++    }
+     report();
+     return plan;
+ }
+@@ -2731,7 +2811,11 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+     }
+     // DS3 port (DS3_COPY_HLE2): the dispatch as a buffer copy, from the buffers just bound.
+     ds3_copy_plan = Ds3PlanCopy(cs, cs_program, {buffer_infos.data(), buffer_infos.size()},
+-                                push_data, constant_ring.get());
++                                push_data, constant_ring.get(), buffer_cache,
++                                [&](VAddr address, u64 bytes) {
++                                    return address != 0 && memory->IsValidGpuMapping(address, 0) &&
++                                           memory->ClampRangeSize(address, bytes) == bytes;
++                                });
+ 
+     // DS3 port (BB_FRAME_STATS): per compute shader, how many and why they need barriers
+     // (PrintPassStats).

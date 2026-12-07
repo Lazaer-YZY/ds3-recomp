@@ -1,0 +1,419 @@
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index f30f370..9e94c85 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -1536,6 +1536,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
+                                                         bool is_written, bool is_texel_buffer,
+                                                         bool force_resident) {
+     BB_SECTION(ObtainBuffer);
++    if (is_written) {
++        GpuWriteGeneration::Bump(device_addr, size); // DS3 port: DS3_COPY_HLE2=2
++    }
+     // DS3 port (device-lost diagnosis): every request of 64 MiB or more (the rasterizer's
+     // "Big binding" lines name the vertex ranges and shader buffers among them).
+     if (size >= (64u << 20)) {
+diff --git a/gpu/shadps4/video_core/buffer_cache/page_generation.h b/gpu/shadps4/video_core/buffer_cache/page_generation.h
+index 57870eb..9d51ce8 100644
+--- a/gpu/shadps4/video_core/buffer_cache/page_generation.h
++++ b/gpu/shadps4/video_core/buffer_cache/page_generation.h
+@@ -45,4 +45,53 @@ private:
+     }
+ };
+ 
++/// DS3 port (DS3_COPY_HLE2=2): a counter per guest 4 KiB page (hashed, as above), bumped whenever
++/// a buffer range over the page is obtained for the GPU to write (BufferCache::ObtainBuffer with
++/// is_written: every written shader binding and every copy of our own into guest buffers); a
++/// write that may land anywhere (a range over 4 MiB, a paged binding, memory reached by address)
++/// bumps every page at once. A reader that kept the signature of a range knows whether the GPU
++/// may have written it since.
++class GpuWriteGeneration {
++public:
++    static void Bump(VAddr address, u64 size) noexcept {
++        if (size == 0) {
++            return;
++        }
++        if (size > (4ull << 20)) {
++            BumpAll();
++            return;
++        }
++        for (u64 page = address >> TRACKER_PAGE_BITS; page <= (address + size - 1) >> TRACKER_PAGE_BITS;
++             ++page) {
++            Slot(page).fetch_add(1, std::memory_order_acq_rel);
++        }
++    }
++    static void BumpAll() noexcept {
++        All().fetch_add(1, std::memory_order_acq_rel);
++    }
++    [[nodiscard]] static u64 Signature(VAddr address, u64 size) noexcept {
++        u64 signature = All().load(std::memory_order_acquire) * 0xD6E8FEB86659FD93ull;
++        if (size == 0) {
++            return signature;
++        }
++        for (u64 page = address >> TRACKER_PAGE_BITS; page <= (address + size - 1) >> TRACKER_PAGE_BITS;
++             ++page) {
++            signature = signature * 0x9E3779B97F4A7C15ull +
++                        Slot(page).load(std::memory_order_acquire) + 1;
++        }
++        return signature;
++    }
++
++private:
++    static constexpr u64 SlotBits = 18;
++    static std::atomic<u32>& Slot(u64 page) noexcept {
++        static std::array<std::atomic<u32>, 1ull << SlotBits> table{};
++        return table[(page * 0x9E3779B97F4A7C15ull) >> (64 - SlotBits)];
++    }
++    static std::atomic<u64>& All() noexcept {
++        static std::atomic<u64> all{0};
++        return all;
++    }
++};
++
+ } // namespace VideoCore
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 8c375e4..8d20d49 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -14,6 +14,7 @@
+ #include "bbport_timeline.h"
+ #include "bbport_sections.h"
+ #include "game_profile.h"
++#include <unordered_map>
+ #include "bbport_ce_stats.h"
+ #include "bbport_toggles.h"
+ #include "bbport_fault.h"
+@@ -248,18 +249,92 @@ struct Ds3CopyPlan {
+     vk::Buffer src, dst;
+     u32 count = 0;
+     std::array<vk::BufferCopy, 16> regions;
++    // (0183) The pattern fill of dbb5dd3e: after `regions` put the pattern at the destination's
++    // start, each step copies what the destination holds so far up to 15 times further on (one
++    // command a step, a barrier before it: it reads what the step before wrote).
++    u32 chain_steps = 0;
++    std::array<u8, 6> chain_counts{};
++    std::array<vk::BufferCopy, 6 * 15> chain;
+ };
+ thread_local Ds3CopyPlan ds3_copy_plan;
+ 
++void Ds3RecordPlan(vk::CommandBuffer cmdbuf, const Ds3CopyPlan& plan) {
++    if (plan.count != 0) {
++        cmdbuf.copyBuffer(plan.src, plan.dst, plan.count, plan.regions.data());
++    }
++    u32 at = 0;
++    for (u32 step = 0; step < plan.chain_steps; ++step) {
++        const vk::MemoryBarrier2 barrier{
++            .srcStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
++            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
++            .dstStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
++            .dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite,
++        };
++        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
++        cmdbuf.copyBuffer(plan.dst, plan.dst, plan.chain_counts[step], plan.chain.data() + at);
++        at += plan.chain_counts[step];
++    }
++}
++
++/// DS3_COPY_HLE2: 0 off, 1 the copies, 2 also: a copy of 12b159b3 that changes nothing is left out.
++int Ds3CopyHle2Level() {
++    static const int level = [] {
++        const char* env = std::getenv("DS3_COPY_HLE2");
++        return env && (env[0] == '1' || env[0] == '2') && Game::BufferCopyShader() == 0x1550f894
++                   ? env[0] - '0'
++                   : 0;
++    }();
++    return level;
++}
++
++// (0183, DS3_COPY_HLE2=2) Copies of 12b159b3 left out, and why the others ran (per 5 s).
++struct Ds3SkipStats {
++    u64 seen = 0, skipped = 0, skipped_bytes = 0;
++    u64 no_job = 0, kept = 0, epoch = 0, source_gpu = 0, dst_cpu = 0, dst_gpu = 0, dst_image = 0,
++        not_range = 0;
++};
++Ds3SkipStats ds3_skip_stats;
++/// Recording thread: the destination of each executed copy of 12b159b3 -> (bytes, the
++/// destination's GPU write signature right after it).
++std::unordered_map<u64, std::pair<u64, u64>> ds3_last_copy;
++u32 ds3_dummy_words[2];
++
++/// The words a dispatch of 12b159b3 copies, as guest ranges; false when it is not a plain
++/// readable copy.
++template <class Readable>
++bool Ds3PlainCopyRange(const Shader::Info& cs, u32 dim_x, u32 dim_y, u32 dim_z, Readable&& readable,
++                       CopyEntry& out) {
++    if (cs.pgm_hash != 0x12b159b3ull || dim_y != 1 || dim_z != 1 || cs.buffers.size() < 2) {
++        return false;
++    }
++    const auto user_data = cs.UserData();
++    if (user_data.size() <= 6) {
++        return false;
++    }
++    const auto src = cs.buffers[0].GetSharp(cs);
++    const auto dst = cs.buffers[1].GetSharp(cs);
++    const u64 bytes = std::min<u64>(user_data[6], u64(dim_x) * 64) * 4;
++    if (bytes == 0 || bytes > src.GetSize() || bytes > dst.GetSize() ||
++        !readable(src.base_address, bytes) || !readable(dst.base_address, bytes)) {
++        return false;
++    }
++    out = CopyEntry{src.base_address, dst.base_address, bytes, {0, 0, 0}};
++    return true;
++}
++
+ bool Ds3CopyHle2On() {
+     static const bool on = [] {
+-        const char* env = std::getenv("DS3_COPY_HLE2");
+-        const bool value = env && env[0] == '1' && Game::BufferCopyShader() == 0x1550f894;
+-        if (value) {
+-            std::printf("Copy HLE 2: on (DS3_COPY_HLE2=1): compute shaders 12b159b3 and dbb5dd3e "
+-                        "run as buffer copies\n");
+-        }
+-        return value;
++        const int level = Ds3CopyHle2Level();
++        if (level != 0) {
++            std::printf("Copy HLE 2: on (DS3_COPY_HLE2=%d): compute shaders 12b159b3 and dbb5dd3e "
++                        "run as buffer copies%s\n",
++                        level,
++                        level < 2            ? ""
++                        : CopyFilter::On()   ? "; a copy of 12b159b3 that changes nothing is left out"
++                                             : "; the copy filter is off (BB_COPY_SKIP_SAME or the "
++                                               "copy shader not as HLE): nothing is left out");
++        }
++        return level != 0;
+     }();
+     return on;
+ }
+@@ -311,6 +386,22 @@ Ds3CopyPlan Ds3PlanCopy(const Shader::Info& cs, const AmdGpu::ComputeProgram& pr
+                         (unsigned long long)st.why[5], (unsigned long long)st.why[6],
+                         (unsigned long long)st.seen_words, (unsigned long long)st.seen_mask,
+                         (unsigned long long)st.seen_limit);
++            if (i == 0 && Ds3CopyHle2Level() >= 2) {
++                const auto& k = ds3_skip_stats;
++                std::printf("Copy HLE 2: cs 12b159b3 skip in 5 s: %llu of %llu copies left out "
++                            "(%.2f MiB); the others ran: %llu not checked in time or no job, %llu "
++                            "first seen or source changed, %llu history restarted, %llu source "
++                            "GPU-written, %llu destination written by the CPU, %llu destination "
++                            "written by the GPU, %llu destination under a GPU image, %llu not a "
++                            "plain range\n",
++                            (unsigned long long)k.skipped, (unsigned long long)k.seen,
++                            double(k.skipped_bytes) / (1024.0 * 1024.0),
++                            (unsigned long long)k.no_job, (unsigned long long)k.kept,
++                            (unsigned long long)k.epoch, (unsigned long long)k.source_gpu,
++                            (unsigned long long)k.dst_cpu, (unsigned long long)k.dst_gpu,
++                            (unsigned long long)k.dst_image, (unsigned long long)k.not_range);
++                ds3_skip_stats = {};
++            }
+             if (st.study != 0) {
+                 const double mib = 1024.0 * 1024.0;
+                 std::printf("Copy HLE 2: cs %s study: %llu copies against the previous copy of "
+@@ -381,7 +472,40 @@ Ds3CopyPlan Ds3PlanCopy(const Shader::Info& cs, const AmdGpu::ComputeProgram& pr
+     }
+     const u64 num_regions = words == 0 ? 0 : (words + src_words - 1) / src_words;
+     if (num_regions > plan.regions.size()) {
+-        return leave(Regions);
++        // (0183) A short pattern repeated: the pattern once, then the destination's own start
++        // copied on, 16 times as much a step.
++        plan.src = infos[src_index].buffer;
++        plan.dst = infos[dst_index].buffer;
++        plan.regions[plan.count++] = vk::BufferCopy{src_offset, dst_offset, src_words * 4};
++        u64 filled = src_words;
++        while (filled < words) {
++            if (plan.chain_steps == plan.chain_counts.size()) {
++                return leave(Regions);
++            }
++            const u32 base = plan.chain_steps * 15;
++            u32 used = 0;
++            const u64 unit = filled;
++            for (; used < 15 && filled < words; ++used) {
++                const u64 size = std::min(unit, words - filled);
++                plan.chain[base + used] =
++                    vk::BufferCopy{dst_offset, dst_offset + filled * 4, size * 4};
++                filled += size;
++            }
++            plan.chain_counts[plan.chain_steps++] = static_cast<u8>(used);
++        }
++        // (Steps are stored 15 apart: packed for the recorder.)
++        u32 packed = 0;
++        for (u32 step = 0; step < plan.chain_steps; ++step) {
++            for (u32 r = 0; r < plan.chain_counts[step]; ++r) {
++                plan.chain[packed++] = plan.chain[step * 15 + r];
++            }
++        }
++        plan.active = true;
++        stat.bytes += words * 4;
++        ++stat.copies;
++        stat.regions += 1 + packed;
++        report();
++        return plan;
+     }
+     plan.active = true;
+     plan.src = infos[src_index].buffer;
+@@ -400,7 +524,7 @@ Ds3CopyPlan Ds3PlanCopy(const Shader::Info& cs, const AmdGpu::ComputeProgram& pr
+     // (0182, measurement only) Is this the same data copied again? About 20 frames of copies
+     // out of every 340: the source bytes of each plain copy hashed from the game's memory and
+     // compared with the previous copy of the same source and destination.
+-    if (plain && words != 0) {
++    if (plain && words != 0 && Ds3CopyHle2Level() == 1) {
+         static u64 counter = 0;
+         static std::map<std::tuple<u64, u64, u64>, u64> last;
+         const u64 phase = counter++ % (512 * 16);
+@@ -1535,6 +1659,25 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
+             if (CopyShaderEntries(*stages[0], cs->dim_x, entries)) {
+                 CopyFilter::Get().Post(draw_pipe->NextPacket(), entries);
+             }
++        } else if (Ds3CopyHle2Level() >= 2 && !stages.empty() && stages[0] &&
++                   stages[0]->pgm_hash == 0x12b159b3ull && CopyFilter::On()) {
++            // DS3 port (DS3_COPY_HLE2=2): its one copy, checked the same way. A dispatch that is
++            // not a plain readable copy posts a stand-in (never left out), so the recording
++            // thread finds a job for every packet and the filter's history holds.
++            thread_local std::vector<CopyEntry> entries;
++            entries.clear();
++            CopyEntry entry;
++            if (!Ds3PlainCopyRange(*stages[0], cs->dim_x, cs->dim_y, cs->dim_z,
++                                   [&](VAddr address, u64 bytes) {
++                                       return address != 0 && memory->IsValidGpuMapping(address, 0) &&
++                                              memory->ClampRangeSize(address, bytes) == bytes;
++                                   },
++                                   entry)) {
++                entry = CopyEntry{reinterpret_cast<u64>(&ds3_dummy_words[0]),
++                                  reinterpret_cast<u64>(&ds3_dummy_words[1]), 4, {0, 0, 0}};
++            }
++            entries.push_back(entry);
++            CopyFilter::Get().Post(draw_pipe->NextPacket(), entries);
+         }
+     }
+     if (indirect) {
+@@ -2784,6 +2927,62 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+             CopyFilter::Get().Invalidate(); // its copies run unchecked from here
+         }
+     }
++    // DS3 port (DS3_COPY_HLE2=2): a copy of 12b159b3 is left out, before anything is bound, when
++    // the filter found its source bytes the same as at the last copy into this destination and
++    // the destination provably still holds that copy: nothing uploaded over it from the CPU
++    // (the filter's own proof, checked again here), no GPU write of its range since that copy
++    // ran (GpuWriteGeneration), and no image the GPU writes over its memory. A source the GPU
++    // wrote is never trusted. Any doubt: the copy runs and the filter's history restarts.
++    if (cs.pgm_hash == 0x12b159b3ull && Ds3CopyHle2Level() >= 2 && draw_pipe &&
++        DrawPipe::OnStageB() && CopyFilter::On()) {
++        auto& filter = CopyFilter::Get();
++        auto& k = ds3_skip_stats;
++        ++k.seen;
++        bool unchecked = false;
++        bool skip = false;
++        auto* job = filter.Take(draw_pipe->RunningPacket(), unchecked);
++        if (!job) {
++            ++k.no_job;
++        } else {
++            if (job->entries.size() != 1 ||
++                job->entries[0].src == reinterpret_cast<u64>(&ds3_dummy_words[0])) {
++                ++k.not_range; // (its real destination is caught by its GPU write signature)
++            } else if (job->epoch != filter.Epoch()) {
++                ++k.epoch;
++            } else if (job->kept != 0) {
++                ++k.kept;
++            } else {
++                const auto& e = job->entries[0];
++                bool dst_cpu = buffer_cache.IsRegionCpuModified(e.dst, e.size);
++                for (const auto& s : job->skipped_signatures) {
++                    dst_cpu |= VideoCore::PageGeneration::Signature(s.dst, s.size) != s.signature;
++                }
++                const auto last = ds3_last_copy.find(e.dst);
++                if (buffer_cache.IsRegionGpuModified(e.src, e.size)) {
++                    ++k.source_gpu;
++                } else if (dst_cpu) {
++                    ++k.dst_cpu;
++                } else if (last == ds3_last_copy.end() || last->second.first != e.size ||
++                           last->second.second !=
++                               VideoCore::GpuWriteGeneration::Signature(e.dst, e.size)) {
++                    ++k.dst_gpu;
++                } else if (texture_cache.OverlapsGpuImage(e.dst, e.size)) {
++                    ++k.dst_image;
++                } else {
++                    skip = true;
++                    ++k.skipped;
++                    k.skipped_bytes += e.size;
++                }
++                if (!skip) {
++                    filter.Invalidate(); // it runs: not what the job said
++                }
++            }
++            filter.Release();
++        }
++        if (skip) {
++            return;
++        }
++    }
+     bool hle;
+     {
+         BB_SECTION(ShaderHle);
+@@ -2816,6 +3015,23 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+                                     return address != 0 && memory->IsValidGpuMapping(address, 0) &&
+                                            memory->ClampRangeSize(address, bytes) == bytes;
+                                 });
++    if (Ds3CopyHle2Level() >= 2 && cs.pgm_hash == 0x12b159b3ull) {
++        // This copy runs (as a copy or as the shader): its destination's GPU write signature
++        // from here on is what a later identical copy must still find.
++        CopyEntry ran;
++        if (Ds3PlainCopyRange(cs, cs_program.dim_x, cs_program.dim_y, cs_program.dim_z,
++                              [&](VAddr address, u64 bytes) {
++                                  return address != 0 && memory->IsValidGpuMapping(address, 0) &&
++                                         memory->ClampRangeSize(address, bytes) == bytes;
++                              },
++                              ran)) {
++            if (ds3_last_copy.size() > 8192) {
++                ds3_last_copy.clear();
++            }
++            ds3_last_copy[ran.dst] = {ran.size,
++                                      VideoCore::GpuWriteGeneration::Signature(ran.dst, ran.size)};
++        }
++    }
+ 
+     // DS3 port (BB_FRAME_STATS): per compute shader, how many and why they need barriers
+     // (PrintPassStats).
+@@ -2861,7 +3077,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+         // DS3 port (DS3_COPY_HLE2): the same words, copied; where the dispatch would be.
+         if (ds3_copy_plan.count != 0) {
+             scheduler.Record([plan = ds3_copy_plan](vk::CommandBuffer cmdbuf) {
+-                cmdbuf.copyBuffer(plan.src, plan.dst, plan.count, plan.regions.data());
++                Ds3RecordPlan(cmdbuf, plan);
+             });
+         }
+         DebugState.IncDispatch();
+@@ -3073,9 +3289,7 @@ bool Rasterizer::HoistDispatch(const ComputePipeline* pipeline, const Shader::In
+             });
+         }
+         if (plan.active) { // DS3 port (DS3_COPY_HLE2): the dispatch as a buffer copy
+-            if (plan.count != 0) {
+-                cmdbuf.copyBuffer(plan.src, plan.dst, plan.count, plan.regions.data());
+-            }
++            Ds3RecordPlan(cmdbuf, plan);
+             return;
+         }
+         cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(push), &push);
+@@ -4789,6 +5003,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
+                 buffer_infos.emplace_back(record->Handle(), record_offset, 32);
+                 bound_buffers.emplace_back(nullptr, 0, 0, desc.is_written);
+                 if (desc.is_written) {
++                    VideoCore::GpuWriteGeneration::BumpAll(); // DS3 port: DS3_COPY_HLE2=2
+                     VideoCore::GpuWriteSource::Set(VideoCore::GpuWriteSource::Kind::Shader,
+                                                    stage.pgm_hash);
+                     texture_cache.InvalidateMemoryFromGPU(
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+index fe93856..27334a3 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+@@ -7,6 +7,7 @@
+ #include <boost/container/small_vector.hpp>
+ #include "bbport_toggles.h"
+ #include "video_core/buffer_cache/buffer.h"
++#include "video_core/buffer_cache/page_generation.h"
+ #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_runtime.h"
+@@ -1083,6 +1084,7 @@ void Runtime::AccessGlobal(vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 s
+     if (src_access & vk::AccessFlagBits2::eShaderWrite) {
+         memory_barrier.srcAccessMask |= vk::AccessFlagBits2::eShaderWrite;
+         global_write = true;
++        VideoCore::GpuWriteGeneration::BumpAll(); // DS3 port: DS3_COPY_HLE2=2
+     }
+ }
+ 

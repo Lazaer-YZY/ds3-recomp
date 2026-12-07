@@ -1,0 +1,386 @@
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index e56e823..4d74cad 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -57,6 +57,8 @@ extern "C" int runtime_memory_direct_phys(uintptr_t address, uint64_t* phys, uin
+ extern "C" int runtime_memory_granule_shared(uint64_t phys);
+ /// The runtime's mapping table generation (odd while it changes).
+ extern "C" const uint64_t* runtime_memory_generation(void);
++/// DS3 port (0132): the game the runtime runs (src/runtime_game.c: 1 is Bloodborne).
++extern "C" int runtime_game(void);
+ 
+ /// The layer's memory module asks the runtime where direct memory is mapped.
+ static bool LayerTranslate(uint64_t va, uint64_t* phys, uint64_t* end) {
+@@ -1594,6 +1596,9 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::CommandWriteTarget(VAd
+ }
+ 
+ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_addr, u32 size) {
++    // DS3 port (0132): an image refresh (TextureCache::RefreshImage) holds no staging yet: the
++    // load-time throttle may wait here, also before a snapshot (no SynchronizeMemory below then).
++    staging_pool.Throttle();
+     BbTexHome::BeforeAccess(device_addr, size); // bbport BB_TEX_HOME
+     // bbport BB_GUEST_IN_PLACE: texture data is read by the GPU from the game's memory itself:
+     // through the arena where it is bound in place, else (BB_CHUNK_TEXTURES) from its guest
+@@ -2543,6 +2548,35 @@ u64 BufferCache::CopyCapBytes() {
+     return cap;
+ }
+ 
++// DS3 port (0132): the VRAM-copy cap during loads (ReturnQueuedCopies). On for every game but
++// Bloodborne (src/runtime_game.c: 1), BB_VRAM_LOAD_CAP=0/1 to choose.
++static bool VramLoadCap() {
++    static const bool on = [] {
++        const char* env = std::getenv("BB_VRAM_LOAD_CAP");
++        if (env && *env) {
++            return env[0] == '1';
++        }
++        return runtime_game() != 1;
++    }();
++    return on;
++}
++
++static u32 VramLoadIdleSeconds() {
++    static const u32 seconds = [] {
++        const char* env = std::getenv("BB_VRAM_LOAD_IDLE_SECONDS");
++        return std::max<u32>(env && *env ? u32(std::strtoul(env, nullptr, 10)) : 2u, 1u);
++    }();
++    return seconds;
++}
++
++static u64 VramLoadReturnBytes() {
++    static const u64 bytes = [] {
++        const char* env = std::getenv("BB_VRAM_LOAD_RETURN_MB");
++        return std::max<u64>(env && *env ? std::strtoull(env, nullptr, 10) : 512, 1) << 20;
++    }();
++    return bytes;
++}
++
+ bool BufferCache::HasVramCopy(u64 block) const {
+     const auto old = resident_ranges.Find(block);
+     return old != resident_ranges.end() && !in_place_blocks.Contains(block) &&
+@@ -2634,6 +2668,19 @@ void BufferCache::ReturnQueuedCopies(u32 now) {
+     if (idle_seconds > 2 && bytes > cap) {
+         idle_seconds = std::max<u32>(2, static_cast<u32>(u64{idle_seconds} * cap / bytes));
+     }
++    // DS3 port (0132): in a level load nothing stayed unbound that long (the load binds what it
++    // streams in): the copies reached 890-1500 MiB against the 512 MiB cap ("nothing idle") and
++    // the game was killed for memory pressure in about half the loads. While a load streams
++    // (StagingBufferPool::Loading) over the cap, a copy is idle after BB_VRAM_LOAD_IDLE_SECONDS
++    // (2: the margin above; a time, which the load throttle's extra submissions do not shorten as
++    // they shorten BoundRecently's) and up to BB_VRAM_LOAD_RETURN_MB (512) MiB go a second instead
++    // of 128. BoundRecently and data only the GPU has still stay. New copies take the slots the
++    // returned ones leave (AllocateResidency), so the chunks stop growing. Every game but
++    // Bloodborne; BB_VRAM_LOAD_CAP=0/1 turns it off/on.
++    const bool load_cap = bytes > cap && VramLoadCap() && staging_pool.Loading();
++    if (load_cap && idle_seconds != 0) {
++        idle_seconds = std::min(idle_seconds, VramLoadIdleSeconds());
++    }
+     if (bytes > cap) {
+         copy_fifo_draining = true;
+     } else if (bytes <= low) {
+@@ -2644,7 +2691,7 @@ void BufferCache::ReturnQueuedCopies(u32 now) {
+     }
+     if (copy_budget_second != now) {
+         copy_budget_second = now;
+-        copy_budget_blocks = std::max<u64>(1, 128_MB >> block_shift);
++        copy_budget_blocks = std::max<u64>(1, (load_cap ? VramLoadReturnBytes() : 128_MB) >> block_shift);
+     }
+     if (copy_budget_blocks == 0) {
+         return;
+@@ -2684,9 +2731,9 @@ void BufferCache::ReturnQueuedCopies(u32 now) {
+         copy_fifo_miss_second = now;
+         if (now - copy_fifo_over_log_second >= 10) {
+             copy_fifo_over_log_second = now;
+-            std::printf("VRAM copies over cap (%llu of %llu MiB), nothing idle for %u s\n",
++            std::printf("VRAM copies over cap (%llu of %llu MiB), nothing idle for %u s%s\n",
+                         (unsigned long long)(bytes >> 20), (unsigned long long)(cap >> 20),
+-                        idle_seconds);
++                        idle_seconds, load_cap ? " (loading)" : "");
+             std::fflush(stdout);
+         }
+     } else {
+@@ -2702,8 +2749,18 @@ void BufferCache::ReturnQueuedCopies(u32 now) {
+         }
+         const u64 now_bytes = CopyBytes();
+         BbStats::vram_copy_bytes.store(now_bytes, std::memory_order_relaxed);
+-        std::printf("Guest memory: %llu VRAM copies returned (FIFO), %llu MiB in use\n",
+-                    (unsigned long long)returned, (unsigned long long)(now_bytes >> 20));
++        // DS3 port (0132): returns made under the load-time cap are marked, with their total.
++        static u64 load_returned = 0;
++        load_returned += load_cap ? returned : 0;
++        if (load_cap) {
++            std::printf("Guest memory: %llu VRAM copies returned (FIFO, loading: idle >= %u s; %llu "
++                        "so far while loading), %llu MiB in use\n",
++                        (unsigned long long)returned, idle_seconds, (unsigned long long)load_returned,
++                        (unsigned long long)(now_bytes >> 20));
++        } else {
++            std::printf("Guest memory: %llu VRAM copies returned (FIFO), %llu MiB in use\n",
++                        (unsigned long long)returned, (unsigned long long)(now_bytes >> 20));
++        }
+         std::fflush(stdout);
+     }
+     // Entries of copies that left another way pile up: drop them now and then.
+@@ -5081,6 +5138,11 @@ bool BufferCache::IsInPlace(VAddr addr, u64 size) const {
+ 
+ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size,
+                                     bool is_written, bool is_texel_buffer) {
++    // DS3 port (0132): before any upload of this call (no staging of it held yet, the tracker's
++    // locks not taken): while a load streams, a frame's staging over its budget, or rings over
++    // their cap, wait for the GPU here (StagingBufferPool::Throttle). Image refreshes come here
++    // too (ObtainBufferForImage), before their detiling staging.
++    staging_pool.Throttle();
+     boost::container::small_vector<std::pair<vk::Buffer, vk::BufferCopy>, 4> chunk_copies;
+     // bbport BB_GUEST_IN_PLACE: the arena is the game's memory there: nothing to upload, no
+     // write tracking, and GPU writes need no readback. Images aliasing it still sync.
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+index 916b32b..fda272c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+@@ -17,6 +17,8 @@
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+ #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
+ 
++extern "C" int runtime_game(void); // src/runtime_game.c: 1 is Bloodborne
++
+ namespace Vulkan {
+ 
+ using VideoCore::MemoryType;
+@@ -32,6 +34,8 @@ constexpr u64 RING_IDLE_FRAMES = 3000;
+ // LOAD_FRAMES frames, ~10 s at 30 FPS) ring blocks idle for LOAD_IDLE_FRAMES (~2 s) go, down to
+ // what each ring keeps: a map reload on the Thor added 256 MiB of dedicated staging while the
+ // rings held 320 MiB of mostly idle blocks, and the game was killed for memory pressure.
++// 0132: Bloodborne's; another game's blocks go once idle for a frame and done on the GPU
++// (BB_STAGING_LOAD_IDLE_FRAMES): trimmed 10-20 s after DS3's load burst, they never lowered its peak.
+ constexpr u64 LOAD_FRAMES = 300;
+ constexpr u64 LOAD_IDLE_FRAMES = 60;
+ // DS3 port: dedicated buffers (a few large ones, not the ring's blocks) go after ~10 s idle, not
+@@ -81,6 +85,29 @@ StagingBufferPool::StagingBufferPool(const Instance& instance_, Scheduler& sched
+     // buffers of 32 MiB still let a chunked upload copy while the GPU reads the pieces before.
+     const char* cap_env = std::getenv("BB_STAGING_DEDICATED_MB");
+     dedicated_cap = (cap_env && *cap_env ? std::strtoull(cap_env, nullptr, 10) : 128) * 1_MB;
++    // DS3 port (0132): DS3's level load staged ~924 MB in one frame; the rings grew to 432 +
++    // 304 MiB inside it (blocks are made whenever none is free, and none is until the GPU runs the
++    // frame) and the game was killed for memory pressure in about half the loads. While a load
++    // streams, every BB_LOAD_UPLOAD_MB_PER_FRAME (64) MiB staged in one frame now waits for the GPU
++    // (Throttle); over BB_STAGING_RING_MAX_MB (256, at least what the rings keep plus two blocks)
++    // the rings wait too; and their blocks go once idle for BB_STAGING_LOAD_IDLE_FRAMES (1) frames
++    // while loading. 0 turns each off. Every game but Bloodborne, which keeps its behaviour
++    // (0, 0, 60 frames) unless they are set.
++    const bool bloodborne = runtime_game() == 1;
++    const auto env_number = [](const char* name, u64 fallback) {
++        const char* value = std::getenv(name);
++        return value && *value ? std::strtoull(value, nullptr, 10) : fallback;
++    };
++    load_upload_budget = env_number("BB_LOAD_UPLOAD_MB_PER_FRAME", bloodborne ? 0 : 64) * 1_MB;
++    ring_max = env_number("BB_STAGING_RING_MAX_MB", bloodborne ? 0 : 256) * 1_MB;
++    if (ring_max != 0) {
++        ring_max = std::max(ring_max, (keep_blocks + 2 * other_keep_blocks + 2) * BLOCK_SIZE);
++    }
++    load_idle_frames = env_number("BB_STAGING_LOAD_IDLE_FRAMES", bloodborne ? LOAD_IDLE_FRAMES : 1);
++    std::printf("Staging throttle: %llu MiB a frame while loading, rings at most %llu MiB, ring blocks "
++                "idle %llu frames go while loading (0: off)\n",
++                (unsigned long long)(load_upload_budget >> 20), (unsigned long long)(ring_max >> 20),
++                (unsigned long long)load_idle_frames);
+     Ring& ring = rings[u32(MemoryType::HostUncached)];
+     for (u64 i = 0; i < PREWARM_BLOCKS; ++i) {
+         auto& block = ring.blocks.emplace_back(Block{
+@@ -98,6 +125,7 @@ StagingBufferPool::~StagingBufferPool() = default;
+ 
+ StagingBufferRef StagingBufferPool::Request(u64 size, MemoryType type, u64 alignment,
+                                             bool deferred) {
++    NoteStaged(size, type); // DS3 port (0132)
+     Ring& ring = rings[u32(type)];
+     if (deferred || size > BLOCK_SIZE) {
+         return RequestLarge(size, type, deferred);
+@@ -255,8 +283,12 @@ void StagingBufferPool::LogDedicated() {
+             held += entry.held ? size : 0;
+         }
+     }
+-    const u64 activity = chunk_pieces + chunk_allocs + cap_freed + cap_over + ring_blocks_freed;
+-    if (bytes == 0 && activity == logged_activity) {
++    const u64 activity = chunk_pieces + chunk_allocs + cap_freed + cap_over + ring_blocks_freed +
++                         throttle_waits + ring_cap_waits;
++    // DS3 port (0132): a frame that staged a quarter of the load budget (16 MiB) or more is worth
++    // a line too (the per-frame peak below).
++    const u64 frame_peak = std::max(window_frame_peak, frame_staged);
++    if (bytes == 0 && activity == logged_activity && frame_peak < 16_MB) {
+         return;
+     }
+     logged_activity = activity;
+@@ -289,6 +321,18 @@ void StagingBufferPool::LogDedicated() {
+                 mib(std::max(window_peak, bytes)), mib(dedicated_peak), cap, n(chunked_uploads),
+                 n(chunk_pieces), mib(chunk_bytes), mib(chunked_bytes), n(chunk_allocs),
+                 n(chunk_waits), n(chunk_submits), n(cap_freed), n(cap_waits), n(cap_over));
++    // DS3 port (0132): the throttle (counts since the start; the waits of the last 10 s apart).
++    const u64 waits = throttle_waits + ring_cap_waits;
++    std::printf("Staging throttle: %s; per-frame staging peak %llu MiB in the last 10 s, %llu MiB "
++                "overall; %llu waits in the last 10 s, %llu overall (%llu for the load budget of "
++                "%llu MiB a frame, %llu for the ring cap of %llu MiB), %.1f ms waited, %llu ring "
++                "blocks freed after them; rings %llu MiB\n",
++                Loading() ? "loading" : "not loading", mib(frame_peak),
++                mib(std::max(frame_staged_peak, frame_staged)), n(waits - window_waits_logged),
++                n(waits), n(throttle_waits), mib(load_upload_budget), n(ring_cap_waits), mib(ring_max),
++                double(throttle_wait_ns) / 1e6, n(throttle_blocks_freed), mib(RingBytes()));
++    window_waits_logged = waits;
++    window_frame_peak = 0;
+     std::fflush(stdout);
+     window_peak = bytes;
+ }
+@@ -376,6 +420,7 @@ StagingBufferRef StagingBufferPool::RequestChunk(u64 size, MemoryType type) {
+                size, chunk_bytes);
+     auto& cache = large_caches[u32(type)];
+     last_load_frame = frame; // DS3 port: a chunked upload: a load streams
++    NoteStaged(size, type);  // DS3 port (0132)
+     // The chunk buffer the GPU used the longest ago: when it is not free, none is.
+     const auto find_oldest = [&cache] {
+         LargeBuffer* oldest{};
+@@ -446,10 +491,15 @@ void StagingBufferPool::FreeDeferred(const StagingBufferRef& ref) {
+ }
+ 
+ void StagingBufferPool::TickFrame() {
++    // DS3 port (0132): the frame's staged bytes (the throttle's budget is per frame).
++    frame_staged_peak = std::max(frame_staged_peak, frame_staged);
++    window_frame_peak = std::max(window_frame_peak, frame_staged);
++    frame_staged = 0;
++    throttle_staged = 0;
+     ++frame;
+     // DS3 port: each ring down to its own keep; idle blocks go sooner while a load streams.
+-    const bool loading = last_load_frame != 0 && frame - last_load_frame < LOAD_FRAMES;
+-    const u64 idle_frames = loading ? LOAD_IDLE_FRAMES : RING_IDLE_FRAMES;
++    const bool loading = Loading();
++    const u64 idle_frames = loading ? load_idle_frames : RING_IDLE_FRAMES;
+     for (size_t i = 0; i < NUM_TYPES; ++i) {
+         const u64 freed = TrimRing(rings[i], i == u32(MemoryType::HostUncached) ? keep_blocks
+                                                                                  : other_keep_blocks,
+@@ -496,6 +546,77 @@ void StagingBufferPool::TickFrame() {
+     PublishStats();
+ }
+ 
++bool StagingBufferPool::Loading() const noexcept {
++    return last_load_frame != 0 && frame - last_load_frame < LOAD_FRAMES;
++}
++
++u64 StagingBufferPool::RingBytes() const noexcept {
++    u64 blocks = 0;
++    for (const Ring& ring : rings) {
++        blocks += ring.blocks.size();
++    }
++    return blocks * BLOCK_SIZE;
++}
++
++u64 StagingBufferPool::TrimFreeRingBlocks(u64 target) {
++    // Blocks the GPU is done with, idle or not, over each ring's keep, the highest first, until
++    // the rings hold `target` bytes at most (down to the ring cap, not lower: blocks freed and
++    // made again cost their population each time). Throttle runs where no user holds a ring
++    // reservation whose copy is not recorded yet, so a block whose last tick is done is not read
++    // by work still to be recorded.
++    u64 freed = 0;
++    for (size_t i = 0; i < NUM_TYPES && RingBytes() > target; ++i) {
++        Ring& ring = rings[i];
++        const u64 keep = i == u32(MemoryType::HostUncached) ? keep_blocks : other_keep_blocks;
++        auto& blocks = ring.blocks;
++        for (size_t b = blocks.size(); b-- > 0 && blocks.size() > keep && RingBytes() > target;) {
++            if (!scheduler.IsFree(blocks[b].buffer->LastTick())) {
++                continue;
++            }
++            blocks.erase(blocks.begin() + b);
++            ++freed;
++            if (b < ring.current) {
++                --ring.current;
++            } else if (b == ring.current) {
++                ring.current = 0;
++            }
++        }
++        if (ring.current >= blocks.size()) {
++            ring.current = 0;
++        }
++    }
++    ring_blocks_freed += freed;
++    ring_blocks_freed_loading += Loading() ? freed : 0;
++    throttle_blocks_freed += freed;
++    return freed;
++}
++
++void StagingBufferPool::Throttle() {
++    const bool budget = load_upload_budget != 0 && throttle_staged >= load_upload_budget && Loading();
++    const bool rings_over = ring_max != 0 && RingBytes() > ring_max;
++    if (!budget && !rings_over) {
++        return;
++    }
++    if (!budget) {
++        // Over the ring cap: the blocks the GPU is done with go first, without waiting.
++        TrimFreeRingBlocks(ring_max);
++        if (RingBytes() <= ring_max) {
++            return;
++        }
++    }
++    // The current command buffer is submitted (Scheduler::Wait on the current tick) and waited
++    // for, as RequestChunk does when its chunk buffers are all in flight: every ring block and
++    // chunk buffer is free afterwards.
++    const auto start = std::chrono::steady_clock::now();
++    scheduler.Wait(scheduler.CurrentTick());
++    throttle_wait_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                             std::chrono::steady_clock::now() - start)
++                                             .count());
++    ++(budget ? throttle_waits : ring_cap_waits);
++    throttle_staged = 0;
++    TrimFreeRingBlocks(ring_max); // without a cap (0): every free block over the keeps
++}
++
+ u64 StagingBufferPool::TrimRing(Ring& ring, u64 keep, u64 idle_frames) {
+     auto& blocks = ring.blocks;
+     u64 freed = 0;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+index fad51ea..aac87c5 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+@@ -73,6 +73,18 @@ public:
+     /// Releases idle memory.
+     void TickFrame();
+ 
++    /// DS3 port: a load streams (a chunked upload, or an upload over a ring block, in the last
++    /// ~300 frames): the test the ring trimming uses since 0122.
++    [[nodiscard]] bool Loading() const noexcept;
++
++    /// DS3 port (0132): called where the caller holds no staging whose use it has not recorded yet
++    /// (the start of BufferCache::SynchronizeMemory, before any of its uploads). While a load
++    /// streams and BB_LOAD_UPLOAD_MB_PER_FRAME (64) MiB were staged in this frame since the last
++    /// wait, or whenever the rings hold over BB_STAGING_RING_MAX_MB (256), the current command
++    /// buffer is submitted and waited for: the staging it used is free for the next uploads (the
++    /// rings stop growing), and ring blocks over what each keeps go at once.
++    void Throttle();
++
+ private:
+     struct Block {
+         std::unique_ptr<VideoCore::StreamBuffer> buffer;
+@@ -148,6 +160,31 @@ private:
+     u64 window_peak = 0; ///< bytes, the most since the last line
+     u64 logged_activity = 0;
+     std::chrono::steady_clock::time_point last_log{};
++
++    // DS3 port (0132): the load-time throttle (Throttle). Counters are cumulative.
++    /// Bytes staged (uploads and detiling: not downloads) in this frame, and since the last wait.
++    void NoteStaged(u64 bytes, VideoCore::MemoryType type) noexcept {
++        if (type != VideoCore::MemoryType::HostCached) {
++            frame_staged += bytes;
++            throttle_staged += bytes;
++        }
++    }
++    /// Bytes of the ring blocks, all types.
++    [[nodiscard]] u64 RingBytes() const noexcept;
++    /// Frees ring blocks the GPU is done with over each ring's keep until the rings hold `target`
++    /// bytes at most; returns how many went.
++    u64 TrimFreeRingBlocks(u64 target);
++    u64 load_upload_budget = 0; ///< bytes a frame between waits while loading (0: no throttle)
++    u64 ring_max = 0;           ///< bytes all rings may hold before a wait (0: no cap)
++    u64 load_idle_frames = 0;   ///< frames a ring block idles before it goes while loading
++    u64 frame_staged = 0, throttle_staged = 0;
++    u64 frame_staged_peak = 0;  ///< bytes staged in one frame, the most so far
++    u64 window_frame_peak = 0;  ///< the same since the last LogDedicated line
++    u64 throttle_waits = 0;     ///< waits for the load budget
++    u64 ring_cap_waits = 0;     ///< waits for the ring cap
++    u64 throttle_blocks_freed = 0;
++    u64 throttle_wait_ns = 0;
++    u64 window_waits_logged = 0;
+ };
+ 
+ } // namespace Vulkan

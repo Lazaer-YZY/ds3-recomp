@@ -1,0 +1,187 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
+index 254be15..c9b02d1 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
+@@ -102,16 +102,31 @@ Facts Describe(const Ds3Camera& c) {
+     return f;
+ }
+ 
+-/// Another field of view, depth mapping or viewport (the reprojection's diagnostics).
+-bool ViewDiffers(const Ds3Camera& a, const Ds3Camera& b) {
++/// 0210: another viewport or depth mapping (the G-buffer pass's registers: exact values).
++bool ViewportDiffers(const Ds3Camera& a, const Ds3Camera& b) {
++    return a.viewport != b.viewport || a.zscale != b.zscale || a.zoffset != b.zoffset;
++}
++
++/// 0210: the larger change of the horizontal and vertical field of view, degrees. The near and far planes
++/// are not compared: derived from the float clip rows they are noisy while the camera turns (the far plane
++/// of 10000 read as 9986..10092 frame to frame on the Thor, 0206's resets in a third of the frames), and the
++/// reprojection uses the real matrices of both frames anyway.
++float FovChange(const Ds3Camera& a, const Ds3Camera& b) {
+     const Facts fa = Describe(a), fb = Describe(b);
+-    const auto rel = [](float p, float q) {
+-        return std::abs(p - q) > 1e-3f * std::max(std::abs(p), std::abs(q));
+-    };
+-    return std::abs(fa.vfov - fb.vfov) > 0.05f || std::abs(fa.hfov - fb.hfov) > 0.05f ||
+-           rel(fa.near_plane, fb.near_plane) || fa.far_infinite != fb.far_infinite ||
+-           (!fa.far_infinite && rel(fa.far_plane, fb.far_plane)) || a.viewport != b.viewport ||
+-           a.zscale != b.zscale || a.zoffset != b.zoffset;
++    return std::max(std::abs(fa.vfov - fb.vfov), std::abs(fa.hfov - fb.hfov));
++}
++
++/// 0210: DS3_TEMPORAL_RESET_FOV (degrees, default 3): a change of the field of view between two frames
++/// that is a cut. A zoom (aiming a bow, a cutscene lens) is in the reprojection already, both frames' matrices
++/// being exact; DS3's gameplay view is 70 x 43 degrees throughout, and a smooth zoom moves it by well under
++/// a degree a frame, while a cut to another camera with another lens jumps by several.
++float ResetFov() {
++    static const float degrees = [] {
++        const char* env = std::getenv("DS3_TEMPORAL_RESET_FOV");
++        const float value = env && env[0] ? float(std::atof(env)) : 3.0f;
++        return value > 0.0f ? value : 3.0f;
++    }();
++    return degrees;
+ }
+ 
+ /// The inverse of a 4x4 row-major matrix (Gauss-Jordan, partial pivoting); false when singular.
+@@ -405,7 +420,9 @@ bool Ds3Temporal::Prepare(Reprojection& out, const char*& why) {
+     out.previous = true;
+     out.still = frame.position == previous.position && frame.clip == previous.clip &&
+                 frame.viewport == previous.viewport;
+-    out.view_changed = ViewDiffers(frame, previous);
++    out.viewport_changed = ViewportDiffers(frame, previous);
++    out.fov_change = FovChange(frame, previous);
++    out.fov_cut = out.fov_change > ResetFov();
+     return true;
+ }
+ 
+@@ -809,7 +826,9 @@ void Ds3Temporal::EndFrame(bool upscaled, u32 width) {
+         frames_without = 0;
+         if (!said.valid) {
+             SayCamera(frame, "found");
+-        } else if (ViewDiffers(said, frame) && Allow(change_lines)) {
++        } else if ((ViewportDiffers(said, frame) || FovChange(said, frame) > 0.5f) && Allow(change_lines)) {
++            // 0210: the viewport, the depth mapping or the field of view by more than half a degree since
++            // the last line (not the noise of the near and far planes).
+             SayCamera(frame, "changed");
+         }
+         if (previous.valid) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
+index 701e012..0a388b8 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
+@@ -54,6 +54,10 @@
+ // previous camera, a frame before without GSR 2's upscale, another view size) and falls back to FSR 1 for a
+ // frame without what GSR 2 needs (the camera, the scene depth), and for the session when a pipeline or a format
+ // is missing. DS3_JITTER_SIGN=-1 (tests) gives GSR 2 the jitter with the other sign.
++// DS3 port (0210): "another field of view" is a change over DS3_TEMPORAL_RESET_FOV degrees (3), and the near
++// and far planes are no reason at all (FovChange, ViewportDiffers): they come out of the float clip rows with
++// noise while the camera turns, which reset the history in a third of the walking frames on the Thor. The
++// resets are counted by reason in the 600-frame line.
+ 
+ #pragma once
+ 
+@@ -131,7 +135,12 @@ public:
+         float jump = 0.0f;         ///< how far the camera moved since the previous frame (world units)
+         bool previous = false;     ///< a previous camera: else no motion (and a history reset)
+         bool still = false;        ///< the same camera and viewport as the previous frame
+-        bool view_changed = false; ///< another field of view or viewport than the previous frame's
++        /// 0210: another viewport or depth mapping than the previous frame's (exact register values).
++        bool viewport_changed = false;
++        /// 0210: the field of view's change (degrees), and whether it is over DS3_TEMPORAL_RESET_FOV (3): a
++        /// cut. The near and far planes are not compared (noisy from the float rows; the matrices are exact).
++        float fov_change = 0.0f;
++        bool fov_cut = false;
+     };
+     /// False without a camera in this frame (or with a singular one): `why` says which.
+     bool Prepare(Reprojection& out, const char*& why);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 4f15117..540578c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -8284,23 +8284,34 @@ void Rasterizer::Ds3StretchView(const char* why) {
+     } else if (temporal_wanted) {
+         ++ds3_counts.temporal_fallbacks; // (the target or the copy: said above)
+     }
+-    // 0206: GSR 2's history starts over after anything that breaks it.
++    // 0206: GSR 2's history starts over after anything that breaks it. 0210: only a cut: no previous
++    // camera, a frame before without GSR 2's upscale, another view size, a camera jump over
++    // DS3_TEMPORAL_RESET_M, another viewport or depth mapping, or a field of view change over
++    // DS3_TEMPORAL_RESET_FOV degrees (not the near and far planes' float noise: 0206 reset a third of
++    // the frames while walking). Counted by reason (the 600-frame line).
+     bool reset = false;
+     if (temporal) {
+         const auto& r = motion.reprojection;
+-        const char* why = !r.previous                                   ? "no previous camera"
+-                          : ds3_temporal_next != ds3_frame              ? "the frame before was not upscaled by GSR 2"
+-                          : ds3_temporal_size != std::array<u32, 2>{w, h} ? "another view size"
+-                          : r.jump > Ds3Temporal::ResetDistance()       ? "a camera jump"
+-                          : r.view_changed ? "another field of view, viewport or depth range"
+-                                           : nullptr;
+-        reset = why != nullptr;
++        const Ds3ResetReason reason =
++            !r.previous                                     ? Ds3ResetReason::NoCamera
++            : ds3_temporal_next != ds3_frame                ? Ds3ResetReason::NotUpscaled
++            : ds3_temporal_size != std::array<u32, 2>{w, h} ? Ds3ResetReason::ViewSize
++            : r.jump > Ds3Temporal::ResetDistance()         ? Ds3ResetReason::Jump
++            : r.viewport_changed                            ? Ds3ResetReason::Viewport
++            : r.fov_cut                                     ? Ds3ResetReason::Fov
++                                                            : Ds3ResetReason::None;
++        reset = reason != Ds3ResetReason::None;
+         if (reset) {
+             ++ds3_counts.temporal_resets;
++            ++ds3_counts.reset_reasons[u32(reason)];
++            static constexpr const char* reasons[] = {
++                "", "no previous camera", "the frame before was not upscaled by GSR 2", "another view size",
++                "a camera jump", "another viewport or depth mapping", "a field of view change"};
+             static u32 lines = 0;
+             if (++lines <= 24 || lines % 64 == 0) {
+-                std::printf("View upscale: GSR 2 history starts over: %s (camera moved %.2f; %u so far)\n", why,
+-                            double(r.jump), lines);
++                std::printf("View upscale: GSR 2 history starts over: %s (camera moved %.2f, field of view "
++                            "changed %.2f degrees; %u so far)\n",
++                            reasons[u32(reason)], double(r.jump), double(r.fov_change), lines);
+             }
+         }
+     }
+@@ -8911,10 +8922,15 @@ void Rasterizer::Ds3ViewFrameEnd(VAddr presented) {
+                     ds3_counts.motion_debug, ds3_counts.inplace, ds3_counts.inplace_refused,
+                     ds3_counts.gone);
+         if (ds3_upscale.mode == Ds3UpscaleMode::Temporal) {
+-            std::printf("View upscale: GSR 2 in the last 600 frames: %u upscales, %u history resets, %u frames "
+-                        "by FSR 1 instead; jitter %s\n",
+-                        ds3_counts.temporal, ds3_counts.temporal_resets, ds3_counts.temporal_fallbacks,
+-                        ds3_jitter_on ? "on" : "off");
++            const auto& why = ds3_counts.reset_reasons;
++            std::printf("View upscale: GSR 2 in the last 600 frames: %u upscales, %u history resets (no camera "
++                        "before %u, frame before not upscaled %u, view size %u, camera jump %u, viewport or "
++                        "depth mapping %u, field of view %u), %u frames by FSR 1 instead; jitter %s\n",
++                        ds3_counts.temporal, ds3_counts.temporal_resets,
++                        why[u32(Ds3ResetReason::NoCamera)], why[u32(Ds3ResetReason::NotUpscaled)],
++                        why[u32(Ds3ResetReason::ViewSize)], why[u32(Ds3ResetReason::Jump)],
++                        why[u32(Ds3ResetReason::Viewport)], why[u32(Ds3ResetReason::Fov)],
++                        ds3_counts.temporal_fallbacks, ds3_jitter_on ? "on" : "off");
+         }
+         ds3_counts = {};
+     }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 909f6c7..d85e27b 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -673,6 +673,8 @@ private:
+     std::array<u32, 2> ds3_temporal_size{};
+     bool ds3_aa_asked = false;
+     void Ds3TemporalAa(bool off);
++    /// DS3 port (0210): why GSR 2's history started over (Ds3Counts::reset_reasons).
++    enum class Ds3ResetReason : u8 { None, NoCamera, NotUpscaled, ViewSize, Jump, Viewport, Fov, Count };
+     u32 ds3_frame = 0;                   ///< frames taken by the presenter (Ds3ViewFrameEnd)
+     u32 ds3_trace_left = 0;              ///< DS3_VIEW_TRACE: lines left for this frame (0: untraced)
+     u32 ds3_traced_frames = 0;
+@@ -682,6 +684,8 @@ private:
+         u32 motion_debug = 0; ///< 0204: DS3_MOTION_DEBUG views
+         /// 0206: GSR 2 upscales, its history resets, frames FSR 1 did instead (no camera, ...).
+         u32 temporal = 0, temporal_resets = 0, temporal_fallbacks = 0;
++        /// 0210: the resets by Ds3ResetReason.
++        std::array<u32, u32(Ds3ResetReason::Count)> reset_reasons{};
+     } ds3_counts{};
+     /// Every draw, first: whether it writes the view's rectangle into a target that may take a
+     /// stretch, after stretching a pending rectangle it would otherwise draw over or read.

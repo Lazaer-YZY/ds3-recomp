@@ -1,0 +1,1374 @@
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index 796a385..0c92bd5 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -112,6 +112,9 @@ add_host_shader(ds3_fsr1.comp ds3_rcas_h_comp SAMPLE_RCAS=1 USE_HALF=1)
+ add_host_shader(ds3_fsr1.comp ds3_rcas_f_comp SAMPLE_RCAS=1 USE_HALF=0)
+ add_host_shader(ds3_fsr1.comp ds3_rcas_dn_h_comp SAMPLE_RCAS=1 USE_HALF=1 RCAS_DENOISE=1)
+ add_host_shader(ds3_fsr1.comp ds3_rcas_dn_f_comp SAMPLE_RCAS=1 USE_HALF=0 RCAS_DENOISE=1)
++# DS3 port (0204): the temporal upscaler's camera motion vectors (vk_ds3_temporal.cpp) and their debug view.
++add_host_shader(ds3_motion.comp ds3_motion_comp)
++add_host_shader(ds3_motion.comp ds3_motion_debug_comp DEBUG_VIEW=1)
+ add_host_shader(post_process.frag post_process_frag)
+ add_host_shader(camera_motion.comp camera_motion_comp)
+ add_host_shader(upscale_merge.comp upscale_merge_comp)
+diff --git a/gpu/shadps4/video_core/host_shaders/ds3_motion.comp b/gpu/shadps4/video_core/host_shaders/ds3_motion.comp
+new file mode 100644
+index 0000000..398b8fe
+--- /dev/null
++++ b/gpu/shadps4/video_core/host_shaders/ds3_motion.comp
+@@ -0,0 +1,97 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0204): camera motion vectors for Dark Souls III's temporal upscaler (vk_ds3_temporal.h), from the
++// scene depth and a 4x4 reprojection the CPU makes from the game's own camera (its G-buffer vertex shaders'
++// buffer 2: clip = rows * (world - camera position, 1)). Motion is in render pixels, previous - current, both
++// without the jitter (the convention of camera_motion.comp and of GSR 2's convert pass).
++// DEBUG_VIEW (DS3_MOTION_DEBUG=1|2|3): the view with the vectors as colours, the previous frame reprojected
++// through them, or their error (|reprojected previous - current| x 4); the current view is kept for the next
++// frame.
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++
++layout(local_size_x = 8, local_size_y = 8) in;
++
++#ifdef DEBUG_VIEW
++layout(binding = 0) uniform sampler2D color_tex;  // this frame's view (nearest)
++layout(binding = 1) uniform sampler2D motion_tex; // the motion pass's output (nearest)
++layout(binding = 2) uniform sampler2D prev_tex;   // the previous frame's view (linear)
++layout(binding = 3, rgba8) uniform writeonly image2D out_img;
++layout(binding = 4, rgba8) uniform writeonly image2D keep_img; // this frame's view, for the next one
++
++layout(push_constant) uniform Constants {
++    vec2 size;
++    vec2 jitter;          // this frame's viewport shift (pixels, x right, y down)
++    vec2 previous_jitter; // the previous frame's
++    uint mode;            // 1 vectors, 2 reprojected previous frame, 3 error
++    uint have_previous;   // prev_tex holds the previous frame
++} pc;
++
++void main() {
++    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
++    if (pixel.x >= int(pc.size.x) || pixel.y >= int(pc.size.y)) {
++        return;
++    }
++    const vec4 current = texelFetch(color_tex, pixel, 0);
++    imageStore(keep_img, pixel, current);
++    const vec2 motion = texelFetch(motion_tex, pixel, 0).xy;
++    vec3 result;
++    if (pc.mode == 1u) {
++        // Grey: no motion; red and green: x and y, 64 pixels to full scale.
++        result = mix(current.rgb, vec3(clamp(vec2(0.5) + motion / 128.0, 0.0, 1.0), 0.0), 0.75);
++    } else {
++        // Where this pixel's surface was in the previous frame's raster (its own jitter).
++        const vec2 previous = vec2(pixel) + 0.5 - pc.jitter + motion + pc.previous_jitter;
++        vec3 prev = vec3(0.0);
++        if (pc.have_previous != 0u && all(greaterThanEqual(previous, vec2(0.0))) &&
++            all(lessThan(previous, pc.size))) {
++            prev = textureLod(prev_tex, previous / pc.size, 0.0).rgb;
++        }
++        result = pc.mode == 2u ? prev : min(abs(prev - current.rgb) * 4.0, vec3(1.0));
++    }
++    imageStore(out_img, pixel, vec4(result, current.a));
++}
++#else
++layout(binding = 0) uniform texture2D depth_tex; // the scene depth (D32), 0..1
++layout(binding = 1, rg16f) uniform writeonly image2D motion_img;
++
++layout(push_constant) uniform Constants {
++    vec4 reproject[4];  // rows: this frame's (ndc x, y, z, 1) -> the previous frame's clip position
++    vec4 viewport;      // this frame's G-buffer viewport: x scale, x offset, y scale, y offset (pixels)
++    vec4 prev_viewport; // the previous frame's
++    vec2 depth_map;     // z scale, z offset: depth = offset + scale * ndc z
++    vec2 jitter;        // this frame's viewport shift (pixels, x right, y down)
++    uvec2 size;         // the scene (render) size
++    uint previous;      // 0: no previous camera, the motion is 0
++    uint pad;
++} pc;
++
++void main() {
++    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
++    if (any(greaterThanEqual(uvec2(pixel), pc.size))) {
++        return;
++    }
++    vec2 motion = vec2(0.0);
++    if (pc.previous != 0u) {
++        const float depth = texelFetch(depth_tex, pixel, 0).r;
++        // The pixel's centre without the jitter the scene was drawn with.
++        const vec2 window = vec2(pixel) + 0.5 - pc.jitter;
++        const vec4 ndc = vec4((window.x - pc.viewport.y) / pc.viewport.x,
++                              (window.y - pc.viewport.w) / pc.viewport.z,
++                              (depth - pc.depth_map.y) / pc.depth_map.x, 1.0);
++        const vec4 clip = vec4(dot(pc.reproject[0], ndc), dot(pc.reproject[1], ndc),
++                               dot(pc.reproject[2], ndc), dot(pc.reproject[3], ndc));
++        // Behind the previous camera (w <= 0): no usable vector; GSR 2's depth clip and colour box take it.
++        if (clip.w > 1e-6) {
++            const vec2 prev_ndc = clip.xy / clip.w;
++            const vec2 prev_window = vec2(pc.prev_viewport.y + pc.prev_viewport.x * prev_ndc.x,
++                                          pc.prev_viewport.w + pc.prev_viewport.z * prev_ndc.y);
++            motion = prev_window - window;
++            if (any(isnan(motion)) || any(isinf(motion))) {
++                motion = vec2(0.0);
++            }
++            motion = clamp(motion, vec2(-16384.0), vec2(16384.0));
++        }
++    }
++    imageStore(motion_img, pixel, vec4(motion, 0.0, 0.0));
++}
++#endif
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
+new file mode 100644
+index 0000000..f144d3b
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
+@@ -0,0 +1,687 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0204): the temporal upscaler's camera and motion vectors for Dark Souls III (vk_ds3_temporal.h).
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <utility>
++
++#include "video_core/host_shaders/ds3_motion_comp.h"
++#include "video_core/host_shaders/ds3_motion_debug_comp.h"
++#include "video_core/renderer_vulkan/vk_ds3_temporal.h"
++#include "video_core/renderer_vulkan/vk_instance.h"
++#include "video_core/renderer_vulkan/vk_platform.h"
++#include "video_core/renderer_vulkan/vk_scheduler.h"
++
++namespace Vulkan {
++
++namespace {
++
++/// ds3_motion.comp's push constants (the motion pass).
++struct MotionPush {
++    std::array<float, 16> reproject;
++    std::array<float, 4> viewport, prev_viewport;
++    std::array<float, 2> depth_map, jitter;
++    std::array<u32, 2> size;
++    u32 previous, pad;
++};
++static_assert(sizeof(MotionPush) == 128);
++
++/// ds3_motion.comp's push constants (DEBUG_VIEW).
++struct DebugPush {
++    std::array<float, 2> size, jitter, previous_jitter;
++    u32 mode, have_previous;
++};
++static_assert(sizeof(DebugPush) == 32);
++
++/// DS3_TEMPORAL_RESET_M: a camera jump (world units, metres) that is a cut, not motion.
++float ResetDistance() {
++    static const float distance = [] {
++        const char* env = std::getenv("DS3_TEMPORAL_RESET_M");
++        const float value = env && env[0] ? float(std::atof(env)) : 2.0f;
++        return value > 0.0f ? value : 2.0f;
++    }();
++    return distance;
++}
++
++/// Limits a kind of repeated line: the first 24, then every 64th.
++bool Allow(u32& count) {
++    ++count;
++    return count <= 24 || count % 64 == 0;
++}
++
++/// The field of view, near and far plane of a camera, from its clip rows (diagnostics).
++struct Facts {
++    float vfov = 0, hfov = 0; ///< degrees
++    float near_plane = 0, far_plane = 0;
++    bool far_infinite = false;
++};
++Facts Describe(const Ds3Camera& c) {
++    const auto row = [&](int r) {
++        return std::array<double, 4>{c.clip[r * 4 + 0], c.clip[r * 4 + 1], c.clip[r * 4 + 2],
++                                     c.clip[r * 4 + 3]};
++    };
++    const auto length = [](const std::array<double, 4>& v) {
++        return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
++    };
++    const auto x = row(0), y = row(1), z = row(2), w = row(3);
++    const double wl = length(w);
++    Facts f{};
++    if (!(wl > 0.0) || !(length(x) > 0.0) || !(length(y) > 0.0)) {
++        return f;
++    }
++    constexpr double degrees = 180.0 / 3.14159265358979323846;
++    f.hfov = float(2.0 * std::atan(wl / length(x)) * degrees);
++    f.vfov = float(2.0 * std::atan(wl / length(y)) * degrees);
++    // Along the view axis t: w = |w| t + w.w, z = a t + z.w (a: z's part along the axis).
++    const double a = (z[0] * w[0] + z[1] * w[1] + z[2] * w[2]) / wl;
++    const auto distance = [&](double ndc_z, bool& infinite) {
++        const double denominator = a - ndc_z * wl;
++        infinite = std::abs(denominator) < 1e-7 * std::max(std::abs(a), 1e-30);
++        return infinite ? 0.0 : (ndc_z * w[3] - z[3]) / denominator;
++    };
++    const double zscale = c.zscale != 0.0f ? double(c.zscale) : 1.0;
++    bool unused = false;
++    f.near_plane = float(distance((0.0 - c.zoffset) / zscale, unused));
++    f.far_plane = float(distance((1.0 - c.zoffset) / zscale, f.far_infinite));
++    return f;
++}
++
++/// Another field of view, depth mapping or viewport (the reprojection's diagnostics).
++bool ViewDiffers(const Ds3Camera& a, const Ds3Camera& b) {
++    const Facts fa = Describe(a), fb = Describe(b);
++    const auto rel = [](float p, float q) {
++        return std::abs(p - q) > 1e-3f * std::max(std::abs(p), std::abs(q));
++    };
++    return std::abs(fa.vfov - fb.vfov) > 0.05f || std::abs(fa.hfov - fb.hfov) > 0.05f ||
++           rel(fa.near_plane, fb.near_plane) || fa.far_infinite != fb.far_infinite ||
++           (!fa.far_infinite && rel(fa.far_plane, fb.far_plane)) || a.viewport != b.viewport ||
++           a.zscale != b.zscale || a.zoffset != b.zoffset;
++}
++
++/// The inverse of a 4x4 row-major matrix (Gauss-Jordan, partial pivoting); false when singular.
++bool Invert(const std::array<double, 16>& m, std::array<double, 16>& out) {
++    std::array<double, 32> a{};
++    for (int r = 0; r < 4; ++r) {
++        for (int c = 0; c < 4; ++c) {
++            a[r * 8 + c] = m[r * 4 + c];
++        }
++        a[r * 8 + 4 + r] = 1.0;
++    }
++    for (int col = 0; col < 4; ++col) {
++        int pivot = col;
++        for (int r = col + 1; r < 4; ++r) {
++            if (std::abs(a[r * 8 + col]) > std::abs(a[pivot * 8 + col])) {
++                pivot = r;
++            }
++        }
++        if (!(std::abs(a[pivot * 8 + col]) > 1e-30)) {
++            return false;
++        }
++        if (pivot != col) {
++            for (int c = 0; c < 8; ++c) {
++                std::swap(a[col * 8 + c], a[pivot * 8 + c]);
++            }
++        }
++        const double inv = 1.0 / a[col * 8 + col];
++        for (int c = 0; c < 8; ++c) {
++            a[col * 8 + c] *= inv;
++        }
++        for (int r = 0; r < 4; ++r) {
++            if (r == col) {
++                continue;
++            }
++            const double f = a[r * 8 + col];
++            for (int c = 0; c < 8; ++c) {
++                a[r * 8 + c] -= f * a[col * 8 + c];
++            }
++        }
++    }
++    for (int r = 0; r < 4; ++r) {
++        for (int c = 0; c < 4; ++c) {
++            out[r * 4 + c] = a[r * 8 + 4 + c];
++        }
++    }
++    return true;
++}
++
++std::array<double, 16> Multiply(const std::array<double, 16>& a, const std::array<double, 16>& b) {
++    std::array<double, 16> out{};
++    for (int r = 0; r < 4; ++r) {
++        for (int c = 0; c < 4; ++c) {
++            double v = 0.0;
++            for (int k = 0; k < 4; ++k) {
++                v += a[r * 4 + k] * b[k * 4 + c];
++            }
++            out[r * 4 + c] = v;
++        }
++    }
++    return out;
++}
++
++/// A compute pipeline from SPIR-V, or null (said) when the driver refuses it: the upscaler then
++/// falls back instead of stopping the game.
++vk::UniquePipeline MakeCompute(vk::Device device, std::span<const u32> code, vk::PipelineLayout layout,
++                               const char* name) {
++    auto module = device.createShaderModuleUnique({
++        .codeSize = code.size() * sizeof(u32),
++        .pCode = code.data(),
++    });
++    if (module.result != vk::Result::eSuccess) {
++        std::printf("Temporal: the shader module of %s could not be made (%s)\n", name,
++                    vk::to_string(module.result).c_str());
++        return {};
++    }
++    auto pipeline = device.createComputePipelineUnique(
++        {}, vk::ComputePipelineCreateInfo{
++                .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
++                          .module = *module.value,
++                          .pName = "main"},
++                .layout = layout,
++            });
++    if (pipeline.result != vk::Result::eSuccess) {
++        std::printf("Temporal: the pipeline of %s could not be made (%s)\n", name,
++                    vk::to_string(pipeline.result).c_str());
++        return {};
++    }
++    SetObjectName(device, *pipeline.value, "{}", name);
++    return std::move(pipeline.value);
++}
++
++/// A push-descriptor set layout and a pipeline layout with `push` bytes of push constants.
++bool MakeLayouts(vk::Device device, std::span<const vk::DescriptorType> types, u32 push,
++                 vk::UniqueDescriptorSetLayout& set_layout, vk::UniquePipelineLayout& layout) {
++    std::array<vk::DescriptorSetLayoutBinding, 8> bindings{};
++    for (u32 i = 0; i < types.size(); ++i) {
++        bindings[i] = {.binding = i,
++                       .descriptorType = types[i],
++                       .descriptorCount = 1,
++                       .stageFlags = vk::ShaderStageFlagBits::eCompute};
++    }
++    auto set = device.createDescriptorSetLayoutUnique({
++        .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
++        .bindingCount = u32(types.size()),
++        .pBindings = bindings.data(),
++    });
++    if (set.result != vk::Result::eSuccess) {
++        return false;
++    }
++    set_layout = std::move(set.value);
++    const vk::PushConstantRange range{vk::ShaderStageFlagBits::eCompute, 0, push};
++    auto pipeline_layout = device.createPipelineLayoutUnique({
++        .setLayoutCount = 1,
++        .pSetLayouts = &*set_layout,
++        .pushConstantRangeCount = 1,
++        .pPushConstantRanges = &range,
++    });
++    if (pipeline_layout.result != vk::Result::eSuccess) {
++        return false;
++    }
++    layout = std::move(pipeline_layout.value);
++    return true;
++}
++
++} // namespace
++
++Ds3Temporal::Ds3Temporal(const Instance& instance_, Scheduler& scheduler_)
++    : instance{instance_}, scheduler{scheduler_}, device{instance_.GetDevice()} {
++    const auto sampler = [&](vk::Filter filter) {
++        return Check<"create the DS3 temporal upscaler's sampler">(device.createSamplerUnique({
++            .magFilter = filter,
++            .minFilter = filter,
++            .mipmapMode = vk::SamplerMipmapMode::eNearest,
++            .addressModeU = vk::SamplerAddressMode::eClampToEdge,
++            .addressModeV = vk::SamplerAddressMode::eClampToEdge,
++            .addressModeW = vk::SamplerAddressMode::eClampToEdge,
++            .maxAnisotropy = 1.0f,
++            .minLod = 0.0f,
++            .maxLod = 0.0f,
++        }));
++    };
++    nearest = sampler(vk::Filter::eNearest);
++    linear = sampler(vk::Filter::eLinear);
++}
++
++Ds3Temporal::~Ds3Temporal() {
++    for (auto& entry : depth_views) {
++        if (entry.view) {
++            device.destroyImageView(entry.view);
++        }
++    }
++}
++
++u32 Ds3Temporal::DebugMode() noexcept {
++    static const u32 mode = [] {
++        const char* env = std::getenv("DS3_MOTION_DEBUG");
++        const u32 value = env && env[0] >= '1' && env[0] <= '3' && !env[1] ? u32(env[0] - '0') : 0u;
++        if (value) {
++            std::printf("Temporal motion: DS3_MOTION_DEBUG=%u: the view shows %s instead of the scene "
++                        "(scaled by FSR 1 EASU)\n",
++                        value,
++                        value == 1   ? "the motion vectors (grey: none; red, green: x, y; 64 px full scale)"
++                        : value == 2 ? "the previous frame reprojected through the motion vectors"
++                                     : "the reprojection's error (|reprojected previous - current| x 4)");
++        }
++        return value;
++    }();
++    return mode;
++}
++
++bool Ds3Temporal::CameraLog() noexcept {
++    static const bool on = [] {
++        const char* env = std::getenv("DS3_CAMERA_LOG");
++        return env && env[0] == '1';
++    }();
++    return on;
++}
++
++void Ds3Temporal::NoteCamera(const Ds3Camera& camera) {
++    if (!frame.valid) {
++        frame = camera;
++        return;
++    }
++    if (camera.position != frame.position || camera.clip != frame.clip) {
++        ++other_cameras;
++    }
++}
++
++void Ds3Temporal::SayCamera(const Ds3Camera& c, const char* what) {
++    const Facts f = Describe(c);
++    char far_text[32];
++    if (f.far_infinite) {
++        std::snprintf(far_text, sizeof(far_text), "infinite");
++    } else {
++        std::snprintf(far_text, sizeof(far_text), "%.1f", double(f.far_plane));
++    }
++    std::printf("Temporal camera: %s: vs %016llx buffer 2 (position words 12..14, clip rows 96..111), field of "
++                "view %.1f x %.1f degrees, near %.3f, far %s, G-buffer viewport %.0fx%.0f at %.0f,%.0f (y %s), "
++                "depth = %.3f + %.3f z/w, at %.2f %.2f %.2f\n",
++                what, static_cast<unsigned long long>(c.shader), double(f.hfov), double(f.vfov),
++                double(f.near_plane), far_text, double(std::abs(2.0f * c.viewport[0])),
++                double(std::abs(2.0f * c.viewport[2])), double(c.viewport[1] - std::abs(c.viewport[0])),
++                double(c.viewport[3] - std::abs(c.viewport[2])), c.viewport[2] < 0.0f ? "flipped" : "down",
++                double(c.zoffset), double(c.zscale), double(c.position[0]), double(c.position[1]),
++                double(c.position[2]));
++    said = c;
++}
++
++bool Ds3Temporal::Prepare(Reprojection& out, const char*& why) {
++    if (!frame.valid) {
++        why = "no camera this frame (no G-buffer draw of vs 612549bc or fd44ce67 with a readable buffer 2)";
++        return false;
++    }
++    std::array<double, 16> current{}, inverse{};
++    for (int i = 0; i < 16; ++i) {
++        current[i] = frame.clip[i];
++    }
++    if (!Invert(current, inverse)) {
++        why = "the camera's clip matrix is singular";
++        return false;
++    }
++    out = {};
++    out.viewport = frame.viewport;
++    out.prev_viewport = frame.viewport;
++    out.zscale = frame.zscale != 0.0f ? frame.zscale : 1.0f;
++    out.zoffset = frame.zoffset;
++    out.vertical_fov = float(Describe(frame).vfov * (3.14159265358979323846 / 180.0));
++    if (!(out.vertical_fov > 0.0f)) {
++        out.vertical_fov = 1.0f;
++    }
++    for (int i = 0; i < 16; ++i) {
++        out.matrix[i] = i % 5 == 0 ? 1.0f : 0.0f;
++    }
++    if (!previous.valid) {
++        return true;
++    }
++    // The previous camera's clip position of the point this one sees at (ndc x, y, z): back to the
++    // current camera-relative position, moved to the previous camera's, through its rows.
++    std::array<double, 16> move{};
++    for (int i = 0; i < 4; ++i) {
++        move[i * 5] = 1.0;
++    }
++    std::array<double, 3> delta{};
++    for (int i = 0; i < 3; ++i) {
++        delta[i] = double(frame.position[i]) - double(previous.position[i]);
++        move[i * 4 + 3] = delta[i];
++    }
++    std::array<double, 16> prev{};
++    for (int i = 0; i < 16; ++i) {
++        prev[i] = previous.clip[i];
++    }
++    const auto matrix = Multiply(prev, Multiply(move, inverse));
++    for (int i = 0; i < 16; ++i) {
++        out.matrix[i] = float(matrix[i]);
++    }
++    out.prev_viewport = previous.viewport;
++    out.jump = float(std::sqrt(delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]));
++    out.previous = true;
++    out.still = frame.position == previous.position && frame.clip == previous.clip &&
++                frame.viewport == previous.viewport;
++    out.view_changed = ViewDiffers(frame, previous);
++    return true;
++}
++
++vk::ImageView Ds3Temporal::DepthView(vk::Image image, u64 uid, vk::Format format) {
++    for (const auto& entry : depth_views) {
++        if (entry.view && entry.image == image && entry.uid == uid && entry.format == format) {
++            return entry.view;
++        }
++    }
++    auto& entry = depth_views[depth_view_next];
++    depth_view_next = (depth_view_next + 1) % u32(depth_views.size());
++    if (entry.view) {
++        scheduler.DeferOperation(
++            [device = device, view = entry.view] { device.destroyImageView(view); });
++        entry = {};
++    }
++    auto view = device.createImageView({
++        .image = image,
++        .viewType = vk::ImageViewType::e2D,
++        .format = format,
++        .subresourceRange = {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1},
++    });
++    if (view.result != vk::Result::eSuccess) {
++        return {};
++    }
++    entry = {image, uid, format, view.value};
++    return entry.view;
++}
++
++void Ds3Temporal::MakeImage(VideoCore::UniqueImage& image, vk::UniqueImageView& view, vk::Format format,
++                            u32 w, u32 h, const char* name) {
++    if (image) {
++        // Submitted frames may still use it: destroyed once the GPU is past them.
++        scheduler.DeferOperation([old = std::move(image), old_view = std::move(view)]() mutable {
++            old_view.reset();
++            old.Destroy();
++        });
++    }
++    image = VideoCore::UniqueImage(device, instance.GetAllocator());
++    image.Create(vk::ImageCreateInfo{
++        .imageType = vk::ImageType::e2D,
++        .format = format,
++        .extent = {w, h, 1},
++        .mipLevels = 1,
++        .arrayLayers = 1,
++        .samples = vk::SampleCountFlagBits::e1,
++        .tiling = vk::ImageTiling::eOptimal,
++        .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
++        .initialLayout = vk::ImageLayout::eUndefined,
++    });
++    SetObjectName(device, static_cast<vk::Image>(image), "{} {}x{}", name, w, h);
++    view = Check<"create a DS3 temporal upscaler image view">(device.createImageViewUnique({
++        .image = image,
++        .viewType = vk::ImageViewType::e2D,
++        .format = format,
++        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
++    }));
++}
++
++bool Ds3Temporal::MakeMotionPipeline() {
++    if (motion_pipeline) {
++        return true;
++    }
++    if (motion_failed) {
++        return false;
++    }
++    static constexpr std::array types{vk::DescriptorType::eSampledImage, vk::DescriptorType::eStorageImage};
++    if (MakeLayouts(device, types, sizeof(MotionPush), motion_set_layout, motion_layout)) {
++        motion_pipeline = MakeCompute(device, DS3_MOTION_COMP, *motion_layout, "ds3_motion.comp");
++    }
++    motion_failed = !motion_pipeline;
++    if (motion_failed) {
++        std::printf("Temporal motion: the motion pass's pipeline could not be made: no temporal upscaling "
++                    "this run\n");
++    }
++    return !motion_failed;
++}
++
++bool Ds3Temporal::Ready(bool debug) {
++    return MakeMotionPipeline() && (!debug || MakeDebugPipeline());
++}
++
++bool Ds3Temporal::MakeDebugPipeline() {
++    if (debug_pipeline) {
++        return true;
++    }
++    if (debug_failed) {
++        return false;
++    }
++    static constexpr std::array types{
++        vk::DescriptorType::eCombinedImageSampler, vk::DescriptorType::eCombinedImageSampler,
++        vk::DescriptorType::eCombinedImageSampler, vk::DescriptorType::eStorageImage,
++        vk::DescriptorType::eStorageImage};
++    if (MakeLayouts(device, types, sizeof(DebugPush), debug_set_layout, debug_layout)) {
++        debug_pipeline =
++            MakeCompute(device, DS3_MOTION_DEBUG_COMP, *debug_layout, "ds3_motion.comp [debug view]");
++    }
++    debug_failed = !debug_pipeline;
++    if (debug_failed) {
++        std::printf("Temporal motion: the debug view's pipeline could not be made: no DS3_MOTION_DEBUG view\n");
++    }
++    return !debug_failed;
++}
++
++bool Ds3Temporal::RecordMotion(const Reprojection& r, vk::ImageView depth, u32 w, u32 h,
++                               std::array<float, 2> jitter) {
++    if (!MakeMotionPipeline() || !depth) {
++        return false;
++    }
++    if (!motion_image || motion_w != w || motion_h != h) {
++        MakeImage(motion_image, motion_view, vk::Format::eR16G16Sfloat, w, h, "DS3 temporal motion");
++        motion_w = w;
++        motion_h = h;
++    }
++    if (!motion_said) {
++        motion_said = true;
++        std::printf("Temporal motion: camera vectors for %ux%u from the scene depth and the game's camera "
++                    "(ds3_motion.comp, RG16F, previous - current in render pixels); characters, weapons and "
++                    "effects get the camera's vectors only\n",
++                    w, h);
++    }
++    const MotionPush push{
++        .reproject = r.matrix,
++        .viewport = r.viewport,
++        .prev_viewport = r.prev_viewport,
++        .depth_map = {r.zscale, r.zoffset},
++        .jitter = jitter,
++        .size = {w, h},
++        .previous = r.previous ? 1u : 0u,
++        .pad = 0,
++    };
++    scheduler.Record([pipeline = *motion_pipeline, layout = *motion_layout,
++                      image = static_cast<vk::Image>(motion_image), view = *motion_view, depth, push, w,
++                      h](vk::CommandBuffer cmd) {
++        const vk::ImageSubresourceRange color{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
++        // Rewritten whole: its last use (the previous frame's readers) only has to be over.
++        vk::ImageMemoryBarrier2 barrier{
++            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
++            .srcAccessMask = vk::AccessFlagBits2::eNone,
++            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
++            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
++            .oldLayout = vk::ImageLayout::eUndefined,
++            .newLayout = vk::ImageLayout::eGeneral,
++            .image = image,
++            .subresourceRange = color,
++        };
++        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
++        const vk::DescriptorImageInfo depth_info{.imageView = depth,
++                                                 .imageLayout = vk::ImageLayout::eGeneral};
++        const vk::DescriptorImageInfo motion_info{.imageView = view,
++                                                  .imageLayout = vk::ImageLayout::eGeneral};
++        const std::array<vk::WriteDescriptorSet, 2> writes{{
++            {.dstBinding = 0,
++             .descriptorCount = 1,
++             .descriptorType = vk::DescriptorType::eSampledImage,
++             .pImageInfo = &depth_info},
++            {.dstBinding = 1,
++             .descriptorCount = 1,
++             .descriptorType = vk::DescriptorType::eStorageImage,
++             .pImageInfo = &motion_info},
++        }};
++        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
++        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
++        cmd.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
++        cmd.dispatch((w + 7) / 8, (h + 7) / 8, 1);
++        barrier.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader;
++        barrier.srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite;
++        barrier.dstAccessMask =
++            vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead;
++        barrier.oldLayout = vk::ImageLayout::eGeneral;
++        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
++    });
++    return true;
++}
++
++vk::ImageView Ds3Temporal::RecordDebug(vk::ImageView color, u32 w, u32 h, std::array<float, 2> jitter,
++                                       std::array<float, 2> previous_jitter) {
++    const u32 mode = DebugMode();
++    if (!mode || !motion_image || motion_w != w || motion_h != h || !MakeDebugPipeline()) {
++        return {};
++    }
++    if (!debug_image || debug_w != w || debug_h != h) {
++        MakeImage(debug_image, debug_view, vk::Format::eR8G8B8A8Unorm, w, h, "DS3 motion debug view");
++        for (u32 i = 0; i < 2; ++i) {
++            MakeImage(keep_image[i], keep_view[i], vk::Format::eR8G8B8A8Unorm, w, h,
++                      "DS3 motion debug previous view");
++        }
++        debug_w = w;
++        debug_h = h;
++        debug_frame = ~0ull;
++    }
++    const bool have_previous = debug_frame != ~0ull && debug_frame + 1 == frames;
++    debug_frame = frames;
++    const u32 write = keep_index, read = keep_index ^ 1u;
++    keep_index ^= 1u;
++    const DebugPush push{
++        .size = {float(w), float(h)},
++        .jitter = jitter,
++        .previous_jitter = previous_jitter,
++        .mode = mode,
++        .have_previous = have_previous ? 1u : 0u,
++    };
++    scheduler.Record([pipeline = *debug_pipeline, layout = *debug_layout, nearest = *nearest,
++                      linear = *linear, color, motion = *motion_view,
++                      out = static_cast<vk::Image>(debug_image), out_view = *debug_view,
++                      keep = static_cast<vk::Image>(keep_image[write]), keep_view = *keep_view[write],
++                      prev = static_cast<vk::Image>(keep_image[read]), prev_view = *keep_view[read],
++                      have_previous, push, w, h](vk::CommandBuffer cmd) {
++        const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
++        const auto all = vk::PipelineStageFlagBits2::eAllCommands;
++        const auto compute = vk::PipelineStageFlagBits2::eComputeShader;
++        std::array<vk::ImageMemoryBarrier2, 3> before{{
++            {.srcStageMask = all,
++             .dstStageMask = compute,
++             .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
++             .oldLayout = vk::ImageLayout::eUndefined,
++             .newLayout = vk::ImageLayout::eGeneral,
++             .image = out,
++             .subresourceRange = range},
++            {.srcStageMask = all,
++             .dstStageMask = compute,
++             .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
++             .oldLayout = vk::ImageLayout::eUndefined,
++             .newLayout = vk::ImageLayout::eGeneral,
++             .image = keep,
++             .subresourceRange = range},
++            // The previous frame's view: written by the previous debug pass (else undefined, unread).
++            {.srcStageMask = compute,
++             .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
++             .dstStageMask = compute,
++             .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
++             .oldLayout = have_previous ? vk::ImageLayout::eGeneral : vk::ImageLayout::eUndefined,
++             .newLayout = vk::ImageLayout::eGeneral,
++             .image = prev,
++             .subresourceRange = range},
++        }};
++        cmd.pipelineBarrier2({.imageMemoryBarrierCount = u32(before.size()),
++                              .pImageMemoryBarriers = before.data()});
++        const vk::DescriptorImageInfo infos[5] = {
++            {.sampler = nearest, .imageView = color, .imageLayout = vk::ImageLayout::eGeneral},
++            {.sampler = nearest, .imageView = motion, .imageLayout = vk::ImageLayout::eGeneral},
++            {.sampler = linear, .imageView = prev_view, .imageLayout = vk::ImageLayout::eGeneral},
++            {.imageView = out_view, .imageLayout = vk::ImageLayout::eGeneral},
++            {.imageView = keep_view, .imageLayout = vk::ImageLayout::eGeneral},
++        };
++        std::array<vk::WriteDescriptorSet, 5> writes{};
++        for (u32 i = 0; i < 5; ++i) {
++            writes[i] = {.dstBinding = i,
++                         .descriptorCount = 1,
++                         .descriptorType = i < 3 ? vk::DescriptorType::eCombinedImageSampler
++                                                 : vk::DescriptorType::eStorageImage,
++                         .pImageInfo = &infos[i]};
++        }
++        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
++        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
++        cmd.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
++        cmd.dispatch((w + 7) / 8, (h + 7) / 8, 1);
++        // The output to FSR 1's EASU (sampled); the kept view stays General for the next frame.
++        const vk::ImageMemoryBarrier2 after{
++            .srcStageMask = compute,
++            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
++            .dstStageMask = compute,
++            .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
++            .oldLayout = vk::ImageLayout::eGeneral,
++            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
++            .image = out,
++            .subresourceRange = range,
++        };
++        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &after});
++    });
++    return *debug_view;
++}
++
++void Ds3Temporal::EndFrame() {
++    ++frames;
++    static u32 lost_lines = 0, jump_lines = 0, change_lines = 0;
++    if (frame.valid) {
++        if (frames_without && said.valid && Allow(lost_lines)) {
++            std::printf("Temporal camera: back after %u frames without one\n", frames_without);
++        }
++        frames_without = 0;
++        if (!said.valid) {
++            SayCamera(frame, "found");
++        } else if (ViewDiffers(said, frame) && Allow(change_lines)) {
++            SayCamera(frame, "changed");
++        }
++        if (previous.valid) {
++            float jump = 0.0f;
++            for (int i = 0; i < 3; ++i) {
++                const float d = frame.position[i] - previous.position[i];
++                jump += d * d;
++            }
++            jump = std::sqrt(jump);
++            largest_jump = std::max(largest_jump, jump);
++            if (jump > ResetDistance() && Allow(jump_lines)) {
++                std::printf("Temporal camera: a jump of %.2f between two frames (over DS3_TEMPORAL_RESET_M="
++                            "%.1f: a cut, a warp or a respawn), to %.2f %.2f %.2f\n",
++                            double(jump), double(ResetDistance()), double(frame.position[0]),
++                            double(frame.position[1]), double(frame.position[2]));
++            }
++        }
++        if (CameraLog()) {
++            using Clock = std::chrono::steady_clock;
++            static auto next = Clock::now();
++            if (const auto now = Clock::now(); now >= next) {
++                next = now + std::chrono::seconds(2);
++                const Facts f = Describe(frame);
++                std::printf("Temporal camera: at %.3f %.3f %.3f, largest jump %.3f in 2 s, field of view %.2f "
++                            "degrees, %u G-buffer draws this frame with another camera\n",
++                            double(frame.position[0]), double(frame.position[1]), double(frame.position[2]),
++                            double(largest_jump), double(f.vfov), other_cameras);
++                largest_jump = 0.0f;
++            }
++        }
++    } else if (frames_without++ == 0 && said.valid && Allow(lost_lines)) {
++        std::printf("Temporal camera: none this frame (no G-buffer draw of vs 612549bc or fd44ce67: a loading "
++                    "screen, a menu or a cut?)\n");
++    }
++    previous = frame;
++    frame = {};
++    other_cameras = 0;
++}
++
++} // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
+new file mode 100644
+index 0000000..50c1da8
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
+@@ -0,0 +1,162 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0204): the camera and the camera motion vectors of Dark Souls III's temporal upscaler, which is to
++// reconstruct the finished view where the view stretch scales it to 1920x1080 (vk_rasterizer.cpp, "View
++// stretch"; the DS3 repo's docs/design/ds3_temporal_upscaler.md, placement A).
++//
++// The camera. DS3 has no velocity buffer the upscaler can use (its motion blur's is half size, 8 bits a vector,
++// objects only, and not written with the blur off), so the vectors come from the scene depth and the camera.
++// The G-buffer's vertex shaders (vs 612549bc, the map pieces, and fd44ce67) read it from their buffer 2: the
++// camera position at words 12..14 and the camera-relative view-projection at words 96..111 (rows x, y, z, w;
++// clip = rows * (world - camera, 1); vk_cull_bounds.h decoded it for the culling, checked against the GPU's
++// clipper). The first such draw of a frame in a G-buffer pass (5 or more colour targets, a depth at least the
++// view's size) gives the frame's camera, with that pass's viewport and depth range (Rasterizer::Ds3NoteCamera);
++// its depth is the scene depth. The game keeps no previous camera there: this class keeps it.
++//
++// The reprojection (Prepare, on the CPU in double precision): previous clip = VP_prev * T(camera - camera_prev)
++// * VP^-1 * (ndc x, y, z, 1). The matrices are camera-relative, so float precision holds far from the world's
++// origin, and homogeneous coordinates keep the sky (depth 1) right whatever the far plane.
++//
++// The motion pass (RecordMotion; host_shaders/ds3_motion.comp): per render pixel, its depth back through the
++// G-buffer pass's viewport and depth range (the jitter taken out) and the reprojection: previous - current in
++// render pixels (the convention of camera_motion.comp and of GSR 2's convert pass), RG16F, the view's size.
++// Objects (characters, weapons, cloth) get the camera's vectors only.
++//
++// Diagnostics (read once): DS3_MOTION_DEBUG=1|2|3 shows, instead of the view, the vectors as colours (grey: none;
++// red and green: x and y, 64 pixels to full scale), the previous frame reprojected through them, or their error
++// (|reprojected previous - current| x 4), scaled to 1920x1080 by FSR 1's EASU: with the camera turning and walking,
++// static geometry should stay put in 2 and dark in 3 (the design's check: under half a pixel). "Temporal camera:"
++// lines: the camera found (its shader, field of view, near and far plane, viewport, depth), each change of them,
++// lost and found again, jumps over DS3_TEMPORAL_RESET_M (2 world units, metres); DS3_CAMERA_LOG=1 also its
++// position and largest jump every 2 s and the frame's G-buffer draws whose camera differs from the first.
++// "Temporal motion:" lines: the motion pass's state at its first use and when it changes.
++
++#pragma once
++
++#include <array>
++#include <memory>
++#include <span>
++
++#include "common/types.h"
++#include "video_core/renderer_vulkan/vk_common.h"
++#include "video_core/texture_cache/image.h"
++
++namespace Vulkan {
++
++class Instance;
++class Scheduler;
++
++/// One frame's camera as a G-buffer vertex shader reads it (buffer 2), with its pass's viewport.
++struct Ds3Camera {
++    std::array<float, 3> position{}; ///< words 12..14: the point the geometry is made relative to
++    std::array<float, 16> clip{};    ///< words 96..111: rows x, y, z, w of (world - position, 1) -> clip
++    std::array<float, 4> viewport{}; ///< x scale, x offset, y scale, y offset: window = offset + scale * ndc
++    float zscale = 1.0f, zoffset = 0.0f; ///< depth = zoffset + zscale * z / w
++    u64 shader = 0;                      ///< the vertex shader it was read from
++    bool valid = false;
++};
++
++class Ds3Temporal {
++public:
++    Ds3Temporal(const Instance& instance, Scheduler& scheduler);
++    ~Ds3Temporal();
++    Ds3Temporal(const Ds3Temporal&) = delete;
++    Ds3Temporal& operator=(const Ds3Temporal&) = delete;
++
++    /// DS3_MOTION_DEBUG: 0 off, 1 the vectors, 2 the previous frame reprojected, 3 the error.
++    [[nodiscard]] static u32 DebugMode() noexcept;
++    /// DS3_CAMERA_LOG=1.
++    [[nodiscard]] static bool CameraLog() noexcept;
++
++    /// The motion pass's pipeline (and the debug view's, `debug`), made at the first call: false when the
++    /// driver refused one (said once).
++    bool Ready(bool debug);
++
++    /// A G-buffer draw's camera: the frame's first one is the frame's camera (DS3_CAMERA_LOG: later ones that
++    /// differ are counted).
++    void NoteCamera(const Ds3Camera& camera);
++    [[nodiscard]] bool HasFrameCamera() const noexcept {
++        return frame.valid;
++    }
++
++    /// This frame's motion from its camera and the previous frame's.
++    struct Reprojection {
++        std::array<float, 16> matrix{}; ///< rows: (ndc x, y, z, 1) -> the previous frame's clip position
++        std::array<float, 4> viewport{}, prev_viewport{};
++        float zscale = 1.0f, zoffset = 0.0f;
++        float vertical_fov = 1.0f; ///< radians
++        float jump = 0.0f;         ///< how far the camera moved since the previous frame (world units)
++        bool previous = false;     ///< a previous camera: else no motion (and a history reset)
++        bool still = false;        ///< the same camera and viewport as the previous frame
++        bool view_changed = false; ///< another field of view or viewport than the previous frame's
++    };
++    /// False without a camera in this frame (or with a singular one): `why` says which.
++    bool Prepare(Reprojection& out, const char*& why);
++
++    /// A depth-aspect view of the scene depth (cached per image), or null.
++    vk::ImageView DepthView(vk::Image image, u64 uid, vk::Format format);
++
++    /// Records the motion pass (Scheduler::Record) from `depth` (depth aspect, General, written before) into
++    /// the motion image (w x h RG16F, General afterwards, ready for compute reads). `jitter`: the viewport shift
++    /// this frame's scene was drawn with. False when its pipeline could not be made.
++    bool RecordMotion(const Reprojection& reprojection, vk::ImageView depth, u32 w, u32 h,
++                      std::array<float, 2> jitter);
++    [[nodiscard]] vk::ImageView MotionView() const noexcept {
++        return *motion_view;
++    }
++
++    /// DS3_MOTION_DEBUG: the debug view of this frame (after RecordMotion) from `color` (the view's copy, w x h,
++    /// General, written before): an RGBA8 image in ShaderReadOnlyOptimal afterwards, or null.
++    vk::ImageView RecordDebug(vk::ImageView color, u32 w, u32 h, std::array<float, 2> jitter,
++                              std::array<float, 2> previous_jitter);
++
++    /// The flip: this frame's camera becomes the previous frame's (a frame without one leaves none).
++    void EndFrame();
++
++private:
++    bool MakeMotionPipeline();
++    bool MakeDebugPipeline();
++    void MakeImage(VideoCore::UniqueImage& image, vk::UniqueImageView& view, vk::Format format, u32 w,
++                   u32 h, const char* name);
++    void SayCamera(const Ds3Camera& camera, const char* what);
++
++    const Instance& instance;
++    Scheduler& scheduler;
++    vk::Device device;
++
++    Ds3Camera frame{};    ///< this frame's camera (the first G-buffer draw's)
++    Ds3Camera previous{}; ///< the previous frame's
++    Ds3Camera said{};     ///< the last one described in the log
++    u32 frames_without = 0;     ///< frames in a row without a camera
++    u32 other_cameras = 0;      ///< DS3_CAMERA_LOG: G-buffer draws this frame with another camera
++    float largest_jump = 0.0f;  ///< DS3_CAMERA_LOG: since the last line
++    u64 frames = 0;
++
++    vk::UniqueSampler nearest, linear;
++    vk::UniqueDescriptorSetLayout motion_set_layout, debug_set_layout;
++    vk::UniquePipelineLayout motion_layout, debug_layout;
++    vk::UniquePipeline motion_pipeline, debug_pipeline;
++    bool motion_failed = false, debug_failed = false;
++
++    VideoCore::UniqueImage motion_image;
++    vk::UniqueImageView motion_view;
++    u32 motion_w = 0, motion_h = 0;
++    bool motion_said = false;
++
++    // DS3_MOTION_DEBUG: the output, and the view of the last two frames (written, then read the frame after).
++    VideoCore::UniqueImage debug_image, keep_image[2];
++    vk::UniqueImageView debug_view, keep_view[2];
++    u32 debug_w = 0, debug_h = 0;
++    u32 keep_index = 0;
++    u64 debug_frame = ~0ull; ///< the frame of the last debug view (its view is the previous one)
++
++    struct DepthViewEntry {
++        vk::Image image{};
++        u64 uid = 0;
++        vk::Format format{};
++        vk::ImageView view{};
++    };
++    std::array<DepthViewEntry, 4> depth_views{};
++    u32 depth_view_next = 0;
++};
++
++} // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 0841b32..3c11305 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -46,6 +46,7 @@
+ #include "video_core/renderer_vulkan/vk_shader_hle.h"
+ #include "video_core/renderer_vulkan/vk_copy_filter.h"
+ #include "video_core/renderer_vulkan/vk_ds3_upscale.h"
++#include "video_core/renderer_vulkan/vk_ds3_temporal.h"
+ #include "bbport_settings.h"
+ #include "bbport_overlay.h" // 0202: the FPS counter's upscaler label (Ds3UpscaleFollow)
+ #include <sys/stat.h>
+@@ -1372,6 +1373,8 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
+         camera_motion->OnGBufferPass(db_desc.first, vp.xscale < 0.0f ? -1.0f : 1.0f,
+                                      vp.yscale < 0.0f ? -1.0f : 1.0f);
+     }
++    // DS3 port (0204): a G-buffer draw may give the frame's camera (Ds3NoteCamera, in DrawRecord).
++    ds3_gbuffer_draw = std::popcount(key.mrt_mask) >= 5 && db_desc.first && Ds3CameraWanted();
+     if (upscaler->Enabled() && cb_descs[0].first) {
+         upscaler->OnColorTarget(cb_descs[0].first);
+     }
+@@ -2754,6 +2757,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+             }
+         }
+     }
++    // DS3 port (0204): the frame's camera from a G-buffer draw's constants; before the merge check below
++    // (it reads the game's memory, as the bounds above).
++    if (ds3_gbuffer_draw) {
++        Ds3NoteCamera(pipeline, draw_prepared);
++    }
+     // DS3 port: every buffer of the draw is resolved now and nothing of it is recorded yet: a
+     // merge since the packet began moves the bindings taken before it to the merged arena.
+     if (buffer_cache.ArenaMerges() != merges) {
+@@ -7487,6 +7495,13 @@ bool DisplaySize(const VideoCore::Image& image) {
+ }
+ } // namespace
+ 
++/// DS3 port (0204): what the motion pass of a stretch reads (Ds3PrepareMotion).
++struct Rasterizer::Ds3MotionInputs {
++    VideoCore::Image* depth = nullptr;
++    vk::ImageView depth_view{};
++    Ds3Temporal::Reprojection reprojection{};
++};
++
+ bool Rasterizer::Ds3ViewDraw(const GraphicsPipeline* pipeline) {
+     ds3_inplace = false;
+     const ViewStretch& view = Ds3ViewStretch();
+@@ -7793,12 +7808,13 @@ void Rasterizer::Ds3StretchView(const char* why) {
+         Ds3UpscaleFollow(); // the start's choice (later: Ds3ViewFrameEnd)
+     }
+     bool spatial = ds3_upscale.spatial;
+-    if (spatial &&
+-        (format != vk::Format::eR8G8B8A8Unorm ||
+-         !(image->usage_flags & vk::ImageUsageFlagBits::eStorage) ||
+-         !instance.IsFormatSupported(format, vk::FormatFeatureFlagBits2::eStorageImage |
+-                                                 vk::FormatFeatureFlagBits2::eSampledImage |
+-                                                 vk::FormatFeatureFlagBits2::eSampledImageFilterLinear))) {
++    // (0204: also what DS3_MOTION_DEBUG's view needs, scaled by FSR 1.)
++    const bool storage_target =
++        format == vk::Format::eR8G8B8A8Unorm && (image->usage_flags & vk::ImageUsageFlagBits::eStorage) &&
++        instance.IsFormatSupported(format, vk::FormatFeatureFlagBits2::eStorageImage |
++                                               vk::FormatFeatureFlagBits2::eSampledImage |
++                                               vk::FormatFeatureFlagBits2::eSampledImageFilterLinear);
++    if (spatial && !storage_target) {
+         static bool said = false;
+         if (!said) {
+             said = true;
+@@ -7841,7 +7857,26 @@ void Rasterizer::Ds3StretchView(const char* why) {
+         temp = std::prev(ds3_temps.end());
+     }
+     spatial = spatial && temp->view;
+-    if (spatial && !ds3_upscaler) {
++    // DS3 port (0204): DS3_MOTION_DEBUG: the motion vectors' debug view (vk_ds3_temporal.h) instead of
++    // the view, scaled by FSR 1 EASU (+ RCAS), whatever the upscaler choice; without its inputs (the
++    // camera, the scene depth) the frame is stretched as chosen.
++    Ds3MotionInputs motion{};
++    bool debug = false;
++    if (Ds3Temporal::DebugMode() && storage_target && temp->view) {
++        const char* problem = Ds3PrepareMotion(w, h, motion);
++        static const char* last = "";
++        static u32 lines = 0;
++        if (problem != last && (++lines <= 40 || lines % 100 == 0)) {
++            if (problem) {
++                std::printf("Temporal motion: no debug view this frame: %s\n", problem);
++            } else {
++                std::printf("Temporal motion: the debug view is made%s\n", last[0] ? " again" : "");
++            }
++        }
++        last = problem;
++        debug = !problem;
++    }
++    if ((spatial || debug) && !ds3_upscaler) {
+         ds3_upscaler = std::make_unique<Ds3Upscaler>(instance, scheduler);
+         std::printf("View upscale: FSR 1 ready: %s shaders, RCAS %s its noise limiter "
+                     "(DS3_UPSCALE_FP16=0: 32-bit; DS3_RCAS_DENOISE=0: without the limiter)\n",
+@@ -7851,7 +7886,7 @@ void Rasterizer::Ds3StretchView(const char* why) {
+     const float stops = Ds3Upscaler::RcasStops(ds3_upscale.sharpness);
+     // The storage view first: making a view may give the image a new backing (another format list).
+     vk::ImageView target_view{};
+-    if (spatial) {
++    if (spatial || debug) {
+         VideoCore::ImageViewInfo info{};
+         info.format = format;
+         info.is_storage = true;
+@@ -7862,7 +7897,8 @@ void Rasterizer::Ds3StretchView(const char* why) {
+     scheduler.EndRendering();
+     // (Profiler labels by the string's address: one per method.)
+     const Runtime::TransferMark mark{runtime,
+-                                     !spatial     ? "view stretch"
++                                     debug        ? "view upscale (motion debug view, FSR 1)"
++                                     : !spatial   ? "view stretch"
+                                      : stops >= 0 ? "view upscale (FSR 1 EASU + RCAS)"
+                                                   : "view upscale (FSR 1 EASU)",
+                                      *image};
+@@ -7877,13 +7913,15 @@ void Rasterizer::Ds3StretchView(const char* why) {
+         .dstOffset = {0, 0, 0},
+         .extent = {w, h, 1},
+     };
+-    // The copy is read by the blit or by EASU.
+-    const vk::ImageLayout copy_layout =
+-        spatial ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::eTransferSrcOptimal;
+-    const vk::PipelineStageFlags2 copy_stage =
+-        spatial ? vk::PipelineStageFlagBits2::eComputeShader : vk::PipelineStageFlagBits2::eTransfer;
+-    const vk::AccessFlags2 copy_access =
+-        spatial ? vk::AccessFlagBits2::eShaderSampledRead : vk::AccessFlagBits2::eTransferRead;
++    // The copy is read by the blit or by EASU (0204: by the motion debug view, in General).
++    const vk::ImageLayout copy_layout = debug     ? vk::ImageLayout::eGeneral
++                                        : spatial ? vk::ImageLayout::eShaderReadOnlyOptimal
++                                                  : vk::ImageLayout::eTransferSrcOptimal;
++    const vk::PipelineStageFlags2 copy_stage = spatial || debug
++                                                   ? vk::PipelineStageFlagBits2::eComputeShader
++                                                   : vk::PipelineStageFlagBits2::eTransfer;
++    const vk::AccessFlags2 copy_access = spatial || debug ? vk::AccessFlagBits2::eShaderSampledRead
++                                                          : vk::AccessFlagBits2::eTransferRead;
+     scheduler.Record([target, copy_image, copy, copy_layout, copy_stage,
+                       copy_access](vk::CommandBuffer cmd) {
+         // (Its last use was the previous stretch's read: the blit, or EASU.)
+@@ -7909,7 +7947,43 @@ void Rasterizer::Ds3StretchView(const char* why) {
+         barrier.newLayout = copy_layout;
+         cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+     });
+-    if (spatial) {
++    vk::ImageView debug_view{};
++    if (debug) {
++        // 0204: the motion pass reads the scene depth; the debug view the copy and the vectors.
++        runtime.Transit(motion.depth, vk::ImageLayout::eGeneral,
++                        vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
++        runtime.FlushBarriers();
++        ds3_temporal->RecordMotion(motion.reprojection, motion.depth_view, w, h, {});
++        debug_view = ds3_temporal->RecordDebug(*temp->view, w, h, {}, {});
++        if (!debug_view) {
++            // (Not expected: Ds3PrepareMotion made the pipelines.) The copy in the layout the stretch
++            // reads it in.
++            scheduler.Record([copy_image, spatial](vk::CommandBuffer cmd) {
++                const vk::ImageMemoryBarrier2 barrier{
++                    .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
++                    .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
++                    .dstStageMask = spatial ? vk::PipelineStageFlagBits2::eComputeShader
++                                            : vk::PipelineStageFlagBits2::eTransfer,
++                    .dstAccessMask = spatial ? vk::AccessFlagBits2::eShaderSampledRead
++                                             : vk::AccessFlagBits2::eTransferRead,
++                    .oldLayout = vk::ImageLayout::eGeneral,
++                    .newLayout = spatial ? vk::ImageLayout::eShaderReadOnlyOptimal
++                                         : vk::ImageLayout::eTransferSrcOptimal,
++                    .image = copy_image,
++                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
++                };
++                cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
++            });
++        }
++    }
++    if (debug_view) {
++        // Over the whole target as FSR 1 does it, from the debug view (ShaderReadOnlyOptimal).
++        runtime.Transit(image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
++                        vk::AccessFlagBits2::eShaderStorageWrite);
++        runtime.FlushBarriers();
++        ds3_upscaler->Record(debug_view, w, h, target_view, Ds3DisplayWidth, Ds3DisplayHeight, stops);
++        ++ds3_counts.motion_debug;
++    } else if (spatial) {
+         // And over the whole target: EASU (then RCAS) writes it as a storage image.
+         runtime.Transit(image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+                         vk::AccessFlagBits2::eShaderStorageWrite);
+@@ -7939,7 +8013,8 @@ void Rasterizer::Ds3StretchView(const char* why) {
+     image->NoteGpuWritten(); // bbport BB_UMA
+     ds3_stretched.push_back(pending.address);
+     ++ds3_counts.stretches;
+-    const char* method = !spatial ? (linear ? "linear" : "nearest")
++    const char* method = debug_view  ? "the motion debug view by FSR 1"
++                         : !spatial   ? (linear ? "linear" : "nearest")
+                          : stops >= 0 ? "FSR 1 EASU + RCAS"
+                                       : "FSR 1 EASU";
+     static bool said = false, said_spatial = false;
+@@ -8067,6 +8142,141 @@ void Rasterizer::Ds3UpscaleFollow() {
+     }
+ }
+ 
++bool Rasterizer::Ds3CameraWanted() const {
++    return Ds3ViewStretch().on && (Ds3Temporal::DebugMode() != 0 || Ds3Temporal::CameraLog());
++}
++
++void Rasterizer::Ds3NoteCamera(const GraphicsPipeline* pipeline, const PreparedDraw* prepared) {
++    if (ds3_temporal && ds3_temporal->HasFrameCamera() && !Ds3Temporal::CameraLog()) {
++        return; // the frame's camera is known
++    }
++    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
++    if ((vs.pgm_hash != 0x612549bcull && vs.pgm_hash != 0xfd44ce67ull) || vs.buffers.size() < 3 ||
++        vs.buffers[2].IsSpecial() || !db_desc.first) {
++        return;
++    }
++    // A pass of the scene's size (a smaller G-buffer would be another view's).
++    const ViewStretch& view = Ds3ViewStretch();
++    const auto& depth = texture_cache.GetImage(db_desc.first);
++    if (depth.info.size.width < u32(view.w) || depth.info.size.height < u32(view.h)) {
++        return;
++    }
++    // Buffer 2 as the draw binds it (BindBuffers: the prepared sharps if any), as EvaluateCull.
++    const PreparedStage* prepared_vs = nullptr;
++    if (prepared && !BbToggle::Disabled(BbToggle::PreparedResources)) {
++        for (u32 i = 0; i < prepared->num_stages; ++i) {
++            const auto& candidate = prepared->stages[i];
++            if (&candidate.program->info == &vs && candidate.num_images == vs.images.size() &&
++                candidate.num_samplers == vs.samplers.size() &&
++                candidate.num_buffers == vs.buffers.size()) {
++                prepared_vs = &candidate;
++            }
++        }
++    }
++    const AmdGpu::Buffer sharp =
++        prepared_vs ? prepared_vs->buffer_sharps[2] : vs.buffers[2].GetSharp(vs);
++    constexpr u64 bytes = 112 * 4;
++    const VAddr address = sharp.base_address;
++    const char* problem = nullptr;
++    if (sharp.GetSize() < bytes) {
++        problem = "is smaller than 112 words";
++    } else if (!address || !memory->IsValidGpuMapping(address, 0) ||
++               memory->ClampRangeSize(address, bytes) != bytes) {
++        problem = "is not readable";
++    } else if (buffer_cache.IsRegionGpuModified(address, bytes)) {
++        problem = "is written by the GPU";
++    }
++    Ds3Camera camera{};
++    if (!problem) {
++        const auto* words = reinterpret_cast<const float*>(address);
++        std::memcpy(camera.position.data(), words + 12, sizeof(camera.position));
++        std::memcpy(camera.clip.data(), words + 96, sizeof(camera.clip));
++        const auto& regs = Regs();
++        const auto& vp = regs.viewports[0];
++        const auto& ctl = regs.viewport_control;
++        camera.viewport = {ctl.xscale_enable ? vp.xscale : 1.0f, ctl.xoffset_enable ? vp.xoffset : 0.0f,
++                           ctl.yscale_enable ? vp.yscale : 1.0f, ctl.yoffset_enable ? vp.yoffset : 0.0f};
++        camera.zscale = ctl.zscale_enable ? vp.zscale : 1.0f;
++        camera.zoffset = ctl.zoffset_enable ? vp.zoffset : 0.0f;
++        camera.shader = vs.pgm_hash;
++        bool finite = true;
++        for (const float v : camera.position) {
++            finite &= std::isfinite(v);
++        }
++        for (const float v : camera.clip) {
++            finite &= std::isfinite(v);
++        }
++        const bool w_row = camera.clip[12] != 0.0f || camera.clip[13] != 0.0f || camera.clip[14] != 0.0f;
++        if (!finite || !w_row || camera.viewport[0] == 0.0f || camera.viewport[2] == 0.0f ||
++            camera.zscale == 0.0f) {
++            problem = "holds no camera (not finite, no w row, or no viewport)";
++        }
++    }
++    if (problem) {
++        static u32 lines = 0;
++        if (++lines <= 8 || lines % 1000 == 0) {
++            std::printf("Temporal camera: buffer 2 of vs %016llx (%#llx, %u bytes) %s: not read (%u so "
++                        "far)\n",
++                        static_cast<unsigned long long>(vs.pgm_hash),
++                        static_cast<unsigned long long>(address), u32(sharp.GetSize()), problem, lines);
++        }
++        return;
++    }
++    camera.valid = true;
++    if (!ds3_temporal) {
++        ds3_temporal = std::make_unique<Ds3Temporal>(instance, scheduler);
++    }
++    if (!ds3_temporal->HasFrameCamera() &&
++        (ds3_scene_depth.id != db_desc.first || ds3_scene_depth.uid != depth.image_uid)) {
++        static u32 lines = 0;
++        if (++lines <= 8 || lines % 100 == 0) {
++            std::printf("Temporal camera: the scene depth is %#llx, %s %ux%u (G-buffer draw of vs "
++                        "%016llx)\n",
++                        static_cast<unsigned long long>(depth.info.guest_address),
++                        vk::to_string(depth.info.pixel_format).c_str(), depth.info.size.width,
++                        depth.info.size.height, static_cast<unsigned long long>(vs.pgm_hash));
++        }
++        ds3_scene_depth = {db_desc.first, depth.image_uid};
++    }
++    ds3_temporal->NoteCamera(camera);
++}
++
++const char* Rasterizer::Ds3PrepareMotion(u32 w, u32 h, Ds3MotionInputs& out) {
++    if (!ds3_temporal) {
++        return "no camera seen yet";
++    }
++    if (!ds3_temporal->Ready(Ds3Temporal::DebugMode() != 0)) {
++        return "its pipelines could not be made";
++    }
++    VideoCore::Image* depth =
++        ds3_scene_depth.id ? texture_cache.TryGetImage(ds3_scene_depth.id, ds3_scene_depth.uid)
++                           : nullptr;
++    if (!depth || !(depth->flags & VideoCore::ImageFlagBits::Registered) || !depth->backing ||
++        depth->backing->num_samples != 1) {
++        return "the scene depth is gone";
++    }
++    const vk::Format format = depth->backing->image.image_ci.format;
++    if (format != vk::Format::eD32Sfloat && format != vk::Format::eD32SfloatS8Uint) {
++        return "the scene depth is not a 32-bit float depth";
++    }
++    if (!(depth->usage_flags & vk::ImageUsageFlagBits::eSampled)) {
++        return "the scene depth cannot be sampled";
++    }
++    if (depth->info.size.width < w || depth->info.size.height < h) {
++        return "the scene depth is smaller than the view";
++    }
++    const char* why = nullptr;
++    if (!ds3_temporal->Prepare(out.reprojection, why)) {
++        return why;
++    }
++    out.depth_view = ds3_temporal->DepthView(depth->GetImage(), depth->image_uid, format);
++    if (!out.depth_view) {
++        return "no view of the scene depth could be made";
++    }
++    out.depth = depth;
++    return nullptr;
++}
++
+ void Rasterizer::Ds3ViewFrameEnd(VAddr presented) {
+     const ViewStretch& view = Ds3ViewStretch();
+     if (!view.on && !view.trace_every) {
+@@ -8075,6 +8285,10 @@ void Rasterizer::Ds3ViewFrameEnd(VAddr presented) {
+     if (ds3_pending.address) {
+         Ds3StretchView("flip");
+     }
++    // DS3 port (0204): this frame's camera becomes the previous one.
++    if (ds3_temporal) {
++        ds3_temporal->EndFrame();
++    }
+     if (ds3_trace_left) {
+         std::printf("ViewTrace: f%u ends: %u draws and dispatches, presented %#llx\n", ds3_frame,
+                     ds3_draw_index, static_cast<unsigned long long>(presented));
+@@ -8094,10 +8308,10 @@ void Rasterizer::Ds3ViewFrameEnd(VAddr presented) {
+         Ds3UpscaleFollow();
+     }
+     if (view.on && ds3_frame % 600 == 0) {
+-        std::printf("View stretch: last 600 frames: %u stretches (%u by FSR 1), %u view draws "
+-                    "stretched in place, %u left at the view's size, %u targets gone first\n",
+-                    ds3_counts.stretches, ds3_counts.upscaled, ds3_counts.inplace,
+-                    ds3_counts.inplace_refused, ds3_counts.gone);
++        std::printf("View stretch: last 600 frames: %u stretches (%u by FSR 1, %u motion debug views), %u "
++                    "view draws stretched in place, %u left at the view's size, %u targets gone first\n",
++                    ds3_counts.stretches, ds3_counts.upscaled, ds3_counts.motion_debug,
++                    ds3_counts.inplace, ds3_counts.inplace_refused, ds3_counts.gone);
+         ds3_counts = {};
+     }
+ }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 78b17d7..d5e62b7 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -613,12 +613,31 @@ private:
+     std::unique_ptr<class Ds3Upscaler> ds3_upscaler; ///< made at the first spatial stretch
+     /// The start's choice (once) and, every 30 frames, the CTRL menu's live file.
+     void Ds3UpscaleFollow();
++    /// DS3 port (0204): the temporal upscaler's camera and motion (vk_ds3_temporal.h), made when first
++    /// wanted; the scene depth (the depth of the G-buffer draw that gave a frame's camera; kept across
++    /// frames); whether this draw is a G-buffer draw that may give the camera (PrepareRenderState).
++    std::unique_ptr<class Ds3Temporal> ds3_temporal;
++    struct Ds3SceneDepth {
++        VideoCore::ImageId id{};
++        u64 uid = 0;
++    } ds3_scene_depth{};
++    bool ds3_gbuffer_draw = false;
++    /// Whether frames' cameras are wanted (DS3_MOTION_DEBUG, DS3_CAMERA_LOG), with the view stretch on.
++    bool Ds3CameraWanted() const;
++    /// A G-buffer draw (DrawRecord): the frame's camera from its vertex shader's buffer 2, when the shader
++    /// is one whose layout is decoded (vs 612549bc, fd44ce67) and its depth at least the view's size.
++    void Ds3NoteCamera(const GraphicsPipeline* pipeline, const PreparedDraw* prepared);
++    /// At the stretch: the scene depth, its view and this frame's reprojection (Ds3StretchView).
++    struct Ds3MotionInputs;
++    /// Null when they are ready, else why not.
++    const char* Ds3PrepareMotion(u32 w, u32 h, Ds3MotionInputs& out);
+     u32 ds3_frame = 0;                   ///< frames taken by the presenter (Ds3ViewFrameEnd)
+     u32 ds3_trace_left = 0;              ///< DS3_VIEW_TRACE: lines left for this frame (0: untraced)
+     u32 ds3_traced_frames = 0;
+     u32 ds3_draw_index = 0;              ///< draws and dispatches of this frame, for the trace
+     struct Ds3Counts {
+         u32 stretches = 0, inplace = 0, inplace_refused = 0, gone = 0, upscaled = 0;
++        u32 motion_debug = 0; ///< 0204: DS3_MOTION_DEBUG views
+     } ds3_counts{};
+     /// Every draw, first: whether it writes the view's rectangle into a target that may take a
+     /// stretch, after stretching a pending rectangle it would otherwise draw over or read.

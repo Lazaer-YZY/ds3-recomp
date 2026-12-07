@@ -1,0 +1,359 @@
+diff --git a/src/probe.c b/src/probe.c
+index f5136ae..b7967eb 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -11,6 +11,7 @@
+ #endif
+ #include "runtime.h"
+ #include "runtime_godmode.h" /* DS3 port (0251): DS3_GODMODE */
++#include "runtime_hud.h" /* DS3 port (0273): DS3_HUD_PROBE */
+ #include "guest_cpu.h"
+ #include "gpu/bbgpu.h"
+ #if !defined(__GNUC__) || (!defined(__x86_64__) && defined(_WIN32))
+@@ -2101,6 +2102,8 @@ int main(int argc, char **argv) {
+     /* DS3 port (0251): DS3_GODMODE=1, the benchmark god mode (src/runtime_godmode.c): a thread that keeps the player's
+      * HP full, at offsets of DS3 1.00's executable; started once the segments have their protections, as the map's. */
+     if (runtime_game() == RUNTIME_GAME_DS3) runtime_godmode_start(image, size);
++    /* DS3 port (0273): DS3_HUD_PROBE=1, the second screen's field probe (src/runtime_hud.c, logging only). */
++    if (runtime_game() == RUNTIME_GAME_DS3) runtime_hud_start(image, size);
+     /* The guest main thread runs on a stack below 1 TiB like PS4 stacks. */
+     enum { MAIN_STACK=8*1024*1024 };
+     unsigned char *stack=runtime_low_map(MAIN_STACK,PROT_READ|PROT_WRITE);
+diff --git a/src/runtime_hud.c b/src/runtime_hud.c
+new file mode 100755
+index 0000000..5fa715d
+--- /dev/null
++++ b/src/runtime_hud.c
+@@ -0,0 +1,322 @@
++/* DS3 port (0273): the second screen's HUD reader, step 2 of docs/design/ds3_dual_screen.md (the probe).
++ * DS3_HUD_PROBE=1 (off by default; logging only, it writes nothing to the game): a thread that follows the god mode's
++ * chain (src/runtime_godmode.c, 0251: WorldChrMan +0x4ac8b50 -> PlayerIns +0x80 -> module bag +0x18c0 -> data
++ * module +0x18, every link checked the same way) and watches three regions of the game's heap:
++ *   D  the data module (SprjChrDataModule), 0x200 bytes: HP +0xd8 and FP +0xe4 are known, stamina is expected near;
++ *   P  the PlayerIns object, 0x2000 bytes: equipment state, the lock-on target, the module pointers;
++ *   G  the PlayerGameData candidate, the object at PlayerIns +0x18d0 (the PC's +0x1fa0 less the 0x6d0 by which the
++ *      module bag moved), 0x1000 bytes, when it has a vtable in the image's read-only data: souls, level, covenant.
++ * Method (the skill's "one thing changed"): for the first 15 s after the player is found nobody touches the pad
++ * (the probe route starts with an idle) and every 32-bit word that changes then is muted (timers, animation). After
++ * that, every 200 ms each word is compared with its last value; changes are merged per word over one second and
++ * logged as "HUD probe: t <boot s> <R>+<offset>: <old> -> <new> (<n> changes)". The route's "mark" steps log the
++ * phone's /proc/uptime (the same CLOCK_BOOTTIME), so each change can be put next to the action that caused it.
++ * Also logged: the pointers to objects with a vtable found in P (+0x1800..+0x1c00), the module bag and G, once per
++ * player object, and hex snapshots of D, G and P after the baseline and every 60 s, for matching values seen on
++ * screen (souls, the Estus count).
++ * Reads follow the god mode's rules: the heap only through the runtime's backing view, never a guest page the
++ * runtime protects; the image's statics through a pipe. Each read takes the VMA table's read lock briefly, so the
++ * thread runs at default priority (a reader descheduled under it delays the game's maps; the LR port's lesson), on
++ * the little cores. Lines are capped at 80 a second. */
++#define _GNU_SOURCE
++#include "runtime_hud.h"
++#include "runtime.h"
++#include <inttypes.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#ifndef _WIN32
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <sched.h>
++#include <time.h>
++#include <unistd.h>
++
++int runtime_memory_vma_info(uintptr_t address, int *prot, int *type, uintptr_t *end);
++void runtime_memory_read_backing(uintptr_t address, void *data, uint64_t size);
++
++enum {
++    WorldChrManSlot = 0x4ac8b50, PlayerAt = 0x80, ModulesAt = 0x18c0, DataAt = 0x18, OwnerAt = 0x8,
++    GameDataGuessAt = 0x18d0,
++    RoStart = 0x4740000, RoEnd = 0x49b8000,
++    TickMs = 200, IdleMs = 500, FlushMs = 1000, BaselineMs = 15000, SnapshotMs = 60000, LinesPerFlush = 80,
++    NREG = 3, MaxWords = 0x2000 / 4
++};
++
++/* The code the chain comes from (the god mode's first two sites): another build does nothing. */
++static const struct { uint32_t at; uint8_t len; uint8_t code[17]; } hud_sites[] = {
++    {0xa00301u, 7, {0x48,0x8b,0x05,0x48,0x88,0x0c,0x04}},
++    {0xa08812u, 17, {0x48,0x8b,0x80,0xc0,0x18,0x00,0x00,0x48,0x8b,0x40,0x18,0x8b,0x80,0xd8,0x00,0x00,0x00}},
++};
++
++static unsigned char *hud_image;
++static uint64_t hud_size;
++static int hud_pipe[2] = {-1, -1};
++
++static uint64_t ms_now(clockid_t id) {
++    struct timespec t;
++    clock_gettime(id, &t);
++    return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
++}
++static void sleep_ms(unsigned ms) {
++    struct timespec t = {(time_t)(ms / 1000u), (long)(ms % 1000u) * 1000000L};
++    while (nanosleep(&t, &t) != 0 && errno == EINTR) {}
++}
++
++/* ---- reads (as src/runtime_godmode.c) ---- */
++static int low_ok(uintptr_t at, uint32_t n) {
++    int prot = 0;
++    uintptr_t end = 0;
++    if (!n || at + n < at) return 0;
++    if (!runtime_memory_low_info(at, &prot, &end) || end < at + n || !(prot & 1)) return 0;
++    const unsigned traps = runtime_memory_trap_reasons(at) | runtime_memory_trap_reasons(at + n - 1);
++    return !(traps & 0xf0u);
++}
++static int pipe_read(uintptr_t at, void *out, size_t n) {
++    const ssize_t put = write(hud_pipe[1], (const void *)at, n);
++    if (put < 0) return 0;
++    size_t got = 0;
++    while (got < (size_t)put) {
++        const ssize_t r = read(hud_pipe[0], (unsigned char *)out + got, (size_t)put - got);
++        if (r <= 0) break;
++        got += (size_t)r;
++    }
++    return got == n;
++}
++static int static_read(uint32_t offset, void *out, uint32_t n) {
++    return (uint64_t)offset + n <= hud_size && low_ok((uintptr_t)hud_image + offset, n) &&
++           pipe_read((uintptr_t)hud_image + offset, out, n);
++}
++static int heap_read(uintptr_t at, void *out, uint32_t n) {
++    int prot = 0, type = 0;
++    uintptr_t end = 0;
++    if (at < 0x10000u || (at & 7u) || at + n < at) return 0;
++    if (runtime_memory_vma_info(at, &prot, &type, &end)) {
++        if (end < at + n || !(prot & 1)) return 0;
++        runtime_memory_read_backing(at, out, n);
++        return 1;
++    }
++    return low_ok(at, n) && pipe_read(at, out, n);
++}
++static int in_ro(uint64_t vt) {
++    const uintptr_t lo = (uintptr_t)hud_image + RoStart, hi = (uintptr_t)hud_image + RoEnd;
++    return vt >= lo && vt < hi && !(vt & 7u);
++}
++/* An object with a vtable in the image's read-only data: its vtable's image offset, else 0. */
++static uint64_t object_vt(uint64_t at) {
++    uint64_t vt = 0;
++    if (!at || (at & 7u) || !heap_read(at, &vt, 8) || !in_ro(vt)) return 0;
++    return vt - (uintptr_t)hud_image;
++}
++
++/* ---- the chain ---- */
++typedef struct { uint64_t player, modules, data, game; const char *why; } Chain;
++
++static int read_chain(Chain *c) {
++    uint64_t world = 0, owner = 0;
++    memset(c, 0, sizeof(*c));
++    if (!static_read(WorldChrManSlot, &world, 8)) { c->why = "WorldChrMan's slot not readable"; return 0; }
++    if (!world) { c->why = "no WorldChrMan"; return 0; }
++    if (!heap_read(world + PlayerAt, &c->player, 8) || !c->player) { c->why = "no player"; return 0; }
++    if (!object_vt(c->player)) { c->why = "the player has no vtable"; return 0; }
++    if (!heap_read(c->player + ModulesAt, &c->modules, 8) || !c->modules) { c->why = "no module bag"; return 0; }
++    if (!heap_read(c->modules + DataAt, &c->data, 8) || !object_vt(c->data)) { c->why = "no data module"; return 0; }
++    if (!heap_read(c->data + OwnerAt, &owner, 8) || owner != c->player) { c->why = "data module's owner"; return 0; }
++    uint64_t g = 0;
++    if (heap_read(c->player + GameDataGuessAt, &g, 8) && object_vt(g)) c->game = g;
++    return 1;
++}
++
++/* ---- watched regions ---- */
++typedef struct {
++    char name;
++    uint32_t size;
++    uint64_t base;
++    uint32_t cur[MaxWords], prev[MaxWords], old[MaxWords];
++    uint16_t changes[MaxWords];
++    uint8_t muted[MaxWords], pending[MaxWords], valid;
++} Region;
++
++static Region regions[NREG] = {{.name = 'D', .size = 0x200}, {.name = 'P', .size = 0x2000}, {.name = 'G', .size = 0x1000}};
++
++static void log_value_change(double t, const Region *r, uint32_t i, int *lines) {
++    const uint32_t o = r->old[i], n = r->cur[i];
++    float fo, fn;
++    memcpy(&fo, &o, 4);
++    memcpy(&fn, &n, 4);
++    printf("HUD probe: t %.3f %c+%#x: %d -> %d (%#x -> %#x, f %.4g -> %.4g, %u changes)\n", t, r->name, i * 4,
++           (int32_t)o, (int32_t)n, o, n, (double)fo, (double)fn, (unsigned)r->changes[i]);
++    ++*lines;
++}
++
++static void snapshot(double t, const Region *r) {
++    if (!r->valid) return;
++    printf("HUD probe: snapshot t %.3f %c at %#" PRIx64 " (%#x bytes)\n", t, r->name, r->base, r->size);
++    const unsigned char *b = (const unsigned char *)r->cur;
++    for (uint32_t o = 0; o < r->size; o += 32) {
++        char hex[100];
++        int k = 0;
++        for (uint32_t j = 0; j < 32; ++j) k += snprintf(hex + k, sizeof(hex) - (size_t)k, "%02x", b[o + j]);
++        printf("HUD probe: %c+%04x %s\n", r->name, o, hex);
++    }
++}
++
++/* Pointers to objects with a vtable, in [from, to) of a region's current bytes. */
++static void list_pointers(const Region *r, uint32_t from, uint32_t to) {
++    if (!r->valid) return;
++    int n = 0;
++    for (uint32_t o = from; o + 8 <= to && o + 8 <= r->size; o += 8) {
++        uint64_t p;
++        memcpy(&p, (const unsigned char *)r->cur + o, 8);
++        const uint64_t vt = object_vt(p);
++        if (vt) {
++            printf("HUD probe: pointer %c+%#x -> %#" PRIx64 " (vtable +%#" PRIx64 ")\n", r->name, o, p, vt);
++            ++n;
++        }
++    }
++    printf("HUD probe: %d pointers to objects in %c+%#x..%#x\n", n, r->name, from, to);
++}
++
++static void list_bag(uint64_t bag) {
++    uint64_t q[32];
++    if (!heap_read(bag, q, sizeof(q))) return;
++    for (int i = 0; i < 32; ++i) {
++        const uint64_t vt = object_vt(q[i]);
++        if (vt) printf("HUD probe: module bag +%#x -> %#" PRIx64 " (vtable +%#" PRIx64 ")\n", i * 8, q[i], vt);
++    }
++}
++
++static void *hud_probe_thread(void *arg) {
++    (void)arg;
++    cpu_set_t little;
++    CPU_ZERO(&little);
++    for (int c = 0; c < 3; ++c) CPU_SET(c, &little);
++    sched_setaffinity(0, sizeof(little), &little);
++    uint64_t player = 0, found_at = 0, next_flush = 0, next_snapshot = 0;
++    int baseline_done = 0;
++    const char *last_why = "";
++    for (;;) {
++        const uint64_t t = ms_now(CLOCK_MONOTONIC);
++        const double tb = (double)ms_now(CLOCK_BOOTTIME) / 1000.0;
++        Chain c;
++        if (!read_chain(&c)) {
++            if (player || strcmp(last_why, c.why)) {
++                printf("HUD probe: t %.3f no player (%s)\n", tb, c.why);
++                fflush(stdout);
++            }
++            last_why = c.why;
++            player = 0;
++            sleep_ms(IdleMs);
++            continue;
++        }
++        last_why = "";
++        const uint64_t bases[NREG] = {c.data, c.player, c.game};
++        if (c.player != player) {
++            printf("HUD probe: t %.3f player %#" PRIx64 " (vtable +%#" PRIx64 "), bag %#" PRIx64 ", data %#" PRIx64
++                   " (vtable +%#" PRIx64 "), PlayerGameData candidate [P+%#x] %#" PRIx64 " (vtable +%#" PRIx64 ")%s\n",
++                   tb, c.player, object_vt(c.player), c.modules, c.data, object_vt(c.data), GameDataGuessAt, c.game,
++                   object_vt(c.game), baseline_done ? "" : "; baseline: keep the pad still for 15 s");
++            player = c.player;
++            found_at = t;
++            for (int k = 0; k < NREG; ++k) regions[k].valid = 0;
++            list_bag(c.modules);
++            fflush(stdout);
++        }
++        int lines = 0;
++        for (int k = 0; k < NREG; ++k) {
++            Region *r = &regions[k];
++            if (!bases[k] || !heap_read(bases[k], r->cur, r->size)) { r->valid = 0; continue; }
++            if (!r->valid || r->base != bases[k]) {
++                r->base = bases[k];
++                memcpy(r->prev, r->cur, r->size);
++                memset(r->pending, 0, sizeof(r->pending));
++                r->valid = 1;
++                if (k == 1) list_pointers(r, 0x1800, 0x1c00);
++                if (k == 2) list_pointers(r, 0, r->size);
++                continue;
++            }
++            for (uint32_t i = 0; i < r->size / 4; ++i) {
++                if (r->cur[i] == r->prev[i] || r->muted[i]) { r->prev[i] = r->cur[i]; continue; }
++                if (!baseline_done) {
++                    r->muted[i] = 1;
++                } else if (!r->pending[i]) {
++                    r->pending[i] = 1;
++                    r->old[i] = r->prev[i];
++                    r->changes[i] = 1;
++                } else if (r->changes[i] < 65535) {
++                    ++r->changes[i];
++                }
++                r->prev[i] = r->cur[i];
++            }
++        }
++        if (!baseline_done && t - found_at >= BaselineMs) {
++            baseline_done = 1;
++            for (int k = 0; k < NREG; ++k) {
++                unsigned m = 0;
++                for (uint32_t i = 0; i < regions[k].size / 4; ++i) m += regions[k].muted[i];
++                printf("HUD probe: t %.3f baseline done: %c muted %u of %u words\n", tb, regions[k].name, m,
++                       regions[k].size / 4);
++            }
++            next_snapshot = t;
++        }
++        if (baseline_done && t >= next_flush) {
++            next_flush = t + FlushMs;
++            unsigned dropped = 0;
++            for (int k = 0; k < NREG; ++k) {
++                Region *r = &regions[k];
++                for (uint32_t i = 0; i < r->size / 4; ++i) {
++                    if (!r->pending[i]) continue;
++                    r->pending[i] = 0;
++                    if (r->cur[i] == r->old[i]) continue; /* back where it was */
++                    if (lines < LinesPerFlush) log_value_change(tb, r, i, &lines);
++                    else ++dropped;
++                }
++            }
++            if (dropped) printf("HUD probe: t %.3f %u more changes not logged (cap %d a second)\n", tb, dropped,
++                                LinesPerFlush);
++        }
++        if (baseline_done && t >= next_snapshot) {
++            next_snapshot = t + SnapshotMs;
++            for (int k = 0; k < NREG; ++k) snapshot(tb, &regions[k]);
++        }
++        fflush(stdout);
++        sleep_ms(TickMs);
++    }
++    return NULL;
++}
++
++void runtime_hud_start(unsigned char *image, uint64_t size) {
++    const char *v = getenv("DS3_HUD_PROBE");
++    if (!v || strcmp(v, "1") || !image) return;
++    for (size_t i = 0; i < sizeof(hud_sites) / sizeof(*hud_sites); ++i) {
++        if (size < (uint64_t)hud_sites[i].at + hud_sites[i].len ||
++            memcmp(image + hud_sites[i].at, hud_sites[i].code, hud_sites[i].len)) {
++            printf("HUD probe: DS3_HUD_PROBE=1 but the code at +%#x is not DS3 1.00's: off\n", hud_sites[i].at);
++            fflush(stdout);
++            return;
++        }
++    }
++    if (size < (uint64_t)RoEnd || pipe2(hud_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
++        puts("HUD probe: DS3_HUD_PROBE=1 but no pipe or a short image: off");
++        fflush(stdout);
++        return;
++    }
++    hud_image = image;
++    hud_size = size;
++    printf("HUD probe: on (DS3_HUD_PROBE=1, logging only): D data module 0x200, P PlayerIns 0x2000, G [P+%#x] 0x1000;"
++           " %d-ms ticks, changes merged per second; baseline 15 s\n", GameDataGuessAt, TickMs);
++    fflush(stdout);
++    pthread_t thread;
++    if (pthread_create(&thread, NULL, hud_probe_thread, NULL) != 0) {
++        puts("HUD probe: its thread did not start: off");
++        fflush(stdout);
++        return;
++    }
++    pthread_setname_np(thread, "ds3-hud");
++    pthread_detach(thread);
++}
++#else
++void runtime_hud_start(unsigned char *image, uint64_t size) { (void)image; (void)size; }
++#endif
+diff --git a/src/runtime_hud.h b/src/runtime_hud.h
+new file mode 100644
+index 0000000..b475baf
+--- /dev/null
++++ b/src/runtime_hud.h
+@@ -0,0 +1,4 @@
++/* DS3 port (0273): the second screen's HUD reader (src/runtime_hud.c). */
++#pragma once
++#include <stdint.h>
++void runtime_hud_start(unsigned char *image, uint64_t size);

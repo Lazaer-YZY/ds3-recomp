@@ -1,0 +1,289 @@
+diff --git a/gpu/bbgpu.h b/gpu/bbgpu.h
+index 09e07ca..c63febd 100644
+--- a/gpu/bbgpu.h
++++ b/gpu/bbgpu.h
+@@ -47,6 +47,8 @@ void bbgpu_patch_image(unsigned char *image, uint64_t size);
+ /* 1 when bbgpu_patch_image installed the frame rate hooks (bbport_frame_rate.cpp); 0 when it did not
+  * (BB_FRAME_HOOKS=0, or a site of the game's code differs): the frame rate patches are the way then. */
+ int bbgpu_frame_hooks_installed(void);
++/* DS3 port: frames shown so far (Presenter::PrepareFrame), for the runtime's frame-stall watchdog. */
++uint64_t bbgpu_frames_shown(void);
+ /* The GPU library's lines for the runtime's report at exit (runtime_report): what its hooks in the
+  * game's code did (bbport_guest_guards.cpp: how often its guards acted). */
+ void bbgpu_exit_report(void);
+diff --git a/gpu/shim/bbgpu.cpp b/gpu/shim/bbgpu.cpp
+index bcaa6a7..53eb9cd 100644
+--- a/gpu/shim/bbgpu.cpp
++++ b/gpu/shim/bbgpu.cpp
+@@ -378,6 +378,10 @@ extern "C" void bbgpu_exit_report(void) {
+     BbGaps::Report(true); // DS3 port: renderer gaps (bbport_gaps.h)
+ }
+ 
++extern "C" uint64_t bbgpu_frames_shown(void) {
++    return BbStats::frame_number.load(std::memory_order_relaxed);
++}
++
+ extern "C" int bbgpu_frame_hooks_installed(void) {
+     return BbFrameRate::Unlocked() ? 1 : 0;
+ }
+diff --git a/src/probe.c b/src/probe.c
+index e6d710b..c943233 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -966,6 +966,7 @@ int main(int argc, char **argv) {
+         gpu_enabled=1; /* page tracking starts while the rasterizer registers guest memory */
+         if (bbgpu_init(&gpu)) fail("GPU initialization failed");
+         printf("GPU: window and Vulkan presenter ready; SDK 0x%08x, %u HLE symbols\n",(unsigned)sdk,bbgpu_symbol_count());
++        runtime_stall_watchdog_start(); /* DS3 port: thread dump after a frame stall (runtime_stall.c) */
+     }
+     unsigned char *traps = allocate(round_page((import_count + 1) * 32));
+     unsigned char *data_traps = allocate((import_count + 1) * page_size);
+diff --git a/src/runtime.h b/src/runtime.h
+index ea0e31e..7ae4179 100644
+--- a/src/runtime.h
++++ b/src/runtime.h
+@@ -246,6 +246,12 @@ void runtime_savedata_configure(const char *title);
+ uintptr_t runtime_savedata_resolve(const char *name);
+ void runtime_savedata_report(void);
+ void runtime_thread_attach_host(const char *name);
++/* DS3 port: the guest threads not finished yet (runtime_thread.c), for the frame-stall watchdog (runtime_stall.c). */
++typedef struct { char name[32]; int tid; } RuntimeThreadInfo;
++int runtime_thread_list(RuntimeThreadInfo *out, int max);
++/* DS3 port: the frame-stall watchdog (runtime_stall.c): with no frame shown for BB_STALL_DUMP_S seconds (10; 0: off),
++ * once per stall, every guest thread's name, guest RIP (as a module offset), host function and CPU time. */
++void runtime_stall_watchdog_start(void);
+ /* The game (runtime_game.c): chosen once at start from <app0>/sce_sys/param.sfo (TITLE_ID; BB_GAME overrides).
+  * Bloodborne keeps its exact import resolution, image patches and hooks; other games get none of those. */
+ enum { RUNTIME_GAME_OTHER, RUNTIME_GAME_BLOODBORNE, RUNTIME_GAME_DS3 };
+diff --git a/src/runtime_stall.c b/src/runtime_stall.c
+new file mode 100644
+index 0000000..dea3e06
+--- /dev/null
++++ b/src/runtime_stall.c
+@@ -0,0 +1,170 @@
++/* Frame-stall watchdog: when no frame has been shown for BB_STALL_DUMP_S seconds (default 10; 0 turns it off) after
++ * the first one, it prints once per stall where every guest thread is: its name, its guest RIP as a module offset
++ * (the recompiled unit it runs, or the call site of the host function it is in), that host function, its state and
++ * CPU time (and how much CPU it used over half a second: a spinning thread stands out). The other threads of the
++ * process (GPU, recording, audio) follow with their state and CPU time. The game goes on; the next stall is
++ * reported once frames were shown again in between.
++ * Each guest thread is asked with SIGUSR1 (no other user here) and answers from its handler with the guest
++ * registers at the signal (guest_cpu_signal_regs); a thread that does not answer within 50 ms is listed as such. */
++#define _GNU_SOURCE
++#include "runtime.h"
++#include "guest_cpu.h"
++#include "gpu/bbgpu.h"
++#ifndef _WIN32
++#include <dirent.h>
++#include <dlfcn.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/syscall.h>
++#include <time.h>
++#include <unistd.h>
++
++#define MAX_THREADS 512
++
++static _Atomic int probe_target;
++static struct { _Atomic int ready; int state; uint64_t rip, host_pc; } probe;
++
++static void probe_handler(int sig, siginfo_t *info, void *context) {
++    (void)sig; (void)info;
++    if (gettid()!=atomic_load(&probe_target)) return;
++    GuestRegs regs;
++    memset(&regs,0,sizeof(regs));
++    probe.state=guest_cpu_signal_regs(context,&regs);
++    probe.rip=probe.state ? regs.rip : 0;
++    probe.host_pc=guest_cpu_host_pc(context);
++    atomic_store(&probe.ready,1);
++}
++
++/* State (R, S, D...) and user + system CPU time in seconds, from /proc/self/task/<tid>/stat. */
++static int task_stat(int tid, char *state, double *cpu, char *comm, size_t comm_size) {
++    char path[64], text[1024];
++    snprintf(path,sizeof(path),"/proc/self/task/%d/stat",tid);
++    FILE *f=fopen(path,"r");
++    if (!f) return -1;
++    const size_t n=fread(text,1,sizeof(text)-1,f);
++    fclose(f);
++    text[n]=0;
++    char *open=strchr(text,'('), *close=strrchr(text,')');
++    if (!open || !close || close<open) return -1;
++    if (comm) { size_t len=(size_t)(close-open-1); if (len>=comm_size) len=comm_size-1; memcpy(comm,open+1,len); comm[len]=0; }
++    /* After the name: state (field 3) ... utime (14), stime (15). */
++    char s=0; unsigned long long utime=0, stime=0;
++    if (sscanf(close+2,"%c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu",&s,&utime,&stime)<3) return -1;
++    static long ticks;
++    if (!ticks) ticks=sysconf(_SC_CLK_TCK);
++    if (state) *state=s;
++    if (cpu) *cpu=(double)(utime+stime)/(double)(ticks>0 ? ticks : 100);
++    return 0;
++}
++
++static void describe_guest(uint64_t address, char *out, size_t size) {
++    const RuntimeModule *m=address ? runtime_module_find((uintptr_t)address) : NULL;
++    if (m) snprintf(out,size,"%s+%#llx",m->name,(unsigned long long)(address-m->base));
++    else snprintf(out,size,"%#llx",(unsigned long long)address);
++}
++static void describe_host(uint64_t pc, char *out, size_t size) {
++    Dl_info info;
++    memset(&info,0,sizeof(info));
++    if (!pc || !dladdr((void *)(uintptr_t)pc,&info) || !info.dli_fname) { snprintf(out,size,"%#llx",(unsigned long long)pc); return; }
++    const char *file=strrchr(info.dli_fname,'/');
++    file=file ? file+1 : info.dli_fname;
++    if (info.dli_sname)
++        snprintf(out,size,"%s (%s+%#llx)",info.dli_sname,file,(unsigned long long)(pc-(uintptr_t)info.dli_fbase));
++    else snprintf(out,size,"%s+%#llx",file,(unsigned long long)(pc-(uintptr_t)info.dli_fbase));
++}
++
++static void dump(unsigned seconds, uint64_t frame) {
++    static RuntimeThreadInfo threads[MAX_THREADS];
++    static double cpu_before[MAX_THREADS];
++    const int count=runtime_thread_list(threads,MAX_THREADS);
++    for (int i=0;i<count;++i) if (task_stat(threads[i].tid,NULL,&cpu_before[i],NULL,0)) cpu_before[i]=-1;
++    const struct timespec half={0,500000000};
++    nanosleep(&half,NULL);
++    printf("Stall: no frame shown for %u s (last frame %llu); %d guest threads (name, tid, state, CPU s and %% of one core "
++           "over 0.5 s, where):\n",seconds,(unsigned long long)frame,count);
++    const pid_t pid=getpid();
++    for (int i=0;i<count;++i) {
++        char state='?', where[256]="no answer to the signal (blocked)", host[160], guest[96];
++        double cpu=-1;
++        task_stat(threads[i].tid,&state,&cpu,NULL,0);
++        atomic_store(&probe.ready,0);
++        atomic_store(&probe_target,threads[i].tid);
++        if (!syscall(SYS_tgkill,pid,threads[i].tid,SIGUSR1)) {
++            for (int wait=0;wait<50 && !atomic_load(&probe.ready);++wait) {
++                const struct timespec ms={0,1000000};
++                nanosleep(&ms,NULL);
++            }
++            if (atomic_load(&probe.ready)) {
++                describe_guest(probe.rip,guest,sizeof(guest));
++                describe_host(probe.host_pc,host,sizeof(host));
++                if (probe.state==GUEST_CPU_IN_GUEST) snprintf(where,sizeof(where),"guest code at %s",guest);
++                else if (probe.state==GUEST_CPU_IN_HOST_CALL) snprintf(where,sizeof(where),"host %s, called from %s",host,guest);
++                else snprintf(where,sizeof(where),"host %s (no guest code below)",host);
++            }
++        } else snprintf(where,sizeof(where),"gone");
++        atomic_store(&probe_target,0);
++        const double used=cpu>=0 && cpu_before[i]>=0 ? (cpu-cpu_before[i])/0.5*100.0 : -1;
++        printf("  %s tid %d %c cpu %.2f s %.0f%%: %s\n",threads[i].name,threads[i].tid,state,cpu,used,where);
++    }
++    /* The process's other threads: state and CPU time only. */
++    DIR *dir=opendir("/proc/self/task");
++    int others=0;
++    for (struct dirent *e; dir && (e=readdir(dir));) {
++        const int tid=atoi(e->d_name);
++        if (tid<=0) continue;
++        int guest=0;
++        for (int i=0;i<count && !guest;++i) guest=threads[i].tid==tid;
++        if (guest) continue;
++        char state='?', comm[32]="?";
++        double cpu=0;
++        if (task_stat(tid,&state,&cpu,comm,sizeof(comm))) continue;
++        printf("%s %s %d %c %.2f s",others++ ? ";" : "  other threads (name tid state CPU):",comm,tid,state,cpu);
++    }
++    if (dir) closedir(dir);
++    if (others) printf("\n");
++    fflush(stdout);
++}
++
++static void *watchdog(void *arg) {
++    const unsigned limit=(unsigned)(uintptr_t)arg;
++    pthread_setname_np(pthread_self(),"bb:stall");
++    uint64_t last=bbgpu_frames_shown();
++    struct timespec since;
++    clock_gettime(CLOCK_MONOTONIC,&since);
++    int reported=0;
++    for (;;) {
++        const struct timespec second={1,0};
++        nanosleep(&second,NULL);
++        const uint64_t frames=bbgpu_frames_shown();
++        struct timespec now;
++        clock_gettime(CLOCK_MONOTONIC,&now);
++        if (frames!=last) { last=frames; since=now; reported=0; continue; }
++        if (!frames || reported || now.tv_sec-since.tv_sec<(time_t)limit) continue;
++        reported=1;
++        dump((unsigned)(now.tv_sec-since.tv_sec),frames);
++    }
++    return NULL;
++}
++
++void runtime_stall_watchdog_start(void) {
++    const char *env=getenv("BB_STALL_DUMP_S");
++    const unsigned limit=env && *env ? (unsigned)strtoul(env,NULL,10) : 10;
++    if (!limit) { puts("Stall watchdog: off (BB_STALL_DUMP_S=0)"); return; }
++    struct sigaction action;
++    memset(&action,0,sizeof(action));
++    action.sa_sigaction=probe_handler;
++    action.sa_flags=SA_SIGINFO|SA_RESTART;
++    sigemptyset(&action.sa_mask);
++    sigaction(SIGUSR1,&action,NULL);
++    pthread_t thread;
++    if (pthread_create(&thread,NULL,watchdog,(void *)(uintptr_t)limit)) { puts("Stall watchdog: not started"); return; }
++    pthread_detach(thread);
++    printf("Stall watchdog: thread dump after %u s without a frame (BB_STALL_DUMP_S)\n",limit);
++}
++#else
++void runtime_stall_watchdog_start(void) {}
++#endif
+diff --git a/src/runtime_thread.c b/src/runtime_thread.c
+index cedc223..4aeca3f 100644
+--- a/src/runtime_thread.c
++++ b/src/runtime_thread.c
+@@ -45,6 +45,7 @@ typedef struct GuestThread {
+     size_t guest_stack_size;
+     int detached, finished, joined, host_owned;
+     int host_entry; /* entry is host code (the online module's threads), not a guest function */
++    pid_t tid; /* DS3 port: the host thread's id (the frame-stall watchdog, runtime_stall.c); 0 before it runs */
+     jmp_buf exit_jump;
+     struct GuestThread *next;
+ } GuestThread;
+@@ -120,6 +121,7 @@ GuestThread *runtime_thread_current(void) {
+     GuestThread *t=new_thread();
+     if (!t) { fputs("Cannot allocate guest thread\n",stderr); exit(1); }
+     t->host=pthread_self(); t->host_owned=1;
++    t->tid=gettid();
+     snprintf(t->name,sizeof(t->name),"host");
+     attach(t); publish(t);
+     return t;
+@@ -248,6 +250,7 @@ static void set_host_name(const char *name) {
+ }
+ static void *host_start(void *p) {
+     GuestThread *t=p;
++    t->tid=gettid();
+     attach(t);
+     set_host_name(t->name);
+     if (t->guest_stack) guest_cpu_thread_stack(t->guest_stack+t->guest_stack_size,t->guest_stack_size);
+@@ -424,6 +427,19 @@ uintptr_t runtime_thread_resolve(const char *name) {
+         if (!strcmp(name,table[i].nid)) return (uintptr_t)table[i].fn;
+     return 0;
+ }
++/* DS3 port: the guest threads that have not finished (the frame-stall watchdog): at most `max`, the count returned. */
++int runtime_thread_list(RuntimeThreadInfo *out, int max) {
++    int n=0;
++    pthread_mutex_lock(&lock);
++    for (GuestThread *t=threads;t && n<max;t=t->next) {
++        if (t->finished || !t->tid) continue;
++        snprintf(out[n].name,sizeof(out[n].name),"%s",t->name);
++        out[n].tid=t->tid;
++        ++n;
++    }
++    pthread_mutex_unlock(&lock);
++    return n;
++}
+ void runtime_thread_report(void) {
+     pthread_mutex_lock(&lock);
+     printf("Runtime: guest threads created=%zu, exited=%zu, joined=%zu\n",created,exited,joined_count);
+@@ -431,6 +447,7 @@ void runtime_thread_report(void) {
+ }
+ #else
+ uintptr_t runtime_thread_resolve(const char *name) { (void)name; return 0; }
++int runtime_thread_list(RuntimeThreadInfo *out, int max) { (void)out; (void)max; return 0; }
+ void runtime_thread_report(void) {}
+ void runtime_thread_attach_main(void) {}
+ void runtime_set_main_tls(const void *d,uint64_t f,uint64_t m,uint64_t a) { (void)d;(void)f;(void)m;(void)a; }

@@ -1,0 +1,121 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index cfc3f4f..4f5eb85 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -4118,10 +4118,51 @@ void TraceShaderBinding(const Shader::Info& stage, VAddr addr, u64 size, bool wr
+ }
+ } // namespace
+ 
++namespace {
++// DS3 port (diagnosis): DS3_TRACE_BIND=hash[,hash...] logs, for the first 16 bindings of each of
++// those shaders, every guest buffer and texture it binds, at once (BB_TRACE_SHADER reports every
++// 5 s: nothing before a hang at the shader's first draws).
++thread_local u64 trace_bind_hash = 0;
++thread_local u32 trace_bind_number = 0;
++void TraceBindBegin(const Shader::Info& stage) {
++    static const std::vector<u64> hashes = [] {
++        std::vector<u64> out;
++        const char* env = std::getenv("DS3_TRACE_BIND");
++        for (const char* at = env; at && *at;) {
++            char* end = nullptr;
++            out.push_back(std::strtoull(at, &end, 16));
++            at = end && *end == ',' ? end + 1 : nullptr;
++        }
++        return out;
++    }();
++    trace_bind_number = 0;
++    if (hashes.empty() || std::ranges::find(hashes, stage.pgm_hash) == hashes.end()) {
++        return;
++    }
++    static std::mutex mutex;
++    static std::map<u64, u32> counts;
++    std::scoped_lock lk{mutex};
++    u32& count = counts[stage.pgm_hash];
++    if (count >= 16) {
++        return;
++    }
++    trace_bind_hash = stage.pgm_hash;
++    trace_bind_number = ++count;
++    std::printf("Trace bind: shader %016llx stage %u, binding %u: %zu buffers, %zu images, frame %u\n",
++                (unsigned long long)stage.pgm_hash, u32(stage.sw_stage), trace_bind_number,
++                stage.buffers.size(), stage.images.size(),
++                u32(BbStats::frame_number.load(std::memory_order_relaxed)));
++}
++bool TraceBindOn(const Shader::Info& stage) {
++    return trace_bind_number != 0 && trace_bind_hash == stage.pgm_hash;
++}
++} // namespace
++
+ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* prepared,
+                              Shader::Backend::Bindings& binding,
+                              Shader::PushData& push_data, u32& write_index) {
+     BB_SECTION(BindBuffers);
++    TraceBindBegin(stage);
+     const u64 alignment = instance.StorageMinAlignment();
+     // bbport BB_UMA: a read-only binding of this stage over memory a written binding of the same
+     // stage also covers is never read in place: the write goes to copy mode's copy (written
+@@ -4221,6 +4262,30 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
+         } else {
+             const auto vsharp =
+                 prepared ? prepared->buffer_sharps[buffer_index] : desc.GetSharp(stage);
++            if (TraceBindOn(stage)) {
++                const bool mapped = vsharp.base_address != 0 &&
++                                    memory->IsValidGpuMapping(vsharp.base_address, 0);
++                const u64 mapped_size =
++                    mapped ? memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize()) : 0;
++                u32 head[8]{};
++                if (mapped_size >= sizeof(head)) {
++                    std::memcpy(head, reinterpret_cast<const void*>(vsharp.base_address),
++                                sizeof(head));
++                }
++                std::printf("Trace bind:   buffer slot %u: %#llx + %u bytes (%llu mapped), stride %u, "
++                            "fmt %u/%u, %s%s%s; guest memory: %08x %08x %08x %08x %08x %08x %08x "
++                            "%08x\n",
++                            binding.buffer, (unsigned long long)vsharp.base_address,
++                            u32(vsharp.GetSize()), (unsigned long long)mapped_size,
++                            u32(vsharp.GetStride()), u32(vsharp.GetDataFmt()),
++                            u32(vsharp.GetNumberFmt()), desc.is_written ? "written" : "read",
++                            desc.is_formatted ? ", formatted" : "",
++                            mapped_size != 0 &&
++                                    buffer_cache.IsRegionGpuModified(vsharp.base_address, mapped_size)
++                                ? ", GPU-modified"
++                                : "",
++                            head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7]);
++            }
+             if (vsharp.GetSize() == 864 && gbuffer_draw &&
+                 memory->IsValidGpuMapping(vsharp.base_address, 0)) {
+                 camera_motion->OnConstants(reinterpret_cast<const float*>(vsharp.base_address));
+@@ -4296,11 +4361,12 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
+                 // binds a 653 MiB formatted buffer; the Adreno 640 loses the device). Every guest
+                 // buffer is a storage buffer descriptor: its range is cut to maxStorageBufferRange,
+                 // and for a formatted buffer to maxTexelBufferElements elements as well. Only a
+-                // binding over a limit changes. DS3_BUFFER_CLAMP=0: off; 2: the request is cut too
++                // binding over a limit changes. Off by default (it did not help the Adreno 640, and
++                // the Adreno 740 runs the over-limit binding); DS3_BUFFER_CLAMP=1: on; 2: the request is cut too
+                 // (arena, uploads and GPU-write tracking cover the cut range only).
+                 static const u32 clamp_mode = [] {
+                     const char* env = std::getenv("DS3_BUFFER_CLAMP");
+-                    return env && env[0] >= '0' && env[0] <= '2' ? u32(env[0] - '0') : 1u;
++                    return env && env[0] >= '0' && env[0] <= '2' ? u32(env[0] - '0') : 0u;
+                 }();
+                 static const auto device_limits = instance.GetPhysicalDevice().getProperties().limits;
+                 u64 range_limit = ~0ull;
+@@ -4494,6 +4560,18 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
+             prepared ? prepared->image_sharps[image_index] : image_desc.GetSharp(stage);
+         // bbport: a hash lookup per texture per draw for a diagnostic only.
+         static const bool warn_meta = std::getenv("BB_WARN_META_TEXTURE") != nullptr;
++        if (TraceBindOn(stage)) {
++            std::printf("Trace bind:   image %u: %#llx, %ux%u pitch %u, fmt %u/%u, tile %u, levels "
++                        "%u..%u, type %u%s%s\n",
++                        image_index, (unsigned long long)tsharp.Address(), u32(tsharp.width) + 1,
++                        u32(tsharp.height) + 1, u32(tsharp.pitch) + 1, u32(tsharp.GetDataFmt()),
++                        u32(tsharp.GetNumberFmt()), u32(tsharp.GetTileMode()),
++                        u32(tsharp.base_level), u32(tsharp.last_level), u32(tsharp.type),
++                        image_desc.is_written ? ", written" : "",
++                        tsharp.Address() != 0 && !memory->IsValidGpuMapping(tsharp.Address(), 0)
++                            ? ", NOT MAPPED"
++                            : "");
++        }
+         if (warn_meta && texture_cache.IsMeta(tsharp.Address())) {
+             LOG_WARNING(Render_Vulkan, "Unexpected metadata read by a shader (texture)");
+         }

@@ -1,0 +1,255 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Tue, 01 Dec 2026 09:00:54 +0800
+Subject: [PATCH] DS3 port (0364): BB_YIELD_CENSUS=1 counts guest sched_yield/scePthreadYield per thread (a line a minute); BB_YIELD_NAP=1 sleeps 20-50 us instead of a yield after 256 calls of one thread within 1 ms (off by default)
+
+---
+diff --git a/src/runtime_kernel.c b/src/runtime_kernel.c
+index 62cad8c..861010d 100644
+--- a/src/runtime_kernel.c
++++ b/src/runtime_kernel.c
+@@ -150,7 +150,10 @@ static ABI int64_t posix_time(int64_t *out) { int64_t t=(int64_t)time(NULL); if
+ /* ---- process ---- */
+ static ABI int32_t get_pagesize(void) { return PAGE; }
+ static ABI int32_t get_pid(void) { return 1000; }
+-static ABI int32_t yield(void) { sched_yield(); return 0; }
++static ABI int32_t yield(void) {
++    if (__builtin_expect(runtime_yield_watch,0)) { runtime_yield_call(0); return 0; } /* DS3 port (0364) */
++    sched_yield(); return 0;
++}
+ static ABI __attribute__((noreturn)) void hard_exit(int status) {
+     printf("Runtime: guest requested _exit(%d)\n",status);
+     runtime_report();
+diff --git a/src/runtime_thread.c b/src/runtime_thread.c
+index be8492b..0caefd9 100644
+--- a/src/runtime_thread.c
++++ b/src/runtime_thread.c
+@@ -514,7 +514,10 @@ static ABI __attribute__((noreturn)) void thread_exit(void *value) {
+ }
+ /* pthread_exit for the online module's threads (gpu/bbnet20): ends the calling thread, host or guest. */
+ __attribute__((noreturn)) void runtime_thread_exit(void *value) { thread_exit(value); }
+-static ABI int32_t thread_yield(void) { sched_yield(); return 0; }
++static ABI int32_t thread_yield(void) {
++    if (__builtin_expect(runtime_yield_watch,0)) { runtime_yield_call(1); return 0; } /* DS3 port (0364) */
++    sched_yield(); return 0;
++}
+ static ABI int32_t thread_get_prio(GuestThread *t,int *prio) {
+     if (!find_thread(t)) return ERR(3);
+     if (!prio) return ERR(22);
+diff --git a/src/runtime.h b/src/runtime.h
+index 23df373..998b1a0 100644
+--- a/src/runtime.h
++++ b/src/runtime.h
+@@ -193,6 +193,10 @@ extern int runtime_pacer_nap_on;
+ void runtime_pacer_nap_setup(unsigned char *image, uint64_t image_size);
+ void runtime_pacer_nap(const void *tv, uintptr_t native_return);
+ int runtime_pacer_nap_stats(uint64_t out[8]);
++/* DS3 port (0364): BB_YIELD_CENSUS / BB_YIELD_NAP (runtime_yield.c): the guest yield HLEs call runtime_yield_call while set. */
++extern int runtime_yield_watch;
++void runtime_yield_setup(void);
++void runtime_yield_call(int which);
+ void runtime_content_configure(const uint32_t values[5]);
+ uintptr_t runtime_content_resolve(const char *name);
+ void runtime_content_report(void);
+diff --git a/src/probe.c b/src/probe.c
+index 71ce850..448f2d0 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -2147,6 +2147,7 @@ int main(int argc, char **argv) {
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_scene_size(size); /* DS3 port: DS3_SCENE_RES */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_fps_unlock(size); /* DS3 port: DS3_FPS_UNLOCK */
+     if (runtime_game() == RUNTIME_GAME_DS3) runtime_pacer_nap_setup(image, size); /* DS3 port (0362): BB_PACER_NAP */
++    runtime_yield_setup(); /* DS3 port (0364): BB_YIELD_CENSUS, BB_YIELD_NAP */
+ #ifndef _WIN32
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_lod_level(size); /* DS3 port: DS3_LOD_LEVEL */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_lod_settings(size); /* DS3 port: DS3_LOD_OVERRIDE and the biases */
+diff --git a/src/runtime_yield.c b/src/runtime_yield.c
+new file mode 100644
+index 0000000..d7c7665
+--- /dev/null
++++ b/src/runtime_yield.c
+@@ -0,0 +1,182 @@
++/* DS3 port (0364): the guest's sched_yield / scePthreadYield calls, counted and optionally throttled (default off).
++ * docs/analysis/spin_wait_census_2026-12-01.md, idea D: a guest loop that only yields keeps its core busy, because
++ * sched_yield returns at once when nothing else is queued on that core.
++ *   BB_YIELD_CENSUS=1: count the calls per thread; a line a minute (thread "bb:YieldLog") gives the total and the
++ *                      busiest threads.
++ *   BB_YIELD_NAP=1:    a thread that made BB_YIELD_NAP_CALLS (default 256) calls within BB_YIELD_NAP_WINDOW_US
++ *                      (default 1000) sleeps instead of that call's sched_yield: 20 us, then 10 us more for each
++ *                      further burst in a row, up to 50 us; a window that ends below the count resets it to 20 us.
++ *                      The census idea said 256 calls within 100 us, but one sched_yield is a syscall of ~0.5-1 us,
++ *                      so a pure yield loop makes about 100-200 calls in 100 us and would never qualify: the default
++ *                      window is 1 ms (BB_YIELD_NAP_WINDOW_US=100 restores the idea's numbers). Its own line a minute.
++ * Both off (the default): each yield HLE reads one global and calls sched_yield as before. */
++#define _GNU_SOURCE
++#include "runtime.h"
++#include <inttypes.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#ifndef _WIN32
++#include <errno.h>
++#include <pthread.h>
++#include <sched.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/syscall.h>
++
++int runtime_yield_watch;
++static int census_on, nap_on;
++static uint32_t nap_calls = 256;
++static uint64_t nap_window_ns = 1000000;
++
++typedef struct YieldRec {
++    int tid;
++    char name[16];
++    uint64_t calls[2];                 /* sched_yield, scePthreadYield (written by the thread only) */
++    uint64_t naps, nap_ns;             /* same */
++    uint64_t seen_calls, seen_naps;    /* the log thread's last reading */
++    uint64_t burst_start;
++    uint32_t burst, nap_us;
++} YieldRec;
++#define YIELD_RECS 512
++static YieldRec *recs[YIELD_RECS];
++static uint32_t rec_count;
++static __thread YieldRec *self_rec;
++static __thread int self_full;
++
++static uint64_t mono_ns(void) {
++    struct timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
++}
++
++static YieldRec *my_rec(void) {
++    if (self_rec || self_full) return self_rec;
++    YieldRec *r = calloc(1, sizeof(*r));
++    const uint32_t i = r ? __atomic_fetch_add(&rec_count, 1, __ATOMIC_ACQ_REL) : YIELD_RECS;
++    if (i >= YIELD_RECS) { free(r); self_full = 1; return NULL; }
++    r->tid = (int)syscall(SYS_gettid);
++    pthread_getname_np(pthread_self(), r->name, sizeof(r->name));
++    r->nap_us = 20;
++    __atomic_store_n(&recs[i], r, __ATOMIC_RELEASE);
++    return self_rec = r;
++}
++
++/* The yield HLEs call this instead of sched_yield while runtime_yield_watch is set. which: 0 sched_yield,
++ * 1 scePthreadYield. */
++void runtime_yield_call(int which) {
++    YieldRec *r = my_rec();
++    if (!r) { sched_yield(); return; }
++    __atomic_store_n(&r->calls[which], r->calls[which] + 1, __ATOMIC_RELAXED);
++    if (nap_on) {
++        const uint64_t now = mono_ns();
++        if (now - r->burst_start > nap_window_ns) {
++            if (r->burst_start) r->nap_us = 20; /* the last window did not reach the count */
++            r->burst_start = now;
++            r->burst = 0;
++        }
++        if (++r->burst >= nap_calls) {
++            const uint64_t wake = now + (uint64_t)r->nap_us * 1000u;
++            const struct timespec until = {.tv_sec = (time_t)(wake / 1000000000u), .tv_nsec = (long)(wake % 1000000000u)};
++            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, NULL) == EINTR) {}
++            const uint64_t after = mono_ns();
++            __atomic_store_n(&r->naps, r->naps + 1, __ATOMIC_RELAXED);
++            __atomic_store_n(&r->nap_ns, r->nap_ns + (after - now), __ATOMIC_RELAXED);
++            if (r->nap_us < 50) r->nap_us += 10;
++            r->burst = 0;
++            r->burst_start = after;
++            return;
++        }
++    }
++    sched_yield();
++}
++
++typedef struct { YieldRec *r; uint64_t calls, naps; } Top;
++static int top_cmp(const void *a, const void *b) {
++    const Top *x = a, *y = b;
++    const uint64_t kx = nap_on && !census_on ? x->naps : x->calls, ky = nap_on && !census_on ? y->naps : y->calls;
++    return kx < ky ? 1 : kx > ky ? -1 : 0;
++}
++static void *yield_log(void *unused) {
++    (void)unused;
++    pthread_setname_np(pthread_self(), "bb:YieldLog");
++    static Top top[YIELD_RECS];
++    uint64_t last = mono_ns();
++    for (;;) {
++        const struct timespec minute = {60, 0};
++        nanosleep(&minute, NULL);
++        const uint64_t now = mono_ns();
++        const double s = (double)(now - last) / 1e9;
++        last = now;
++        uint32_t n = __atomic_load_n(&rec_count, __ATOMIC_ACQUIRE);
++        if (n > YIELD_RECS) n = YIELD_RECS;
++        uint64_t calls = 0, naps = 0, nap_ns = 0, kind[2] = {0, 0};
++        int threads = 0, nt = 0;
++        for (uint32_t i = 0; i < n; ++i) {
++            YieldRec *r = __atomic_load_n(&recs[i], __ATOMIC_ACQUIRE);
++            if (!r) continue;
++            const uint64_t c0 = __atomic_load_n(&r->calls[0], __ATOMIC_RELAXED), c1 = __atomic_load_n(&r->calls[1], __ATOMIC_RELAXED);
++            const uint64_t c = c0 + c1, z = __atomic_load_n(&r->naps, __ATOMIC_RELAXED);
++            const uint64_t dz = z - r->seen_naps, dc = c - r->seen_calls;
++            static uint64_t seen_kind[YIELD_RECS][2];
++            kind[0] += c0 - seen_kind[i][0]; kind[1] += c1 - seen_kind[i][1];
++            seen_kind[i][0] = c0; seen_kind[i][1] = c1;
++            const uint64_t ns = __atomic_load_n(&r->nap_ns, __ATOMIC_RELAXED);
++            static uint64_t seen_ns[YIELD_RECS];
++            nap_ns += ns - seen_ns[i]; seen_ns[i] = ns;
++            r->seen_calls = c; r->seen_naps = z;
++            if (!dc && !dz) continue;
++            ++threads; calls += dc; naps += dz;
++            top[nt++] = (Top){r, dc, dz};
++        }
++        qsort(top, (size_t)nt, sizeof(*top), top_cmp);
++        char list[640];
++        size_t at = 0;
++        list[0] = 0;
++        for (int i = 0; i < nt && i < 8 && at < sizeof(list) - 64; ++i)
++            at += (size_t)snprintf(list + at, sizeof(list) - at, "%s%s(%d) %.0f/s", i ? ", " : "", top[i].r->name,
++                                   top[i].r->tid, top[i].calls / s);
++        if (census_on)
++            printf("Yield census (BB_YIELD_CENSUS): %" PRIu64 " guest yields in %.0f s (%.0f/s; sched_yield %" PRIu64
++                   ", scePthreadYield %" PRIu64 ") on %d threads; busiest: %s\n",
++                   calls, s, calls / s, kind[0], kind[1], threads, nt ? list : "none");
++        if (nap_on) {
++            at = 0; list[0] = 0;
++            for (int i = 0; i < nt && i < 8 && at < sizeof(list) - 64; ++i) {
++                if (!top[i].naps) continue;
++                at += (size_t)snprintf(list + at, sizeof(list) - at, "%s%s(%d) %" PRIu64, at ? ", " : "", top[i].r->name,
++                                       top[i].r->tid, top[i].naps);
++            }
++            printf("Yield nap (BB_YIELD_NAP): %" PRIu64 " naps in %.0f s (%.1f/s), %.1f ms napped (%.2f ms/s), %" PRIu64
++                   " guest yields; napping threads: %s\n",
++                   naps, s, naps / s, nap_ns / 1e6, nap_ns / (s * 1e6), calls, at ? list : "none");
++        }
++        fflush(stdout);
++    }
++    return NULL;
++}
++
++static int env_on(const char *name) {
++    const char *v = getenv(name);
++    return v && !strcmp(v, "1");
++}
++void runtime_yield_setup(void) {
++    census_on = env_on("BB_YIELD_CENSUS");
++    nap_on = env_on("BB_YIELD_NAP");
++    if (!census_on && !nap_on) return;
++    const char *v = getenv("BB_YIELD_NAP_CALLS");
++    if (v && *v) { const long n = strtol(v, NULL, 10); if (n >= 2 && n <= 1000000) nap_calls = (uint32_t)n; }
++    v = getenv("BB_YIELD_NAP_WINDOW_US");
++    if (v && *v) { const long n = strtol(v, NULL, 10); if (n >= 10 && n <= 1000000) nap_window_ns = (uint64_t)n * 1000u; }
++    if (census_on) printf("Yield census: on (BB_YIELD_CENSUS=1): guest sched_yield/scePthreadYield counted per thread, a line a minute\n");
++    if (nap_on) printf("Yield nap: on (BB_YIELD_NAP=1): after %u guest yields of one thread within %" PRIu64 " us, it sleeps "
++                       "20-50 us instead of the yield; a line a minute\n", nap_calls, nap_window_ns / 1000u);
++    __atomic_store_n(&runtime_yield_watch, 1, __ATOMIC_RELEASE);
++    pthread_t thread;
++    if (!pthread_create(&thread, NULL, yield_log, NULL)) pthread_detach(thread);
++}
++#else
++int runtime_yield_watch;
++void runtime_yield_setup(void) {}
++void runtime_yield_call(int which) { (void)which; }
++#endif
+-- 
+2.43.0

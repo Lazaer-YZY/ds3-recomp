@@ -1,0 +1,318 @@
+bb-android 0432: hide the HUD on the main screen while the second screen shows it (issue #17); DS3_HUD_HIDE, off unless
+set. Design and device plan: docs/design/hide_hud_17.md sections 6, 7, 8 and 9.
+
+What: src/runtime_hud.c installs a native hook slot at image +0xeaa5b4 (`lea rax,[rip+...]`, the instruction after the
+call of the HUD block's filler 0x14939e0; r14 = S, the menu system) and, while the hide is on, writes 0 to the show bytes
+of the parts the second screen draws in the block B = S + 0x170: HP/FP/stamina gauges (+0x0c/+0x18/+0x24), the four item
+slots of the shortcut cross (+0x32c/+0x51c/+0x70c/+0x8fc), souls (+0xb4) and the covenant emblem left of the bars (+0x65,
+PlayerHUD/Gauge/HeroPoint: its icon id comes from the covenant byte PlayerGameData +0xf7; design section 9.7). The Scaleform view then fades
+those parts out; the filler sets the bytes to 1 again every frame, so stopping the hide brings them back the next frame.
+Never written: the PlayerHUD root (+0x00, also the status-icon row the second screen does not draw yet), the status-icon
+row (+0x2ff8), ArtsPoint (+0xa8, to confirm), the two Item_Left_Small slots (+0xaec/+0xce4: probably
+ammunition, which the second screen does not draw; the Fable review of 0432), arena, boss bars, build-up, tags, lock-on, prompts, lists.
+Why: the owner's rules (design section 7): hide only what the second screen draws, default on while it shows the HUD
+(the app's part, 0433), no "All" mode.
+Switch: DS3_HUD_HIDE=0|1 at start (the session's default; unset: nothing is installed), then the line DS3_HUD_HIDE=0|1 of
+the live CTRL file (DS3_CTRL_LIVE, ctrl-live.state, looked at once a second; without the line: the start value). The hide
+acts only while the request is on, the HUD reader's player chain is valid (two failed 250-ms ticks end it) and S has the
+menu system's vtable (+0x47f8180). Test key DS3_FE_CLEAR=<hex>,... adds bytes of {0, a8, aec, ce4, 2ff8} (device checks only; "TEST" in the ready line).
+Default: off (DS3_HUD_HIDE unset). The app side (CTRL key ctrl_hud_hide, HudScreen's request) is patch 0433.
+Cost: unset, nothing; set but off, one slot call a frame and one load; on, ~11 brief runtime read locks a frame on the
+game thread (the writes go through the backing view, as the god mode's).
+AOT: the slot exists only in a native code library built with the DS3 repo's hook list hooks-ds3-fe.txt
+(data/ds3_patches_pending/ until a clean phone run; then data/ds3_patches/). With an older library the runtime logs
+"HUD hide: no native hook slot at +0xeaa5b4 ...: off" and nothing changes. Another game build (the 12 bytes at
++0xeaa5af): one line, off.
+Review fixes (docs/analysis/fable_review_0432.md): findings 1, 3, 6 and the TEST nit taken here.
+Applies after 0430 (the tree with 0380 reversed, as build_0430.sh / build_0431.sh / build_0432.sh do).
+
+diff --git a/src/runtime_hud.c b/src/runtime_hud.c
+index 1c838c7..8cd8a9f 100755
+--- a/src/runtime_hud.c
++++ b/src/runtime_hud.c
+@@ -1091,13 +1091,276 @@ static void fe_probe_start(unsigned char *image, uint64_t size) {
+     fflush(stdout);
+ }
+ 
++/* ==== Hide the HUD on the main screen (0432): DS3_HUD_HIDE, issue #17 ====
++ * docs/design/hide_hud_17.md sections 6, 7 and 9. The filler 0x14939e0 (called at 0xeaa5af with r14 = S) sets every
++ * show byte of the HUD's data block B = S + 0x170 to 1 each frame, then clears them for the game's HUD option (Off) and
++ * an open menu window; the Scaleform view reads the block later and fades a part out while its byte is 0. A native hook
++ * slot at 0xeaa5b4, the instruction after the filler's call (both of its paths reach it: the call returns there, the skip
++ * at 0xeaa573 jumps there; declared in the DS3 repo's hooks-ds3-fe.txt), clears the bytes of the parts the second screen
++ * draws, after the filler and before the view:
++ *   HP, FP and stamina gauges (+0x0c, +0x18, +0x24), the four item slots of the shortcut cross (Bottom, Top, Left, Right:
++ *   +0x32c, +0x51c, +0x70c, +0x8fc), the souls counter (+0xb4) and the covenant emblem left of the bars (+0x65, the
++ *   PlayerHUD/Gauge/HeroPoint node: the filler sets its icon id B+0x28 from the covenant byte PlayerGameData +0xf7, its
++ *   number B+0x60, its LivePlayerMark B+0x64 and its highlight B+0x66; the second screen draws its own badge).
++ *   Not the two Item_Left_Small slots (+0xaec, +0xce4): probably the ammunition beside a weapon, which the second screen
++ *   does not draw (the review of 0432); test key only until a device run shows what they are.
++ * Never: the PlayerHUD root (+0x00; it also carries the status-icon row, which the second screen does not draw yet), the
++ * status-icon row (+0x2ff8), ArtsPoint (+0xa8; what it shows is not confirmed), the arena bytes, the
++ * boss bars, build-up, tags, lock-on, prompts, lists (other bytes of the block, never written). Only 0 is ever written,
++ * so the game's own Off and its menus keep working; when the hide stops, the filler's 1s come back the next frame and
++ * the view fades the parts in.
++ * The request: DS3_HUD_HIDE=0|1 at start (the default of the session; unset: nothing is installed and nothing runs), then
++ * the line DS3_HUD_HIDE=0|1 of the live CTRL file (DS3_CTRL_LIVE, the app's ctrl-live.state; looked at once a second, as
++ * src/probe.c's watcher does: its content at start counts as applied, a file without the line gives the start value).
++ * The hide acts only while the request is on, the HUD reader's player chain is valid (two failed ticks of 250 ms end
++ * it: title, menus before a character, loads, a lost player) and S is the menu system's object (its vtable +0x47f8180,
++ * section 8): the control thread publishes S in one word, 0 while not hiding. The hook loads that word; 0: it returns at
++ * once (the cost when off: a slot call a frame and one load). Else it checks r14 == S and writes the zeros through the
++ * runtime's backing view (as the god mode's writes: no guest page protection is touched), ~11 brief read locks a frame.
++ * Test key (device checks of section 9, not for players): DS3_FE_CLEAR=<hex>,<hex>... adds bytes of
++ * {0, a8, aec, ce4, 2ff8} to the list, to see what the root, ArtsPoint and the small slots carry; the "ready" line then
++ * says TEST.
++ * Lines: "on, but the hook has not run" once when the slot stays silent for 2 s after "on" (its function off native
++ * code); r14 mismatches are counted in the "off" line (S can move between two ticks of the control thread).
++ * Another build of the game (the 12 bytes at 0xeaa5af) or a native library without the slot (built before the site was
++ * declared): one line, nothing installed, the HUD as the game has it. */
++#include "guest_cpu.h"
++
++int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t size);
++
++enum { HideTickMs = 250, HideFileMs = 1000, HideMenuVt = 0x47f8180, HideMaxBytes = 16 };
++static const uint16_t hide_default[] = {0x0c, 0x18, 0x24, 0x32c, 0x51c, 0x70c, 0x8fc, 0xb4, 0x65};
++static const uint16_t hide_test_ok[] = {0x00, 0xa8, 0xaec, 0xce4, 0x2ff8}; /* DS3_FE_CLEAR's choices */
++static uint16_t hide_list[HideMaxBytes];
++static int hide_n;
++static uint32_t hide_span;          /* the last listed byte + 1 */
++static uint64_t hide_s;             /* S while hiding, else 0: the hook's one load */
++static int hide_start_value;        /* DS3_HUD_HIDE at start */
++static char hide_path[512];         /* DS3_CTRL_LIVE, empty: no live file */
++static uint64_t hide_frames, hide_refused, hide_r14_misses;
++static int hide_said_r14, hide_said_refused;
++
++/* The zeros, through the backing view when B is in the runtime's mapping table (the game's heap), else (not expected)
++ * as a CPU write to the low region where its table says the page is writable with no trap on it. */
++static void hide_clear(uintptr_t b) {
++    int prot = 0, type = 0, ok = 1;
++    uintptr_t end = 0;
++    const uint8_t zero = 0;
++    if (runtime_memory_vma_info(b, &prot, &type, &end)) {
++        if (end < b + hide_span || !(prot & 2)) {
++            ok = 0;
++        } else {
++            runtime_memory_note_write(b, hide_span);
++            for (int i = 0; i < hide_n; ++i) ok &= runtime_memory_write_backing(b + hide_list[i], &zero, 1);
++            runtime_memory_note_cpu_write(b, hide_span);
++        }
++    } else {
++        uintptr_t lend = 0;
++        prot = 0;
++        if (!runtime_memory_low_info(b, &prot, &lend) || lend < b + hide_span || !(prot & 2) ||
++            runtime_memory_trap_reasons(b) || runtime_memory_trap_reasons(b + hide_span - 1)) {
++            ok = 0;
++        } else {
++            runtime_memory_prepare_cpu_write(b, hide_span);
++            for (int i = 0; i < hide_n; ++i) __atomic_store_n((uint8_t *)(b + hide_list[i]), zero, __ATOMIC_RELAXED);
++            runtime_memory_note_cpu_write(b, hide_span);
++        }
++    }
++    if (ok) return;
++    __atomic_add_fetch(&hide_refused, 1, __ATOMIC_RELAXED);
++    if (!__atomic_exchange_n(&hide_said_refused, 1, __ATOMIC_RELAXED)) {
++        printf("HUD hide: the block at %#" PRIxPTR " is not writable as expected (prot %#x): not written (said once)\n", b,
++               (unsigned)prot);
++        fflush(stdout);
++    }
++}
++
++/* The slot's callback, on the game thread once a frame, before `lea rax,[rip+...]` at 0xeaa5b4 (which then runs). It
++ * reads r14 only and changes no register. */
++static uint32_t hide_hook(void *context, GuestRegsEx *regs) {
++    (void)context;
++    const uint64_t s = __atomic_load_n(&hide_s, __ATOMIC_ACQUIRE);
++    if (!s) return GUEST_HOOK_CONTINUE;
++    if (regs->gpr[GUEST_R14] != s) {
++        __atomic_add_fetch(&hide_r14_misses, 1, __ATOMIC_RELAXED);
++        if (!__atomic_exchange_n(&hide_said_r14, 1, __ATOMIC_RELAXED)) {
++            printf("HUD hide: r14 %#" PRIx64 " at +0xeaa5b4 is not the menu system %#" PRIx64 ": not written (said once)\n",
++                   regs->gpr[GUEST_R14], s);
++            fflush(stdout);
++        }
++        return GUEST_HOOK_CONTINUE;
++    }
++    hide_clear((uintptr_t)s + FeBlockAt);
++    __atomic_add_fetch(&hide_frames, 1, __ATOMIC_RELAXED);
++    return GUEST_HOOK_CONTINUE;
++}
++
++/* "0" or "1" (up to the line's end): 0/1, else -1. */
++static int hide_value(const char *v) {
++    if ((v[0] == '0' || v[0] == '1') && (!v[1] || v[1] == '\n' || v[1] == '\r')) return v[0] - '0';
++    return -1;
++}
++static int hide_stamp(uint64_t out[4]) {
++    struct stat st;
++    memset(out, 0, 4 * sizeof(uint64_t));
++    if (stat(hide_path, &st) != 0) return 0;
++    out[0] = (uint64_t)st.st_ino;
++    out[1] = (uint64_t)st.st_size;
++    out[2] = (uint64_t)st.st_mtim.tv_sec;
++    out[3] = (uint64_t)st.st_mtim.tv_nsec;
++    return 1;
++}
++/* The live file's request: 0/1 from its DS3_HUD_HIDE line, the start value without the line; `keep` when the file is
++ * gone, not readable or its value is not valid. */
++static int hide_file_request(int keep) {
++    char text[4096];
++    const int fd = open(hide_path, O_RDONLY | O_CLOEXEC);
++    if (fd < 0) return keep;
++    const ssize_t got = read(fd, text, sizeof(text) - 1);
++    close(fd);
++    if (got < 0) return keep;
++    text[got] = 0;
++    static const char name[] = "DS3_HUD_HIDE=";
++    int want = hide_start_value;
++    for (const char *line = text; line && *line; line = strchr(line, '\n') ? strchr(line, '\n') + 1 : NULL) {
++        if (strncmp(line, name, sizeof(name) - 1)) continue;
++        want = hide_value(line + sizeof(name) - 1);
++        if (want < 0) {
++            printf("HUD hide: DS3_HUD_HIDE in %s is not 0 or 1: left as it is\n", hide_path);
++            return keep;
++        }
++    }
++    return want;
++}
++
++static void *hide_thread(void *arg) {
++    (void)arg;
++    cpu_set_t little;
++    CPU_ZERO(&little);
++    for (int c = 0; c < 3; ++c) CPU_SET(c, &little);
++    sched_setaffinity(0, sizeof(little), &little);
++    uint64_t seen[4], file_ms = 0, on_frames = 0, on_ms = 0;
++    if (hide_path[0]) hide_stamp(seen); /* the content of the start: the start value applies */
++    int want = hide_start_value, misses = 0, silent_said = 0;
++    for (;;) {
++        const uint64_t now = ms_now(CLOCK_MONOTONIC);
++        if (hide_path[0] && now - file_ms >= HideFileMs) {
++            file_ms = now;
++            uint64_t stamp[4];
++            const int exists = hide_stamp(stamp);
++            if (memcmp(stamp, seen, sizeof(stamp))) {
++                memcpy(seen, stamp, sizeof(seen));
++                if (exists) {
++                    const int next = hide_file_request(want);
++                    if (next != want) printf("HUD hide: requested %s (the live file)\n", next ? "on" : "off");
++                    want = next;
++                }
++            }
++        }
++        const uint64_t old = __atomic_load_n(&hide_s, __ATOMIC_RELAXED);
++        const char *why = NULL;
++        uint64_t s = 0;
++        Chain c;
++        if (!want) why = "not requested";
++        else if (read_chain(&c)) misses = 0;
++        else if (++misses >= 2 || !old) why = c.why ? c.why : "no player"; /* on: needs a good tick; off: two bad ones */
++        if (!why) {
++            if (misses) s = old; /* one bad tick while on: as it was */
++            else if (!static_read(FeMenuSlot, &s, 8) || !s || (s & 7u) || object_vt(s) != HideMenuVt) {
++                why = "the menu system is not there";
++                s = 0;
++            }
++        }
++        if (s != old) {
++            __atomic_store_n(&hide_s, s, __ATOMIC_RELEASE);
++            const uint64_t frames = __atomic_load_n(&hide_frames, __ATOMIC_RELAXED);
++            if (s) {
++                on_frames = frames;
++                on_ms = now;
++                silent_said = 0;
++                printf("HUD hide: on (B %#" PRIx64 ", %d bytes cleared a frame)\n", s + FeBlockAt, hide_n);
++            } else {
++                printf("HUD hide: off (%s; %" PRIu64 " frames hidden, %" PRIu64 " writes refused, %" PRIu64
++                       " r14 mismatches)\n", why, frames - on_frames, __atomic_load_n(&hide_refused, __ATOMIC_RELAXED),
++                       __atomic_load_n(&hide_r14_misses, __ATOMIC_RELAXED));
++            }
++        } else if (s && !silent_said && now - on_ms >= 2000 &&
++                   __atomic_load_n(&hide_frames, __ATOMIC_RELAXED) == on_frames) {
++            silent_said = 1;
++            puts("HUD hide: on, but the hook has not run for 2 s (its function off native code? \"AOT: the hook at +X is"
++                 " inactive\" above): nothing is hidden");
++        }
++        fflush(stdout);
++        sleep_ms(HideTickMs);
++    }
++    return NULL;
++}
++
++/* DS3_HUD_HIDE set (0 or 1): the hook and its thread. Called by runtime_hud_start after its build check. */
++static void hud_hide_start(unsigned char *image, uint64_t size, const char *start) {
++    hide_start_value = hide_value(start);
++    if (hide_start_value < 0) {
++        printf("HUD hide: DS3_HUD_HIDE=%s is not 0 or 1: off at start\n", start);
++        hide_start_value = 0;
++    }
++    if (size < (uint64_t)fe_site_at + sizeof(fe_site_code) || memcmp(image + fe_site_at, fe_site_code, sizeof(fe_site_code))) {
++        printf("HUD hide: the code at +%#x is not the filler's call of DS3 1.00: off\n", fe_site_at);
++        fflush(stdout);
++        return;
++    }
++    for (size_t i = 0; i < sizeof(hide_default) / sizeof(*hide_default); ++i) hide_list[hide_n++] = hide_default[i];
++    const char *extra = getenv("DS3_FE_CLEAR");
++    for (const char *p = extra; p && *p;) {
++        char *e;
++        const unsigned long at = strtoul(p, &e, 16);
++        int ok = e != p && hide_n < HideMaxBytes;
++        if (ok) {
++            ok = 0;
++            for (size_t i = 0; i < sizeof(hide_test_ok) / sizeof(*hide_test_ok); ++i) ok |= at == hide_test_ok[i];
++        }
++        if (ok) hide_list[hide_n++] = (uint16_t)at;
++        else printf("HUD hide: DS3_FE_CLEAR: %.*s is not one of 0, a8, aec, ce4, 2ff8: ignored\n",
++                    (int)(e > p ? e - p : 1), p);
++        if (e == p) ++e;
++        p = *e == ',' ? e + 1 : e;
++    }
++    hide_span = 0;
++    for (int i = 0; i < hide_n; ++i) if (hide_list[i] + 1u > hide_span) hide_span = hide_list[i] + 1u;
++    const char *live = getenv("DS3_CTRL_LIVE");
++    if (live && *live && strlen(live) < sizeof(hide_path)) strcpy(hide_path, live);
++    else if (live && *live) puts("HUD hide: DS3_CTRL_LIVE is too long: the start value stays");
++    const uintptr_t site = (uintptr_t)image + fe_site_at + 5;
++    if (!guest_cpu_hook_slot(site, 7, hide_hook, NULL)) {
++        printf("HUD hide: no native hook slot at +%#x (a native code library built without hooks-ds3-fe.txt): off\n",
++               fe_site_at + 5);
++        fflush(stdout);
++        return;
++    }
++    pthread_t thread;
++    if (pthread_create(&thread, NULL, hide_thread, NULL) != 0) {
++        guest_cpu_hook_slot_clear(site);
++        puts("HUD hide: its thread did not start: off");
++        fflush(stdout);
++        return;
++    }
++    pthread_setname_np(thread, "ds3-hud-hide");
++    pthread_detach(thread);
++    printf("HUD hide: ready (DS3_HUD_HIDE=%d at start%s%s; hook +%#x; bytes", hide_start_value,
++           hide_path[0] ? ", live file " : ", no live file", hide_path, fe_site_at + 5);
++    for (int i = 0; i < hide_n; ++i) printf(" +%#x", hide_list[i]);
++    const int test = hide_n > (int)(sizeof(hide_default) / sizeof(*hide_default));
++    puts(test ? " of B; TEST: DS3_FE_CLEAR added bytes)" : " of B)");
++    fflush(stdout);
++}
++
+ void runtime_hud_start(unsigned char *image, uint64_t size) {
+     const char *v = getenv("DS3_HUD_PROBE");
+     const char *file = getenv("DS3_HUD_FILE");
+     const char *fe = getenv("DS3_FE_PROBE");
++    const char *hide = getenv("DS3_HUD_HIDE"); /* 0432 */
+     const int probe = v && !strcmp(v, "1");
+     const int fe_probe = fe && !strcmp(fe, "1"); /* 0430 */
+-    if ((!probe && !fe_probe && !(file && *file)) || !image) return;
++    if ((!probe && !fe_probe && !(hide && *hide) && !(file && *file)) || !image) return;
+     for (size_t i = 0; i < sizeof(hud_sites) / sizeof(*hud_sites); ++i) {
+         if (size < (uint64_t)hud_sites[i].at + hud_sites[i].len ||
+             memcmp(image + hud_sites[i].at, hud_sites[i].code, hud_sites[i].len)) {
+@@ -1117,6 +1380,7 @@ void runtime_hud_start(unsigned char *image, uint64_t size) {
+     if (g && *g) GameDataGuessAt = (uint32_t)strtoul(g, NULL, 16) & ~7u;
+     if (file && *file) hud_publish_start(file);
+     if (fe_probe) fe_probe_start(image, size);
++    if (hide && *hide) hud_hide_start(image, size, hide); /* 0432 */
+     if (!probe) return;
+     printf("HUD probe: on (DS3_HUD_PROBE=1, logging only): D data module 0x200, P PlayerIns 0x2000, G [P+%#x] 0x1000;"
+            " %d-ms ticks, changes merged per second; baseline 15 s\n", GameDataGuessAt, TickMs);

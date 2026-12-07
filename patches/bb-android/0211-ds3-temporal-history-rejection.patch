@@ -1,0 +1,538 @@
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index 93f3e67..34c166c 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -117,6 +117,8 @@ add_host_shader(ds3_motion.comp ds3_motion_comp)
+ add_host_shader(ds3_motion.comp ds3_motion_debug_comp DEBUG_VIEW=1)
+ # DS3 port (0206): GSR 2's upscale pass writing an R8G8B8A8 output with the input's alpha (the view stretch).
+ add_host_shader(gsr2_upscale.comp gsr2_upscale_ds3_comp DS3_OUTPUT=1)
++# DS3 port (0211): GSR 2's convert pass taking the DS3 motion pass's history rejection as its depth clip.
++add_host_shader(gsr2_convert.comp gsr2_convert_ds3_comp DS3_REJECT=1)
+ add_host_shader(post_process.frag post_process_frag)
+ add_host_shader(camera_motion.comp camera_motion_comp)
+ add_host_shader(upscale_merge.comp upscale_merge_comp)
+diff --git a/gpu/shadps4/video_core/host_shaders/ds3_motion.comp b/gpu/shadps4/video_core/host_shaders/ds3_motion.comp
+index 398b8fe..f07bf6e 100644
+--- a/gpu/shadps4/video_core/host_shaders/ds3_motion.comp
++++ b/gpu/shadps4/video_core/host_shaders/ds3_motion.comp
+@@ -6,6 +6,17 @@
+ // DEBUG_VIEW (DS3_MOTION_DEBUG=1|2|3): the view with the vectors as colours, the previous frame reprojected
+ // through them, or their error (|reprojected previous - current| x 4); the current view is kept for the next
+ // frame.
++// DS3 port (0211): the history rejection for what moved on its own (characters, enemies, weapons, cloth), which
++// camera vectors cannot follow: each pixel's depth is kept for the next frame, and the depth the previous frame
++// should have had where this pixel's surface was (the previous camera's w of the reprojected point, from its
++// ndc z: the point itself is homogeneous, scaled by 1 / this frame's w) is compared with what it had
++// there (the linear depths of the 3x3 pixels around that place, in the previous frame's own jitter). Outside
++// their range by more than the tolerance (relative), behind the previous camera or off its screen, the pixel's
++// history is not its surface's: the weight (0..1) goes in the vectors' third channel, and GSR 2's convert pass
++// takes it as its depth clip (gsr2_convert.comp DS3_REJECT: the current frame alone there). Static geometry
++// reprojects onto itself and keeps its history; a character's trail over the background (the doubled
++// silhouette of 0206's walk) and the background's over the character do not. DEBUG_VIEW mode 4: the weight in
++// red over the view.
+ #version 450
+ #extension GL_EXT_samplerless_texture_functions : require
+ 
+@@ -22,7 +33,7 @@ layout(push_constant) uniform Constants {
+     vec2 size;
+     vec2 jitter;          // this frame's viewport shift (pixels, x right, y down)
+     vec2 previous_jitter; // the previous frame's
+-    uint mode;            // 1 vectors, 2 reprojected previous frame, 3 error
++    uint mode;            // 1 vectors, 2 reprojected previous frame, 3 error, 4 (0211) history rejection
+     uint have_previous;   // prev_tex holds the previous frame
+ } pc;
+ 
+@@ -33,11 +44,15 @@ void main() {
+     }
+     const vec4 current = texelFetch(color_tex, pixel, 0);
+     imageStore(keep_img, pixel, current);
+-    const vec2 motion = texelFetch(motion_tex, pixel, 0).xy;
++    const vec3 vectors = texelFetch(motion_tex, pixel, 0).xyz;
++    const vec2 motion = vectors.xy;
+     vec3 result;
+     if (pc.mode == 1u) {
+         // Grey: no motion; red and green: x and y, 64 pixels to full scale.
+         result = mix(current.rgb, vec3(clamp(vec2(0.5) + motion / 128.0, 0.0, 1.0), 0.0), 0.75);
++    } else if (pc.mode == 4u) {
++        // 0211: the history rejection weight in red.
++        result = mix(current.rgb, vec3(1.0, 0.0, 0.0), clamp(vectors.z, 0.0, 1.0) * 0.8);
+     } else {
+         // Where this pixel's surface was in the previous frame's raster (its own jitter).
+         const vec2 previous = vec2(pixel) + 0.5 - pc.jitter + motion + pc.previous_jitter;
+@@ -52,27 +67,46 @@ void main() {
+ }
+ #else
+ layout(binding = 0) uniform texture2D depth_tex; // the scene depth (D32), 0..1
+-layout(binding = 1, rg16f) uniform writeonly image2D motion_img;
++layout(binding = 1, rgba16f) uniform writeonly image2D motion_img; // xy: motion; z (0211): rejection
++layout(binding = 2) uniform texture2D prev_depth_tex;              // 0211: the previous frame's depth
++layout(binding = 3, r32f) uniform writeonly image2D depth_out;     // 0211: this frame's depth, kept
+ 
+ layout(push_constant) uniform Constants {
+-    vec4 reproject[4];  // rows: this frame's (ndc x, y, z, 1) -> the previous frame's clip position
+-    vec4 viewport;      // this frame's G-buffer viewport: x scale, x offset, y scale, y offset (pixels)
+-    vec4 prev_viewport; // the previous frame's
+-    vec2 depth_map;     // z scale, z offset: depth = offset + scale * ndc z
+-    vec2 jitter;        // this frame's viewport shift (pixels, x right, y down)
+-    uvec2 size;         // the scene (render) size
+-    uint previous;      // 0: no previous camera, the motion is 0
+-    uint pad;
++    vec4 reproject[4];    // rows: this frame's (ndc x, y, z, 1) -> the previous frame's clip position
++    vec4 viewport;        // the G-buffer viewport: x scale, x offset, y scale, y offset (pixels); the
++                          // previous frame's is the same (another one resets the history)
++    vec2 depth_map;       // z scale, z offset: depth = offset + scale * ndc z (both frames)
++    vec2 jitter;          // this frame's viewport shift (pixels, x right, y down)
++    vec2 previous_jitter; // 0211: the previous frame's
++    vec2 prev_linear;     // 0211: the previous camera's k, b: its clip w at a depth is b / (ndc z - k)
++    uvec2 size;           // the scene (render) size
++    uint flags;           // 1: a previous camera (else the motion is 0); 2: the rejection (prev_depth_tex is
++                          // the previous frame's)
++    float tolerance;      // 0211: the relative depth difference from which the history is rejected
+ } pc;
+ 
++// 0211: the previous camera's clip w of a point at its ndc z (the sky and the far plane: infinite).
++float LinearW(float ndc) {
++    const float denominator = ndc - pc.prev_linear.x;
++    const float w = pc.prev_linear.y / (abs(denominator) > 1e-12 ? denominator : -1e-12);
++    return w > 0.0 ? w : 3.0e38;
++}
++
++// 0211: the same for a depth of the previous frame.
++float PreviousW(float depth) {
++    return LinearW((depth - pc.depth_map.y) / pc.depth_map.x);
++}
++
+ void main() {
+     const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+     if (any(greaterThanEqual(uvec2(pixel), pc.size))) {
+         return;
+     }
++    const float depth = texelFetch(depth_tex, pixel, 0).r;
++    imageStore(depth_out, pixel, vec4(depth, 0.0, 0.0, 0.0));
+     vec2 motion = vec2(0.0);
+-    if (pc.previous != 0u) {
+-        const float depth = texelFetch(depth_tex, pixel, 0).r;
++    float reject = 0.0;
++    if ((pc.flags & 1u) != 0u) {
+         // The pixel's centre without the jitter the scene was drawn with.
+         const vec2 window = vec2(pixel) + 0.5 - pc.jitter;
+         const vec4 ndc = vec4((window.x - pc.viewport.y) / pc.viewport.x,
+@@ -80,18 +114,48 @@ void main() {
+                               (depth - pc.depth_map.y) / pc.depth_map.x, 1.0);
+         const vec4 clip = vec4(dot(pc.reproject[0], ndc), dot(pc.reproject[1], ndc),
+                                dot(pc.reproject[2], ndc), dot(pc.reproject[3], ndc));
+-        // Behind the previous camera (w <= 0): no usable vector; GSR 2's depth clip and colour box take it.
++        const bool rejection = (pc.flags & 2u) != 0u && depth < 1.0;
++        // Behind the previous camera (w <= 0): no usable vector, nor history.
+         if (clip.w > 1e-6) {
+             const vec2 prev_ndc = clip.xy / clip.w;
+-            const vec2 prev_window = vec2(pc.prev_viewport.y + pc.prev_viewport.x * prev_ndc.x,
+-                                          pc.prev_viewport.w + pc.prev_viewport.z * prev_ndc.y);
++            const vec2 prev_window = vec2(pc.viewport.y + pc.viewport.x * prev_ndc.x,
++                                          pc.viewport.w + pc.viewport.z * prev_ndc.y);
+             motion = prev_window - window;
+             if (any(isnan(motion)) || any(isinf(motion))) {
+                 motion = vec2(0.0);
+             }
+             motion = clamp(motion, vec2(-16384.0), vec2(16384.0));
++            if (rejection) {
++                // 0211: the previous frame's depth around where this surface was, in its raster.
++                const vec2 raster = prev_window + pc.previous_jitter;
++                const ivec2 size = ivec2(pc.size);
++                if (any(lessThan(raster, vec2(0.0))) || any(greaterThanEqual(raster, vec2(size)))) {
++                    reject = 1.0; // off the previous frame's screen: no history of it
++                } else {
++                    const ivec2 centre = ivec2(floor(raster));
++                    float low = 3.0e38, high = 0.0;
++                    for (int y = -1; y <= 1; ++y) {
++                        for (int x = -1; x <= 1; ++x) {
++                            const ivec2 at = clamp(centre + ivec2(x, y), ivec2(0), size - 1);
++                            const float w = PreviousW(texelFetch(prev_depth_tex, at, 0).r);
++                            low = min(low, w);
++                            high = max(high, w);
++                        }
++                    }
++                    // How far outside [low, high] the expected depth is, relative to it. (The
++                    // reprojected point is homogeneous, scaled by 1 / this frame's w: its ndc z is not.)
++                    const float expected = LinearW(clip.z / clip.w);
++                    const float miss = max(low - expected, expected - high) / expected;
++                    // Far away the float reprojection's ndc z loses precision (about 3% at 5 km): the
++                    // tolerance grows past 1 km. A trail over far ground misses by far more anyway.
++                    const float tolerance = pc.tolerance * max(1.0, expected / 1000.0);
++                    reject = smoothstep(tolerance, 2.0 * tolerance, miss);
++                }
++            }
++        } else if (rejection) {
++            reject = 1.0;
+         }
+     }
+-    imageStore(motion_img, pixel, vec4(motion, 0.0, 0.0));
++    imageStore(motion_img, pixel, vec4(motion, reject, 0.0));
+ }
+ #endif
+diff --git a/gpu/shadps4/video_core/host_shaders/gsr2_convert.comp b/gpu/shadps4/video_core/host_shaders/gsr2_convert.comp
+index b335e5b..26f5f39 100644
+--- a/gpu/shadps4/video_core/host_shaders/gsr2_convert.comp
++++ b/gpu/shadps4/video_core/host_shaders/gsr2_convert.comp
+@@ -17,6 +17,9 @@
+ //  - the depth gathers are scaled by the depth texture's own size and clamped to the scene's
+ //    render size (the game's targets can be a few pixels larger than the scene);
+ //  - bounds check for the dispatch's edge groups.
++// DS3 port (0211): DS3_REJECT (Dark Souls III's view stretch, vk_ds3_temporal.h): the motion image's third
++// channel is a history rejection weight (ds3_motion.comp: the surface moved on its own), taken as the depth
++// clip where it is larger: the upscale pass then uses the current frame alone there.
+ 
+ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+ 
+@@ -81,7 +84,13 @@ void main()
+     }
+ 
+     // Render pixels, previous - current  ->  clip units (2 per render size), current - previous.
++#ifdef DS3_REJECT
++    const vec3 vectors = texelFetch(InputMotion, InputPos, 0).xyz;
++    vec2 motion = -vectors.xy * 2.0 * params.renderSizeRcp;
++    depthclip = max(depthclip, clamp(vectors.z, 0.0, 1.0));
++#else
+     vec2 motion = -texelFetch(InputMotion, InputPos, 0).xy * 2.0 * params.renderSizeRcp;
++#endif
+ 
+     ////////////compute luma
+     vec3 Colorrgb = texelFetch(InputColor, InputPos, 0).xyz;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
+index c9b02d1..2d08efc 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
+@@ -25,13 +25,34 @@ namespace {
+ /// ds3_motion.comp's push constants (the motion pass).
+ struct MotionPush {
+     std::array<float, 16> reproject;
+-    std::array<float, 4> viewport, prev_viewport;
++    std::array<float, 4> viewport; ///< both frames' (0211: another viewport resets the history)
+     std::array<float, 2> depth_map, jitter;
++    std::array<float, 2> previous_jitter, prev_linear; ///< 0211: the rejection
+     std::array<u32, 2> size;
+-    u32 previous, pad;
++    u32 flags;       ///< 1: a previous camera; 2 (0211): the rejection (the previous frame's depth is kept)
++    float tolerance; ///< 0211: DS3_TEMPORAL_REJECT
+ };
+ static_assert(sizeof(MotionPush) == 128);
+ 
++/// 0211: DS3_TEMPORAL_REJECT: the relative depth difference (where a surface was in the previous frame
++/// against what that frame had there) from which its history is rejected; 0: no rejection.
++float RejectTolerance() {
++    static const float tolerance = [] {
++        const char* env = std::getenv("DS3_TEMPORAL_REJECT");
++        const float value = env && env[0] ? float(std::atof(env)) : 0.04f;
++        const float result = value > 0.0f ? std::min(value, 10.0f) : 0.0f;
++        if (result > 0.0f) {
++            std::printf("Temporal motion: history rejection for what moved on its own at a %.0f%% depth "
++                        "difference (DS3_TEMPORAL_REJECT=%.3f; 0: off)\n",
++                        double(result) * 100.0, double(result));
++        } else {
++            std::printf("Temporal motion: no history rejection (DS3_TEMPORAL_REJECT=0): camera vectors only\n");
++        }
++        return result;
++    }();
++    return tolerance;
++}
++
+ /// ds3_motion.comp's push constants (DEBUG_VIEW).
+ struct DebugPush {
+     std::array<float, 2> size, jitter, previous_jitter;
+@@ -283,14 +304,15 @@ Ds3Temporal::~Ds3Temporal() {
+ u32 Ds3Temporal::DebugMode() noexcept {
+     static const u32 mode = [] {
+         const char* env = std::getenv("DS3_MOTION_DEBUG");
+-        const u32 value = env && env[0] >= '1' && env[0] <= '3' && !env[1] ? u32(env[0] - '0') : 0u;
++        const u32 value = env && env[0] >= '1' && env[0] <= '4' && !env[1] ? u32(env[0] - '0') : 0u;
+         if (value) {
+             std::printf("Temporal motion: DS3_MOTION_DEBUG=%u: the view shows %s instead of the scene "
+                         "(scaled by FSR 1 EASU)\n",
+                         value,
+                         value == 1   ? "the motion vectors (grey: none; red, green: x, y; 64 px full scale)"
+                         : value == 2 ? "the previous frame reprojected through the motion vectors"
+-                                     : "the reprojection's error (|reprojected previous - current| x 4)");
++                        : value == 3 ? "the reprojection's error (|reprojected previous - current| x 4)"
++                                     : "the history rejection (0211) in red");
+         }
+         return value;
+     }();
+@@ -416,6 +438,15 @@ bool Ds3Temporal::Prepare(Reprojection& out, const char*& why) {
+         out.matrix[i] = float(matrix[i]);
+     }
+     out.prev_viewport = previous.viewport;
++    // 0211: the previous camera's clip z against its clip w along a view ray, z = k w + b (z's row is its
++    // w row's direction scaled, plus constants): its w at a depth is b / (ndc z - k).
++    {
++        const double* z = &prev[8];
++        const double* w = &prev[12];
++        const double ww = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
++        const double k = ww > 0.0 ? (z[0] * w[0] + z[1] * w[1] + z[2] * w[2]) / ww : 0.0;
++        out.prev_linear = {float(k), float(z[3] - k * w[3])};
++    }
+     out.jump = float(std::sqrt(delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]));
+     out.previous = true;
+     out.still = frame.position == previous.position && frame.clip == previous.clip &&
+@@ -489,15 +520,20 @@ bool Ds3Temporal::MakeMotionPipeline() {
+     if (motion_failed) {
+         return false;
+     }
+-    // 0206: the vectors' format as a storage image (optional in Vulkan: shaderStorageImageExtendedFormats).
+-    if (!instance.IsFormatSupported(vk::Format::eR16G16Sfloat, vk::FormatFeatureFlagBits2::eStorageImage |
+-                                                                   vk::FormatFeatureFlagBits2::eSampledImage)) {
+-        motion_failed = true;
+-        std::printf("Temporal motion: this GPU cannot write R16G16Sfloat storage images: no motion vectors, no "
+-                    "temporal upscaling this session\n");
+-        return false;
++    // 0206: the vectors' format as a storage image. 0211: RGBA16F (the rejection in z) and the kept depth's
++    // R32F.
++    for (const vk::Format format : {vk::Format::eR16G16B16A16Sfloat, vk::Format::eR32Sfloat}) {
++        if (!instance.IsFormatSupported(format, vk::FormatFeatureFlagBits2::eStorageImage |
++                                                    vk::FormatFeatureFlagBits2::eSampledImage)) {
++            motion_failed = true;
++            std::printf("Temporal motion: this GPU cannot write %s storage images: no motion vectors, no "
++                        "temporal upscaling this session\n",
++                        vk::to_string(format).c_str());
++            return false;
++        }
+     }
+-    static constexpr std::array types{vk::DescriptorType::eSampledImage, vk::DescriptorType::eStorageImage};
++    static constexpr std::array types{vk::DescriptorType::eSampledImage, vk::DescriptorType::eStorageImage,
++                                      vk::DescriptorType::eSampledImage, vk::DescriptorType::eStorageImage};
+     if (MakeLayouts(device, types, sizeof(MotionPush), motion_set_layout, motion_layout)) {
+         motion_pipeline = MakeCompute(device, DS3_MOTION_COMP, *motion_layout, "ds3_motion.comp");
+     }
+@@ -622,67 +658,110 @@ bool Ds3Temporal::RecordMotion(const Reprojection& r, vk::ImageView depth, u32 w
+         return false;
+     }
+     if (!motion_image || motion_w != w || motion_h != h) {
+-        MakeImage(motion_image, motion_view, vk::Format::eR16G16Sfloat, w, h, "DS3 temporal motion");
++        // 0211: RGBA16F (the rejection in z); the depth kept for the next frame's rejection.
++        MakeImage(motion_image, motion_view, vk::Format::eR16G16B16A16Sfloat, w, h, "DS3 temporal motion");
++        for (u32 i = 0; i < 2; ++i) {
++            MakeImage(depth_keep[i], depth_keep_view[i], vk::Format::eR32Sfloat, w, h,
++                      "DS3 temporal previous depth");
++        }
+         motion_w = w;
+         motion_h = h;
+-    }
++        depth_kept_frame = ~0ull;
++    }
++    const float tolerance = RejectTolerance();
++    // 0211: the depth the previous motion pass kept is the previous frame's (else no rejection this frame).
++    const bool have_previous_depth = depth_kept_frame != ~0ull && depth_kept_frame + 1 == frames;
++    const bool rejection = tolerance > 0.0f && r.previous && have_previous_depth;
++    const u32 write = depth_keep_index, read = depth_keep_index ^ 1u;
++    depth_keep_index ^= 1u;
++    depth_kept_frame = frames;
+     if (!motion_said) {
+         motion_said = true;
+         std::printf("Temporal motion: camera vectors for %ux%u from the scene depth and the game's camera "
+-                    "(ds3_motion.comp, RG16F, previous - current in render pixels); characters, weapons and "
+-                    "effects get the camera's vectors only\n",
+-                    w, h);
++                    "(ds3_motion.comp, RGBA16F, previous - current in render pixels); characters, weapons and "
++                    "effects get the camera's vectors, and (0211) their history is rejected where the depth "
++                    "says they moved on their own%s\n",
++                    w, h, tolerance > 0.0f ? "" : " (off: DS3_TEMPORAL_REJECT=0)");
+     }
+     const MotionPush push{
+         .reproject = r.matrix,
+         .viewport = r.viewport,
+-        .prev_viewport = r.prev_viewport,
+         .depth_map = {r.zscale, r.zoffset},
+         .jitter = jitter,
++        .previous_jitter = previous_jitter,
++        .prev_linear = r.prev_linear,
+         .size = {w, h},
+-        .previous = r.previous ? 1u : 0u,
+-        .pad = 0,
++        .flags = (r.previous ? 1u : 0u) | (rejection ? 2u : 0u),
++        .tolerance = tolerance,
+     };
+     scheduler.Record([pipeline = *motion_pipeline, layout = *motion_layout,
+-                      image = static_cast<vk::Image>(motion_image), view = *motion_view, depth, push, w,
+-                      h](vk::CommandBuffer cmd) {
++                      image = static_cast<vk::Image>(motion_image), view = *motion_view, depth,
++                      keep = static_cast<vk::Image>(depth_keep[write]), keep_view = *depth_keep_view[write],
++                      kept = static_cast<vk::Image>(depth_keep[read]), kept_view = *depth_keep_view[read],
++                      have_previous_depth, push, w, h](vk::CommandBuffer cmd) {
+         const vk::ImageSubresourceRange color{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+-        // Rewritten whole: its last use (the previous frame's readers) only has to be over.
+-        vk::ImageMemoryBarrier2 barrier{
+-            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+-            .srcAccessMask = vk::AccessFlagBits2::eNone,
+-            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+-            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+-            .oldLayout = vk::ImageLayout::eUndefined,
+-            .newLayout = vk::ImageLayout::eGeneral,
+-            .image = image,
+-            .subresourceRange = color,
+-        };
+-        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+-        const vk::DescriptorImageInfo depth_info{.imageView = depth,
+-                                                 .imageLayout = vk::ImageLayout::eGeneral};
+-        const vk::DescriptorImageInfo motion_info{.imageView = view,
+-                                                  .imageLayout = vk::ImageLayout::eGeneral};
+-        const std::array<vk::WriteDescriptorSet, 2> writes{{
+-            {.dstBinding = 0,
+-             .descriptorCount = 1,
+-             .descriptorType = vk::DescriptorType::eSampledImage,
+-             .pImageInfo = &depth_info},
+-            {.dstBinding = 1,
+-             .descriptorCount = 1,
+-             .descriptorType = vk::DescriptorType::eStorageImage,
+-             .pImageInfo = &motion_info},
++        const auto all = vk::PipelineStageFlagBits2::eAllCommands;
++        const auto compute = vk::PipelineStageFlagBits2::eComputeShader;
++        // Rewritten whole: their last use (the previous frame's readers) only has to be over. The depth
++        // kept by the previous frame's pass: its write before this read (unread garbage when there is none).
++        const std::array<vk::ImageMemoryBarrier2, 3> before{{
++            {.srcStageMask = all,
++             .srcAccessMask = vk::AccessFlagBits2::eNone,
++             .dstStageMask = compute,
++             .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
++             .oldLayout = vk::ImageLayout::eUndefined,
++             .newLayout = vk::ImageLayout::eGeneral,
++             .image = image,
++             .subresourceRange = color},
++            {.srcStageMask = all,
++             .srcAccessMask = vk::AccessFlagBits2::eNone,
++             .dstStageMask = compute,
++             .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
++             .oldLayout = vk::ImageLayout::eUndefined,
++             .newLayout = vk::ImageLayout::eGeneral,
++             .image = keep,
++             .subresourceRange = color},
++            {.srcStageMask = compute,
++             .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
++             .dstStageMask = compute,
++             .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
++             .oldLayout = have_previous_depth ? vk::ImageLayout::eGeneral : vk::ImageLayout::eUndefined,
++             .newLayout = vk::ImageLayout::eGeneral,
++             .image = kept,
++             .subresourceRange = color},
+         }};
++        cmd.pipelineBarrier2({.imageMemoryBarrierCount = u32(before.size()),
++                              .pImageMemoryBarriers = before.data()});
++        const vk::DescriptorImageInfo infos[4] = {
++            {.imageView = depth, .imageLayout = vk::ImageLayout::eGeneral},
++            {.imageView = view, .imageLayout = vk::ImageLayout::eGeneral},
++            {.imageView = kept_view, .imageLayout = vk::ImageLayout::eGeneral},
++            {.imageView = keep_view, .imageLayout = vk::ImageLayout::eGeneral},
++        };
++        std::array<vk::WriteDescriptorSet, 4> writes{};
++        for (u32 i = 0; i < 4; ++i) {
++            writes[i] = {.dstBinding = i,
++                         .descriptorCount = 1,
++                         .descriptorType = i % 2 == 0 ? vk::DescriptorType::eSampledImage
++                                                      : vk::DescriptorType::eStorageImage,
++                         .pImageInfo = &infos[i]};
++        }
+         cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+         cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
+         cmd.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+         cmd.dispatch((w + 7) / 8, (h + 7) / 8, 1);
+-        barrier.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader;
+-        barrier.srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite;
+-        barrier.dstAccessMask =
+-            vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead;
+-        barrier.oldLayout = vk::ImageLayout::eGeneral;
+-        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
++        const vk::ImageMemoryBarrier2 after{
++            .srcStageMask = compute,
++            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
++            .dstStageMask = compute,
++            .dstAccessMask =
++                vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead,
++            .oldLayout = vk::ImageLayout::eGeneral,
++            .newLayout = vk::ImageLayout::eGeneral,
++            .image = image,
++            .subresourceRange = color,
++        };
++        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &after});
+     });
+     return true;
+ }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
+index 0a388b8..f83f88b 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
+@@ -58,6 +58,18 @@
+ // and far planes are no reason at all (FovChange, ViewportDiffers): they come out of the float clip rows with
+ // noise while the camera turns, which reset the history in a third of the walking frames on the Thor. The
+ // resets are counted by reason in the 600-frame line.
++// DS3 port (0211): what moved on its own (the player character, enemies, weapons, cloth) has only the camera's
++// vectors, and its history was another surface's: the doubled silhouette of the Thor walk. The object motion of
++// the design's step 5(a), the game's own velocity draws re-run at full size, is not workable: they run only with
++// the full-screen motion blur on (0199 turned it off for +19% walking frame rate on the Thor) and would need
++// each of them recorded a second time with a replacement pixel shader in its own render pass on a GPU that is
++// vertex-bound already. Instead, the history rejection (ds3_motion.comp): the motion pass keeps each frame's
++// depth (R32F) and compares the depth the previous frame should have had where this pixel's surface was with
++// the 3x3 pixels it had around that place; beyond DS3_TEMPORAL_REJECT (relative, 0.04; 0: off), behind the
++// previous camera or off its screen, a weight in the vectors' third channel makes GSR 2's convert pass take
++// the current frame alone there (as its depth clip). The background no longer takes the character's colours
++// (nor the character the background's); inside a moving character the history is still the camera's guess,
++// held by GSR 2's colour box. DS3_MOTION_DEBUG=4 shows the weight in red.
+ 
+ #pragma once
+ 
+@@ -141,6 +153,8 @@ public:
+         /// cut. The near and far planes are not compared (noisy from the float rows; the matrices are exact).
+         float fov_change = 0.0f;
+         bool fov_cut = false;
++        /// 0211: the previous camera's k, b (clip z = k w + b along a view ray): its w at a depth.
++        std::array<float, 2> prev_linear{};
+     };
+     /// False without a camera in this frame (or with a singular one): `why` says which.
+     bool Prepare(Reprojection& out, const char*& why);
+@@ -238,6 +252,13 @@ private:
+     // 0206: GSR 2 (RGBA8 output with the input's alpha).
+     std::unique_ptr<GsrUpscaler> gsr2;
+     bool gsr2_failed = false;
++
++    // 0211: the scene depth of the last two motion passes (R32F; written, then read the frame after), for
++    // the history rejection.
++    VideoCore::UniqueImage depth_keep[2];
++    vk::UniqueImageView depth_keep_view[2];
++    u32 depth_keep_index = 0;
++    u64 depth_kept_frame = ~0ull; ///< the frame of the last motion pass (`frames`)
+ };
+ 
+ } // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp
+index 6877962..ca12767 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp
+@@ -12,6 +12,7 @@
+ #include <utility>
+ 
+ #include "video_core/host_shaders/gsr2_convert_comp.h"
++#include "video_core/host_shaders/gsr2_convert_ds3_comp.h"
+ #include "video_core/host_shaders/gsr2_upscale_comp.h"
+ #include "video_core/host_shaders/gsr2_upscale_ds3_comp.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+@@ -189,7 +190,10 @@ struct GsrUpscaler::Impl {
+             }
+             return std::move(pipeline.value);
+         };
+-        convert_pipeline = compute(GSR2_CONVERT_COMP, *convert_pipeline_layout);
++        // DS3 port (0211): the DS3 convert pass takes the motion image's rejection weight (its z).
++        convert_pipeline = compute(ds3_output ? std::span<const u32>(GSR2_CONVERT_DS3_COMP)
++                                              : std::span<const u32>(GSR2_CONVERT_COMP),
++                                   *convert_pipeline_layout);
+         upscale_pipeline = compute(ds3_output ? std::span<const u32>(GSR2_UPSCALE_DS3_COMP)
+                                               : std::span<const u32>(GSR2_UPSCALE_COMP),
+                                    *upscale_pipeline_layout);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.h b/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.h
+index 9d98f2c..7e631e0 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.h
+@@ -23,6 +23,7 @@ public:
+     /// DS3 port (0206): `ds3_output`: Dark Souls III's view stretch (vk_ds3_temporal.h): the upscale pass writes
+     /// an R8G8B8A8 output (the game's back buffer, or RCAS's input) with the colour input's alpha
+     /// (gsr2_upscale.comp DS3_OUTPUT), and its pipelines are made with their results checked (Ready).
++    /// 0211: its convert pass takes the motion image's z as a history rejection (gsr2_convert.comp DS3_REJECT).
+     GsrUpscaler(const Instance& instance, Scheduler& scheduler, bool ds3_output = false);
+     ~GsrUpscaler();
+ 

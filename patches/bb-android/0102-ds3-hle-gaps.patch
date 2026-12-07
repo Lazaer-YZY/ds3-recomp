@@ -1,0 +1,827 @@
+diff --git a/src/probe.c b/src/probe.c
+index 3a0175b..7e1b4f5 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -911,14 +911,14 @@ int main(int argc, char **argv) {
+         if (!memchr(names[i], 0, 128)) fail("unterminated import name");
+     /* Import names in the runtime's spelling (runtime_imports.c), from the eboot's own library and module
+      * tables: --eboot, else <app0>/eboot.bin, else $BB_GAME_DIR/eboot.bin. */
++    static char eboot_file[4096];
+     {
+-        char path[4096]="";
+         const char *game_dir=getenv("BB_GAME_DIR");
+-        if (eboot_path) snprintf(path,sizeof(path),"%s",eboot_path);
+-        else if (app0) snprintf(path,sizeof(path),"%s/eboot.bin",app0);
+-        else if (game_dir && *game_dir) snprintf(path,sizeof(path),"%s/eboot.bin",game_dir);
+-        if (path[0] && !runtime_imports_load(path)) runtime_imports_respell(names, import_count);
+-        else printf("Imports: no readable eboot.bin%s%s: names are matched as bb-prepare wrote them\n", path[0] ? " at " : "", path);
++        if (eboot_path) snprintf(eboot_file,sizeof(eboot_file),"%s",eboot_path);
++        else if (app0) snprintf(eboot_file,sizeof(eboot_file),"%s/eboot.bin",app0);
++        else if (game_dir && *game_dir) snprintf(eboot_file,sizeof(eboot_file),"%s/eboot.bin",game_dir);
++        if (eboot_file[0] && !runtime_imports_load(eboot_file)) runtime_imports_respell(names, import_count);
++        else printf("Imports: no readable eboot.bin%s%s: names are matched as bb-prepare wrote them\n", eboot_file[0] ? " at " : "", eboot_file);
+     }
+     for (uint64_t i = 0; i < nr; ++i) {
+         relocs[i].target = read64(f);
+@@ -1013,6 +1013,21 @@ int main(int argc, char **argv) {
+     }
+     runtime_imports_report(names, import_kinds, import_states, import_from, import_count, (unsigned)module_count, lenient);
+     free(import_kinds); free(import_states); free(import_from);
++    /* The modules for the unwinder's queries (runtime_gaps.c): the eboot, then the linked system modules from
++     * sce_module/ beside it, in bb-prepare's link order. */
++    {
++        static const char *const linked_names[]={"libc.prx","libSceFios2.prx"};
++        runtime_modules_add("eboot.bin",(uintptr_t)image,module_count ? modules[0].base : size,eboot_file[0] ? eboot_file : NULL);
++        char dir[4096], file[4200];
++        snprintf(dir,sizeof(dir),"%s",eboot_file);
++        char *slash=strrchr(dir,'/');
++        if (slash) *slash=0; else snprintf(dir,sizeof(dir),".");
++        for (uint64_t m=0;m<module_count;++m) {
++            const char *name=m<sizeof(linked_names)/sizeof(*linked_names) ? linked_names[m] : "module";
++            snprintf(file,sizeof(file),"%s/sce_module/%s",dir,name);
++            runtime_modules_add(name,(uintptr_t)image+modules[m].base,modules[m].size,eboot_file[0] ? file : NULL);
++        }
++    }
+     if (imports_only) {
+         puts("Imports: --imports-only: stopping before the game's code runs");
+         fflush(NULL);
+diff --git a/src/runtime.c b/src/runtime.c
+index 922c7af..060bdc5 100644
+--- a/src/runtime.c
++++ b/src/runtime.c
+@@ -268,8 +268,10 @@ uintptr_t runtime_resolve(const char *name, int is_data) {
+     uintptr_t found = resolve_exact(name, is_data);
+     /* Bloodborne: the exact names only, as it was tested. */
+     if (found || runtime_imports_legacy()) return found;
+-    /* Other games: the same NID under the other libraries of its module (a function imported from libkernel
+-     * that Bloodborne imports from libScePosix). */
++    /* Other games: the libraries Bloodborne does not import (runtime_gaps.c, runtime_zlib.c), then the same NID
++     * under the other libraries of its module (a function imported from libkernel that Bloodborne imports from
++     * libScePosix). */
++    if ((found = runtime_gaps_resolve(name, is_data))) return found;
+     char alias[128];
+     for (unsigned i = 0; runtime_import_alias(name, i, alias, sizeof(alias)); ++i)
+         if ((found = resolve_exact(alias, is_data))) return found;
+diff --git a/src/runtime.h b/src/runtime.h
+index c3b1bef..16d5e9b 100644
+--- a/src/runtime.h
++++ b/src/runtime.h
+@@ -259,4 +259,19 @@ const char *runtime_nid_name(const char *name);
+  * eboot, bit 1 + m linked module m. */
+ void runtime_imports_report(char (*names)[128], const uint8_t *kinds, const uint8_t *states, const uint32_t *from,
+                             uint64_t count, unsigned linked_modules, int lenient);
++/* The modules in the image (the eboot, the linked system modules), for the unwinder's queries
++ * (sceKernelGetModuleInfoForUnwind/FromAddr): host addresses; `file` is read for its program headers
++ * (PT_GNU_EH_FRAME, the loaded segments); the image must hold the module's data already. */
++typedef struct {
++    char name[32]; int32_t id; /* 0: the eboot, then the linked modules in link order */
++    uintptr_t base; uint64_t size;
++    uintptr_t eh_frame_hdr, eh_frame; uint64_t eh_frame_hdr_size, eh_frame_size;
++    uintptr_t segment_address[4]; uint64_t segment_size[4]; int segment_prot[4]; unsigned segments;
++} RuntimeModule;
++void runtime_modules_add(const char *name, uintptr_t base, uint64_t size, const char *file);
++const RuntimeModule *runtime_module_find(uintptr_t address);
++/* Libraries other games import that Bloodborne does not (runtime_zlib.c, runtime_gaps.c): resolved after the
++ * Bloodborne tables, and only for other games. */
++uintptr_t runtime_zlib_resolve(const char *name);
++uintptr_t runtime_gaps_resolve(const char *name, int is_data);
+ #endif
+diff --git a/src/runtime_content.c b/src/runtime_content.c
+index 9ba5f54..c3eb79b 100644
+--- a/src/runtime_content.c
++++ b/src/runtime_content.c
+@@ -126,7 +126,52 @@ static ABI int32_t addon_list(uint32_t service,void *list,uint32_t capacity,uint
+     if (count) printf("Runtime: AppContent add-ons reported installed (%s%s): %u\n",builtin ? "The Old Hunters, " : "",root,(unsigned)count);
+     ++lists; return 0;
+ }
++/* Add-on mounts (imports of other games than Bloodborne; shadPS4 app_content.cpp): an add-on that addon_list
++ * reports (a folder <user>/addcont/<title id>/<entitlement label>) is mounted at /addcont<N>, N its slot. */
++#define NOT_FOUND ((int32_t)0x80d90005)
++#define MOUNT_SLOTS 8
++static char addcont_labels[MOUNT_SLOTS][LABEL_SIZE];
++static ABI int32_t addcont_mount(uint32_t service,const char *label,char *mount_point) {
++    require_initialized();
++    if (service>7 || !label || !mount_point) return PARAMETER;
++    char wanted[LABEL_SIZE];
++    memcpy(wanted,label,LABEL_SIZE-1); wanted[LABEL_SIZE-1]=0;
++    if (!wanted[0] || wanted[0]=='.' || strchr(wanted,'/')) return PARAMETER;
++    char root[4096], host[4096]="";
++    snprintf(root,sizeof(root),"%s/addcont",runtime_file_user_dir());
++    DIR *titles=opendir(root);
++    for (struct dirent *t; titles && !host[0] && (t=readdir(titles));) {
++        if (t->d_name[0]=='.') continue;
++        struct stat entry;
++        char path[8192];
++        snprintf(path,sizeof(path),"%s/%s/%s",root,t->d_name,wanted);
++        if (!stat(path,&entry) && S_ISDIR(entry.st_mode)) snprintf(host,sizeof(host),"%s",path);
++    }
++    if (titles) closedir(titles);
++    if (!host[0]) { printf("Runtime: AppContent add-on %s is not installed (%s)\n",wanted,root); return NOT_FOUND; }
++    int slot=-1;
++    for (int i=0;i<MOUNT_SLOTS && slot<0;++i) if (!strcmp(addcont_labels[i],wanted)) slot=i;
++    for (int i=0;i<MOUNT_SLOTS && slot<0;++i) if (!addcont_labels[i][0]) slot=i;
++    if (slot<0) return BUSY;
++    snprintf(addcont_labels[slot],LABEL_SIZE,"%s",wanted);
++    snprintf(mount_point,16,"/addcont%d",slot);
++    runtime_file_mount(mount_point,host);
++    printf("Runtime: AppContent add-on %s mounted at %s (%s)\n",wanted,mount_point,host);
++    return 0;
++}
++static ABI int32_t addcont_unmount(const char *mount_point) {
++    require_initialized();
++    if (!mount_point) return PARAMETER;
++    for (int i=0;i<MOUNT_SLOTS;++i) {
++        char point[16];
++        snprintf(point,sizeof(point),"/addcont%d",i);
++        if (addcont_labels[i][0] && !strncmp(mount_point,point,16)) { runtime_file_unmount(point); addcont_labels[i][0]=0; return 0; }
++    }
++    return NOT_FOUND;
++}
+ uintptr_t runtime_content_resolve(const char *name) {
++    if (!strcmp(name,"VANhIWcqYak#c#d")) return (uintptr_t)addcont_mount;
++    if (!strcmp(name,"3rHWaV-1KC4#c#d")) return (uintptr_t)addcont_unmount;
+     if (!strcmp(name,"g8cM39EUZ6o#M#N")) return (uintptr_t)module_load;
+     if (!strcmp(name,"fMP5NHUOaMk#M#N")) return (uintptr_t)module_loaded;
+     if (!strcmp(name,"eR2bZFAAU0Q#M#N")) return (uintptr_t)module_unload;
+diff --git a/src/runtime_gaps.c b/src/runtime_gaps.c
+new file mode 100644
+index 0000000..7fcbb53
+--- /dev/null
++++ b/src/runtime_gaps.c
+@@ -0,0 +1,258 @@
++// SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++/* Functions that Dark Souls III and its libc.prx / libSceFios2.prx import and Bloodborne does not, for an
++ * offline console (resolved for games other than Bloodborne only, after its tables: runtime.c). Ported from
++ * shadPS4 where it has them (src/core/libraries: kernel/process.cpp, kernel/time.cpp,
++ * libc_internal/libc_internal_memory.cpp, disc_map/disc_map.cpp); the rest log their first call and return
++ * what an offline console's library returns, or, where that is not known, a plain value (said below).
++ * Network and PSN functions are in runtime_services.c, save data in runtime_savedata.c, AppContent in
++ * runtime_content.c, Zlib in runtime_zlib.c. */
++#define _GNU_SOURCE
++#include "runtime.h"
++#include <errno.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <time.h>
++
++#define ORBIS_KERNEL_ERROR_ESRCH ((int32_t)0x80020003)
++#define ORBIS_KERNEL_ERROR_EFAULT ((int32_t)0x8002000E)
++#define ORBIS_KERNEL_ERROR_EINVAL ((int32_t)0x80020016)
++
++/* The first call of each stub is logged. */
++#define FIRST_CALL(...) do { static int told_; if (!__atomic_exchange_n(&told_,1,__ATOMIC_RELAXED)) { printf(__VA_ARGS__); fflush(stdout); } } while (0)
++
++/* Small guest-visible data (the libc heap trace table, __progname): below 1 TiB like other host data the game
++ * keeps pointers to (runtime_low_map). */
++static pthread_mutex_t low_lock=PTHREAD_MUTEX_INITIALIZER;
++static unsigned char *low_page;
++static unsigned char *low_data(void) {
++    pthread_mutex_lock(&low_lock);
++    if (!low_page) {
++        low_page=runtime_low_map(4096,PROT_READ|PROT_WRITE);
++        if (!low_page) {
++            void *p=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
++            low_page=p==MAP_FAILED ? NULL : p;
++        }
++        if (low_page) memset(low_page,0,4096);
++    }
++    pthread_mutex_unlock(&low_lock);
++    return low_page;
++}
++enum { LOW_MSPACE_MASK=0, LOW_MSTATE_TABLE=8, LOW_PROGNAME=8+64*8, LOW_PROGNAME_TEXT=LOW_PROGNAME+8, LOW_JSON=LOW_PROGNAME_TEXT+32 };
++
++/* ---- libkernel ---- */
++/* Base PS4: never Neo (PS4 Pro) mode. */
++static ABI int32_t is_neo_mode(void) { return 0; }
++/* shadPS4 process.cpp: from param.sfo's ATTRIBUTE (bit 15: 6 CPU mode, bit 16: 7 CPU mode). */
++static ABI int32_t get_cpumode(void) {
++    const uint32_t attributes=runtime_game_attributes();
++    const int six=(attributes>>15)&1, seven=(attributes>>16)&1;
++    return six && seven ? 2 : seven ? 5 : 0;
++}
++typedef struct { int32_t minuteswest, dsttime; } GuestTimezone;
++typedef struct { int64_t t; uint32_t west_sec, dst_sec; } GuestTimesec;
++/* After shadPS4 time.cpp, with the host's time zone. Its local -> UTC adds the offset of a zone east of Greenwich
++ * instead of subtracting it and gives the daylight saving flag times 60 as seconds: here UTC = local - offset (the
++ * offset at that instant), the zone's minutes west of Greenwich without daylight saving, and 3600 s of it. */
++static ABI int32_t localtime_to_utc(int64_t local, int64_t unused, int64_t *seconds, GuestTimezone *zone, int32_t *dst_seconds) {
++    (void)unused;
++    if (!zone) return ORBIS_KERNEL_ERROR_EINVAL;
++    time_t at=(time_t)local;
++    struct tm t;
++    localtime_r(&at,&t);
++    const int dst=t.tm_isdst>0;
++    zone->minuteswest=(int32_t)(-(t.tm_gmtoff-(dst ? 3600 : 0))/60);
++    zone->dsttime=dst;
++    if (seconds) *seconds=local-t.tm_gmtoff;
++    if (dst_seconds) *dst_seconds=dst ? 3600 : 0;
++    return 0;
++}
++static ABI int32_t utc_to_localtime(int64_t utc, int64_t *local, GuestTimesec *st, uint64_t *dst_sec) {
++    time_t t=(time_t)utc;
++    struct tm tm_val;
++    localtime_r(&t,&tm_val);
++    const int32_t dst=tm_val.tm_isdst>0 ? 3600 : 0;
++    const int32_t west=(int32_t)tm_val.tm_gmtoff-dst;
++    if (local) *local=utc+tm_val.tm_gmtoff;
++    if (st) { st->t=utc; st->west_sec=(uint32_t)west; st->dst_sec=(uint32_t)dst; }
++    if (dst_sec) *dst_sec=(uint64_t)dst;
++    return 0;
++}
++/* shadPS4 process.cpp: OrbisModuleInfoForUnwind and OrbisKernelModuleInfoEx, from the modules probe.c
++ * registers (runtime_modules_add). */
++typedef struct {
++    uint64_t st_size; char name[256];
++    uint64_t eh_frame_hdr_addr, eh_frame_addr, eh_frame_size, seg0_addr, seg0_size;
++} ModuleInfoForUnwind;
++typedef struct { uint64_t address; uint32_t size; int32_t prot; } ModuleSegment;
++typedef struct {
++    uint64_t st_size; char name[256]; int32_t id; uint32_t tls_index;
++    uint64_t tls_init_addr; uint32_t tls_init_size, tls_size, tls_offset, tls_align;
++    uint64_t init_proc_addr, fini_proc_addr, reserved1, reserved2, eh_frame_hdr_addr, eh_frame_addr;
++    uint32_t eh_frame_hdr_size, eh_frame_size;
++    ModuleSegment segments[4]; uint32_t segment_count;
++} ModuleInfoEx;
++_Static_assert(sizeof(ModuleInfoForUnwind)==304,"OrbisModuleInfoForUnwind");
++_Static_assert(sizeof(ModuleInfoEx)==424,"OrbisKernelModuleInfoEx");
++static ABI int32_t module_info_for_unwind(uint64_t address, int32_t flags, ModuleInfoForUnwind *info) {
++    if (flags>=3) { if (info) memset(info,0,sizeof(*info)); return ORBIS_KERNEL_ERROR_EINVAL; }
++    if (!info) return ORBIS_KERNEL_ERROR_EFAULT;
++    if (info->st_size<sizeof(*info)) return ORBIS_KERNEL_ERROR_EINVAL;
++    const RuntimeModule *m=runtime_module_find((uintptr_t)address);
++    if (!m) return ORBIS_KERNEL_ERROR_ESRCH;
++    const uint64_t size=info->st_size;
++    memset(info,0,sizeof(*info));
++    info->st_size=size;
++    snprintf(info->name,sizeof(info->name),"%s",m->name);
++    info->eh_frame_hdr_addr=m->eh_frame_hdr; info->eh_frame_addr=m->eh_frame; info->eh_frame_size=m->eh_frame_size;
++    info->seg0_addr=m->segments ? m->segment_address[0] : m->base; info->seg0_size=m->segments ? m->segment_size[0] : m->size;
++    FIRST_CALL("Runtime: sceKernelGetModuleInfoForUnwind(%#llx): %s (the game unwinds a C++ exception)\n",(unsigned long long)address,m->name);
++    return 0;
++}
++static ABI int32_t module_info_from_address(uint64_t address, int32_t flags, ModuleInfoEx *info) {
++    if (flags>=3) { if (info) memset(info,0,sizeof(*info)); return ORBIS_KERNEL_ERROR_EINVAL; }
++    if (!info) return ORBIS_KERNEL_ERROR_EFAULT;
++    const RuntimeModule *m=runtime_module_find((uintptr_t)address);
++    if (!m) return ORBIS_KERNEL_ERROR_ESRCH;
++    memset(info,0,sizeof(*info));
++    info->st_size=sizeof(*info);
++    snprintf(info->name,sizeof(info->name),"%s",m->name);
++    info->id=m->id;
++    info->eh_frame_hdr_addr=m->eh_frame_hdr; info->eh_frame_addr=m->eh_frame;
++    info->eh_frame_hdr_size=(uint32_t)m->eh_frame_hdr_size; info->eh_frame_size=(uint32_t)m->eh_frame_size;
++    for (unsigned i=0;i<m->segments;++i)
++        info->segments[i]=(ModuleSegment){m->segment_address[i],(uint32_t)m->segment_size[i],m->segment_prot[i]};
++    info->segment_count=m->segments;
++    FIRST_CALL("Runtime: sceKernelGetModuleInfoFromAddr(%#llx): %s\n",(unsigned long long)address,m->name);
++    return 0;
++}
++/* libc.prx's heap setup asks for two values (16 bytes, which it zeroes first) and keeps them, with a flag that
++ * the first is non-zero; a failure there ends in a debug trap (int 0x44). No reference implementation exists:
++ * 0 with both values zero (the flag stays clear). */
++static ABI int32_t internal_memory_segment_info(uint64_t *out) {
++    if (out) out[0]=out[1]=0;
++    FIRST_CALL("Runtime: sceKernelInternalMemoryGetModuleSegmentInfo: no segment information (zeros)\n");
++    return 0;
++}
++/* Every page of the process stays resident and file mappings are not written back: both succeed. */
++static ABI int32_t kernel_mlock(const void *address, uint64_t size) { (void)address; (void)size; return 0; }
++static ABI int32_t posix_msync(void *address, uint64_t size, int32_t flags) { (void)address; (void)size; (void)flags; return 0; }
++/* Host signals are not delivered to the guest (runtime_kernel.c guest_signal): no return address is a signal
++ * trampoline. */
++static ABI int32_t is_signal_return(const void *pc) { (void)pc; return 0; }
++
++/* ---- libSceLibcInternalExt: shadPS4 libc_internal_memory.cpp ---- */
++typedef struct { uint64_t size; uint32_t flag, get_segment_info; uint64_t *mspace_atomic_id_mask, *mstate_table; } HeapTraceInfo;
++static ABI void heap_trace_info(HeapTraceInfo *info) {
++    unsigned char *low=low_data();
++    if (!info || !low) return;
++    info->mspace_atomic_id_mask=(uint64_t *)(low+LOW_MSPACE_MASK);
++    info->mstate_table=(uint64_t *)(low+LOW_MSTATE_TABLE);
++    info->get_segment_info=0;
++}
++
++/* ---- libSceDiscMap: shadPS4 disc_map.cpp (Func_7C980FFB0AA27E7A) ---- */
++static ABI int32_t discmap_7c98(const char *path, int64_t offset, int64_t size, int32_t *flags, int32_t *r1, int32_t *r2) {
++    (void)path; (void)offset; (void)size;
++    if (flags) *flags=0;
++    if (r1) *r1=0;
++    if (r2) *r2=0;
++    return 0;
++}
++
++/* ---- libSceCoredump: no crash dump is written; the call succeeds. ---- */
++static ABI int32_t coredump_write_user_data(const void *data, uint64_t size) {
++    (void)data;
++    FIRST_CALL("Runtime: sceCoredumpWriteUserData(%llu bytes): ignored (no crash dump)\n",(unsigned long long)size);
++    return 0;
++}
++
++/* ---- libSceJson2 (sce::Json): no implementation exists (not in shadPS4). The game builds values from
++ * network replies; offline none arrive. Constructors, destructors and the initializer succeed and do nothing,
++ * Parser::parse fails (-1), getters return 0, an empty string, or a shared empty Value. ---- */
++static unsigned char *json_empty(void) { unsigned char *low=low_data(); return low ? low+LOW_JSON : NULL; }
++static ABI int32_t json_initialize(void *self, const void *param) {
++    (void)self; (void)param;
++    FIRST_CALL("Runtime: sce::Json::Initializer::initialize: accepted (libSceJson2 is stubbed: parse fails)\n");
++    return 0;
++}
++static ABI void json_nothing(void *self) { (void)self; }
++static ABI void json_notify_error(void *self, int32_t error, uint64_t size, void *user) { (void)self; (void)error; (void)size; (void)user; }
++static ABI int32_t json_parse(void *value, void *reader, void *user) {
++    (void)value; (void)reader; (void)user;
++    FIRST_CALL("Runtime: sce::Json::Parser::parse: not implemented, fails (-1)\n");
++    return -1;
++}
++static ABI uint64_t json_zero(const void *self) { (void)self; return 0; }
++static ABI const void *json_empty_value(const void *self, const void *key) { (void)self; (void)key; return json_empty(); }
++static ABI const void *json_empty_string(const void *self) { (void)self; return json_empty(); }
++static ABI const char *json_c_str(const void *self) { (void)self; return (const char *)json_empty(); }
++
++/* ---- libScePosix select: sockets cannot be created offline (runtime_services.c), so the descriptors are files
++ * and always ready: every requested read and write descriptor is reported ready, none with an exception. With
++ * none, select waits for its timeout. ---- */
++typedef struct { uint64_t bits[16]; } GuestFdSet; /* FreeBSD's fd_set: 1024 bits */
++typedef struct { int64_t sec, usec; } GuestTimeval;
++static ABI int32_t posix_select(int32_t nfds, GuestFdSet *readfds, GuestFdSet *writefds, GuestFdSet *exceptfds, const GuestTimeval *timeout) {
++    if (nfds<0 || nfds>1024) { *runtime_errno()=22; return -1; }
++    int32_t ready=0;
++    for (int fd=0;fd<nfds;++fd) {
++        const uint64_t bit=UINT64_C(1)<<(fd%64);
++        if (readfds && (readfds->bits[fd/64] & bit)) ++ready;
++        if (writefds && (writefds->bits[fd/64] & bit)) ++ready;
++    }
++    if (exceptfds) for (int w=0;w<(nfds+63)/64;++w) exceptfds->bits[w]=0;
++    if (!ready) {
++        struct timespec pause={1,0};
++        if (timeout) { pause.tv_sec=timeout->sec; pause.tv_nsec=(long)(timeout->usec*1000); }
++        else FIRST_CALL("Runtime: select with no descriptors and no timeout: returns after 1 s\n");
++        if (pause.tv_sec>0 || pause.tv_nsec>0) nanosleep(&pause,NULL);
++        return 0;
++    }
++    FIRST_CALL("Runtime: select on %d descriptors: reported ready (files)\n",nfds);
++    return ready;
++}
++
++static const RuntimeExport exports[]={
++    {"sceKernelIsNeoMode",is_neo_mode}, {"sceKernelGetCpumode",get_cpumode},
++    {"sceKernelConvertLocaltimeToUtc",localtime_to_utc}, {"sceKernelConvertUtcToLocaltime",utc_to_localtime},
++    {"sceKernelGetModuleInfoForUnwind",module_info_for_unwind}, {"sceKernelGetModuleInfoFromAddr",module_info_from_address},
++    {"sceKernelInternalMemoryGetModuleSegmentInfo",internal_memory_segment_info},
++    {"sceKernelMlock",kernel_mlock}, {"msync",posix_msync}, {"_is_signal_return",is_signal_return},
++    {"sceLibcHeapGetTraceInfo",heap_trace_info},
++    {"sceDiscMap_7C980FFB0AA27E7A",discmap_7c98},
++    {"sceCoredumpWriteUserData",coredump_write_user_data},
++    {"_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE",json_initialize},
++    {"_ZN3sce4Json11InitializerC1Ev",json_nothing}, {"_ZN3sce4Json11InitializerD1Ev",json_nothing},
++    {"_ZN3sce4Json12MemAllocator11notifyErrorEimPv",json_notify_error},
++    {"_ZN3sce4Json12MemAllocatorC2Ev",json_nothing}, {"_ZN3sce4Json12MemAllocatorD2Ev",json_nothing},
++    {"_ZN3sce4Json5Value5clearEv",json_nothing}, {"_ZN3sce4Json5ValueC1Ev",json_nothing}, {"_ZN3sce4Json5ValueD1Ev",json_nothing},
++    {"_ZN3sce4Json6Parser5parseERNS0_5ValueEPFiRcPvES5_",json_parse},
++    {"_ZNK3sce4Json5Value11getUIntegerEv",json_zero}, {"_ZNK3sce4Json5Value5countEv",json_zero},
++    {"_ZNK3sce4Json5Value9getStringEv",json_empty_string},
++    {"_ZNK3sce4Json5ValueixEPKc",json_empty_value}, {"_ZNK3sce4Json5ValueixEm",json_empty_value},
++    {"_ZNK3sce4Json6String5c_strEv",json_c_str},
++    {"select",posix_select},
++};
++uintptr_t runtime_gaps_resolve(const char *name, int is_data) {
++    if (is_data) {
++        /* libkernel's __progname (libc.prx's error messages): a pointer to the program's name. */
++        const char *symbol=runtime_nid_name(name);
++        if (symbol && !strcmp(symbol,"__progname")) {
++            unsigned char *low=low_data();
++            if (!low) return 0;
++            static const char program[]="eboot.bin";
++            memcpy(low+LOW_PROGNAME_TEXT,program,sizeof(program));
++            const uint64_t text=(uint64_t)(uintptr_t)(low+LOW_PROGNAME_TEXT);
++            memcpy(low+LOW_PROGNAME,&text,8);
++            return (uintptr_t)(low+LOW_PROGNAME);
++        }
++        return 0;
++    }
++    const uintptr_t zlib=runtime_zlib_resolve(name);
++    return zlib ? zlib : RUNTIME_LOOKUP(exports,name);
++}
+diff --git a/src/runtime_imports.c b/src/runtime_imports.c
+index 74d8f37..5b6f4c0 100644
+--- a/src/runtime_imports.c
++++ b/src/runtime_imports.c
+@@ -219,6 +219,58 @@ int runtime_import_alias(const char *name, unsigned index, char *out, size_t siz
+     return 0;
+ }
+ 
++/* ---- The loaded modules (sceKernelGetModuleInfoForUnwind and FromAddr, runtime_gaps.c) ---- */
++static RuntimeModule loaded[8];
++static unsigned loaded_count;
++void runtime_modules_add(const char *name, uintptr_t base, uint64_t size, const char *file) {
++    if (loaded_count==sizeof(loaded)/sizeof(*loaded)) return;
++    RuntimeModule *m=&loaded[loaded_count];
++    memset(m,0,sizeof(*m));
++    snprintf(m->name,sizeof(m->name),"%s",name);
++    m->id=(int32_t)loaded_count;
++    m->base=base; m->size=size;
++    ElfFile e;
++    if (file && !elf_open(&e,file)) {
++        for (unsigned i=0;i<e.nph;++i) {
++            const Phdr *h=&e.ph[i];
++            if (h->type==0x6474e550 && h->vaddr<size) { m->eh_frame_hdr=base+h->vaddr; m->eh_frame_hdr_size=h->memsz; }
++            else if ((h->type==1 || h->type==0x61000010) && m->segments<4) {
++                m->segment_address[m->segments]=base+h->vaddr; m->segment_size[m->segments]=h->memsz;
++                m->segment_prot[m->segments]=(int)(((h->flags&4) ? 1 : 0)|((h->flags&2) ? 2 : 0)|((h->flags&1) ? 4 : 0));
++                ++m->segments;
++            }
++        }
++        elf_close(&e);
++    }
++    /* eh_frame_hdr: version 1, the encoding of eh_frame_ptr, then eh_frame_ptr at +4 (shadPS4's module.cpp
++     * DecodeEHHdr; the PS4's linker writes pcrel|sdata4 or udata4/udata8). */
++    if (m->eh_frame_hdr && m->eh_frame_hdr_size>=8) {
++        const unsigned char *hdr=(const unsigned char *)m->eh_frame_hdr;
++        const unsigned encoding=hdr[1];
++        uint64_t value=0; int ok=1;
++        switch (encoding & 0x0f) {
++        case 0x03: { uint32_t v; memcpy(&v,hdr+4,4); value=v; break; }
++        case 0x0b: { int32_t v; memcpy(&v,hdr+4,4); value=(uint64_t)(int64_t)v; break; }
++        case 0x04: case 0x0c: memcpy(&value,hdr+4,8); break;
++        default: ok=0;
++        }
++        if (hdr[0]==1 && ok) {
++            if ((encoding & 0x70)==0x10) value+=m->eh_frame_hdr+4; /* pcrel */
++            else if ((encoding & 0x70)==0x30) value+=m->eh_frame_hdr; /* datarel */
++            m->eh_frame=value;
++            m->eh_frame_size=m->eh_frame_hdr>m->eh_frame ? m->eh_frame_hdr-m->eh_frame : base+size-m->eh_frame_hdr;
++        }
++    }
++    printf("Modules: %s at %#llx, %#llx bytes, eh_frame_hdr %#llx, eh_frame %#llx (%#llx bytes), %u segments\n",m->name,
++           (unsigned long long)base,(unsigned long long)size,(unsigned long long)m->eh_frame_hdr,(unsigned long long)m->eh_frame,
++           (unsigned long long)m->eh_frame_size,m->segments);
++    ++loaded_count;
++}
++const RuntimeModule *runtime_module_find(uintptr_t address) {
++    for (unsigned i=0;i<loaded_count;++i) if (address>=loaded[i].base && address-loaded[i].base<loaded[i].size) return &loaded[i];
++    return NULL;
++}
++
+ /* ---- The load report ---- */
+ static const char *importer_name(unsigned bit) {
+     /* bb-prepare links libc.prx, then libSceFios2.prx (tools/android/prepare/link.cpp). */
+diff --git a/src/runtime_savedata.c b/src/runtime_savedata.c
+index 7ea61f7..e9149a0 100644
+--- a/src/runtime_savedata.c
++++ b/src/runtime_savedata.c
+@@ -357,6 +357,64 @@ static int32_t memory_io(void *buffer, uint64_t size, int64_t offset, int write)
+ }
+ static ABI int32_t memory_get(int32_t user, void *buffer, uint64_t size, int64_t offset) { (void)user; return memory_io(buffer,size,offset,0); }
+ static ABI int32_t memory_set(int32_t user, void *buffer, uint64_t size, int64_t offset) { (void)user; return memory_io(buffer,size,offset,1); }
++/* SaveDataMemory, second version (shadPS4 savedata.cpp, struct layouts from there): the same single blob. The slot
++ * and data count fields exist from firmware 5.00 on; this runtime has one slot and takes one data block. Icons are
++ * not kept: a read icon has 0 bytes. */
++typedef struct { void *buffer; uint64_t size; int64_t offset; uint8_t reserved[40]; } MemoryData;
++typedef struct { int32_t user; int32_t pad; MemoryData *data; Param *param; Icon *icon; uint32_t slot; uint8_t reserved[28]; } MemoryGet2;
++typedef struct { int32_t user; int32_t pad; const MemoryData *data; const Param *param; const Icon *icon; uint32_t data_count, slot;
++                 uint8_t reserved[32]; } MemorySet2;
++typedef struct { uint32_t option; int32_t user; uint64_t size, icon_size; const Param *init_param; const Icon *init_icon; uint32_t slot;
++                 uint8_t reserved[20]; } MemorySetup2;
++typedef struct { uint64_t existed_size; uint8_t reserved[16]; } MemorySetupResult;
++_Static_assert(sizeof(MemoryData)==64 && sizeof(MemoryGet2)==64 && sizeof(MemorySet2)==72 && sizeof(MemorySetup2)==64,
++               "OrbisSaveDataMemory*2 layouts");
++static void memory_dir(int32_t user, char *out, size_t size) {
++    char base[600];
++    root(user,NULL,base,sizeof(base));
++    snprintf(out,size,"%s.memory",base);
++}
++static ABI int32_t memory_setup2(const MemorySetup2 *setup, MemorySetupResult *result) {
++    if (!initialized) return ERR_NOT_INITIALIZED;
++    if (!setup) return ERR_PARAMETER;
++    char dir[640], path[700];
++    memory_dir(setup->user,dir,sizeof(dir));
++    snprintf(path,sizeof(path),"%s/memory.dat",dir);
++    struct stat st;
++    const uint64_t existed=stat(path,&st) ? 0 : (uint64_t)st.st_size;
++    /* The initial parameters only for a blob that did not exist. */
++    const int32_t r=memory_setup(setup->user,setup->size,existed ? NULL : setup->init_param);
++    if (!r && result) result->existed_size=existed;
++    return r;
++}
++static ABI int32_t memory_get2(MemoryGet2 *get) {
++    if (!initialized) return ERR_NOT_INITIALIZED;
++    if (!get) return ERR_PARAMETER;
++    if (get->data) {
++        const int32_t r=memory_io(get->data->buffer,get->data->size,get->data->offset,0);
++        if (r) return r;
++    } else if (!memory_size) return ERR_MEMORY_NOT_READY;
++    if (get->param) { char dir[640]; memory_dir(get->user,dir,sizeof(dir)); read_param(dir,get->param); }
++    if (get->icon) get->icon->data_size=0;
++    return 0;
++}
++static ABI int32_t memory_set2(const MemorySet2 *set) {
++    if (!initialized) return ERR_NOT_INITIALIZED;
++    if (!set) return ERR_PARAMETER;
++    if (set->data) {
++        const int32_t r=memory_io(set->data->buffer,set->data->size,set->data->offset,1);
++        if (r) return r;
++    } else if (!memory_size) return ERR_MEMORY_NOT_READY;
++    if (set->param) { char dir[640]; memory_dir(set->user,dir,sizeof(dir)); write_param(dir,set->param); }
++    return 0;
++}
++/* Mounting another title's save data read-only (a transfer from an earlier game): this install has none. */
++static ABI int32_t save_transferring_mount(const void *mount, MountResult *result) {
++    (void)mount; (void)result;
++    if (!initialized) return ERR_NOT_INITIALIZED;
++    puts("Runtime: sceSaveDataTransferringMount: no other title's save data (not found)");
++    return ERR_NOT_FOUND;
++}
+ 
+ static const RuntimeExport exports[]={
+     {"sceSaveDataInitialize",save_initialize}, {"sceSaveDataInitialize2",save_initialize},
+@@ -366,6 +424,9 @@ static const RuntimeExport exports[]={
+     {"sceSaveDataDirNameSearch",save_search},
+     {"sceSaveDataSetupSaveDataMemory",memory_setup}, {"sceSaveDataGetSaveDataMemory",memory_get},
+     {"sceSaveDataSetSaveDataMemory",memory_set},
++    /* Imports of other games than Bloodborne. */
++    {"sceSaveDataSetupSaveDataMemory2",memory_setup2}, {"sceSaveDataGetSaveDataMemory2",memory_get2},
++    {"sceSaveDataSetSaveDataMemory2",memory_set2}, {"sceSaveDataTransferringMount",save_transferring_mount},
+ };
+ uintptr_t runtime_savedata_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
+ void runtime_savedata_report(void) { printf("Runtime: save data mounts=%zu, memory writes=%zu\n",mounts_done,memory_writes); }
+diff --git a/src/runtime_services.c b/src/runtime_services.c
+index ba8e56e..e73334b 100644
+--- a/src/runtime_services.c
++++ b/src/runtime_services.c
+@@ -195,6 +195,11 @@ static int32_t dialog_term(int i) {
+     static ABI int32_t tag##_status(void) { return dialog_status(i); } \
+     static ABI int32_t tag##_term(void) { return dialog_term(i); }
+ DIALOG(msg,1) DIALOG(save,2) DIALOG(profile,3) DIALOG(commerce,4)
++/* Close: the open dialog finishes (as if the player closed it). */
++static ABI int32_t commerce_close(void) {
++    if (!dialogs[4].initialized) return DIALOG_NOT_INITIALIZED;
++    dialogs[4].status=3; return 0;
++}
+ static ABI int32_t profile_result(void *result) { if (result) memset(result,0,4); return 0; }
+ /* ImeDialog: text typed on the keyboard into the game window (title bar shows it).
+  * OrbisImeDialogParam: user, type, languages(8), enter label, method, filter,
+@@ -373,6 +378,23 @@ static ABI int32_t playgo_locus(int32_t handle,const uint16_t *ids,uint32_t coun
+     return 0;
+ }
+ static ABI int32_t playgo_speed(int32_t handle,int32_t speed) { (void)speed; return handle==playgo_handle && handle ? 0 : PLAYGO_BAD_HANDLE; }
++/* Other games (shadPS4 playgo.cpp): progress of chunks that are all local is complete. The chunk sizes are not
++ * read: both sizes are 0, which is complete as well. */
++typedef struct { uint64_t progress, total; } PlayGoProgress;
++static ABI int32_t playgo_progress(int32_t handle,const uint16_t *ids,uint32_t count,PlayGoProgress *out) {
++    if (handle!=playgo_handle || !handle) return PLAYGO_BAD_HANDLE;
++    if (!ids || !out) return PLAYGO_BAD_POINTER;
++    if (!count) return PLAYGO_BAD_SIZE;
++    for (uint32_t i=0;i<count;++i) if (ids[i]>=playgo_chunks) return PLAYGO_BAD_CHUNK;
++    out->progress=out->total=0;
++    return 0;
++}
++static ABI int32_t playgo_prefetch(int32_t handle,const uint16_t *ids,uint32_t count,int32_t locus) {
++    if (handle!=playgo_handle || !handle) return PLAYGO_BAD_HANDLE;
++    if (!ids) return PLAYGO_BAD_POINTER;
++    if (!count) return PLAYGO_BAD_SIZE;
++    return locus>=0 && locus<=3 ? 0 : (int32_t)0x80B2000D; /* BAD_LOCUS */
++}
+ 
+ /* ---- DiscMap: the game is fully installed, no disc bitmap exists ---- */
+ #define DISC_MAP_NO_BITMAP ((int32_t)0x81100004)
+@@ -394,6 +416,28 @@ static ABI int32_t mouse_read(int32_t handle,unsigned char *data,int32_t count)
+ static ABI int32_t mouse_close(int32_t handle) { (void)handle; return 0; }
+ static ABI int32_t audio_in_open(void) { return AUDIO_IN_NOT_OPENED; }
+ 
++/* ---- Other games' network and PSN calls, offline (resolved by name for games other than Bloodborne) ---- */
++/* NetCtl: the result of a connection attempt: not connected. */
++static ABI int32_t netctl_result(int32_t event,int32_t *error) {
++    (void)event;
++    if (!error) return NET_CTL_INVALID_ADDR;
++    *error=NET_CTL_NOT_CONNECTED;
++    return 0;
++}
++/* NpTus / NpTss (title user storage): contexts and requests are made, every transfer fails signed out. */
++static ABI int32_t tus_title_ctx(uint32_t label,const void *np_id) { (void)label; (void)np_id; return new_id(); }
++static ABI int32_t tus_request(int32_t ctx) { (void)ctx; return new_id(); }
++static ABI int32_t tus_poll(int32_t request,int32_t *result) { (void)request; if (result) *result=NP_SIGNED_OUT; return 0; }
++/* Word filter: requests fail signed out; the comment is copied unfiltered so the caller's buffer holds text. */
++static ABI int32_t word_filter_ctx(const void *np_id) { (void)np_id; return new_id(); }
++static ABI int32_t word_filter_request(int32_t ctx,const void *param) { (void)ctx; (void)param; return new_id(); }
++static ABI int32_t word_filter_sanitize(int32_t request,const char *comment,char *sanitized,void *option) {
++    (void)request; (void)option;
++    if (!comment || !sanitized) return (int32_t)0x80550704; /* NP_COMMUNITY INSUFFICIENT_ARGUMENT */
++    size_t n=strnlen(comment,1024);
++    memmove(sanitized,comment,n); sanitized[n]=0;
++    return NP_SIGNED_OUT;
++}
+ 
+ static const RuntimeExport exports[]={
+     {"sceUserServiceInitialize",user_initialize}, {"sceUserServiceTerminate",user_terminate},
+@@ -509,6 +553,16 @@ static const RuntimeExport exports[]={
+     {"sceAudioInOpen",audio_in_open},
+     {"sceDiscMapIsRequestOnHDD",discmap_on_hdd}, {"sceDiscMap_8A828CAEE7EDD5E9",discmap_8a82},
+     {"sceVoiceInit",ok_void}, {"sceVoiceEnd",ok_void},
++    /* Imports of other games than Bloodborne. */
++    {"scePlayGoGetProgress",playgo_progress}, {"scePlayGoPrefetch",playgo_prefetch},
++    {"sceNetCtlGetResult",netctl_result}, {"sceNpCommerceDialogClose",commerce_close},
++    {"sceNpTssCreateNpTitleCtx",tus_title_ctx}, {"sceNpTusDeleteNpTitleCtx",ok_void},
++    {"sceNpTusCreateRequest",tus_request}, {"sceNpTusDeleteRequest",ok_void}, {"sceNpTusAbortRequest",ok_void},
++    {"sceNpTssGetDataAsync",np_signed_out}, {"sceNpTusPollAsync",tus_poll},
++    {"sceNpWordFilterCreateTitleCtx",word_filter_ctx}, {"sceNpWordFilterDeleteTitleCtx",ok_void},
++    {"sceNpWordFilterCreateAsyncRequest",word_filter_request}, {"sceNpWordFilterDeleteRequest",ok_void},
++    {"sceNpWordFilterSanitizeComment",word_filter_sanitize}, {"sceNpWordFilterPollAsync",tus_poll},
++    {"sceNpWebApiSendRequest2",np_signed_out},
+ };
+ uintptr_t runtime_services_resolve(const char *name) {
+     const uintptr_t online=runtime_net_resolve(name); /* BB_ONLINE=1: the online module first */
+diff --git a/src/runtime_zlib.c b/src/runtime_zlib.c
+new file mode 100644
+index 0000000..5e505c4
+--- /dev/null
++++ b/src/runtime_zlib.c
+@@ -0,0 +1,152 @@
++// SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++/* libSceZlib on host zlib: a C port of shadPS4's src/core/libraries/zlib/zlib.cpp. One worker thread inflates
++ * the requests in order (zlib's uncompress: a zlib stream into a buffer of at most 64 KiB, a multiple of 2 KiB);
++ * finished request ids are queued for sceZlibWaitForDone, results kept for sceZlibGetResult. */
++#define _GNU_SOURCE
++#include "runtime.h"
++#include <errno.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <zlib.h>
++
++#define ORBIS_ZLIB_ERROR_NOT_FOUND ((int32_t)0x81120002)
++#define ORBIS_ZLIB_ERROR_INVALID ((int32_t)0x81120016)
++#define ORBIS_ZLIB_ERROR_NOSPACE ((int32_t)0x8112001C)
++#define ORBIS_ZLIB_ERROR_TIMEDOUT ((int32_t)0x81120027)
++#define ORBIS_ZLIB_ERROR_NOT_INITIALIZED ((int32_t)0x81120032)
++#define ORBIS_ZLIB_ERROR_ALREADY_INITIALIZED ((int32_t)0x81120033)
++#define ORBIS_ZLIB_ERROR_FATAL ((int32_t)0x811200FF)
++
++typedef struct Task { uint64_t id; const void *src; uint32_t src_length; void *dst; uint32_t dst_length; struct Task *next; } Task;
++typedef struct Done { uint64_t id; struct Done *next; } Done;
++typedef struct Result { uint64_t id; uint32_t length; int32_t status; struct Result *next; } Result;
++
++static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t task_cv=PTHREAD_COND_INITIALIZER, done_cv=PTHREAD_COND_INITIALIZER;
++static Task *tasks, **tasks_tail=&tasks;
++static Done *done_first, **done_tail=&done_first;
++static Result *results;
++static uint64_t next_id;
++static int running, stopping;
++static pthread_t worker;
++static uint64_t inflates;
++
++static void *zlib_thread(void *unused) {
++    (void)unused;
++    pthread_setname_np(pthread_self(),"bb:zlib");
++    pthread_mutex_lock(&lock);
++    for (;;) {
++        while (!tasks && !stopping) pthread_cond_wait(&task_cv,&lock);
++        if (stopping) break;
++        Task *task=tasks;
++        tasks=task->next;
++        if (!tasks) tasks_tail=&tasks;
++        pthread_mutex_unlock(&lock);
++        uLongf length=task->dst_length;
++        /* The output goes into guest memory from this host thread: the GPU side hears of it as of a memcpy. */
++        runtime_memory_prepare_cpu_write((uintptr_t)task->dst,task->dst_length);
++        const int r=uncompress((Bytef *)task->dst,&length,(const Bytef *)task->src,task->src_length);
++        runtime_memory_note_cpu_write((uintptr_t)task->dst,task->dst_length);
++        Result *result=malloc(sizeof(*result));
++        Done *finished=malloc(sizeof(*finished));
++        pthread_mutex_lock(&lock);
++        if (result && finished) {
++            *result=(Result){task->id,(uint32_t)length,r==Z_BUF_ERROR ? ORBIS_ZLIB_ERROR_NOSPACE : r==Z_OK ? 0 : ORBIS_ZLIB_ERROR_FATAL,results};
++            results=result;
++            *finished=(Done){task->id,NULL};
++            *done_tail=finished; done_tail=&finished->next;
++            ++inflates;
++        } else { free(result); free(finished); }
++        free(task);
++        pthread_cond_broadcast(&done_cv);
++    }
++    pthread_mutex_unlock(&lock);
++    return NULL;
++}
++
++static ABI int32_t zlib_initialize(const void *buffer, uint32_t length) {
++    (void)buffer; (void)length;
++    pthread_mutex_lock(&lock);
++    if (running) { pthread_mutex_unlock(&lock); return ORBIS_ZLIB_ERROR_ALREADY_INITIALIZED; }
++    while (tasks) { Task *t=tasks; tasks=t->next; free(t); }
++    tasks_tail=&tasks;
++    while (done_first) { Done *d=done_first; done_first=d->next; free(d); }
++    done_tail=&done_first;
++    while (results) { Result *r=results; results=r->next; free(r); }
++    next_id=1; stopping=0;
++    running=pthread_create(&worker,NULL,zlib_thread,NULL)==0;
++    pthread_mutex_unlock(&lock);
++    puts("Runtime: Zlib initialized (host zlib)");
++    return running ? 0 : ORBIS_ZLIB_ERROR_FATAL;
++}
++static ABI int32_t zlib_inflate(const void *src, uint32_t src_length, void *dst, uint32_t dst_length, uint64_t *request_id) {
++    if (!running) return ORBIS_ZLIB_ERROR_NOT_INITIALIZED;
++    if (!src || !src_length || !dst || !dst_length || !request_id || dst_length>64*1024 || dst_length%(2*1024))
++        return ORBIS_ZLIB_ERROR_INVALID;
++    Task *task=malloc(sizeof(*task));
++    if (!task) return ORBIS_ZLIB_ERROR_FATAL;
++    pthread_mutex_lock(&lock);
++    *task=(Task){next_id++,src,src_length,dst,dst_length,NULL};
++    *request_id=task->id;
++    *tasks_tail=task; tasks_tail=&task->next;
++    pthread_cond_signal(&task_cv);
++    pthread_mutex_unlock(&lock);
++    return 0;
++}
++static ABI int32_t zlib_wait(uint64_t *request_id, const uint32_t *timeout_ms) {
++    if (!running) return ORBIS_ZLIB_ERROR_NOT_INITIALIZED;
++    if (!request_id) return ORBIS_ZLIB_ERROR_INVALID;
++    pthread_mutex_lock(&lock);
++    if (timeout_ms) {
++        struct timespec until;
++        clock_gettime(CLOCK_REALTIME,&until);
++        until.tv_sec+=*timeout_ms/1000;
++        until.tv_nsec+=(long)(*timeout_ms%1000)*1000000;
++        if (until.tv_nsec>=1000000000) { until.tv_sec++; until.tv_nsec-=1000000000; }
++        while (!done_first)
++            if (pthread_cond_timedwait(&done_cv,&lock,&until)==ETIMEDOUT && !done_first) {
++                pthread_mutex_unlock(&lock); return ORBIS_ZLIB_ERROR_TIMEDOUT;
++            }
++    } else {
++        while (!done_first) pthread_cond_wait(&done_cv,&lock);
++    }
++    Done *d=done_first;
++    done_first=d->next;
++    if (!done_first) done_tail=&done_first;
++    *request_id=d->id;
++    pthread_mutex_unlock(&lock);
++    free(d);
++    return 0;
++}
++static ABI int32_t zlib_result(uint64_t request_id, uint32_t *dst_length, int32_t *status) {
++    if (!running) return ORBIS_ZLIB_ERROR_NOT_INITIALIZED;
++    if (!dst_length || !status) return ORBIS_ZLIB_ERROR_INVALID;
++    pthread_mutex_lock(&lock);
++    for (Result *r=results;r;r=r->next) if (r->id==request_id) {
++        *dst_length=r->length; *status=r->status;
++        pthread_mutex_unlock(&lock); return 0;
++    }
++    pthread_mutex_unlock(&lock);
++    return ORBIS_ZLIB_ERROR_NOT_FOUND;
++}
++static ABI int32_t zlib_finalize(void) {
++    pthread_mutex_lock(&lock);
++    if (!running) { pthread_mutex_unlock(&lock); return ORBIS_ZLIB_ERROR_NOT_INITIALIZED; }
++    stopping=1; running=0;
++    pthread_cond_broadcast(&task_cv);
++    pthread_mutex_unlock(&lock);
++    pthread_join(worker,NULL);
++    printf("Runtime: Zlib finalized after %llu inflates\n",(unsigned long long)inflates);
++    return 0;
++}
++
++static const RuntimeExport exports[]={
++    {"sceZlibInitialize",zlib_initialize}, {"sceZlibInflate",zlib_inflate}, {"sceZlibWaitForDone",zlib_wait},
++    {"sceZlibGetResult",zlib_result}, {"sceZlibFinalize",zlib_finalize},
++};
++uintptr_t runtime_zlib_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
+diff --git a/tests/test_content.c b/tests/test_content.c
+index cf6552e..1866692 100644
+--- a/tests/test_content.c
++++ b/tests/test_content.c
+@@ -9,6 +9,9 @@
+ /* The user folder add-ons are listed from (runtime_file.c in the game): a temporary one here. */
+ static char user_dir[64]="/tmp/bbport-content-test-XXXXXX";
+ const char *runtime_file_user_dir(void) { return user_dir; }
++/* Add-on mounts (runtime_file.c in the game): not exercised here. */
++int runtime_file_mount(const char *guest, const char *host) { (void)guest; (void)host; return 0; }
++void runtime_file_unmount(const char *guest) { (void)guest; }
+ typedef int32_t (ABI *Module)(uint16_t);
+ typedef int32_t (ABI *Init)(const void *,void *);
+ typedef int32_t (ABI *Param)(uint32_t,int32_t *);
+diff --git a/tools/android/build_bionic.sh b/tools/android/build_bionic.sh
+old mode 100755
+new mode 100644
+index 67767d1..403d7c5
+--- a/tools/android/build_bionic.sh
++++ b/tools/android/build_bionic.sh
+@@ -98,8 +98,10 @@ done
+ # -rdynamic: libbbgpu resolves runtime_* symbols against the executable. Linked against the NDK
+ # sysroot only: no libvulkan, no loader of ours.
+ links=(-L"$out/lib" -lbbgpu -lbbcpu -Wl,-rpath,'$ORIGIN/../lib' -rdynamic -pie)
++# zlib (src/runtime_zlib.c: libSceZlib) from the NDK, linked in and kept out of the dynamic symbol table.
++zlib=("$llvm/sysroot/usr/lib/aarch64-linux-android/libz.a" -Wl,--exclude-libs,libz.a)
+ "${cc[@]}" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I"$prefix/include" -I. -Isrc \
+-    src/probe.c src/runtime*.c src/vulkan_smoke.c "$out/libatrac9.a" -lm "${links[@]}" \
++    src/probe.c src/runtime*.c src/vulkan_smoke.c "$out/libatrac9.a" -lm "${zlib[@]}" "${links[@]}" \
+     -o "$out/bin/bb-probe"
+ "${cc[@]}" -std=c11 -O2 -Wall -Wextra -Werror tools/android/kgsl_chip_id.c -pie -o "$out/bin/kgsl-chip-id"
+ # bb-prepare: the game-preparation step (port of prepare_game.py), no Python or rootfs on the device.

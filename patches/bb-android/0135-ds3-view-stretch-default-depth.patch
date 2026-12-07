@@ -1,0 +1,802 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+index 4c54205..a428284 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+@@ -343,6 +343,9 @@ static vk::Format GetFrameViewFormat(const Libraries::VideoOut::PixelFormat form
+ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& attribute,
+                                VAddr cpu_address) {
+     BbTimeline::Note(BbTimeline::PipeTask, 4, draw_scheduler.CurrentTick());
++    // DS3 port: the frame's view rectangle stretched over its display buffer first
++    // (DS3_VIEW_STRETCH).
++    rasterizer->Ds3ViewFrameEnd(cpu_address);
+     // bbport: scaled upscaler presets: the output-size display buffer drawn by the port.
+     TemporalUpscaler::Display display{};
+     const bool upscaled = rasterizer->GetUpscaler().DisplayOverride(cpu_address, display);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 9cc57d0..593c801 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1692,6 +1692,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+         FrameCapture::Poll();
+         scheduler.PopPendingOperations();
+     }
++    // DS3 port: the view stretch (DS3_VIEW_STRETCH), before anything of the draw is bound.
++    const bool ds3_view_draw = Ds3ViewDraw(pipeline);
+     // bbport (BB_PREUPLOAD): once a frame, guest GPU memory the CPU wrote and then left alone is
+     // uploaded ahead of its use, BB_PREUPLOAD_MB (16) at most per frame.
+     if (const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
+@@ -1755,6 +1757,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+         return;
+     }
+     const auto state = BeginRendering(pipeline);
++    Ds3NoteDraw(pipeline, state, ds3_view_draw, false); // DS3 port: the view stretch
+ 
+     if (!inputs_resolved) {
+         ResolveVertexBuffers(pipeline, draw_prepared);
+@@ -2016,6 +2019,8 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
+         FrameCapture::Poll();
+         scheduler.PopPendingOperations();
+     }
++    // DS3 port: the view stretch (DS3_VIEW_STRETCH), before anything of the draw is bound.
++    const bool ds3_view_draw = Ds3ViewDraw(pipeline);
+     const VAddr count_address = indirect.count;
+     const u32 stride = indirect.stride;
+     const u32 max_count = indirect.max_count;
+@@ -2034,6 +2039,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
+         return;
+     }
+     const auto state = BeginRendering(pipeline);
++    Ds3NoteDraw(pipeline, state, ds3_view_draw, true); // DS3 port: the view stretch
+ 
+     // DS3 port: the vertex and index buffers, the arguments and the count are all resolved before
+     // any of their binds is recorded (below): resolving one may merge arenas or submit (a
+@@ -2180,6 +2186,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+     const auto& cs_program = CsRegs();
+ 
+     const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
++    // DS3 port: the view stretch (DS3_VIEW_STRETCH): a pending view rectangle it reads first.
++    Ds3BeforeDispatch(cs, cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
+     // After the resource binding: its transfers (image uploads, downloads) mark themselves.
+     const auto mark = [&] {
+         if (auto* profiler = GpuProfiler::Get()) {
+@@ -2327,6 +2335,8 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
+     const u64 merges = buffer_cache.ArenaMerges(); // DS3 port: see RebaseMergedBindings
+     scheduler.PopPendingOperations();
+     const u32 offset = 0;
++    // DS3 port: the view stretch (DS3_VIEW_STRETCH): a pending view rectangle it reads first.
++    Ds3BeforeDispatch(pipeline->GetStage(Shader::SwStage::Compute), 0, 0, 0);
+ 
+     if (!BindResources(pipeline)) {
+         return;
+@@ -4590,6 +4600,9 @@ bool UmaDmaShared(VAddr dst, u64 size) {
+ 
+ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds) {
+     DrainDrawPipe();
++    if (!is_gds) {
++        Ds3BeforeAccess("DMA fill", address, num_bytes); // DS3 port: the view stretch
++    }
+     ASSERT_MSG(address % 4 == 0 && num_bytes % 4 == 0,
+                "FillBuffer address and size must be a multiple of 4 bytes");
+     bool shared = false;
+@@ -4649,6 +4662,13 @@ bool Rasterizer::DmaMayWriteOnCpu(VAddr dst, u32 num_bytes) {
+ 
+ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
+     DrainDrawPipe();
++    // DS3 port: the view stretch, before a copy from or over its target.
++    if (!src_gds) {
++        Ds3BeforeAccess("DMA copy", src, num_bytes);
++    }
++    if (!dst_gds) {
++        Ds3BeforeAccess("DMA copy", dst, num_bytes);
++    }
+     // bbport BB_GUEST_IN_PLACE: see FillBuffer (in place: the GPU, in stream order; BB_UMA: a
+     // shared granule is the CPU's too, unless BB_UMA_DMA_GPU=1).
+     const bool shared = !dst_gds && UmaDmaShared(dst, num_bytes);
+@@ -5099,52 +5119,489 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
+ }
+ 
+ namespace {
+-/// DS3 port: Dark Souls III with its own scene size (bbport.ini ds3_scene_res; src/probe.c patches
+-/// the game's view size) draws its view, WxH, centred in its 1920x1080 display: the scene's last
+-/// pass and whatever else it draws with the view's viewport land in that rectangle of the back
+-/// buffer. DS3_VIEW_STRETCH=WxH (run-bionic.sh) maps the rectangle onto the whole display: a draw
+-/// into a display-size pass whose viewport is the view's rectangle gets its viewport and scissor
+-/// scaled about the rectangle's corner. Draws with any other viewport (the display's own: UI drawn
+-/// for 1920x1080) and screen-space draws (clipping off) are left as they are. Read once.
++/// DS3 port: the view stretch. Dark Souls III with its own scene size (bbport.ini ds3_scene_res;
++/// src/probe.c patches the game's view size) renders its 3D view at WxH and draws it into its
++/// 1920x1080 display buffer with the view's viewport, at 0,0: the view's own offset inside the
++/// display ((display - view) / 2) is read only by UI code (cursor and marker positions). The UI is
++/// drawn over it at 1920x1080. DS3_VIEW_STRETCH=WxH (run-bionic.sh) puts the scene over the whole
++/// display, whatever shader drew it:
++/// - draws into a display-size target that write the view's rectangle (their viewport, or their
++///   scissor for screen-space draws, is WxH at 0,0 or at the centred offset) leave it pending;
++/// - the first operation after them (a draw writing colour elsewhere or with another rectangle, a
++///   dispatch, a DMA copy or fill, the flip) stretches it first: the rectangle is copied to a WxH
++///   image and blitted over the whole target, filtered linearly (Ds3StretchView);
++/// - view draws into a target already stretched in this frame are stretched where they draw:
++///   viewport and scissor scaled about the rectangle's corner (UpdateViewportScissorState), when
++///   clipping is on and their pixel shader does not read its pixel position.
++/// DS3_VIEW_TRACE=<frames> (diagnostics, also without the stretch: the view size then comes from
++/// DS3_SCENE_RES): every <frames> flips (1: 600), up to 10 frames, one frame's draws into
++/// display-size targets, its stencil-only draws, image-writing dispatches and stretches
++/// ("ViewTrace:" lines). Read once.
+ struct ViewStretch {
+     bool on = false;
+-    float x = 0, y = 0, w = 0, h = 0; ///< the view's rectangle in the display
++    float w = 0, h = 0;          ///< the view (0: unknown)
++    std::array<u32, 2> centred{}; ///< its corner centred in the display
+     float sx = 1, sy = 1;
++    u32 trace_every = 0;
+ };
+ constexpr u32 Ds3DisplayWidth = 1920, Ds3DisplayHeight = 1080;
++bool ParseViewSize(const char* env, u32& w, u32& h) {
++    return env && env[0] && std::sscanf(env, "%ux%u", &w, &h) == 2 && w >= 16 && h >= 16 &&
++           w <= Ds3DisplayWidth && h <= Ds3DisplayHeight &&
++           (w != Ds3DisplayWidth || h != Ds3DisplayHeight);
++}
+ const ViewStretch& Ds3ViewStretch() {
+     static const ViewStretch stretch = [] {
+         ViewStretch v;
+-        const char* env = std::getenv("DS3_VIEW_STRETCH");
++        if (const char* trace = std::getenv("DS3_VIEW_TRACE"); trace && trace[0]) {
++            const u32 every = u32(std::strtoul(trace, nullptr, 10));
++            v.trace_every = every == 1 ? 600u : every;
++        }
+         u32 w = 0, h = 0;
+-        if (!env || !env[0] || std::sscanf(env, "%ux%u", &w, &h) != 2 || w < 16 || h < 16 ||
+-            w > Ds3DisplayWidth || h > Ds3DisplayHeight ||
+-            (w == Ds3DisplayWidth && h == Ds3DisplayHeight)) {
++        v.on = ParseViewSize(std::getenv("DS3_VIEW_STRETCH"), w, h);
++        if (!v.on && !(v.trace_every && ParseViewSize(std::getenv("DS3_SCENE_RES"), w, h))) {
+             return v;
+         }
+-        v.on = true;
+         v.w = float(w);
+         v.h = float(h);
+-        v.x = float((Ds3DisplayWidth - w) / 2);
+-        v.y = float((Ds3DisplayHeight - h) / 2);
++        v.centred = {(Ds3DisplayWidth - w) / 2, (Ds3DisplayHeight - h) / 2};
+         v.sx = float(Ds3DisplayWidth) / v.w;
+         v.sy = float(Ds3DisplayHeight) / v.h;
+-        std::printf("View stretch: draws with the %ux%u view at %.0f,%.0f of a %ux%u pass cover "
+-                    "the pass (DS3_VIEW_STRETCH)\n",
+-                    w, h, double(v.x), double(v.y), Ds3DisplayWidth, Ds3DisplayHeight);
++        if (v.on) {
++            std::printf("View stretch: the %ux%u view drawn at 0,0 or %u,%u of a %ux%u target is "
++                        "stretched over it (DS3_VIEW_STRETCH)\n",
++                        w, h, v.centred[0], v.centred[1], Ds3DisplayWidth, Ds3DisplayHeight);
++        }
++        if (v.trace_every) {
++            std::printf("View stretch: trace of one frame every %u (DS3_VIEW_TRACE), view %ux%u, "
++                        "stretch %s\n",
++                        v.trace_every, w, h, v.on ? "on" : "off");
++        }
+         return v;
+     }();
+     return stretch;
+ }
++/// The screen, window and generic scissors with the window offset, and viewport scissor 0 when
++/// enabled (as UpdateViewportScissorState combines them): x0, y0, x1, y1.
++std::array<s32, 4> CombinedScissor(const AmdGpu::Regs& regs) {
++    const bool enable_offset = !regs.window_scissor.window_offset_disable;
++    const s32 ox = enable_offset ? s32(regs.window_offset.window_x_offset) : 0;
++    const s32 oy = enable_offset ? s32(regs.window_offset.window_y_offset) : 0;
++    std::array<s32, 4> s{
++        std::max({s32(s16(regs.screen_scissor.top_left_x)),
++                  s32(s16(regs.window_scissor.top_left_x)) + ox,
++                  s32(s16(regs.generic_scissor.top_left_x)) + ox}),
++        std::max({s32(s16(regs.screen_scissor.top_left_y)),
++                  s32(s16(regs.window_scissor.top_left_y)) + oy,
++                  s32(s16(regs.generic_scissor.top_left_y)) + oy}),
++        std::min({s32(s16(regs.screen_scissor.bottom_right_x)),
++                  s32(s16(regs.window_scissor.bottom_right_x)) + ox,
++                  s32(s16(regs.generic_scissor.bottom_right_x)) + ox}),
++        std::min({s32(s16(regs.screen_scissor.bottom_right_y)),
++                  s32(s16(regs.window_scissor.bottom_right_y)) + oy,
++                  s32(s16(regs.generic_scissor.bottom_right_y)) + oy}),
++    };
++    if (regs.mode_control.vport_scissor_enable) {
++        const auto& vs = regs.viewport_scissors[0];
++        s[0] = std::max(s[0], s32(s16(vs.top_left_x)));
++        s[1] = std::max(s[1], s32(s16(vs.top_left_y)));
++        s[2] = std::min(s[2], s32(vs.bottom_right_x));
++        s[3] = std::min(s[3], s32(vs.bottom_right_y));
++    }
++    return s;
++}
++/// Viewport 0 as a rectangle: x, y (its top: a negative height is the same rectangle, flipped),
++/// width, height. False without one.
++bool ViewportRect(const AmdGpu::Regs& regs, std::array<float, 4>& r) {
++    const auto& vp = regs.viewports[0];
++    const auto& ctl = regs.viewport_control;
++    if (vp.xscale == 0) {
++        return false;
++    }
++    const float xoffset = ctl.xoffset_enable ? vp.xoffset : 0.f;
++    const float xscale = ctl.xscale_enable ? vp.xscale : 1.f;
++    const float yoffset = ctl.yoffset_enable ? vp.yoffset : 0.f;
++    const float yscale = ctl.yscale_enable ? vp.yscale : 1.f;
++    r = {std::min(xoffset - xscale, xoffset + xscale), std::min(yoffset - yscale, yoffset + yscale),
++         std::abs(2.0f * xscale), std::abs(2.0f * yscale)};
++    return true;
++}
++/// Whether a draw writes the view's rectangle, and its corner: its viewport (clipping on) or its
++/// scissor (clipping off: screen-space vertices) is the view, at 0,0 or centred.
++bool MatchView(const AmdGpu::Regs& regs, const ViewStretch& view, std::array<u32, 2>& corner) {
++    if (view.w == 0) {
++        return false;
++    }
++    std::array<float, 4> r{};
++    if (regs.IsClipDisabled()) {
++        const auto s = CombinedScissor(regs);
++        r = {float(s[0]), float(s[1]), float(s[2] - s[0]), float(s[3] - s[1])};
++    } else if (!ViewportRect(regs, r)) {
++        return false;
++    }
++    if (std::abs(r[2] - view.w) > 1.0f || std::abs(r[3] - view.h) > 1.0f) {
++        return false;
++    }
++    for (const std::array<u32, 2> c : {std::array<u32, 2>{0, 0}, view.centred}) {
++        if (std::abs(r[0] - float(c[0])) <= 1.0f && std::abs(r[1] - float(c[1])) <= 1.0f) {
++            corner = c;
++            return true;
++        }
++    }
++    return false;
++}
++bool DisplaySize(const VideoCore::Image& image) {
++    return image.info.size.width == Ds3DisplayWidth && image.info.size.height == Ds3DisplayHeight;
++}
+ } // namespace
+ 
++bool Rasterizer::Ds3ViewDraw(const GraphicsPipeline* pipeline) {
++    ds3_inplace = false;
++    const ViewStretch& view = Ds3ViewStretch();
++    if (!view.on && !ds3_trace_left) {
++        return false;
++    }
++    ++ds3_draw_index;
++    const auto& regs = Regs();
++    const auto& key = pipeline->GetGraphicsKey();
++    // The colour targets the draw writes (as PrepareRenderState binds them).
++    bool writes_color = false;
++    if (regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Disable) {
++        for (u32 cb = 0; cb < u32(std::bit_width(key.mrt_mask)); ++cb) {
++            if ((key.mrt_mask & (1u << cb)) && regs.color_buffers[cb] &&
++                regs.color_target_mask.GetMask(cb)) {
++                writes_color = true;
++                break;
++            }
++        }
++    }
++    const VAddr target =
++        (key.mrt_mask & 1u) && regs.color_buffers[0] ? regs.color_buffers[0].Address() : 0;
++    const bool view_rect = target && MatchView(regs, view, ds3_corner);
++    if (!view.on) {
++        return view_rect; // traced only
++    }
++    if (view_rect && target == ds3_pending.address) {
++        return true; // the pending rectangle's draws go on
++    }
++    if (ds3_pending.address && writes_color) {
++        Ds3StretchView("draw");
++    }
++    if (view_rect &&
++        std::find(ds3_stretched.begin(), ds3_stretched.end(), target) != ds3_stretched.end()) {
++        // Stretched already in this frame: stretching the target again would stretch what was
++        // drawn over it since. This draw is stretched where it draws, if it can be.
++        const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++        const bool position = ps && ps->loads.GetAny(Shader::IR::Attribute::FragCoord);
++        ds3_inplace = !position && !regs.IsClipDisabled();
++        ++(ds3_inplace ? ds3_counts.inplace : ds3_counts.inplace_refused);
++        if (!ds3_inplace) {
++            static u32 said = 0;
++            if (said < 4) {
++                ++said;
++                std::printf("View stretch: a draw of the view into a target stretched already (ps "
++                            "%016llx) %s: it stays at the view's size\n",
++                            static_cast<unsigned long long>(ps ? ps->pgm_hash : 0),
++                            position ? "reads its pixel position" : "draws in screen space");
++            }
++        }
++        return false;
++    }
++    return view_rect;
++}
++
++void Rasterizer::Ds3NoteDraw(const GraphicsPipeline* pipeline, const RenderState& state,
++                             bool view_draw, bool indirect) {
++    const ViewStretch& view = Ds3ViewStretch();
++    const auto& regs = Regs();
++    const char* what = ds3_inplace ? "stretched in place" : "";
++    if (view.on && view_draw && regs.color_buffers[0]) {
++        const VAddr target = regs.color_buffers[0].Address();
++        if (ds3_pending.address == target) {
++            what = "view group";
++        } else if (const auto id = cb_descs[0].first; id && !ds3_pending.address) {
++            auto& image = texture_cache.GetImage(id);
++            const auto& range = cb_descs[0].second.view_info.range;
++            if (DisplaySize(image) && image.info.guest_address == target && range.base.level == 0 &&
++                range.base.layer == 0 && image.backing && image.backing->num_samples == 1) {
++                ds3_pending = {target, image.info.guest_size, id, image.image_uid, ds3_corner};
++                what = "view group begins";
++            }
++        }
++    }
++    if (!ds3_trace_left) {
++        return;
++    }
++    const auto* color = cb_descs[0].first ? &texture_cache.GetImage(cb_descs[0].first) : nullptr;
++    const auto* depth = db_desc.first ? &texture_cache.GetImage(db_desc.first) : nullptr;
++    const bool stencil = regs.depth_control.stencil_enable && depth;
++    if (!(color && DisplaySize(*color)) && !(stencil && !color)) {
++        return;
++    }
++    if (!Ds3TraceLine()) {
++        return;
++    }
++    std::array<float, 4> vp{};
++    ViewportRect(regs, vp);
++    const auto sc = CombinedScissor(regs);
++    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
++    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++    std::string textures;
++    if (ps) {
++        for (size_t i = 0; i < ps->images.size() && i < 3; ++i) {
++            const auto sharp = ps->images[i].GetSharp(*ps);
++            textures += fmt::format(" {:#x} {}x{}{}", sharp.Address(), u32(sharp.width) + 1,
++                                    u32(sharp.height) + 1,
++                                    ps->images[i].needs_native ? " (loads)" : "");
++        }
++    }
++    const auto describe = [](const VideoCore::Image* image) {
++        return image ? fmt::format("{:#x} {} {}x{}", image->info.guest_address,
++                                   vk::to_string(image->info.pixel_format),
++                                   image->info.size.width, image->info.size.height)
++                     : std::string{"-"};
++    };
++    std::printf("ViewTrace: f%u #%u %s vs %016llx ps %016llx color %s (cb0 %#llx) depth %s "
++                "stencil %u area %ux%u viewport %.0f,%.0f %.0fx%.0f scissor %d,%d-%d,%d clip %u "
++                "count %ux%u position %u textures%s%s%s\n",
++                ds3_frame, ds3_draw_index, indirect ? "indirect draw" : "draw",
++                static_cast<unsigned long long>(vs.pgm_hash),
++                static_cast<unsigned long long>(ps ? ps->pgm_hash : 0), describe(color).c_str(),
++                static_cast<unsigned long long>(regs.color_buffers[0] ? regs.color_buffers[0].Address()
++                                                                      : 0),
++                describe(depth).c_str(), u32(bool(regs.depth_control.stencil_enable)), state.width,
++                state.height, double(vp[0]), double(vp[1]), double(vp[2]), double(vp[3]), sc[0],
++                sc[1], sc[2], sc[3], u32(!regs.IsClipDisabled()), regs.num_indices,
++                regs.num_instances.NumInstances(),
++                u32(ps && ps->loads.GetAny(Shader::IR::Attribute::FragCoord)),
++                textures.empty() ? " -" : textures.c_str(), what[0] ? ": " : "", what);
++}
++
++void Rasterizer::Ds3BeforeDispatch(const Shader::Info& cs, u32 x, u32 y, u32 z) {
++    ds3_inplace = false;
++    ++ds3_draw_index;
++    if (ds3_pending.address) {
++        // Only one that binds the target's memory (as an image or a buffer).
++        const auto overlaps = [&](VAddr address, u64 size) {
++            return address < ds3_pending.address + ds3_pending.size &&
++                   ds3_pending.address < address + std::max<u64>(size, 1);
++        };
++        bool reads = false;
++        for (const auto& image : cs.images) {
++            reads |= overlaps(image.GetSharp(cs).Address(), 1);
++        }
++        for (const auto& buffer : cs.buffers) {
++            if (!reads && !buffer.IsSpecial()) {
++                const auto sharp = buffer.GetSharp(cs);
++                reads = sharp.Valid() && overlaps(sharp.base_address, sharp.GetSize());
++            }
++        }
++        if (reads) {
++            Ds3StretchView("dispatch");
++        }
++    }
++    if (!ds3_trace_left) {
++        return;
++    }
++    std::string written;
++    for (const auto& image : cs.images) {
++        if (image.is_written) {
++            const auto sharp = image.GetSharp(cs);
++            written += fmt::format(" {:#x} {}x{}", sharp.Address(), u32(sharp.width) + 1,
++                                   u32(sharp.height) + 1);
++        }
++    }
++    if (written.empty() || !Ds3TraceLine()) {
++        return;
++    }
++    std::printf("ViewTrace: f%u #%u dispatch cs %016llx %ux%ux%u writes%s\n", ds3_frame,
++                ds3_draw_index, static_cast<unsigned long long>(cs.pgm_hash), x, y, z,
++                written.c_str());
++}
++
++bool Rasterizer::Ds3TraceLine() {
++    if (!ds3_trace_left) {
++        return false;
++    }
++    if (--ds3_trace_left == 0) {
++        std::printf("ViewTrace: f%u: line limit\n", ds3_frame);
++        return false;
++    }
++    return true;
++}
++
++void Rasterizer::Ds3BeforeAccess(const char* what, VAddr address, u64 size) {
++    if (ds3_pending.address && address < ds3_pending.address + ds3_pending.size &&
++        ds3_pending.address < address + std::max<u64>(size, 1)) {
++        Ds3StretchView(what);
++    }
++}
++
++void Rasterizer::Ds3StretchView(const char* why) {
++    const Ds3PendingView pending = std::exchange(ds3_pending, Ds3PendingView{});
++    if (!pending.address) {
++        return;
++    }
++    const ViewStretch& view = Ds3ViewStretch();
++    VideoCore::Image* image = texture_cache.TryGetImage(pending.image, pending.uid);
++    if (!image || !(image->flags & VideoCore::ImageFlagBits::Registered) ||
++        image->info.guest_address != pending.address || !DisplaySize(*image) || !image->backing ||
++        image->backing->num_samples != 1) {
++        ++ds3_counts.gone;
++        if (Ds3TraceLine()) {
++            std::printf("ViewTrace: f%u: target %#llx gone before its stretch (%s)\n", ds3_frame,
++                        static_cast<unsigned long long>(pending.address), why);
++        }
++        return;
++    }
++    const vk::Format format = image->backing->image.image_ci.format;
++    if (format == vk::Format::eUndefined ||
++        !instance.IsFormatSupported(format, vk::FormatFeatureFlagBits2::eBlitSrc |
++                                                vk::FormatFeatureFlagBits2::eBlitDst)) {
++        static bool said = false;
++        if (!said) {
++            said = true;
++            std::printf("View stretch: %s cannot be blitted: the view stays at its size\n",
++                        vk::to_string(format).c_str());
++        }
++        return;
++    }
++    const bool linear =
++        instance.IsFormatSupported(format, vk::FormatFeatureFlagBits2::eSampledImageFilterLinear);
++    const u32 w = u32(view.w), h = u32(view.h);
++    auto temp = std::find_if(ds3_temps.begin(), ds3_temps.end(),
++                             [&](const Ds3Temp& t) { return t.format == format; });
++    if (temp == ds3_temps.end()) {
++        auto& made = ds3_temps.emplace_back();
++        made.format = format;
++        made.image = VideoCore::UniqueImage(instance.GetDevice(), instance.GetAllocator());
++        made.image.Create(vk::ImageCreateInfo{
++            .imageType = vk::ImageType::e2D,
++            .format = format,
++            .extent = {w, h, 1},
++            .mipLevels = 1,
++            .arrayLayers = 1,
++            .samples = vk::SampleCountFlagBits::e1,
++            .tiling = vk::ImageTiling::eOptimal,
++            .usage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst,
++            .initialLayout = vk::ImageLayout::eUndefined,
++        });
++        temp = std::prev(ds3_temps.end());
++    }
++    const vk::Image copy_image = temp->image;
++    const vk::Image target = image->GetImage();
++    scheduler.EndRendering();
++    const Runtime::TransferMark mark{runtime, "view stretch", *image};
++    // The rectangle into the view-size image.
++    runtime.Transit(image, vk::ImageLayout::eTransferSrcOptimal,
++                    vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
++    runtime.FlushBarriers();
++    const vk::ImageCopy copy{
++        .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
++        .srcOffset = {s32(pending.corner[0]), s32(pending.corner[1]), 0},
++        .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
++        .dstOffset = {0, 0, 0},
++        .extent = {w, h, 1},
++    };
++    scheduler.Record([target, copy_image, copy](vk::CommandBuffer cmd) {
++        // (Its last use was the previous stretch's blit, a transfer read.)
++        vk::ImageMemoryBarrier2 barrier{
++            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
++            .srcAccessMask = vk::AccessFlagBits2::eTransferRead,
++            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
++            .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
++            .oldLayout = vk::ImageLayout::eUndefined,
++            .newLayout = vk::ImageLayout::eTransferDstOptimal,
++            .image = copy_image,
++            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
++        };
++        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
++        cmd.copyImage(target, vk::ImageLayout::eTransferSrcOptimal, copy_image,
++                      vk::ImageLayout::eTransferDstOptimal, copy);
++        barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
++        barrier.dstAccessMask = vk::AccessFlagBits2::eTransferRead;
++        barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
++        barrier.newLayout = vk::ImageLayout::eTransferSrcOptimal;
++        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
++    });
++    // And over the whole target.
++    runtime.Transit(image, vk::ImageLayout::eTransferDstOptimal,
++                    vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite);
++    runtime.FlushBarriers();
++    const vk::ImageBlit blit{
++        .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
++        .srcOffsets = std::array{vk::Offset3D{0, 0, 0}, vk::Offset3D{s32(w), s32(h), 1}},
++        .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
++        .dstOffsets = std::array{vk::Offset3D{0, 0, 0},
++                                 vk::Offset3D{s32(Ds3DisplayWidth), s32(Ds3DisplayHeight), 1}},
++    };
++    const vk::Filter filter = linear ? vk::Filter::eLinear : vk::Filter::eNearest;
++    scheduler.Record([target, copy_image, blit, filter](vk::CommandBuffer cmd) {
++        cmd.blitImage(copy_image, vk::ImageLayout::eTransferSrcOptimal, target,
++                      vk::ImageLayout::eTransferDstOptimal, blit, filter);
++    });
++    image->flags |= VideoCore::ImageFlagBits::GpuModified;
++    image->NoteGpuWritten(); // bbport BB_UMA
++    ds3_stretched.push_back(pending.address);
++    ++ds3_counts.stretches;
++    static bool said = false;
++    if (!said) {
++        said = true;
++        std::printf("View stretch: first stretch: %ux%u at %u,%u of %#llx (%s) over %ux%u, %s, "
++                    "before a %s\n",
++                    w, h, pending.corner[0], pending.corner[1],
++                    static_cast<unsigned long long>(pending.address), vk::to_string(format).c_str(),
++                    Ds3DisplayWidth, Ds3DisplayHeight, linear ? "linear" : "nearest", why);
++    }
++    if (Ds3TraceLine()) {
++        std::printf("ViewTrace: f%u #%u stretch of %#llx: %ux%u at %u,%u over %ux%u (%s), before a "
++                    "%s\n",
++                    ds3_frame, ds3_draw_index, static_cast<unsigned long long>(pending.address), w,
++                    h, pending.corner[0], pending.corner[1], Ds3DisplayWidth, Ds3DisplayHeight,
++                    linear ? "linear" : "nearest", why);
++    }
++}
++
++void Rasterizer::Ds3ViewFrameEnd(VAddr presented) {
++    const ViewStretch& view = Ds3ViewStretch();
++    if (!view.on && !view.trace_every) {
++        return;
++    }
++    if (ds3_pending.address) {
++        Ds3StretchView("flip");
++    }
++    if (ds3_trace_left) {
++        std::printf("ViewTrace: f%u ends: %u draws and dispatches, presented %#llx\n", ds3_frame,
++                    ds3_draw_index, static_cast<unsigned long long>(presented));
++    }
++    ds3_stretched.clear();
++    ds3_inplace = false;
++    ++ds3_frame;
++    ds3_draw_index = 0;
++    ds3_trace_left = 0;
++    if (view.trace_every && ds3_traced_frames < 10 && ds3_frame % view.trace_every == 0) {
++        ++ds3_traced_frames;
++        ds3_trace_left = 800;
++        std::printf("ViewTrace: f%u begins (%u of 10)\n", ds3_frame, ds3_traced_frames);
++    }
++    if (view.on && ds3_frame % 600 == 0) {
++        std::printf("View stretch: last 600 frames: %u stretches, %u view draws stretched in place, "
++                    "%u left at the view's size, %u targets gone first\n",
++                    ds3_counts.stretches, ds3_counts.inplace, ds3_counts.inplace_refused,
++                    ds3_counts.gone);
++        ds3_counts = {};
++    }
++}
++
+ void Rasterizer::UpdateViewportScissorState() const {
+     const auto& regs = Regs();
+-    // DS3 port: only in a pass of the display's size that nothing else scales.
++    // DS3 port: a view draw into a target stretched already (Ds3ViewDraw), in a pass of the
++    // display's size that nothing else scales.
+     const ViewStretch& view = Ds3ViewStretch();
+-    const bool view_pass = view.on && pass_extent[0] == Ds3DisplayWidth &&
++    const bool view_pass = ds3_inplace && pass_extent[0] == Ds3DisplayWidth &&
+                            pass_extent[1] == Ds3DisplayHeight && target_scale[0] == 1.0f &&
+                            target_scale[1] == 1.0f && !regs.IsClipDisabled();
++    const float view_x = float(ds3_corner[0]), view_y = float(ds3_corner[1]);
+ 
+     const auto combined_scissor_value_tl = [](s16 scr, s16 win, s16 gen, s16 win_offset) {
+         return std::max({scr, s16(win + win_offset), s16(gen + win_offset)});
+@@ -5238,19 +5695,19 @@ void Rasterizer::UpdateViewportScissorState() const {
+         bool stretched = false;
+         if (view_pass) {
+             const float top = std::min(viewport.y, viewport.y + viewport.height);
+-            stretched = std::abs(viewport.x - view.x) <= 1.0f && std::abs(top - view.y) <= 1.0f &&
++            stretched = std::abs(viewport.x - view_x) <= 1.0f && std::abs(top - view_y) <= 1.0f &&
+                         std::abs(viewport.width - view.w) <= 1.0f &&
+                         std::abs(std::abs(viewport.height) - view.h) <= 1.0f;
+             if (stretched) {
+-                viewport.x = (viewport.x - view.x) * view.sx;
+-                viewport.y = (viewport.y - view.y) * view.sy;
++                viewport.x = (viewport.x - view_x) * view.sx;
++                viewport.y = (viewport.y - view_y) * view.sy;
+                 viewport.width *= view.sx;
+                 viewport.height *= view.sy;
+                 static bool said = false;
+                 if (!said) {
+                     said = true;
+-                    std::printf("View stretch: first draw stretched (viewport now %.0f,%.0f "
+-                                "%.0fx%.0f)\n",
++                    std::printf("View stretch: first draw stretched where it draws (viewport now "
++                                "%.0f,%.0f %.0fx%.0f)\n",
+                                 double(viewport.x), double(viewport.y), double(viewport.width),
+                                 double(viewport.height));
+                 }
+@@ -5275,11 +5732,11 @@ void Rasterizer::UpdateViewportScissorState() const {
+             const auto map = [](s32 v, float origin, float f, s32 limit) {
+                 return std::clamp(s32(std::lround((float(v) - origin) * f)), 0, limit);
+             };
+-            const s32 x0 = map(vp_scsr.top_left_x, view.x, view.sx, s32(Ds3DisplayWidth));
+-            const s32 y0 = map(vp_scsr.top_left_y, view.y, view.sy, s32(Ds3DisplayHeight));
+-            const s32 x1 = map(vp_scsr.top_left_x + s32(vp_scsr.GetWidth()), view.x, view.sx,
++            const s32 x0 = map(vp_scsr.top_left_x, view_x, view.sx, s32(Ds3DisplayWidth));
++            const s32 y0 = map(vp_scsr.top_left_y, view_y, view.sy, s32(Ds3DisplayHeight));
++            const s32 x1 = map(vp_scsr.top_left_x + s32(vp_scsr.GetWidth()), view_x, view.sx,
+                                s32(Ds3DisplayWidth));
+-            const s32 y1 = map(vp_scsr.top_left_y + s32(vp_scsr.GetHeight()), view.y, view.sy,
++            const s32 y1 = map(vp_scsr.top_left_y + s32(vp_scsr.GetHeight()), view_y, view.sy,
+                                s32(Ds3DisplayHeight));
+             scissors.push_back({
+                 .offset = {x0, y0},
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 272a0b3..5b958e0 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -279,6 +279,11 @@ public:
+     void Finish();
+     void OnSubmit();
+ 
++    /// DS3 port: the presenter takes a frame (PrepareFrame, in order with the draws): a view
++    /// rectangle waiting for its stretch is stretched first, and a new frame of the view stretch
++    /// begins (DS3_VIEW_STRETCH, vk_rasterizer.cpp).
++    void Ds3ViewFrameEnd(VAddr presented);
++
+     PipelineCache& GetPipelineCache() {
+         return pipeline_cache;
+     }
+@@ -484,6 +489,51 @@ private:
+     /// DS3 port: the render area of the current pass (BeginRendering), for the view stretch
+     /// (DS3_VIEW_STRETCH, UpdateViewportScissorState).
+     std::array<u32, 2> pass_extent{};
++    /// DS3 port: the view stretch (DS3_VIEW_STRETCH; vk_rasterizer.cpp, "View stretch"). Draws
++    /// writing the view's rectangle of a display-size target leave it pending; the first other
++    /// operation stretches it over the target (Ds3StretchView).
++    struct Ds3PendingView {
++        VAddr address = 0; ///< the target (0: nothing pending)
++        u64 size = 0;      ///< its guest memory
++        VideoCore::ImageId image{};
++        u64 uid = 0;
++        std::array<u32, 2> corner{}; ///< the rectangle's corner in the target
++    };
++    Ds3PendingView ds3_pending{};
++    /// Targets stretched since the last frame: later draws of the view into them are stretched
++    /// where they draw (viewport and scissor, ds3_inplace), never stretched over again.
++    boost::container::small_vector<VAddr, 4> ds3_stretched;
++    std::array<u32, 2> ds3_corner{};     ///< this draw's rectangle corner (Ds3ViewDraw)
++    bool ds3_inplace = false;            ///< this draw: viewport and scissor stretched
++    struct Ds3Temp {
++        vk::Format format{};
++        VideoCore::UniqueImage image;
++    };
++    std::deque<Ds3Temp> ds3_temps;       ///< view-size copies of the rectangle, one per format
++    u32 ds3_frame = 0;                   ///< frames taken by the presenter (Ds3ViewFrameEnd)
++    u32 ds3_trace_left = 0;              ///< DS3_VIEW_TRACE: lines left for this frame (0: untraced)
++    u32 ds3_traced_frames = 0;
++    u32 ds3_draw_index = 0;              ///< draws and dispatches of this frame, for the trace
++    struct Ds3Counts {
++        u32 stretches = 0, inplace = 0, inplace_refused = 0, gone = 0;
++    } ds3_counts{};
++    /// Every draw, first: whether it writes the view's rectangle into a target that may take a
++    /// stretch, after stretching a pending rectangle it would otherwise draw over or read.
++    bool Ds3ViewDraw(const GraphicsPipeline* pipeline);
++    /// After the draw's targets are known: a view draw into a display-size target leaves its
++    /// rectangle pending. Traces the draw (DS3_VIEW_TRACE).
++    void Ds3NoteDraw(const GraphicsPipeline* pipeline, const RenderState& state, bool view_draw,
++                     bool indirect);
++    /// Every dispatch: one that binds the pending target's memory stretches it first. Traces
++    /// those that write images (DS3_VIEW_TRACE).
++    void Ds3BeforeDispatch(const Shader::Info& cs, u32 x, u32 y, u32 z);
++    /// DMA copies and fills: one from or over the pending target's memory stretches it first.
++    void Ds3BeforeAccess(const char* what, VAddr address, u64 size);
++    /// DS3_VIEW_TRACE: whether this frame may print one more line.
++    bool Ds3TraceLine();
++    /// Stretches the pending rectangle over its target: a copy to a view-size image, then a
++    /// (linear) blit over the whole target.
++    void Ds3StretchView(const char* why);
+     /// The UI's full-screen fills reach the output's edges (motion_param, EmitUiEdgeStretch).
+     void UiEdgeStretch(const GraphicsPipeline* pipeline);
+     const bool host_markers_enabled;
+diff --git a/src/probe.c b/src/probe.c
+index b870446..0ef117a 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -715,12 +715,28 @@ static void apply_patches(const char *path, Segment *segments, uint64_t ns, cons
+  * (the code that follows computes the offset), and the video-out buffers, the back buffer and the
+  * frame-buffer globals (UI scale, camera aspect) stay 1920x1080. The renderer stretches the view's
+  * rectangle over the display (DS3_VIEW_STRETCH, vk_rasterizer.cpp).
++ * The same device init creates the view's default depth-stencil ("DefDepthStencil", view+0xe8) at
++ * the view's size; the game binds it with its display buffer (the default render target), and the UI's
++ * masked draws (Scaleform masks are stencil tests: the HUD's item icons, gauges) test it. At the view's
++ * size it cut those draws to the view's top-left rectangle (a pass is as large as its smallest target):
++ * the HUD's icons went missing. At +0x210f4a0, 21 bytes, the code that sizes it:
++ *     mov rax,[rsp+0x120]; mov [r15+0xe8],rdi; mov rsi,rbx; mov rax,[rax]   (rax: the view's size)
++ * becomes `mov [r15+0xe8],rdi; mov rsi,rbx; mov rax,1080<<32|1920; nop`: it keeps the display's size,
++ * as without the patch. Both sites or neither.
+  * Only the sizes the native code library has a variant of device init for (the DS3 repo's
+- * data/ds3_patches/ds3-scene.txt): a function patched any other way has no native code and the
+- * game would stop at its first call. */
++ * data/ds3_patches/ds3-scene.txt, with both sites): a function patched any other way has no native code
++ * and the game would stop at its first call. */
+ #define DS3_VIEW_SIZE_SITE 0x210f237u
++#define DS3_DEPTH_SIZE_SITE 0x210f4a0u
+ static void ds3_scene_size(uint64_t image_size) {
+     static const unsigned char original[12]={0x83,0xc1,0x03,0x83,0xc0,0x03,0x83,0xe1,0xfc,0x83,0xe0,0xfc};
++    static const unsigned char depth_original[21]={0x48,0x8b,0x84,0x24,0x20,0x01,0x00,0x00,
++                                                   0x49,0x89,0xbf,0xe8,0x00,0x00,0x00,
++                                                   0x48,0x89,0xde, 0x48,0x8b,0x00};
++    static const unsigned char depth_code[21]={0x49,0x89,0xbf,0xe8,0x00,0x00,0x00,
++                                               0x48,0x89,0xde,
++                                               0x48,0xb8,0x80,0x07,0x00,0x00,0x38,0x04,0x00,0x00,
++                                               0x90};
+     const char *env=getenv("DS3_SCENE_RES");
+     unsigned w=0,h=0;
+     if (!env || !env[0]) return;
+@@ -728,15 +744,21 @@ static void ds3_scene_size(uint64_t image_size) {
+         printf("Scene: DS3_SCENE_RES=%s is not 1280x720 or 960x540: the game keeps 1920x1080\n",env);
+         return;
+     }
+-    if (image_size<DS3_VIEW_SIZE_SITE+sizeof(original) || memcmp(image+DS3_VIEW_SIZE_SITE,original,sizeof(original))) {
+-        printf("Scene: unexpected code at +%#x (another build of the game?): the game keeps 1920x1080\n",DS3_VIEW_SIZE_SITE);
++    if (image_size<DS3_DEPTH_SIZE_SITE+sizeof(depth_original) ||
++        memcmp(image+DS3_VIEW_SIZE_SITE,original,sizeof(original)) ||
++        memcmp(image+DS3_DEPTH_SIZE_SITE,depth_original,sizeof(depth_original))) {
++        printf("Scene: unexpected code at +%#x or +%#x (another build of the game?): the game keeps 1920x1080\n",
++               DS3_VIEW_SIZE_SITE,DS3_DEPTH_SIZE_SITE);
+         return;
+     }
+     const unsigned char code[12]={0xb9,(unsigned char)w,(unsigned char)(w>>8),0,0,
+                                   0xb8,(unsigned char)h,(unsigned char)(h>>8),0,0,0x66,0x90};
+     memcpy(image+DS3_VIEW_SIZE_SITE,code,sizeof(code));
++    memcpy(image+DS3_DEPTH_SIZE_SITE,depth_code,sizeof(depth_code));
+     runtime_code_patch_note((uintptr_t)(image+DS3_VIEW_SIZE_SITE),sizeof(code),"ds3-scene");
+-    printf("Scene: the game's own scene size %ux%u (its view, at +%#x); display and UI 1920x1080\n",w,h,DS3_VIEW_SIZE_SITE);
++    runtime_code_patch_note((uintptr_t)(image+DS3_DEPTH_SIZE_SITE),sizeof(depth_code),"ds3-scene");
++    printf("Scene: the game's own scene size %ux%u (its view, at +%#x); display, UI and the default "
++           "depth-stencil (+%#x) 1920x1080\n",w,h,DS3_VIEW_SIZE_SITE,DS3_DEPTH_SIZE_SITE);
+ }
+ /* Restarts the game through run.sh (the settings menu: a new render resolution is a patch
+  * applied at start). Descriptors are closed first so the old GPU device and its memory are
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 677dab4..12f5d99 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -589,11 +589,12 @@ export BB_AOT; echo "AOT: $BB_AOT"
+ # its 1920x1080). bb-probe patches the game's view size at load (src/probe.c, DS3_SCENE_RES): the game then
+ # allocates its 3D targets at that size by itself, and its display, back buffer and UI stay 1920x1080. The
+ # renderer stretches the view's rectangle over the display (DS3_VIEW_STRETCH; ds3_view_stretch=0: the scene
+-# stays centred at its own size, for testing). The renderer's reduced copies of the scene (scene_res,
+-# BB_SCENE_RES) are off with it: the game's targets are small already.
++# stays at its own size in the top-left corner, for testing). The renderer's reduced copies of the scene
++# (scene_res, BB_SCENE_RES) are off with it: the game's targets are small already.
+ # The patched function needs its variant in the native code library (the DS3 repo's data/ds3_patches): a
+ # library built without variant catalogs (catalog_hash cbf29ce484222325 in libbbaot.json) has none, and the
+-# game would stop at start.
++# game would stop at start. Nor has one of the first catalog (ad2d52b4eeaa1d74: the view size only, without the
++# default depth-stencil's site that bb-probe now writes too).
+ unset DS3_SCENE_RES DS3_VIEW_STRETCH
+ if [ "$game_kind" = ds3 ] && [ "${1:-game}" = game ]; then
+     ds3_scene=$(setting ds3_scene_res)
+@@ -602,6 +603,8 @@ if [ "$game_kind" = ds3 ] && [ "${1:-game}" = game ]; then
+         1280x720|960x540)
+             if grep -q '"catalog_hash": *"cbf29ce484222325"' "${BB_AOT%.so}.json" 2>/dev/null; then
+                 echo "Scene: ds3_scene_res=$ds3_scene needs a native code library with the scene-size variants: this one has none; the game's 1920x1080"
++            elif grep -q '"catalog_hash": *"ad2d52b4eeaa1d74"' "${BB_AOT%.so}.json" 2>/dev/null; then
++                echo "Scene: ds3_scene_res=$ds3_scene needs a native code library with the current scene-size variants (both patch sites): this one has the first catalog; the game's 1920x1080"
+             else
+                 export DS3_SCENE_RES=$ds3_scene BB_SCENE_RES=1920x1080
+                 [ "$(setting ds3_view_stretch)" = 0 ] || export DS3_VIEW_STRETCH=$ds3_scene

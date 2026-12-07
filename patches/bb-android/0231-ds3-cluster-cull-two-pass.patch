@@ -1,0 +1,496 @@
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index 7866b20..7a12873 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -156,6 +156,8 @@ add_host_shader(ds3_reactive.comp ds3_reactive_comp)
+ add_host_shader(ds3_hidden_pyramid.comp ds3_hidden_pyramid_comp)
+ # DS3 port (0226): the GPU cluster cull (vk_ds3_cluster_cull.cpp).
+ add_host_shader(ds3_cluster_cull.comp ds3_cluster_cull_comp)
++# DS3 port (0231): the cull's pass 2 (the commands, one workgroup per job).
++add_host_shader(ds3_cluster_cull.comp ds3_cluster_cull_emit_comp DS3_EMIT=1)
+ add_host_shader(post_process.frag post_process_frag)
+ add_host_shader(camera_motion.comp camera_motion_comp)
+ add_host_shader(upscale_merge.comp upscale_merge_comp)
+diff --git a/gpu/shadps4/video_core/host_shaders/ds3_cluster_cull.comp b/gpu/shadps4/video_core/host_shaders/ds3_cluster_cull.comp
+index cdb06c5..33bb3ea 100644
+--- a/gpu/shadps4/video_core/host_shaders/ds3_cluster_cull.comp
++++ b/gpu/shadps4/video_core/host_shaders/ds3_cluster_cull.comp
+@@ -20,6 +20,11 @@
+ // atomics. 0227's lanes looped over the chunk in shared memory (up to 96 dependent steps in single lanes) and its
+ // scan took 12 barriers a step: 4.2 ms on the S10 with only the frustum test (q58), the tests 0.6 ms of that.
+ // 0229's subgroupAdd/subgroupOr were worse (8.3 ms): Turnip on Adreno 6xx loops over the lanes for them.
++// 0231: two dispatches, no state shared between workgroups. Pass 1 (this file) tests one chunk a workgroup and
++// writes its kept bits; pass 2 (DS3_EMIT) runs one workgroup per job: the run starts of each 32-element word by
++// bit operations, a lane's block of words, an exclusive prefix sum of the lanes' counts, then the commands in
++// element order (the same commands as before). 0230 still had a done counter and the last chunk's compaction
++// (2.3 ms on the S10; its driver statistics: 4,168 instructions, 18 loops, mostly stalled on memory).
+ // Conservative throughout: an element is culled only on a margin wider than float's error; any doubt keeps it.
+ 
+ #version 450
+@@ -41,9 +46,9 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Cl
+ layout(binding = 0, std430) readonly buffer Arena {
+     vec4 a[];
+ };
+-// The frame's outputs: the statistics sets, per job its commands (5 words each), count, chunks done and kept bits.
+-// Coherent: a job's last chunk reads the bits the others wrote.
+-layout(binding = 1, std430) coherent buffer Out {
++// The frame's outputs: the statistics sets, per job its commands (5 words each), count, an unused word (0227's
++// chunks done) and kept bits. 0231: not coherent; pass 2 reads pass 1's bits after a barrier between them.
++layout(binding = 1, std430) buffer Out {
+     uint w[];
+ };
+ 
+@@ -69,17 +74,21 @@ const uint FlagOcclusion = 2u;
+ const uint FlagMerge = 4u;
+ const uint FlagProps = 8u;
+ 
+-shared uint s_bits[MaxWords];
+-shared uint s_mask[2]; // LaneMask's words when the workgroup has several subgroups
+-shared uint s_order;   // 1 while every subgroup's lanes are in local order
++#ifndef DS3_EMIT
++shared uint s_mask[2];  // LaneMask's words when the workgroup has several subgroups
++shared uint s_order;    // 1 while every subgroup's lanes are in local order
+ shared uint s_count[6]; // a statistics frame's counts of the chunk
+-shared uint s_groups;   // a statistics frame's whole-instance group commands of the job
+-shared bool s_last;
+ 
+ // Whether lane `lid` is lane `lid - gl_SubgroupID * gl_SubgroupSize` of its subgroup in every subgroup of the
+ // workgroup (the same in all lanes). Set at the start of main.
+ bool g_in_order = false;
++#else
++shared uint s_bits[MaxWords]; // the job's kept bits
++shared uint s_tot[64];        // the run starts in each lane's block of words
++shared uint s_groups;         // a statistics frame's whole-instance group commands of the job
++#endif
+ 
++#ifndef DS3_EMIT
+ // ---- The occlusion test (Ds3HiddenSkip::Test for one box, vk_ds3_hidden.cpp) ----
+ 
+ vec4 H(uint i) {
+@@ -316,6 +325,9 @@ uvec2 LaneMask(bool flag, uint lid) {
+     return uvec2(s_mask[0], s_mask[1]);
+ }
+ 
++#endif // !DS3_EMIT
++
++#ifdef DS3_EMIT
+ // ---- The kept bits (a job's, in shared memory for its compaction) ----
+ 
+ bool Kept(uint e) {
+@@ -359,6 +371,154 @@ uint RunEnd(uint e, uint last) {
+     return x;
+ }
+ 
++// ---- Pass 2: the commands ----
++
++// The run starts among the kept elements of word `wi` (bit b: element wi * 32 + b): a kept element whose predecessor
++// is not kept, or the first of its record; with the merge flag, the first of a wholly kept record that follows a wholly
++// kept record is not a start (it joins the whole-instance group of the records before it).
++uint Starts(uint wi, uint nc, bool merge) {
++    const uint bits = s_bits[wi];
++    if (bits == 0u) {
++        return 0u;
++    }
++    const uint before = (bits << 1u) | (wi > 0u ? (s_bits[wi - 1u] >> 31u) : 0u);
++    const uint e0 = wi * 32u;
++    uint firsts = 0u; // the elements of the word that begin a record
++    for (uint b = (nc - e0 % nc) % nc; b < 32u; b += nc) {
++        firsts |= 1u << b;
++    }
++    uint starts = bits & (~before | firsts);
++    if (merge) {
++        uint cand = starts & firsts;
++        while (cand != 0u) {
++            const uint b = uint(findLSB(cand));
++            cand &= cand - 1u;
++            const uint el = e0 + b;
++            if (el >= nc && AllKept(el, nc) && AllKept(el - nc, nc)) {
++                starts &= ~(1u << b);
++            }
++        }
++    }
++    return starts;
++}
++
++void main() {
++    const uint lid = gl_LocalInvocationID.x;
++    const uint job = gl_WorkGroupID.x;
++    const uint j = pc.jobs + job * JobVec4;
++    const uvec4 j0 = floatBitsToUint(a[j]);
++    const uvec4 j1 = floatBitsToUint(a[j + 1u]);
++    const uvec4 j2 = floatBitsToUint(a[j + 2u]);
++    const uvec4 j4 = floatBitsToUint(a[j + 4u]);
++    ClusterData cd = ClusterData(j0.xy);
++    const uint c0 = j0.z;       // the job's first cluster
++    const uint nc = j0.w;       // its clusters
++    const uint records = j1.x;
++    const uint rec0 = j1.y;     // vec4 index of its first instance record
++    const uint flags = j1.w;
++    const uint cmd_word = j2.x; // word index of its first command
++    const uint count_word = j2.y;
++    const uint max_cmds = j2.z;
++    const uint vertex_offset = j2.w;
++    const uint bits_word = j4.x;
++    const uint total = nc * records;
++    const bool merge = (flags & FlagMerge) != 0u;
++    const bool stats_on = pc.stats != 0xffffffffu;
++    const uint stats = stats_on ? pc.stats + (job % StatSets) * 2u * Counters + ((flags & FlagProps) != 0u ? Counters : 0u)
++                                : 0u;
++
++    const uint words = (total + 31u) / 32u;
++    for (uint i = lid; i < words; i += 64u) {
++        s_bits[i] = w[bits_word + i];
++    }
++    if (lid == 0u) {
++        s_groups = 0u;
++    }
++    memoryBarrierShared();
++    barrier();
++
++    // Each lane's contiguous block of words, its run starts, and its first slot (the starts of the blocks before).
++    const uint per = (words + 63u) / 64u;
++    const uint w0 = min(lid * per, words);
++    const uint w1 = min(w0 + per, words);
++    uint mine = 0u;
++    for (uint wi = w0; wi < w1; ++wi) {
++        mine += bitCount(Starts(wi, nc, merge));
++    }
++    s_tot[lid] = mine;
++    memoryBarrierShared();
++    barrier();
++    uint slot = 0u;
++    for (uint k = 0u; k < lid; ++k) {
++        slot += s_tot[k];
++    }
++
++    // The commands, in element order.
++    uint groups = 0u;
++    for (uint wi = w0; wi < w1; ++wi) {
++        uint starts = Starts(wi, nc, merge);
++        while (starts != 0u) {
++            const uint b = uint(findLSB(starts));
++            starts &= starts - 1u;
++            const uint el = wi * 32u + b;
++            const uint r = el / nc;
++            const uint li = el - r * nc; // the cluster within the job
++            const uint rec = rec0 + r * RecordVec4;
++            const uvec4 info = floatBitsToUint(a[rec + 11u]);
++            uint last_li;
++            uint instances = info.y;
++            if (li == 0u && merge && AllKept(el, nc)) {
++                // Whole consecutive instances (their first instances are consecutive) in one command.
++                uint k = 1u;
++                while (r + k < records && AllKept(el + k * nc, nc)) {
++                    ++k;
++                }
++                instances = info.y * k;
++                last_li = nc - 1u;
++                ++groups;
++            } else {
++                last_li = RunEnd(el, r * nc + nc - 1u) - r * nc;
++            }
++            if (slot < max_cmds) {
++                const uint first = floatBitsToUint(cd.v[(c0 + li) * ClusterVec4 + 1u].w);
++                const uint last_first = floatBitsToUint(cd.v[(c0 + last_li) * ClusterVec4 + 1u].w);
++                const uint last_count = floatBitsToUint(cd.v[(c0 + last_li) * ClusterVec4 + 2u].w);
++                const uint at = cmd_word + slot * 5u;
++                w[at] = last_first + last_count - first;
++                w[at + 1u] = instances;
++                w[at + 2u] = first;
++                w[at + 3u] = vertex_offset;
++                w[at + 4u] = info.x;
++            }
++            ++slot;
++        }
++    }
++
++    // The count (lane 63's last slot is the job's total), and a statistics frame's job counts.
++    if (stats_on) {
++        if (groups != 0u) {
++            atomicAdd(s_groups, groups);
++        }
++        memoryBarrierShared();
++        barrier();
++    }
++    if (lid == 63u) {
++        w[count_word] = min(slot, max_cmds);
++        if (stats_on) {
++            atomicAdd(w[stats + 6u], slot);
++            if (s_groups != 0u) {
++                atomicAdd(w[stats + 7u], s_groups);
++            }
++            atomicAdd(w[stats + 8u], 1u);
++            if (slot > max_cmds) {
++                atomicAdd(w[stats + 9u], 1u);
++            }
++        }
++    }
++}
++#endif // DS3_EMIT
++
++#ifndef DS3_EMIT
+ void main() {
+     const uint lid = gl_LocalInvocationID.x;
+     const uint group = gl_WorkGroupID.x;
+@@ -437,108 +597,12 @@ void main() {
+             atomicAdd(s_count[5], verts);
+         }
+     }
+-    // The job's chunks done: the last one compacts the job.
+-    memoryBarrierShared();
+-    memoryBarrierBuffer();
+-    barrier();
+-    if (stats_on && lid < 6u && s_count[lid] != 0u) {
+-        atomicAdd(w[stats + lid], s_count[lid]);
+-    }
+-    if (lid == 0u) {
+-        s_last = atomicAdd(w[done_word], 1u) == chunks - 1u;
+-        s_groups = 0u;
+-    }
+-    memoryBarrierShared();
+-    barrier();
+-    if (!s_last) {
+-        return;
+-    }
+-    memoryBarrierBuffer();
+-    const uint words = (total + 31u) / 32u;
+-    for (uint i = lid; i < words; i += 64u) {
+-        s_bits[i] = w[bits_word + i];
+-    }
+-    memoryBarrierShared();
+-    barrier();
+-
+-    // 2. The commands, in element order. `base`: the commands so far, the same in every lane.
+-    const bool merge = (flags & FlagMerge) != 0u;
+-    uint base = 0u;
+-    for (uint step = 0u; step < total; step += 64u) {
+-        const uint el = step + lid;
+-        bool start = false;
+-        uvec4 cmd = uvec4(0u);
+-        uint first_instance = 0u;
+-        bool group_cmd = false;
+-        if (el < total && Kept(el)) {
+-            const uint r = el / nc;
+-            const uint li = el - r * nc; // the cluster within the job
+-            const uint rec = rec0 + r * RecordVec4;
+-            const uvec4 info = floatBitsToUint(a[rec + 11u]);
+-            if (li > 0u && Kept(el - 1u)) {
+-                start = false; // within a run
+-            } else if (li == 0u && merge && r > 0u && AllKept(el, nc) && AllKept(el - nc, nc)) {
+-                start = false; // within a group of whole instances
+-            } else {
+-                start = true;
+-                uint last_li;
+-                uint instances = info.y;
+-                if (li == 0u && merge && AllKept(el, nc)) {
+-                    // Whole consecutive instances (their first instances are consecutive) in one command.
+-                    uint k = 1u;
+-                    while (r + k < records && AllKept(el + k * nc, nc)) {
+-                        ++k;
+-                    }
+-                    instances = info.y * k;
+-                    last_li = nc - 1u;
+-                    group_cmd = true;
+-                } else {
+-                    last_li = RunEnd(el, r * nc + nc - 1u) - r * nc;
+-                }
+-                const uint first = floatBitsToUint(cd.v[(c0 + li) * ClusterVec4 + 1u].w);
+-                const uint last_first = floatBitsToUint(cd.v[(c0 + last_li) * ClusterVec4 + 1u].w);
+-                const uint last_count = floatBitsToUint(cd.v[(c0 + last_li) * ClusterVec4 + 2u].w);
+-                cmd = uvec4(last_first + last_count - first, instances, first, vertex_offset);
+-                first_instance = info.x;
+-            }
+-        }
+-        // The step's run starts; a start's slot is the starts before it in element (lane) order.
+-        const uvec2 starts = LaneMask(start, lid);
+-        if (start) {
+-            const uint below = lid < 32u ? bitCount(starts.x & ((1u << lid) - 1u))
+-                                         : bitCount(starts.x) + bitCount(starts.y & ((1u << (lid - 32u)) - 1u));
+-            const uint slot = base + below;
+-            if (slot < max_cmds) {
+-                const uint at = cmd_word + slot * 5u;
+-                w[at] = cmd.x;
+-                w[at + 1u] = cmd.y;
+-                w[at + 2u] = cmd.z;
+-                w[at + 3u] = cmd.w;
+-                w[at + 4u] = first_instance;
+-            }
+-            if (group_cmd && stats_on) {
+-                atomicAdd(s_groups, 1u);
+-            }
+-        }
+-        base += bitCount(starts.x) + bitCount(starts.y);
+-    }
+-
+-    // 3. The count, and a statistics frame's job counts.
+     if (stats_on) {
+         memoryBarrierShared();
+         barrier();
+-    }
+-    if (lid == 0u) {
+-        w[count_word] = min(base, max_cmds);
+-        if (stats_on) {
+-            atomicAdd(w[stats + 6u], base);
+-            if (s_groups != 0u) {
+-                atomicAdd(w[stats + 7u], s_groups);
+-            }
+-            atomicAdd(w[stats + 8u], 1u);
+-            if (base > max_cmds) {
+-                atomicAdd(w[stats + 9u], 1u);
+-            }
++        if (lid < 6u && s_count[lid] != 0u) {
++            atomicAdd(w[stats + lid], s_count[lid]);
+         }
+     }
+ }
++#endif // !DS3_EMIT
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp
+index 46741c7..eec3a32 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp
+@@ -15,6 +15,7 @@
+ #include <vector>
+ 
+ #include "video_core/host_shaders/ds3_cluster_cull_comp.h"
++#include "video_core/host_shaders/ds3_cluster_cull_emit_comp.h"
+ #include "video_core/renderer_vulkan/vk_ds3_hidden.h"
+ #include "video_core/renderer_vulkan/vk_ds3_shader_tests.h"
+ #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+@@ -73,7 +74,7 @@ u64 RoundUp(u64 value, u64 unit) {
+ 
+ // 0229: the driver's statistics of the cull's compute pipeline (BB_FS_WAVE_STATS, VK_KHR_pipeline_executable_properties;
+ // Turnip: max waves per core, full and half registers, instructions, ...): one "Wave stats: cluster cull" line.
+-void LogComputeStats(vk::Device device, vk::Pipeline pipeline) {
++void LogComputeStats(vk::Device device, vk::Pipeline pipeline, const char* pass) {
+     const auto get_properties = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPipelineExecutablePropertiesKHR;
+     const auto get_statistics = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPipelineExecutableStatisticsKHR;
+     if (!get_properties || !get_statistics) {
+@@ -134,7 +135,7 @@ void LogComputeStats(vk::Device device, vk::Pipeline pipeline) {
+             }
+             text += buf;
+         }
+-        std::printf("Wave stats: cluster cull cs, %s: subgroup size %u%s\n", properties[i].name,
++        std::printf("Wave stats: cluster cull %s cs, %s: subgroup size %u%s\n", pass, properties[i].name,
+                     properties[i].subgroupSize, text.c_str());
+     }
+ }
+@@ -288,9 +289,35 @@ bool Ds3ClusterCull::MakePipeline() {
+         return false;
+     }
+     if (capture) {
+-        LogComputeStats(device, *made.value);
++        LogComputeStats(device, *made.value, "test");
+     }
+     pipeline = std::move(made.value);
++    // 0231: pass 2 (the commands, one workgroup per job), the same source with DS3_EMIT and the same layout.
++    const std::span<const u32> emit_code(DS3_CLUSTER_CULL_EMIT_COMP);
++    auto emit_module = device.createShaderModuleUnique({
++        .codeSize = emit_code.size_bytes(),
++        .pCode = emit_code.data(),
++    });
++    if (emit_module.result != vk::Result::eSuccess) {
++        return false;
++    }
++    const bool emit_capture = Ds3ShaderTests::WantWaveStats(0xc1c1c0de00000231ull);
++    auto emit_made = device.createComputePipelineUnique(
++        {}, vk::ComputePipelineCreateInfo{
++                .flags = emit_capture ? vk::PipelineCreateFlags{vk::PipelineCreateFlagBits::eCaptureStatisticsKHR}
++                                      : vk::PipelineCreateFlags{},
++                .stage = {.stage = vk::ShaderStageFlagBits::eCompute, .module = *emit_module.value, .pName = "main"},
++                .layout = *pipeline_layout,
++            });
++    if (emit_made.result != vk::Result::eSuccess) {
++        std::printf("Cluster cull: the emit pipeline could not be made (%s)\n",
++                    vk::to_string(emit_made.result).c_str());
++        return false;
++    }
++    if (emit_capture) {
++        LogComputeStats(device, *emit_made.value, "emit");
++    }
++    emit_pipeline = std::move(emit_made.value);
+     return true;
+ }
+ 
+@@ -644,7 +671,7 @@ bool Ds3ClusterCull::OpenBatch(Slot& s) {
+     // pass and the later ones of the submission (the CPU writes it before the submission, the GPU reads it when it
+     // runs: vkCmdDispatchIndirect).
+     s.batch.open = false;
+-    const u64 table_bytes = u64(BatchJobs) * Ds3Cull::JobVec4 * 16 + u64(BatchChunks) * 4 + 16;
++    const u64 table_bytes = u64(BatchJobs) * Ds3Cull::JobVec4 * 16 + u64(BatchChunks) * 4 + 32;
+     if (s.batches >= MaxBatches || s.host_used + table_bytes > s.host.size) {
+         s.host_wanted += table_bytes;
+         NoteFallback(Fallback::Arena, plan.indices, plan.vs);
+@@ -673,6 +700,7 @@ bool Ds3ClusterCull::OpenBatch(Slot& s) {
+     b.jobs_vec4 = u32(table / 16);
+     b.chunks_vec4 = u32((table + u64(BatchJobs) * Ds3Cull::JobVec4 * 16) / 16);
+     b.args_vec4 = u32((table + u64(BatchJobs) * Ds3Cull::JobVec4 * 16 + u64(BatchChunks) * 4) / 16);
++    b.emit_args_vec4 = b.args_vec4 + 1;
+     b.jobs = 0;
+     b.chunks = 0;
+     b.open = true;
+@@ -681,6 +709,10 @@ bool Ds3ClusterCull::OpenBatch(Slot& s) {
+     args[1] = 1;
+     args[2] = 1;
+     args[3] = 0;
++    args[4] = 0; // 0231: pass 2's workgroups (the batch's jobs)
++    args[5] = 1;
++    args[6] = 1;
++    args[7] = 0;
+     // Its timestamps (the line's GPU ms) and the GPU profile's label.
+     const u32 slot = slot_index;
+     const bool timed = queries && s.timed < MaxBatches;
+@@ -699,7 +731,8 @@ bool Ds3ClusterCull::OpenBatch(Slot& s) {
+         .jobs = b.jobs_vec4, .header = s.header, .stats = s.stats ? 0u : 0xffffffffu, .chunks = b.chunks_vec4};
+     scheduler.RecordHoisted([pipeline = *pipeline, layout = *pipeline_layout, host = s.host.buffer,
+                              host_size = s.host.size, out = s.out.buffer, out_size = s.out.size,
+-                             args_offset = u64(b.args_vec4) * 16, push, pool = timed ? *queries : vk::QueryPool{},
++                             args_offset = u64(b.args_vec4) * 16, emit = *emit_pipeline,
++                             emit_args_offset = u64(b.emit_args_vec4) * 16, push, pool = timed ? *queries : vk::QueryPool{},
+                              query, profile_pool, profile_start, profile_resume,
+                              profiled](vk::CommandBuffer cmdbuf) {
+         if (pool) {
+@@ -724,6 +757,16 @@ bool Ds3ClusterCull::OpenBatch(Slot& s) {
+         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
+         cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+         cmdbuf.dispatchIndirect(host, args_offset);
++        // 0231: pass 2 reads pass 1's kept bits (the same layout: push constants and descriptors stay bound).
++        const vk::MemoryBarrier2 bits_written{
++            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
++            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
++            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
++            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead,
++        };
++        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &bits_written});
++        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, emit);
++        cmdbuf.dispatchIndirect(host, emit_args_offset);
+         if (profiled) {
+             cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, profile_pool, profile_resume);
+         }
+@@ -815,6 +858,7 @@ bool Ds3ClusterCull::Place(s32 vertex_offset, u32 first_instance, Placed& out) {
+     }
+     b.jobs += jobs;
+     reinterpret_cast<u32*>(s.host.mapped + u64(b.args_vec4) * 16)[0] = b.chunks;
++    reinterpret_cast<u32*>(s.host.mapped + u64(b.emit_args_vec4) * 16)[0] = b.jobs;
+     s.chunks += chunks;
+     s.tick = scheduler.CurrentTick();
+     s.used = true;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h
+index 24f4d65..804672e 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h
+@@ -192,6 +192,7 @@ private:
+         u32 jobs_vec4 = 0;   ///< its job table (vec4 index in the arena)
+         u32 chunks_vec4 = 0; ///< its chunk table
+         u32 args_vec4 = 0;   ///< its VkDispatchIndirectCommand
++        u32 emit_args_vec4 = 0; ///< 0231: pass 2's (one workgroup per job), the vec4 after it
+         u32 jobs = 0;
+         u32 chunks = 0;
+         bool open = false;
+@@ -259,6 +260,7 @@ private:
+     vk::UniqueDescriptorSetLayout set_layout;
+     vk::UniquePipelineLayout pipeline_layout;
+     vk::UniquePipeline pipeline;
++    vk::UniquePipeline emit_pipeline; ///< 0231: pass 2 (ds3_cluster_cull.comp with DS3_EMIT)
+     vk::UniqueQueryPool queries;
+ 
+     std::array<Slot, NumSlots> slots{};

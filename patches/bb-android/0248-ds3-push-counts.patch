@@ -1,0 +1,127 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+index 15b974b..03d9631 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+@@ -43,6 +43,27 @@ std::mutex mutex;
+ std::unordered_map<VkCommandBuffer, VkPipeline> bound; ///< the graphics pipeline last bound
+ bool skip = false;
+ std::atomic<u64> binds{0}, same{0};
++// DS3 port (0248): what the last push descriptor set and push constants of a command buffer held
++// (a hash of their content), to count how many pushes repeat it. Counted only, never skipped.
++struct PushMemo {
++    VkPipelineLayout desc_layout = VK_NULL_HANDLE;
++    u64 desc_hash = 0;
++    VkPipelineLayout const_layout = VK_NULL_HANDLE;
++    u64 const_hash = 0;
++};
++std::unordered_map<VkCommandBuffer, PushMemo> pushes;
++std::atomic<u64> desc_pushes{0}, desc_writes{0}, desc_count{0}, desc_same{0};
++std::atomic<u64> const_pushes{0}, const_bytes{0}, const_same{0};
++PFN_vkCmdPushDescriptorSetKHR real_push_desc = nullptr;
++PFN_vkCmdPushConstants real_push_const = nullptr;
++
++u64 Fnv(u64 h, const void* data, size_t size) {
++    const auto* b = static_cast<const unsigned char*>(data);
++    for (size_t i = 0; i < size; ++i) {
++        h = (h ^ b[i]) * 1099511628211ull;
++    }
++    return h;
++}
+ std::atomic<s64> last_report_ns{0};
+ PFN_vkCmdBindPipeline real_bind = nullptr;
+ PFN_vkBeginCommandBuffer real_begin = nullptr;
+@@ -58,6 +79,7 @@ PFN_vkCmdEndRenderPass2 real_end_pass2 = nullptr, real_end_pass2_khr = nullptr;
+ void Forget(VkCommandBuffer cmdbuf) {
+     std::scoped_lock lk{mutex};
+     bound.erase(cmdbuf);
++    pushes.erase(cmdbuf);
+ }
+ 
+ void Report() {
+@@ -80,6 +102,76 @@ void Report() {
+                 "bound (%s)\n",
+                 double(now - last) / 1e9, (unsigned long long)n, (unsigned long long)m,
+                 skip ? "skipped: DS3_BIND_ELIDE=1" : "counted only: DS3_BIND_ELIDE=count");
++    // DS3 port (0248): the per-draw pushes, counted.
++    const u64 dp = desc_pushes.exchange(0), dw = desc_writes.exchange(0), dc = desc_count.exchange(0),
++              ds = desc_same.exchange(0), cp = const_pushes.exchange(0), cb = const_bytes.exchange(0),
++              cs = const_same.exchange(0);
++    std::printf("Pushes (%.1f s): %llu descriptor-set pushes (%.1f writes, %.1f descriptors each), "
++                "%llu the same as the command buffer's previous; %llu constant pushes (%.0f bytes "
++                "each), %llu the same as the previous\n",
++                double(now - last) / 1e9, (unsigned long long)dp, dp ? double(dw) / dp : 0.0,
++                dp ? double(dc) / dp : 0.0, (unsigned long long)ds, (unsigned long long)cp,
++                cp ? double(cb) / cp : 0.0, (unsigned long long)cs);
++}
++
++VKAPI_ATTR void VKAPI_CALL PushDescriptors(VkCommandBuffer cmdbuf, VkPipelineBindPoint point,
++                                           VkPipelineLayout layout, uint32_t set, uint32_t count,
++                                           const VkWriteDescriptorSet* writes) {
++    u64 h = 14695981039346656037ull;
++    u64 descriptors = 0;
++    h = Fnv(h, &point, sizeof(point));
++    h = Fnv(h, &set, sizeof(set));
++    for (uint32_t i = 0; i < count; ++i) {
++        const VkWriteDescriptorSet& w = writes[i];
++        h = Fnv(h, &w.dstBinding, sizeof(w.dstBinding));
++        h = Fnv(h, &w.dstArrayElement, sizeof(w.dstArrayElement));
++        h = Fnv(h, &w.descriptorCount, sizeof(w.descriptorCount));
++        h = Fnv(h, &w.descriptorType, sizeof(w.descriptorType));
++        descriptors += w.descriptorCount;
++        if (w.pImageInfo) {
++            h = Fnv(h, w.pImageInfo, sizeof(VkDescriptorImageInfo) * w.descriptorCount);
++        }
++        if (w.pBufferInfo) {
++            h = Fnv(h, w.pBufferInfo, sizeof(VkDescriptorBufferInfo) * w.descriptorCount);
++        }
++        if (w.pTexelBufferView) {
++            h = Fnv(h, w.pTexelBufferView, sizeof(VkBufferView) * w.descriptorCount);
++        }
++    }
++    bool repeat;
++    {
++        std::scoped_lock lk{mutex};
++        PushMemo& memo = pushes[cmdbuf];
++        repeat = memo.desc_layout == layout && memo.desc_hash == h;
++        memo.desc_layout = layout;
++        memo.desc_hash = h;
++    }
++    desc_pushes.fetch_add(1, std::memory_order_relaxed);
++    desc_writes.fetch_add(count, std::memory_order_relaxed);
++    desc_count.fetch_add(descriptors, std::memory_order_relaxed);
++    desc_same.fetch_add(repeat ? 1 : 0, std::memory_order_relaxed);
++    real_push_desc(cmdbuf, point, layout, set, count, writes);
++}
++
++VKAPI_ATTR void VKAPI_CALL PushConstants(VkCommandBuffer cmdbuf, VkPipelineLayout layout,
++                                         VkShaderStageFlags stages, uint32_t offset, uint32_t size,
++                                         const void* values) {
++    u64 h = 14695981039346656037ull;
++    h = Fnv(h, &stages, sizeof(stages));
++    h = Fnv(h, &offset, sizeof(offset));
++    h = Fnv(h, values, size);
++    bool repeat;
++    {
++        std::scoped_lock lk{mutex};
++        PushMemo& memo = pushes[cmdbuf];
++        repeat = memo.const_layout == layout && memo.const_hash == h;
++        memo.const_layout = layout;
++        memo.const_hash = h;
++    }
++    const_pushes.fetch_add(1, std::memory_order_relaxed);
++    const_bytes.fetch_add(size, std::memory_order_relaxed);
++    const_same.fetch_add(repeat ? 1 : 0, std::memory_order_relaxed);
++    real_push_const(cmdbuf, layout, stages, offset, size, values);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL Bind(VkCommandBuffer cmdbuf, VkPipelineBindPoint point,
+@@ -190,6 +282,9 @@ void Install(Dispatcher& d) {
+     DS3_BIND_HOOK(vkCmdEndRenderPass, EndPass, real_end_pass)
+     DS3_BIND_HOOK(vkCmdEndRenderPass2, EndPass2, real_end_pass2)
+     DS3_BIND_HOOK(vkCmdEndRenderPass2KHR, EndPass2Khr, real_end_pass2_khr)
++    // DS3 port (0248): the pushes, counted only.
++    DS3_BIND_HOOK(vkCmdPushDescriptorSetKHR, PushDescriptors, real_push_desc)
++    DS3_BIND_HOOK(vkCmdPushConstants, PushConstants, real_push_const)
+     // The bind last: every way a command buffer's state ends is hooked before any bind is seen.
+     DS3_BIND_HOOK(vkCmdBindPipeline, Bind, real_bind)
+ #undef DS3_BIND_HOOK

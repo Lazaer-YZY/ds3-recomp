@@ -1,0 +1,923 @@
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/Ds3Tex.java b/tools/android/frontend/src/com/lazaer/ds3/Ds3Tex.java
+new file mode 100644
+index 0000000..4630559
+--- /dev/null
++++ b/tools/android/frontend/src/com/lazaer/ds3/Ds3Tex.java
+@@ -0,0 +1,397 @@
++package com.lazaer.ds3;
++
++import java.io.ByteArrayOutputStream;
++import java.io.File;
++import java.io.FileInputStream;
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.util.zip.Inflater;
++
++/**
++ * DS3 port (dual screen, build step 5): the game's PS4 textures, decoded on the player's phone from their own files
++ * (nothing of the game is shipped): DCX (zlib) -> TPF (platform 4) -> PS4 tiling undone -> BC1 / BC7 -> ARGB pixels,
++ * and a Lanczos-3 resampler for the one-time upscale of the HUD pieces (the owner: upscaled once at setup, never per
++ * launch). Pure Java (no Android classes), so it is tested on the PC against tools/hud/ds3fmt.py.
++ *
++ * PS4 tiling (checked 2026-11-29 on BC7 and BC1): 4x4 blocks in 8x8 micro tiles, Morton order inside a tile, tiles
++ * row-major, the block grid padded to multiples of 8.
++ *
++ * The BC7 decoder is a port of Mesa's (src/util/format/texcompress_bptc_tmp.h), under its licence:
++ *
++ * Copyright (C) 2014 Intel Corporation
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
++ * and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice (including the next
++ * paragraph) shall be included in all copies or substantial portions of the
++ * Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ */
++final class Ds3Tex {
++    /** A decoded image: ARGB (straight alpha), row-major. */
++    static final class Image {
++        final int w, h;
++        final int[] argb;
++        Image(int w, int h) { this.w = w; this.h = h; argb = new int[w * h]; }
++    }
++
++    /** One texture entry of a TPF. */
++    static final class Tex {
++        String name;
++        int w, h, dxgi, off, size;
++        byte[] file;
++    }
++
++    // ---- files ----
++    static byte[] readAll(File f) throws java.io.IOException {
++        try (FileInputStream in = new FileInputStream(f)) {
++            ByteArrayOutputStream out = new ByteArrayOutputStream((int) Math.max(16, f.length()));
++            byte[] buf = new byte[1 << 16];
++            for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
++            return out.toByteArray();
++        }
++    }
++
++    static byte[] dcx(byte[] d) throws java.io.IOException {
++        if (!(d[0] == 'D' && d[1] == 'C' && d[2] == 'X')) return d;
++        ByteBuffer b = ByteBuffer.wrap(d).order(ByteOrder.BIG_ENDIAN);
++        int usize = b.getInt(0x1c), csize = b.getInt(0x20);
++        int dca = 0x24 + b.getInt(0x2c);
++        int start = dca + b.getInt(dca + 4);
++        Inflater inf = new Inflater();
++        inf.setInput(d, start, csize);
++        byte[] out = new byte[usize];
++        int n = 0;
++        try {
++            while (n < usize && !inf.finished()) {
++                int k = inf.inflate(out, n, usize - n);
++                if (k == 0 && (inf.needsInput() || inf.needsDictionary())) break;
++                n += k;
++            }
++        } catch (java.util.zip.DataFormatException e) {
++            throw new java.io.IOException("DCX: " + e.getMessage());
++        } finally {
++            inf.end();
++        }
++        if (n != usize) throw new java.io.IOException("DCX: " + n + " of " + usize + " bytes");
++        return out;
++    }
++
++    /** The textures of a TPF (PS4: platform 4). */
++    static java.util.List<Tex> tpf(byte[] d) throws java.io.IOException {
++        if (!(d[0] == 'T' && d[1] == 'P' && d[2] == 'F')) throw new java.io.IOException("not a TPF");
++        ByteBuffer b = ByteBuffer.wrap(d).order(ByteOrder.LITTLE_ENDIAN);
++        int count = b.getInt(8);
++        if ((d[12] & 0xff) != 4) throw new java.io.IOException("TPF platform " + (d[12] & 0xff));
++        boolean utf16 = d[14] == 1;
++        java.util.List<Tex> out = new java.util.ArrayList<>();
++        int o = 0x10;
++        for (int i = 0; i < count; ++i) {
++            Tex t = new Tex();
++            t.off = b.getInt(o);
++            t.size = b.getInt(o + 4);
++            t.w = b.getShort(o + 12) & 0xffff;
++            t.h = b.getShort(o + 14) & 0xffff;
++            int nameOff = b.getInt(o + 24);
++            int hasFloat = b.getInt(o + 28);
++            t.dxgi = b.getInt(o + 32);
++            o += 36;
++            if (hasFloat == 1) o += 8 + b.getInt(o + 4);
++            t.name = cstr(d, nameOff, utf16);
++            t.file = d;
++            out.add(t);
++        }
++        return out;
++    }
++
++    private static String cstr(byte[] d, int off, boolean utf16) {
++        int e = off;
++        if (utf16) {
++            while (e + 1 < d.length && (d[e] != 0 || d[e + 1] != 0)) e += 2;
++            return new String(d, off, e - off, java.nio.charset.StandardCharsets.UTF_16LE);
++        }
++        while (e < d.length && d[e] != 0) e++;
++        return new String(d, off, e - off, java.nio.charset.StandardCharsets.ISO_8859_1);
++    }
++
++    // ---- decode ----
++    static Image decode(Tex t) throws java.io.IOException {
++        final int bpb;
++        switch (t.dxgi) {
++            case 71: case 72: bpb = 8; break;   // BC1
++            case 98: case 99: bpb = 16; break;  // BC7
++            default: throw new java.io.IOException("DXGI format " + t.dxgi + " not handled");
++        }
++        int bw = (t.w + 3) / 4, bh = (t.h + 3) / 4, pw = (bw + 7) / 8 * 8, ph = (bh + 7) / 8 * 8;
++        if (t.size < pw * ph * bpb) throw new java.io.IOException(t.name + ": " + t.size + " bytes < " + pw + "x" + ph + " blocks");
++        Image img = new Image(t.w, t.h);
++        int[] px = new int[16];
++        byte[] blk = new byte[16];
++        for (int ty = 0; ty < ph / 8; ++ty) {
++            for (int tx = 0; tx < pw / 8; ++tx) {
++                for (int i = 0; i < 64; ++i) {
++                    int mx = (i & 1) | ((i >> 1) & 2) | ((i >> 2) & 4);
++                    int my = ((i >> 1) & 1) | ((i >> 2) & 2) | ((i >> 3) & 4);
++                    int bx = tx * 8 + mx, by = ty * 8 + my;
++                    if (bx >= bw || by >= bh) continue;
++                    int src = t.off + ((ty * (pw / 8) + tx) * 64 + i) * bpb;
++                    System.arraycopy(t.file, src, blk, 0, bpb);
++                    if (bpb == 8) bc1(blk, px); else bc7(blk, px);
++                    for (int y = 0; y < 4; ++y) {
++                        int yy = by * 4 + y;
++                        if (yy >= t.h) break;
++                        for (int x = 0; x < 4; ++x) {
++                            int xx = bx * 4 + x;
++                            if (xx < t.w) img.argb[yy * t.w + xx] = px[y * 4 + x];
++                        }
++                    }
++                }
++            }
++        }
++        return img;
++    }
++
++    private static int x5(int v) { return (v << 3) | (v >> 2); }
++    private static int x6(int v) { return (v << 2) | (v >> 4); }
++
++    private static void bc1(byte[] b, int[] out) {
++        int c0 = (b[0] & 0xff) | (b[1] & 0xff) << 8, c1 = (b[2] & 0xff) | (b[3] & 0xff) << 8;
++        int[] r = new int[4], g = new int[4], bl = new int[4], a = {255, 255, 255, 255};
++        r[0] = x5((c0 >> 11) & 31); g[0] = x6((c0 >> 5) & 63); bl[0] = x5(c0 & 31);
++        r[1] = x5((c1 >> 11) & 31); g[1] = x6((c1 >> 5) & 63); bl[1] = x5(c1 & 31);
++        if (c0 > c1) {
++            r[2] = (2 * r[0] + r[1]) / 3; g[2] = (2 * g[0] + g[1]) / 3; bl[2] = (2 * bl[0] + bl[1]) / 3;
++            r[3] = (r[0] + 2 * r[1]) / 3; g[3] = (g[0] + 2 * g[1]) / 3; bl[3] = (bl[0] + 2 * bl[1]) / 3;
++        } else {
++            r[2] = (r[0] + r[1]) / 2; g[2] = (g[0] + g[1]) / 2; bl[2] = (bl[0] + bl[1]) / 2;
++            r[3] = g[3] = bl[3] = 0; a[3] = 0;
++        }
++        int idx = (b[4] & 0xff) | (b[5] & 0xff) << 8 | (b[6] & 0xff) << 16 | (b[7] & 0xff) << 24;
++        for (int i = 0; i < 16; ++i) {
++            int k = (idx >>> (2 * i)) & 3;
++            out[i] = a[k] << 24 | r[k] << 16 | g[k] << 8 | bl[k];
++        }
++    }
++
++    // ---- BC7 (Mesa's decoder, ported) ----
++    // n_subsets, n_partition_bits, rotation, index_selection, color_bits, alpha_bits, endpoint_pbits, shared_pbits,
++    // index_bits, secondary_index_bits
++    private static final int[][] MODES = {
++        {3, 4, 0, 0, 4, 0, 1, 0, 3, 0}, {2, 6, 0, 0, 6, 0, 0, 1, 3, 0}, {3, 6, 0, 0, 5, 0, 0, 0, 2, 0},
++        {2, 6, 0, 0, 7, 0, 1, 0, 2, 0}, {1, 0, 1, 1, 5, 6, 0, 0, 2, 3}, {1, 0, 1, 0, 7, 8, 0, 0, 2, 2},
++        {1, 0, 0, 0, 7, 7, 1, 0, 4, 0}, {2, 6, 0, 0, 5, 5, 1, 0, 2, 0}};
++    private static final int[] P2 = {
++        0x50505050, 0x40404040, 0x54545454, 0x54505040, 0x50404000, 0x55545450, 0x55545040, 0x54504000,
++        0x50400000, 0x55555450, 0x55544000, 0x54400000, 0x55555440, 0x55550000, 0x55555500, 0x55000000,
++        0x55150100, 0x00004054, 0x15010000, 0x00405054, 0x00004050, 0x15050100, 0x05010000, 0x40505054,
++        0x00404050, 0x05010100, 0x14141414, 0x05141450, 0x01155440, 0x00555500, 0x15014054, 0x05414150,
++        0x44444444, 0x55005500, 0x11441144, 0x05055050, 0x05500550, 0x11114444, 0x41144114, 0x44111144,
++        0x15055054, 0x01055040, 0x05041050, 0x05455150, 0x14414114, 0x50050550, 0x41411414, 0x00141400,
++        0x00041504, 0x00105410, 0x10541000, 0x04150400, 0x50410514, 0x41051450, 0x05415014, 0x14054150,
++        0x41050514, 0x41505014, 0x40011554, 0x54150140, 0x50505500, 0x00555050, 0x15151010, 0x54540404};
++    private static final int[] P3 = {
++        0xaa685050, 0x6a5a5040, 0x5a5a4200, 0x5450a0a8, 0xa5a50000, 0xa0a05050, 0x5555a0a0, 0x5a5a5050,
++        0xaa550000, 0xaa555500, 0xaaaa5500, 0x90909090, 0x94949494, 0xa4a4a4a4, 0xa9a59450, 0x2a0a4250,
++        0xa5945040, 0x0a425054, 0xa5a5a500, 0x55a0a0a0, 0xa8a85454, 0x6a6a4040, 0xa4a45000, 0x1a1a0500,
++        0x0050a4a4, 0xaaa59090, 0x14696914, 0x69691400, 0xa08585a0, 0xaa821414, 0x50a4a450, 0x6a5a0200,
++        0xa9a58000, 0x5090a0a8, 0xa8a09050, 0x24242424, 0x00aa5500, 0x24924924, 0x24499224, 0x50a50a50,
++        0x500aa550, 0xaaaa4444, 0x66660000, 0xa5a0a5a0, 0x50a050a0, 0x69286928, 0x44aaaa44, 0x66666600,
++        0xaa444444, 0x54a854a8, 0x95809580, 0x96969600, 0xa85454a8, 0x80959580, 0xaa141414, 0x96960000,
++        0xaaaa1414, 0xa05050a0, 0xa0a5a5a0, 0x96000000, 0x40804080, 0xa9a8a9a8, 0xaaaaaa44, 0x2a4a5254};
++    private static final int[][] ANCHOR = {
++        {15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 2, 8, 2, 2, 8, 8, 15, 2, 8, 2, 2, 8, 8, 2, 2,
++         15, 15, 6, 8, 2, 8, 15, 15, 2, 8, 2, 2, 2, 15, 15, 6, 6, 2, 6, 8, 15, 15, 2, 2, 15, 15, 15, 15, 15, 2, 2, 15},
++        {3, 3, 15, 15, 8, 3, 15, 15, 8, 8, 6, 6, 6, 5, 3, 3, 3, 3, 8, 15, 3, 3, 6, 10, 5, 8, 8, 6, 8, 5, 15, 15,
++         8, 15, 3, 5, 6, 10, 8, 15, 15, 3, 15, 5, 15, 15, 15, 15, 3, 15, 5, 5, 5, 8, 5, 10, 5, 10, 8, 13, 15, 12, 3, 3},
++        {15, 8, 8, 3, 15, 15, 3, 8, 15, 15, 15, 15, 15, 15, 15, 8, 15, 8, 15, 3, 15, 8, 15, 8, 3, 15, 6, 10, 15, 15, 10, 8,
++         15, 3, 15, 10, 10, 8, 9, 10, 6, 15, 8, 15, 3, 6, 6, 8, 15, 3, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 3, 15, 15, 8}};
++    private static final int[][] WEIGHTS = {null, null, {0, 21, 43, 64}, {0, 9, 18, 27, 37, 46, 55, 64},
++        {0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64}};
++
++    private static int bits(byte[] blk, int offset, int n) {
++        int byteIndex = offset / 8, bitIndex = offset % 8, nIn = Math.min(n, 8 - bitIndex), result = 0, bit = 0;
++        while (true) {
++            result |= (((blk[byteIndex] & 0xff) >> bitIndex) & ((1 << nIn) - 1)) << bit;
++            n -= nIn;
++            if (n <= 0) return result;
++            bit += nIn;
++            byteIndex++;
++            bitIndex = 0;
++            nIn = Math.min(n, 8);
++        }
++    }
++
++    private static int expand(int v, int n) { return ((v << (8 - n)) & 0xff) | (v >> (2 * n - 8)); }
++
++    private static int interp(int a, int b, int index, int indexBits) {
++        int w = WEIGHTS[indexBits][index];
++        return ((64 - w) * a + w * b + 32) >> 6;
++    }
++
++    private static void bc7(byte[] blk, int[] out) {
++        int modeNum = Integer.numberOfTrailingZeros(blk[0] & 0xff) + 1; // ffs
++        if ((blk[0] & 0xff) == 0) { java.util.Arrays.fill(out, 0); return; }
++        int[] m = MODES[modeNum - 1];
++        int nSub = m[0], nPart = m[1], cBits = m[4], aBits = m[5], epb = m[6], spb = m[7], iBits = m[8], i2Bits = m[9];
++        int off = modeNum;
++        int part = bits(blk, off, nPart);
++        off += nPart;
++        int subsets = nSub == 2 ? P2[part] : nSub == 3 ? P3[part] : 0;
++        int rotation = 0, isel = 0;
++        if (m[2] != 0) { rotation = bits(blk, off, 2); off += 2; }
++        if (m[3] != 0) { isel = bits(blk, off, 1); off += 1; }
++        int[][] ep = new int[6][4];
++        for (int c = 0; c < 3; ++c)
++            for (int s = 0; s < nSub; ++s)
++                for (int e = 0; e < 2; ++e) { ep[s * 2 + e][c] = bits(blk, off, cBits); off += cBits; }
++        int nComp;
++        if (aBits > 0) {
++            for (int s = 0; s < nSub; ++s)
++                for (int e = 0; e < 2; ++e) { ep[s * 2 + e][3] = bits(blk, off, aBits); off += aBits; }
++            nComp = 4;
++        } else {
++            for (int s = 0; s < nSub; ++s) for (int e = 0; e < 2; ++e) ep[s * 2 + e][3] = 255;
++            nComp = 3;
++        }
++        if (epb != 0) {
++            for (int s = 0; s < nSub; ++s)
++                for (int e = 0; e < 2; ++e) {
++                    int p = bits(blk, off, 1);
++                    off += 1;
++                    for (int c = 0; c < nComp; ++c) ep[s * 2 + e][c] = ((ep[s * 2 + e][c] << 1) | p) & 0xff;
++                }
++        } else if (spb != 0) {
++            for (int s = 0; s < nSub; ++s) {
++                int p = bits(blk, off, 1);
++                off += 1;
++                for (int e = 0; e < 2; ++e)
++                    for (int c = 0; c < nComp; ++c) ep[s * 2 + e][c] = ((ep[s * 2 + e][c] << 1) | p) & 0xff;
++            }
++        }
++        for (int s = 0; s < nSub; ++s)
++            for (int e = 0; e < 2; ++e) {
++                for (int c = 0; c < 3; ++c) ep[s * 2 + e][c] = expand(ep[s * 2 + e][c], cBits + epb + spb);
++                if (aBits > 0) ep[s * 2 + e][3] = expand(ep[s * 2 + e][3], aBits + epb + spb);
++            }
++        final int base = off;
++        for (int texel = 0; texel < 16; ++texel) {
++            int before;
++            if (texel == 0) before = 0;
++            else {
++                before = 1;
++                if (nSub == 2 && texel > ANCHOR[0][part]) before++;
++                if (nSub == 3) { if (texel > ANCHOR[1][part]) before++; if (texel > ANCHOR[2][part]) before++; }
++            }
++            boolean anchor = texel == 0 || (nSub == 2 && ANCHOR[0][part] == texel)
++                || (nSub == 3 && (ANCHOR[1][part] == texel || ANCHOR[2][part] == texel));
++            int sec = base + 16 * iBits - nSub + i2Bits * texel - before;
++            int pri = base + iBits * texel - before;
++            int sub = (subsets >>> (texel * 2)) & 3;
++            int[] idx = new int[2];
++            idx[0] = bits(blk, pri, anchor ? iBits - 1 : iBits);
++            if (i2Bits != 0) idx[1] = bits(blk, sec, anchor ? i2Bits - 1 : i2Bits);
++            int index = idx[isel], ib = isel != 0 ? i2Bits : iBits;
++            int[] rgba = new int[4];
++            for (int c = 0; c < 3; ++c) rgba[c] = interp(ep[sub * 2][c], ep[sub * 2 + 1][c], index, ib);
++            if (i2Bits != 0 && isel == 0) { index = idx[1]; ib = i2Bits; } else { index = idx[0]; ib = iBits; }
++            rgba[3] = interp(ep[sub * 2][3], ep[sub * 2 + 1][3], index, ib);
++            if (rotation != 0) { int t = rgba[rotation - 1]; rgba[rotation - 1] = rgba[3]; rgba[3] = t; }
++            out[texel] = rgba[3] << 24 | rgba[0] << 16 | rgba[1] << 8 | rgba[2];
++        }
++    }
++
++    // ---- pieces ----
++    /** A rectangle of an image, turned by `rot` degrees clockwise (0, 90, 180, 270) so the piece stands upright. */
++    static Image crop(Image src, int x0, int y0, int x1, int y1, int rot) {
++        int cw = x1 - x0, ch = y1 - y0;
++        boolean swap = rot == 90 || rot == 270;
++        Image out = new Image(swap ? ch : cw, swap ? cw : ch);
++        for (int y = 0; y < ch; ++y)
++            for (int x = 0; x < cw; ++x) {
++                int v = src.argb[(y0 + y) * src.w + x0 + x];
++                int ox, oy;
++                switch (rot) {
++                    case 90: ox = ch - 1 - y; oy = x; break;
++                    case 180: ox = cw - 1 - x; oy = ch - 1 - y; break;
++                    case 270: ox = y; oy = cw - 1 - x; break;
++                    default: ox = x; oy = y;
++                }
++                out.argb[oy * out.w + ox] = v;
++            }
++        return out;
++    }
++
++    /** Lanczos-3 resize (separable, on premultiplied alpha, so transparent edges do not darken). */
++    static Image resize(Image src, int nw, int nh) {
++        float[][] pre = new float[4][src.w * src.h];
++        for (int i = 0; i < src.argb.length; ++i) {
++            int v = src.argb[i];
++            float a = (v >>> 24) / 255f;
++            pre[3][i] = a;
++            pre[0][i] = ((v >> 16) & 255) / 255f * a;
++            pre[1][i] = ((v >> 8) & 255) / 255f * a;
++            pre[2][i] = (v & 255) / 255f * a;
++        }
++        float[][] tmp = new float[4][nw * src.h];
++        for (int c = 0; c < 4; ++c) pass(pre[c], src.w, src.h, tmp[c], nw, true);
++        float[][] fin = new float[4][nw * nh];
++        for (int c = 0; c < 4; ++c) pass(tmp[c], nw, src.h, fin[c], nh, false);
++        Image out = new Image(nw, nh);
++        for (int i = 0; i < nw * nh; ++i) {
++            float a = Math.max(0f, Math.min(1f, fin[3][i]));
++            int ai = Math.round(a * 255);
++            int r = 0, g = 0, b = 0;
++            if (a > 1e-4f) {
++                r = clamp255(fin[0][i] / a);
++                g = clamp255(fin[1][i] / a);
++                b = clamp255(fin[2][i] / a);
++            }
++            out.argb[i] = ai << 24 | r << 16 | g << 8 | b;
++        }
++        return out;
++    }
++
++    private static int clamp255(float v) { return Math.max(0, Math.min(255, Math.round(v * 255))); }
++
++    private static double sinc(double x) { return x == 0 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x); }
++
++    /** One direction of the separable Lanczos-3 filter (horizontal: w -> n per row; vertical: h -> n per column). */
++    private static void pass(float[] src, int w, int h, float[] dst, int n, boolean horizontal) {
++        int len = horizontal ? w : h, lines = horizontal ? h : w;
++        double scale = (double) n / len, support = 3 * Math.max(1, 1 / scale);
++        for (int o = 0; o < n; ++o) {
++            double center = (o + 0.5) / scale - 0.5;
++            int lo = (int) Math.floor(center - support) + 1, hi = (int) Math.floor(center + support);
++            double fs = Math.min(1, scale);
++            double sum = 0;
++            double[] wts = new double[hi - lo + 1];
++            for (int k = lo; k <= hi; ++k) {
++                double x = (k - center) * fs;
++                double v = Math.abs(x) < 3 ? sinc(x) * sinc(x / 3) : 0;
++                wts[k - lo] = v;
++                sum += v;
++            }
++            for (int line = 0; line < lines; ++line) {
++                double acc = 0;
++                for (int k = lo; k <= hi; ++k) {
++                    int kk = Math.max(0, Math.min(len - 1, k));
++                    acc += wts[k - lo] * (horizontal ? src[line * w + kk] : src[kk * w + line]);
++                }
++                float v = (float) (acc / sum);
++                if (horizontal) dst[line * n + o] = v; else dst[o * w + line] = v;
++            }
++        }
++    }
++}
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/HudArt.java b/tools/android/frontend/src/com/lazaer/ds3/HudArt.java
+new file mode 100644
+index 0000000..e0da480
+--- /dev/null
++++ b/tools/android/frontend/src/com/lazaer/ds3/HudArt.java
+@@ -0,0 +1,304 @@
++package com.lazaer.ds3;
++
++import android.graphics.Bitmap;
++import android.graphics.BitmapFactory;
++import android.util.Log;
++import java.io.File;
++import java.io.FileOutputStream;
++import java.util.HashMap;
++import java.util.Map;
++
++/**
++ * DS3 port (dual screen, build step 5): the game's own HUD art for the second screen, made on the phone from the
++ * player's files (menu/01_common.tpf.dcx and friends) and kept in app storage (files/hud_art/), never shipped.
++ * The owner (2026-11-29): upscaled assets are made once, at setup, not every time the game runs. So:
++ *   - build(): the HUD pieces, cut from the atlases at the rectangles the game's own HUD movie uses (01_000_fe.gfx,
++ *     read on the PC by tools/hud/ds3_hud_assets.py: numbers only), turned upright, upscaled 2x with Lanczos-3
++ *     (Ds3Tex.resize) and written as PNGs with a stamp (art version, game folder, the atlas file's size). Called
++ *     right after the game folder is chosen and, if that was missed, on the HUD's own thread the first time; later
++ *     starts only load the PNGs. Seconds on a phone.
++ *   - icon(id): an item's icon (menu/knowledge/menu_knowledge_<id>.tpf.dcx, 512x512 BC7), made the first time the
++ *     item is equipped, at slot size, and kept: decoding all 1196 up front would cost storage the S10 lacks.
++ *   - area(map): the area's warp picture (menu/mapimage/NN.tpf.dcx), blurred and darkened over the menu ground (the
++ *     owner's choice: the area picture, smoothed), made the first time in that area and kept.
++ * Not thread-safe: the HUD's drawing thread (and the setup build) only. A failure leaves the fallback theme.
++ */
++final class HudArt {
++    private static final String TAG = "ds3hud";
++    static final int VERSION = 1;
++
++    /** name -> {atlas, x0, y0, x1, y1, rotation, upscale}: from 01_000_fe.gfx / 01_001_fe_soul.gfx (texture px). */
++    private static final Object[][] PIECES = {
++        {"slot", "MENU_ItemPanel_02", 4, 4, 116, 156, 0, 2},
++        {"slot_orn_top", "MENU_ItemPanel_02", 4, 164, 116, 170, 0, 2},
++        {"slot_orn_bottom", "MENU_ItemPanel_02", 4, 180, 116, 186, 0, 2},
++        {"dish", "MENU_ItemPanel_02", 124, 180, 220, 216, 0, 2},
++        {"slot_small", "MENU_ItemPanel_02", 4, 224, 49, 285, 0, 2},
++        {"bar_frame", "MENU_PlayerHUD2", 4, 6, 252, 22, 0, 2},
++        {"bar_cap_left", "MENU_PlayerHUD2", 4, 160, 64, 183, 0, 2},
++        {"bar_cap_right", "MENU_PlayerHUD2", 72, 160, 132, 183, 0, 2},
++        {"bar_delay", "MENU_PlayerHUD2", 4, 106, 252, 118, 0, 2},
++        {"bar_hp", "MENU_PlayerHUD2", 4, 34, 252, 46, 0, 2},
++        {"bar_fp", "MENU_PlayerHUD2", 4, 82, 252, 94, 0, 2},
++        {"bar_st", "MENU_PlayerHUD2", 4, 58, 252, 70, 0, 2},
++        {"souls_box", "MENU_PlayerHUD", 208, 38, 254, 244, 90, 2},
++        {"souls_icon", "MENU_PlayerHUD", 166, 40, 200, 74, 0, 2},
++        {"ornament", "MENU_MessageBox", 8, 1422, 911, 1448, 0, 1},
++    };
++
++    private final File dir;
++    private final String gameDir;
++    private final Map<String, Bitmap> loaded = new HashMap<>();
++    private final Map<Integer, Bitmap> icons = new HashMap<>();
++    private final Map<Long, Bitmap> areas = new HashMap<>();
++    private boolean ready;
++
++    HudArt(File filesDir, String gameDir) {
++        this.dir = new File(filesDir, "hud_art");
++        this.gameDir = gameDir;
++    }
++
++    boolean ready() { return ready; }
++
++    Bitmap piece(String name) { return loaded.get(name); }
++
++    /** The game folder's menu directory (the dump's layout or the PKG's). */
++    private File menu() {
++        if (gameDir == null) return null;
++        for (String p : new String[] {gameDir + "/menu", gameDir + "/dvdroot_ps4/menu"})
++            if (new File(p, "01_common.tpf.dcx").isFile()) return new File(p);
++        return null;
++    }
++
++    private String stamp(File menu) {
++        return "v" + VERSION + "|" + gameDir + "|" + new File(menu, "01_common.tpf.dcx").length();
++    }
++
++    /** Setup (MainActivity: the game folder chosen, or the app's start with a folder but no art yet): builds the
++     *  pieces when the stamp does not match, loads nothing. Off the UI thread, low priority. */
++    static void buildIfNeeded(File filesDir, String gameDir) {
++        HudArt a = new HudArt(filesDir, gameDir);
++        File menu = a.menu();
++        if (menu == null) return;
++        File stampFile = new File(a.dir, "stamp.txt");
++        try {
++            String have = stampFile.isFile() ? new String(Ds3Tex.readAll(stampFile), "UTF-8").trim() : "";
++            String want = a.stamp(menu);
++            if (!want.equals(have)) a.build(menu, want);
++        } catch (Exception e) {
++            Log.w(TAG, "hud art: setup build: " + e);
++        }
++    }
++
++    /** Loads the pieces, building them first when the stamp does not match. True when the art is usable. */
++    boolean ensure() {
++        if (ready) return true;
++        File menu = menu();
++        if (menu == null) return false;
++        File stampFile = new File(dir, "stamp.txt");
++        String want = stamp(menu);
++        try {
++            String have = stampFile.isFile() ? new String(Ds3Tex.readAll(stampFile), "UTF-8").trim() : "";
++            if (!want.equals(have)) build(menu, want);
++            for (Object[] p : PIECES) {
++                Bitmap b = BitmapFactory.decodeFile(new File(dir, p[0] + ".png").getPath());
++                if (b == null) throw new java.io.IOException("piece " + p[0] + " missing");
++                loaded.put((String) p[0], b);
++            }
++            Bitmap g = BitmapFactory.decodeFile(new File(dir, "ground.png").getPath());
++            if (g != null) loaded.put("ground", g);
++            for (int row = 0; row < 4; ++row)
++                for (int col = 0; col < 10; ++col) {
++                    Bitmap b = BitmapFactory.decodeFile(new File(dir, "pledge_" + row + "_" + col + ".png").getPath());
++                    if (b != null) loaded.put("pledge_" + row + "_" + col, b);
++                }
++            ready = true;
++        } catch (Exception e) {
++            Log.w(TAG, "hud art: " + e);
++            loaded.clear();
++        }
++        return ready;
++    }
++
++    /** The one-time build (setup). Writes to a work folder and renames it, so a half-built set is never used. */
++    private void build(File menu, String stampText) throws Exception {
++        long t0 = System.nanoTime();
++        File work = new File(dir.getPath() + ".work");
++        deleteTree(work);
++        work.mkdirs();
++        Map<String, Ds3Tex.Tex> tex = new HashMap<>();
++        for (Ds3Tex.Tex t : Ds3Tex.tpf(Ds3Tex.dcx(Ds3Tex.readAll(new File(menu, "01_common.tpf.dcx"))))) tex.put(t.name, t);
++        Map<String, Ds3Tex.Image> atlases = new HashMap<>();
++        for (Object[] p : PIECES) {
++            String atlas = (String) p[1];
++            Ds3Tex.Image img = atlases.get(atlas);
++            if (img == null) {
++                Ds3Tex.Tex t = tex.get(atlas);
++                if (t == null) throw new java.io.IOException(atlas + " not in 01_common");
++                img = Ds3Tex.decode(t);
++                atlases.put(atlas, img);
++            }
++            Ds3Tex.Image piece = Ds3Tex.crop(img, (Integer) p[2], (Integer) p[3], (Integer) p[4], (Integer) p[5], (Integer) p[6]);
++            int up = (Integer) p[7];
++            if (up > 1) piece = Ds3Tex.resize(piece, piece.w * up, piece.h * up);
++            save(piece, new File(work, p[0] + ".png"));
++        }
++        // The menus' dark ground: the plain panel of MENU_Base (an atlas: (40, 40)-(1780, 780)), the screen's aspect
++        // from its middle, upscaled to the 1240x1080 base.
++        Ds3Tex.Image base = Ds3Tex.decode(tex.get("MENU_Base"));
++        int gh = 740, gw = Math.round(gh * 1240f / 1080f), gx = 40 + (1740 - gw) / 2;
++        save(Ds3Tex.resize(Ds3Tex.crop(base, gx, 40, gx + gw, 40 + gh, 0), 1240, 1080), new File(work, "ground.png"));
++        // The covenant / ember icon: MENU_PledgeIcon's 128 px cells (columns: covenant 0..9; rows: plain, embered,
++        // hollow, hollow and embered; the HUD movie's frame f is row f / 20, column f % 10), upscaled 2x.
++        Ds3Tex.Image pledge = Ds3Tex.decode(tex.get("MENU_PledgeIcon"));
++        for (int row = 0; row < 4; ++row)
++            for (int col = 0; col < 10; ++col)
++                save(Ds3Tex.resize(Ds3Tex.crop(pledge, col * 128, row * 128, col * 128 + 128, row * 128 + 128, 0), 256, 256),
++                    new File(work, "pledge_" + row + "_" + col + ".png"));
++        try (FileOutputStream out = new FileOutputStream(new File(work, "stamp.txt"))) {
++            out.write(stampText.getBytes("UTF-8"));
++        }
++        deleteTree(dir);
++        if (!work.renameTo(dir)) throw new java.io.IOException("cannot move " + work + " to " + dir);
++        Log.i(TAG, String.format(java.util.Locale.US, "hud art: built in %.1f s", (System.nanoTime() - t0) / 1e9));
++    }
++
++    /** An item's icon at slot size (made once, kept in hud_art/icons/); null while unknown. */
++    Bitmap icon(int id) {
++        if (id <= 0) return null;
++        Bitmap b = icons.get(id);
++        if (b != null || icons.containsKey(id)) return b;
++        File cache = new File(dir, "icons/" + id + ".png");
++        if (cache.isFile()) b = BitmapFactory.decodeFile(cache.getPath());
++        if (b == null) {
++            File menu = menu();
++            String name = String.format(java.util.Locale.US, "%05d", id);
++            File f = menu == null ? null : new File(menu, "knowledge/menu_knowledge_" + name + ".tpf.dcx");
++            if (f != null && f.isFile()) {
++                try {
++                    Ds3Tex.Tex t = Ds3Tex.tpf(Ds3Tex.dcx(Ds3Tex.readAll(f))).get(0);
++                    Ds3Tex.Image img = Ds3Tex.resize(Ds3Tex.decode(t), 192, 192);
++                    cache.getParentFile().mkdirs();
++                    save(img, cache);
++                    b = BitmapFactory.decodeFile(cache.getPath());
++                } catch (Exception e) {
++                    Log.w(TAG, "hud art: icon " + id + ": " + e);
++                }
++            }
++        }
++        icons.put(id, b);
++        return b;
++    }
++
++    /** The area's background (made once per area, kept in hud_art/areas/); null for an unknown area. The map id is
++     *  mAA_BB_CC_DD as bytes (PlayerIns +0x1908). APPROXIMATE: which mapimage file belongs to which map is read from
++     *  the pictures themselves (00 the Cemetery / Firelink, 01 the High Wall, 04 the Cathedral, 05 the Catacombs...),
++     *  to be checked in play; the first picture of the file is used. */
++    Bitmap area(long map) {
++        if (map < 0) return null;
++        Bitmap b = areas.get(map);
++        if (b != null || areas.containsKey(map)) return b;
++        int aa = (int) ((map >> 24) & 0xff), bb = (int) ((map >> 16) & 0xff);
++        int file;
++        switch (aa) {
++            case 40: file = 0; break;          // Cemetery of Ash, Firelink Shrine
++            case 30: file = bb == 1 ? 8 : 1; break; // High Wall; Lothric Castle (m30_01)
++            case 31: file = 2; break;          // Undead Settlement
++            case 33: case 34: file = 3; break; // Road of Sacrifices, Farron Keep
++            case 35: file = 4; break;          // Cathedral of the Deep
++            case 38: file = 5; break;          // Catacombs of Carthus, Smouldering Lake
++            case 37: file = 6; break;          // Irithyll, Anor Londo
++            case 39: file = 7; break;          // Irithyll Dungeon, Profaned Capital
++            case 32: file = 9; break;          // Archdragon Peak
++            case 45: file = 10; break;         // Painted World of Ariandel
++            case 50: file = 11; break;         // The Dreg Heap
++            case 51: file = 12; break;         // The Ringed City
++            default: file = -1;
++        }
++        File cache = new File(dir, "areas/" + Long.toHexString(map >> 16) + ".png");
++        if (cache.isFile()) b = BitmapFactory.decodeFile(cache.getPath());
++        File menu = menu();
++        if (b == null && file >= 0 && menu != null) {
++            File f = new File(menu, String.format(java.util.Locale.US, "mapimage/%02d.tpf.dcx", file));
++            try {
++                Ds3Tex.Tex t = Ds3Tex.tpf(Ds3Tex.dcx(Ds3Tex.readAll(f))).get(0);
++                Ds3Tex.Image pic = Ds3Tex.decode(t);
++                // The screen's aspect from the middle, upscaled, blurred well past its pixels (512x256 only),
++                // desaturated and darkened, then over the ground (the owner's round-2 recipe, section 3a).
++                int cw = Math.round(pic.h * 1240f / 1080f), x0 = (pic.w - cw) / 2;
++                Ds3Tex.Image big = Ds3Tex.resize(Ds3Tex.crop(pic, x0, 0, x0 + cw, pic.h, 0), 1240, 1080);
++                blur(big, 14);
++                Bitmap ground = loaded.get("ground");
++                int[] gp = null;
++                if (ground != null) { gp = new int[1240 * 1080]; ground.getPixels(gp, 0, 1240, 0, 0, 1240, 1080); }
++                for (int i = 0; i < big.argb.length; ++i) {
++                    int v = big.argb[i];
++                    float r = (v >> 16) & 255, g = (v >> 8) & 255, bl = v & 255;
++                    float l = 0.299f * r + 0.587f * g + 0.114f * bl;
++                    r = (l + (r - l) * 0.45f) * 0.36f; g = (l + (g - l) * 0.45f) * 0.36f; bl = (l + (bl - l) * 0.45f) * 0.36f;
++                    if (gp != null) {
++                        int q = gp[i];
++                        r = r * 0.65f + ((q >> 16) & 255) * 0.35f;
++                        g = g * 0.65f + ((q >> 8) & 255) * 0.35f;
++                        bl = bl * 0.65f + (q & 255) * 0.35f;
++                    }
++                    big.argb[i] = 0xff000000 | (int) r << 16 | (int) g << 8 | (int) bl;
++                }
++                cache.getParentFile().mkdirs();
++                save(big, cache);
++                b = BitmapFactory.decodeFile(cache.getPath());
++            } catch (Exception e) {
++                Log.w(TAG, "hud art: area " + Long.toHexString(map) + ": " + e);
++            }
++        }
++        areas.put(map, b);
++        return b;
++    }
++
++    /** Three box-blur passes each way (about a Gaussian of this radius). */
++    private static void blur(Ds3Tex.Image img, int radius) {
++        int r = Math.max(1, radius / 2);
++        int[] tmp = new int[img.argb.length];
++        for (int pass = 0; pass < 3; ++pass) {
++            box(img.argb, tmp, img.w, img.h, r, true);
++            box(tmp, img.argb, img.w, img.h, r, false);
++        }
++    }
++
++    private static void box(int[] src, int[] dst, int w, int h, int r, boolean horizontal) {
++        int len = horizontal ? w : h, lines = horizontal ? h : w;
++        for (int line = 0; line < lines; ++line) {
++            long sr = 0, sg = 0, sb = 0;
++            for (int k = -r; k <= r; ++k) {
++                int v = src[idx(line, Math.max(0, Math.min(len - 1, k)), w, horizontal)];
++                sr += (v >> 16) & 255; sg += (v >> 8) & 255; sb += v & 255;
++            }
++            int n = 2 * r + 1;
++            for (int i = 0; i < len; ++i) {
++                dst[idx(line, i, w, horizontal)] = 0xff000000 | (int) (sr / n) << 16 | (int) (sg / n) << 8 | (int) (sb / n);
++                int out = src[idx(line, Math.max(0, i - r), w, horizontal)];
++                int in = src[idx(line, Math.min(len - 1, i + r + 1), w, horizontal)];
++                sr += ((in >> 16) & 255) - ((out >> 16) & 255);
++                sg += ((in >> 8) & 255) - ((out >> 8) & 255);
++                sb += (in & 255) - (out & 255);
++            }
++        }
++    }
++
++    private static int idx(int line, int i, int w, boolean horizontal) { return horizontal ? line * w + i : i * w + line; }
++
++    private static void save(Ds3Tex.Image img, File f) throws java.io.IOException {
++        Bitmap b = Bitmap.createBitmap(img.argb, img.w, img.h, Bitmap.Config.ARGB_8888);
++        try (FileOutputStream out = new FileOutputStream(f)) {
++            if (!b.compress(Bitmap.CompressFormat.PNG, 100, out)) throw new java.io.IOException("PNG " + f);
++        } finally {
++            b.recycle();
++        }
++    }
++
++    private static void deleteTree(File f) {
++        File[] kids = f.listFiles();
++        if (kids != null) for (File k : kids) deleteTree(k);
++        f.delete();
++    }
++}
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/HudSurface.java b/tools/android/frontend/src/com/lazaer/ds3/HudSurface.java
+index cfda722..7af318b 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/HudSurface.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/HudSurface.java
+@@ -54,6 +54,10 @@ final class HudSurface extends SurfaceView implements SurfaceHolder.Callback {
+             HudText t = HudText.load(gameDir, "engus");
+             renderer.setNames(t);
+             Log.i(TAG, "hud: item names " + (t.loaded() ? "loaded" : "not found (icons only)"));
++            // The game's art (step 5): loaded, or built once if setup missed it (HudArt.ensure; seconds, once).
++            HudArt art = new HudArt(context.getFilesDir(), gameDir);
++            Log.i(TAG, "hud: game art " + (art.ensure() ? "ready" : "not available (the fallback theme)"));
++            renderer.setArt(art);
+             dirty = true;
+         });
+     }
+@@ -172,10 +176,13 @@ final class HudSurface extends SurfaceView implements SurfaceHolder.Callback {
+ 
+     /** Debug (no second screen, e.g. the S10): renders the view from the live state into a PNG every 5 s on its own
+      *  thread (--es DS3_HUD_PREVIEW <path>). The same HudView code as the screen. */
+-    static Thread preview(File stateFile, String gameDir, File png) {
++    static Thread preview(File filesDir, File stateFile, String gameDir, File png) {
+         Thread t = new Thread(() -> {
+             HudView v = new HudView();
+             v.setNames(HudText.load(gameDir, "engus"));
++            HudArt art = new HudArt(filesDir, gameDir);
++            Log.i(TAG, "hud preview: game art " + (art.ensure() ? "ready" : "not available"));
++            v.setArt(art);
+             v.layout(1240, 1080);
+             android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(1240, 1080, android.graphics.Bitmap.Config.ARGB_8888);
+             while (!Thread.currentThread().isInterrupted()) {
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/HudView.java b/tools/android/frontend/src/com/lazaer/ds3/HudView.java
+index c59e58f..d439a3c 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/HudView.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/HudView.java
+@@ -32,6 +32,10 @@ final class HudView {
+     private int width, height;
+     private HudState state = new HudState();
+     private HudText names = new HudText();
++    private HudArt art; // the game's own pieces (step 5); null or not ready: the fallback theme
++    private final android.graphics.Rect src = new android.graphics.Rect();
++    private final RectF dst = new RectF();
++    private final Paint bmp = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
+     private String signature = "";
+     private boolean paused;
+     // Eased bar values and the damage trail (shown values, not the game's).
+@@ -60,6 +64,17 @@ final class HudView {
+ 
+     void setNames(HudText t) { names = t; signature = ""; }
+ 
++    void setArt(HudArt a) { art = a; signature = ""; }
++
++    private android.graphics.Bitmap piece(String name) { return art != null && art.ready() ? art.piece(name) : null; }
++
++    /** Draws a bitmap into a rectangle of the base (filtered: the pieces were upscaled 2x once at setup, so this only
++     *  shrinks them a little). */
++    private void blit(Canvas c, android.graphics.Bitmap b, float x, float y, float w, float h) {
++        dst.set(x, y, x + w, y + h);
++        c.drawBitmap(b, null, dst, bmp);
++    }
++
+     void setPaused(boolean p) { if (p != paused) { paused = p; signature = ""; } }
+ 
+     /** True when what is drawn changed. */
+@@ -103,6 +118,9 @@ final class HudView {
+ 
+     // ---- pieces ----
+     private void ground(Canvas c) {
++        android.graphics.Bitmap bg = art != null && art.ready() && state.player ? art.area(state.map) : null;
++        if (bg == null) bg = piece("ground");
++        if (bg != null) { blit(c, bg, 0, 0, W, H); return; }
+         fill.setShader(new LinearGradient(0, 0, 0, H, 0xFF1A1714, GROUND, Shader.TileMode.CLAMP));
+         c.drawRect(0, 0, W, H, fill);
+         fill.setShader(null);
+@@ -115,8 +133,11 @@ final class HudView {
+     }
+ 
+     private void hud(Canvas c) {
+-        // Level badge: an octagon in the gold rule, "Lv N" under it (step 5: the game's ember icon).
+-        octagon(c, 48 + 82, 40 + 82, 78);
++        // Level badge: the game's covenant icon (MENU_PledgeIcon; the plain row: the ember state is not read yet),
++        // "Lv N" under it; the fallback an octagon in the gold rule.
++        android.graphics.Bitmap badge = piece("pledge_0_" + Math.max(0, Math.min(9, state.covenant)));
++        if (badge != null) blit(c, badge, 48, 40, 163, 163);
++        else octagon(c, 48 + 82, 40 + 82, 78);
+         label(c, "Lv " + state.level, 48 + 82, 290 - 40, 30, MUTED, Paint.Align.CENTER);
+         // Bars: length grows with the maximum (DS2's rule, affine), capped to the screen.
+         bar(c, 0, 52, len(state.hpMax, 0.70f, 120, 820), state.hpMax, HP);
+@@ -138,6 +159,20 @@ final class HudView {
+     }
+ 
+     private void bar(Canvas c, int i, float y, float length, int max, int[] colours) {
++        android.graphics.Bitmap frame = piece("bar_frame"), delay = piece("bar_delay");
++        android.graphics.Bitmap fillB = piece(i == 0 ? "bar_hp" : i == 1 ? "bar_fp" : "bar_st"), cap = piece("bar_cap_left");
++        if (frame != null && fillB != null && delay != null) {
++            // The game's own strips at 1.9x (frame 16 px -> 30, fill 12 px -> 22), tiled along the bar as the HUD
++            // tiles them, the trail under the fill, the end piece at the bar's start.
++            float x = 219, h = 30, fh = 22, fy = y + (h - fh) / 2;
++            tile(c, frame, x, y, length, h);
++            if (max > 0) {
++                tile(c, delay, x, fy, length * Math.max(0, Math.min(1, trail[i] / max)), fh);
++                tile(c, fillB, x, fy, length * Math.max(0, Math.min(1, shown[i] / max)), fh);
++            }
++            if (cap != null) blit(c, cap, x - 57, y + h / 2 - 22, 114, 44);
++            return;
++        }
+         float x = 219, h = 30;
+         RectF r = new RectF(x, y, x + length, y + h);
+         fill.setColor(0xFF15120F);
+@@ -156,6 +191,18 @@ final class HudView {
+         c.drawRect(r, stroke);
+     }
+ 
++    /** Repeats a strip along a length at height h (each tile keeps the strip's aspect), the last one cut. */
++    private void tile(Canvas c, android.graphics.Bitmap b, float x, float y, float length, float h) {
++        if (length <= 0) return;
++        float tw = b.getWidth() * h / b.getHeight();
++        for (float p = 0; p < length; p += tw) {
++            float w = Math.min(tw, length - p);
++            src.set(0, 0, Math.max(1, Math.round(b.getWidth() * w / tw)), b.getHeight());
++            dst.set(x + p, y, x + p + w, y + h);
++            c.drawBitmap(b, src, dst, bmp);
++        }
++    }
++
+     private void number(Canvas c, int v, int max, float y) {
+         label(c, v + " / " + max, W - 44, y + 26, 34, TEXT, Paint.Align.RIGHT);
+     }
+@@ -180,6 +227,20 @@ final class HudView {
+     }
+ 
+     private void slot(Canvas c, float x, float y, float w, float h, HudState.Slot s, char kind) {
++        android.graphics.Bitmap frame = piece("slot"), dish = piece("dish");
++        if (frame != null) {
++            blit(c, frame, x, y, w, h);
++            android.graphics.Bitmap top = piece("slot_orn_top"), bottom = piece("slot_orn_bottom");
++            if (top != null) blit(c, top, x, y - h * 6 / 152f, w, h * 6 / 152f);
++            if (bottom != null) blit(c, bottom, x, y + h, w, h * 6 / 152f);
++            if (dish != null) blit(c, dish, x + w * 8 / 112f, y + h * 108 / 152f, w * 96 / 112f, h * 36 / 152f);
++            if (s == null || s.empty()) return;
++            android.graphics.Bitmap icon = art.icon(s.icon);
++            if (icon != null) { float sz = w * 0.92f; blit(c, icon, x + (w - sz) / 2, y + h * 0.42f - sz / 2, sz, sz); return; }
++            String n = names.name(kind, s.id);
++            wrapped(c, n.isEmpty() ? "#" + s.id : n, x + w / 2, y + h * 0.30f, w - 24, 24);
++            return;
++        }
+         fill.setColor(PANEL);
+         c.drawRect(x, y, x + w, y + h, fill);
+         stroke.setColor(RULE_DARK);
+@@ -200,6 +261,13 @@ final class HudView {
+ 
+     private void souls(Canvas c) {
+         float w = 360, h = 80, x = W - 40 - w, y = 945;
++        android.graphics.Bitmap box = piece("souls_box"), icon = piece("souls_icon");
++        if (box != null) {
++            blit(c, box, x, y, w, h);
++            if (icon != null) blit(c, icon, x + 10, y + 10, 60, 60);
++            label(c, String.format(java.util.Locale.US, "%,d", state.souls), x + w - 22, y + 60, 58, SOULS, Paint.Align.RIGHT);
++            return;
++        }
+         fill.setColor(PANEL);
+         c.drawRect(x, y, x + w, y + h, fill);
+         stroke.setColor(RULE);
+@@ -210,6 +278,8 @@ final class HudView {
+     }
+ 
+     private void rule(Canvas c, float y, float w) {
++        android.graphics.Bitmap orn = piece("ornament");
++        if (orn != null) { float h = w * orn.getHeight() / orn.getWidth(); blit(c, orn, W / 2 - w / 2, y - h / 2, w, h); return; }
+         stroke.setColor(RULE);
+         stroke.setStrokeWidth(2);
+         c.drawLine(W / 2 - w / 2, y - 3, W / 2 + w / 2, y - 3, stroke);
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+index c7213cc..ea40b1a 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+@@ -41,6 +41,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
+ public final class MainActivity extends Activity {
+     private HudScreen hudScreen; // DS3 port (0308): the second screen's HUD
+     private Thread hudPreview;
++    /** DS3 port (0310): builds the second screen's art from the player's game files once (HudArt.buildIfNeeded: a stamp
++     *  check, nothing loaded; the build takes seconds, once per game folder and art version), in the background at low
++     *  priority. Only on a device with a second screen or with the preview flag: other phones never draw it. */
++    private void hudArtSetup() {
++        final String dir=gameDir;
++        if (dir==null || !(HudScreen.available(this) || hudPreview!=null)) return;
++        Thread t=new Thread(() -> HudArt.buildIfNeeded(getFilesDir(),dir),"DS3 HUD art");
++        t.setPriority(Thread.MIN_PRIORITY);
++        t.start();
++    }
+     /** The app's files directory (Context.getFilesDir(): under the application ID's data folder) and the bbport runtime inside it. */
+     private String FILES, BASE;
+     /** The game (e.g. CUSA03173, with eboot.bin) in shared storage, chosen by the player. */
+@@ -149,7 +159,8 @@ public final class MainActivity extends Activity {
+         // renders it to files/bbport/hud_preview.png every 5 s instead (phones without a second screen).
+         hudScreen=new HudScreen(this,new File(BASE,"hud.shm"),() -> gameDir,() -> !"0".equals(setting("ctrl_hud")),appNotes::add);
+         if (new File(BASE,"hud_preview").isFile())
+-            hudPreview=HudSurface.preview(new File(BASE,"hud.shm"),gameDir,new File(BASE,"hud_preview.png"));
++            hudPreview=HudSurface.preview(getFilesDir(),new File(BASE,"hud.shm"),gameDir,new File(BASE,"hud_preview.png"));
++        hudArtSetup(); // DS3 port (0310): the HUD art is made once, at setup (a folder chosen before this version)
+         buildScreen();
+         immersive();
+     }
+@@ -599,6 +610,7 @@ public final class MainActivity extends Activity {
+         }
+         boolean changed=gameDir!=null && !gameDir.equals(dir.getPath());
+         gameDir=dir.getPath();
++        hudArtSetup(); // DS3 port (0310): the second screen's art from this folder, once, now (setup), not at a start
+         selectGame();
+         neededShown.remove(gameDir); // chosen on purpose: the "Native code needed" dialog may show again for it
+         getSharedPreferences("bloodborne",MODE_PRIVATE).edit().putString("game_dir",gameDir).apply();

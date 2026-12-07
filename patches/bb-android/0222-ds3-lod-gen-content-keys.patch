@@ -1,0 +1,1093 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
+index a46054b..56da3d0 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
+@@ -14,6 +14,8 @@
+ #include <utility>
+ 
+ #include <pthread.h>
++#include <sched.h>
++#include <time.h>
+ #include <sys/resource.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+@@ -45,10 +47,9 @@ constexpr float WeightError = 0.05f;
+ /// A level is kept with at most this share of the last kept level's indices.
+ constexpr float KeepShare = 0.85f;
+ constexpr u32 MaxVertices = 1u << 21;
+-constexpr u32 MaxQueued = 8;
++constexpr u32 MaxQueued = 64; // 0222: pointers only
+ constexpr u32 IdleFrames = 1800;  ///< not drawn for this long: freed (an area unloaded)
+ constexpr u32 CheckFrames = 120;  ///< the source's mapping and sampled hash checked this often
+-constexpr u32 EvictAfter = 300;   ///< over the cap: levels not drawn for this long may go
+ constexpr u32 RetryAfter = 1800;  ///< a mesh refused for a passing reason is read again after this long
+ constexpr u32 LineFrames = 600;
+ constexpr double NearW = 0.5; ///< a corner this close to the eye plane (or behind it): the original
+@@ -62,11 +63,13 @@ enum Reason : u32 {
+     NotFinite,
+     OverCap,
+     NoBuffer,
++    Unmapped, ///< 0222: unmapped while queued
+     ReasonCount,
+ };
+ constexpr std::array<const char*, ReasonCount> ReasonNames{
+     "unreadable or GPU-written", "primitive restart used", "too many vertices", "vertices past the streams",
+     "no reduction",              "positions not finite",   "over the memory cap", "no buffer",
++    "unmapped while queued",
+ };
+ 
+ const char* SimplifyName(Ds3LodGen::Simplify s) {
+@@ -80,6 +83,32 @@ const char* SimplifyName(Ds3LodGen::Simplify s) {
+     }
+ }
+ 
++/// 0222: the cores below the fastest (the small and medium clusters), from cpufreq's maximum frequencies.
++std::string SlowerCores(cpu_set_t& set) {
++    CPU_ZERO(&set);
++    std::array<u64, 32> freq{};
++    u64 fastest = 0;
++    for (u32 c = 0; c < freq.size(); ++c) {
++        char path[96];
++        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", c);
++        if (FILE* file = std::fopen(path, "r")) {
++            unsigned long long f = 0;
++            if (std::fscanf(file, "%llu", &f) == 1) {
++                freq[c] = f;
++                fastest = std::max<u64>(fastest, f);
++            }
++            std::fclose(file);
++        }
++    }
++    std::string list;
++    for (u32 c = 0; c < freq.size(); ++c) {
++        if (freq[c] != 0 && freq[c] < fastest) {
++            CPU_SET(c, &set);
++            list += (list.empty() ? "" : ",") + std::to_string(c);
++        }
++    }
++    return list;
++}
+ } // namespace
+ 
+ Ds3LodGen::Mode Ds3LodGen::Setting() noexcept {
+@@ -152,6 +181,8 @@ Ds3LodGen::Ds3LodGen(const Instance& instance_, Scheduler& scheduler_, Mode mode
+                 u32(mode), mode == Mode::Draw ? "levels drawn" : "levels made and chosen, the originals drawn",
+                 min_indices, SimplifyName(simplify), double(max_px),
+                 static_cast<unsigned long long>(cap_bytes >> 20), LineFrames);
++    cpu_set_t cores;
++    worker_cores = SlowerCores(cores); // 0222: for the line (the worker pins itself)
+     thread = std::thread([this] { Worker(); });
+ }
+ 
+@@ -165,13 +196,13 @@ Ds3LodGen::~Ds3LodGen() {
+         thread.join();
+     }
+     bool any = false;
+-    for (const auto& [key, entry] : entries) {
++    for (const auto& [content, entry] : meshes) {
+         any |= entry.allocation != nullptr;
+     }
+     if (any) {
+         scheduler.Finish();
+     }
+-    for (auto& [key, entry] : entries) {
++    for (auto& [content, entry] : meshes) {
+         if (entry.allocation) {
+             vmaDestroyBuffer(instance.GetAllocator(), VkBuffer(entry.mesh.buffer), entry.allocation);
+         }
+@@ -180,7 +211,13 @@ Ds3LodGen::~Ds3LodGen() {
+ 
+ void Ds3LodGen::Worker() {
+     pthread_setname_np(pthread_self(), "ds3-lod-gen");
+-    setpriority(PRIO_PROCESS, gettid(), 10); // below the game's threads
++    // 0222: low priority, on the cores below the fastest, so it never competes with the game's main threads.
++    setpriority(PRIO_PROCESS, gettid(), 15);
++    cpu_set_t set;
++    const std::string cores = SlowerCores(set);
++    const bool pinned = !cores.empty() && sched_setaffinity(0, sizeof(set), &set) == 0;
++    std::printf("LOD gen: worker at nice 15 on %s\n",
++                pinned ? ("cores " + cores + " (below the fastest)").c_str() : "any core (no slower cores found)");
+     for (;;) {
+         Job job;
+         {
+@@ -192,19 +229,187 @@ void Ds3LodGen::Worker() {
+             job = std::move(jobs.front());
+             jobs.pop_front();
+         }
++        timespec cpu0{}, cpu1{};
++        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu0);
+         Result result{};
++        result.key = job.key;
++        result.vs = job.source.vs;
++        result.generation = job.generation;
+         const u64 begin = NowNs();
+-        Build(job, result);
++        Work work{};
++        {
++            std::lock_guard read{read_mutex}; // NoteUnmap waits while the game's memory is read
++            result.rejected = Read(job, work, result);
++        }
++        result.read_ns = NowNs() - begin;
++        if (result.rejected == NoReason) {
++            {
++                std::lock_guard lock{mutex};
++                result.reuse = known.contains(result.content);
++            }
++            if (!result.reuse) {
++                Build(work, result);
++            }
++        }
+         result.ns = NowNs() - begin;
++        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu1);
++        worker_cpu_ns.fetch_add(u64(cpu1.tv_sec - cpu0.tv_sec) * 1000000000ull + u64(cpu1.tv_nsec) -
++                                    u64(cpu0.tv_nsec),
++                                std::memory_order_relaxed);
+         std::lock_guard lock{mutex};
+         done.push_back(std::move(result));
+     }
+ }
+ 
+-void Ds3LodGen::Build(const Job& job, Result& out) const {
+-    out.key = job.key;
+-    out.vs = job.vs;
+-    out.generation = job.generation;
++bool Ds3LodGen::UnmappedSince(u64 epoch, VAddr begin, VAddr end) const {
++    if (epoch < unmap_floor) {
++        return true; // older than the log: not known, so not read
++    }
++    for (const auto& u : unmap_log) {
++        if (u.epoch > epoch && u.begin < end && begin < u.end) {
++            return true;
++        }
++    }
++    return false;
++}
++
++u32 Ds3LodGen::Read(const Job& job, Work& w, Result& r) {
++    // 0222: the worker reads the mesh from the game's memory (UMA; the render thread checked the index range's
++    // mapping when it queued it, the streams' when it bound them). A range unmapped since then is not read
++    // (NoteUnmap logs it under read_mutex before the game's unmap goes ahead).
++    const Source& s = job.source;
++    const u64 index_bytes = u64(s.count) * s.index_size;
++    r.index_begin = s.index_address;
++    r.index_end = s.index_address + index_bytes;
++    if (UnmappedSince(job.epoch, r.index_begin, r.index_end)) {
++        return Unmapped;
++    }
++    const auto* index_data = reinterpret_cast<const u8*>(s.index_address);
++    const auto index_at = [&](u32 i) -> u32 {
++        if (s.index_size == 2) {
++            u16 v;
++            std::memcpy(&v, index_data + size_t(i) * 2, 2);
++            return v;
++        }
++        u32 v;
++        std::memcpy(&v, index_data + size_t(i) * 4, 4);
++        return v;
++    };
++    const u32 restart_value = s.index_size == 2 ? 0xffffu : 0xffffffffu;
++    u32 vmin = ~0u, vmax = 0;
++    for (u32 i = 0; i < s.count; ++i) {
++        const u32 v = index_at(i);
++        if (s.restart && v == restart_value) {
++            return Restart; // it regroups a list's triangles: kept as it is
++        }
++        vmin = std::min(vmin, v);
++        vmax = std::max(vmax, v);
++    }
++    if (vmax - vmin >= MaxVertices) {
++        return TooManyVertices;
++    }
++    if (u64(s.vertex_offset) + vmax >= s.vertex_limit) {
++        return PastStreams;
++    }
++    const u32 n = vmax - vmin + 1;
++    const u64 first = u64(s.vertex_offset) + vmin;
++    const auto range = [&](VAddr base, u32 stride, u32 element) {
++        return std::pair<VAddr, VAddr>{base + first * stride, base + (first + n - 1) * stride + element};
++    };
++    const auto positions = range(s.position_address, s.position_stride, 12);
++    r.vertex_begin = positions.first;
++    r.vertex_end = positions.second;
++    if (UnmappedSince(job.epoch, positions.first, positions.second)) {
++        return Unmapped;
++    }
++    w.map_piece = s.vs == 0x612549bcull;
++    w.vmin = vmin;
++    w.vertices = n;
++    w.indices.reserve(s.count);
++    for (u32 i = 0; i + 2 < s.count; i += 3) {
++        const u32 a = index_at(i) - vmin, b = index_at(i + 1) - vmin, c = index_at(i + 2) - vmin;
++        if (a != b && b != c && a != c) {
++            w.indices.insert(w.indices.end(), {a, b, c});
++        }
++    }
++    w.positions.resize(size_t(n) * 3);
++    for (u32 v = 0; v < n; ++v) {
++        std::memcpy(&w.positions[size_t(v) * 3],
++                    reinterpret_cast<const void*>(s.position_address + (first + v) * s.position_stride), 12);
++    }
++    u64 read = index_bytes + u64(n) * 12;
++    if (simplify != Simplify::Permissive) {
++        const auto normals = range(s.normal_address, s.normal_stride, 4);
++        const auto uvs = range(s.uv_address, s.uv_stride, 8);
++        w.has[0] = s.normal_address && !UnmappedSince(job.epoch, normals.first, normals.second);
++        w.has[1] = s.uv_address && !UnmappedSince(job.epoch, uvs.first, uvs.second);
++        if (w.has[0] || w.has[1]) {
++            w.attributes.assign(size_t(n) * AttributeCount, 0.0f);
++            for (u32 v = 0; v < n; ++v) {
++                float* out = &w.attributes[size_t(v) * AttributeCount];
++                if (w.has[0]) {
++                    u8 b[4];
++                    std::memcpy(b, reinterpret_cast<const void*>(s.normal_address + (first + v) * s.normal_stride), 4);
++                    for (u32 c = 0; c < 3; ++c) {
++                        out[c] = (float(b[c]) - 127.5f) / 127.5f;
++                    }
++                }
++                if (w.has[1]) {
++                    s16 t[4];
++                    std::memcpy(t, reinterpret_cast<const void*>(s.uv_address + (first + v) * s.uv_stride), 8);
++                    for (u32 c = 0; c < 4; ++c) {
++                        out[3 + c] = float(t[c]) / 2048.0f;
++                    }
++                }
++            }
++            read += u64(n) * 12;
++        }
++    }
++    // The content key: the indices, the vertex records they span, the shader (and a skinned mesh's bone streams).
++    u64 content = XXH3_64bits(index_data, index_bytes);
++    content = XXH3_64bits_withSeed(reinterpret_cast<const void*>(r.vertex_begin), r.vertex_end - r.vertex_begin,
++                                   content);
++    if (s.bone_address) {
++        // 0221: a skinned mesh's bone indices and weights (both needed).
++        const auto bones = range(s.bone_address, s.bone_stride, 4 * s.bone_bytes);
++        const auto weights = range(s.weight_address, s.weight_stride, 4 * s.weight_bytes);
++        if (!s.weight_address || UnmappedSince(job.epoch, bones.first, bones.second) ||
++            UnmappedSince(job.epoch, weights.first, weights.second)) {
++            return Unmapped;
++        }
++        w.skinned = true;
++        w.bones.resize(size_t(n) * 4);
++        w.weights.resize(size_t(n) * 4);
++        for (u32 v = 0; v < n; ++v) {
++            const auto* b = reinterpret_cast<const u8*>(s.bone_address + (first + v) * s.bone_stride);
++            const auto* wt = reinterpret_cast<const u8*>(s.weight_address + (first + v) * s.weight_stride);
++            for (u32 c = 0; c < 4; ++c) {
++                if (s.bone_bytes == 2) {
++                    std::memcpy(&w.bones[size_t(v) * 4 + c], b + c * 2, 2);
++                } else {
++                    w.bones[size_t(v) * 4 + c] = b[c];
++                }
++                if (s.weight_bytes == 4) {
++                    std::memcpy(&w.weights[size_t(v) * 4 + c], wt + c * 4, 4);
++                } else {
++                    w.weights[size_t(v) * 4 + c] = float(wt[c]) / 255.0f;
++                }
++            }
++        }
++        content = XXH3_64bits_withSeed(w.bones.data(), w.bones.size() * sizeof(u16), content);
++        content = XXH3_64bits_withSeed(w.weights.data(), w.weights.size() * sizeof(float), content);
++        read += u64(n) * (4 * s.bone_bytes + 4 * s.weight_bytes);
++    }
++    const std::array<u64, 4> meta{s.vs, u64(vmin) | u64(n) << 32, u64(s.position_stride) | u64(s.index_size) << 32,
++                                  u64(simplify)};
++    r.content = XXH3_64bits_withSeed(meta.data(), sizeof(meta), content);
++    r.index_hash = SampleHash(r.index_begin, r.index_end);
++    r.vertex_hash = SampleHash(r.vertex_begin, r.vertex_end);
++    r.read_bytes = read;
++    return NoReason;
++}
++
++void Ds3LodGen::Build(const Work& job, Result& out) const {
+     out.vertices = job.vertices;
+     // The vertices the indices use, packed (meshoptimizer measures the extent of all it is given).
+     const u32 n = job.vertices;
+@@ -298,8 +503,8 @@ void Ds3LodGen::Build(const Job& job, Result& out) const {
+         out.rejected = NoReduction;
+         return;
+     }
+-    // Map pieces keep their open borders (their neighbours); the instanced objects are whole objects.
+-    // 0221: a skinned mesh keeps its borders too (its parts meet other draws' parts).
++    // Map pieces keep their open borders (their neighbours); the instanced objects are whole objects. 0221: a skinned
++    // mesh keeps its borders too (its parts meet other draws' parts).
+     unsigned options = job.map_piece || job.skinned ? meshopt_SimplifyLockBorder : meshopt_SimplifyPrune;
+     if (simplify != Simplify::Strict) {
+         options |= meshopt_SimplifyPermissive;
+@@ -350,7 +555,7 @@ void Ds3LodGen::Build(const Job& job, Result& out) const {
+     out.fits16 = u64(job.vmin) + n - 1 < 0xffffull;
+ }
+ 
+-void Ds3LodGen::Free(Entry& entry) {
++void Ds3LodGen::Free(MeshEntry& entry) {
+     if (!entry.allocation) {
+         return;
+     }
+@@ -362,10 +567,9 @@ void Ds3LodGen::Free(Entry& entry) {
+     entry.bytes = 0;
+ }
+ 
+-void Ds3LodGen::Reject(Entry& entry, u32 at, u32 retry_after, u32 reason) {
+-    Free(entry);
+-    entry.state = Entry::State::Rejected;
+-    entry.retry_frame = retry_after ? std::max<u32>(at + retry_after, 1) : 0;
++void Ds3LodGen::Reject(Binding& binding, u32 at, u32 retry_after, u32 reason) {
++    binding.state = Binding::State::Rejected;
++    binding.retry_frame = retry_after ? std::max<u32>(at + retry_after, 1) : 0;
+     ++totals.rejected;
+     if (reason < ReasonCount) {
+         ++totals.rejected_by[reason];
+@@ -373,34 +577,34 @@ void Ds3LodGen::Reject(Entry& entry, u32 at, u32 retry_after, u32 reason) {
+ }
+ 
+ bool Ds3LodGen::MakeRoom(u64 bytes, u32 at) {
++    // 0222: only over the budget, the least recently drawn first (never one drawn this frame).
+     while (used_bytes + bytes > cap_bytes) {
+-        auto victim = entries.end();
+-        for (auto it = entries.begin(); it != entries.end(); ++it) {
+-            const auto& e = it->second;
+-            if (e.state == Entry::State::Ready && e.allocation && at - e.last_used >= EvictAfter &&
+-                (victim == entries.end() || e.last_used < victim->second.last_used)) {
++        auto victim = meshes.end();
++        for (auto it = meshes.begin(); it != meshes.end(); ++it) {
++            if (it->second.last_used != at &&
++                (victim == meshes.end() || it->second.last_used < victim->second.last_used)) {
+                 victim = it;
+             }
+         }
+-        if (victim == entries.end()) {
++        if (victim == meshes.end()) {
+             return false;
+         }
++        {
++            std::lock_guard lock{mutex};
++            known.erase(victim->first);
++        }
+         Free(victim->second);
+-        entries.erase(victim);
++        meshes.erase(victim);
+         ++totals.evicted;
+     }
+     return true;
+ }
+ 
+ void Ds3LodGen::EvictIdle(u32 at) {
+-    for (auto it = entries.begin(); it != entries.end();) {
+-        auto& e = it->second;
+-        if (e.state != Entry::State::Queued && at - e.last_used > IdleFrames) {
+-            if (e.allocation) {
+-                ++totals.evicted;
+-            }
+-            Free(e);
+-            it = entries.erase(it);
++    // 0222: bindings not drawn for IdleFrames go (small; their meshes stay until the budget needs room).
++    for (auto it = bindings.begin(); it != bindings.end();) {
++        if (it->second.state != Binding::State::Queued && at - it->second.last_used > IdleFrames) {
++            it = bindings.erase(it);
+         } else {
+             ++it;
+         }
+@@ -411,28 +615,56 @@ void Ds3LodGen::Install(Result& r, u32 at) {
+     totals.worker_ns += r.ns;
+     totals.worker_max_ns = std::max(totals.worker_max_ns, r.ns);
+     ++totals.worker_meshes;
++    totals.read_ns += r.read_ns;
++    totals.read_bytes += r.read_bytes;
+     window.worker_ns += r.ns;
+     ++window.worker_meshes;
+-    const auto it = entries.find(r.key);
+-    if (it == entries.end() || it->second.state != Entry::State::Queued || it->second.generation != r.generation) {
++    window.read_ns += r.read_ns;
++    window.read_bytes += r.read_bytes;
++    const auto it = bindings.find(r.key);
++    if (it == bindings.end() || it->second.state != Binding::State::Queued ||
++        it->second.generation != r.generation) {
+         // Unmapped, changed or evicted meanwhile (0220b: said, rate-limited).
+         static u64 discarded = 0;
+         ++discarded;
+         if (discarded <= 20 || discarded % 500 == 0) {
+-            const char* why = it == entries.end()                       ? "its entry is gone (unmapped or idle)"
+-                              : it->second.state != Entry::State::Queued ? "its entry is no longer queued"
+-                                                                         : "its entry was queued again since";
+-            std::printf("LOD gen: result discarded (%llu so far): vs %08llx %llx/%u, generation %u (entry %u): %s\n",
++            const char* why = it == bindings.end()                        ? "its binding is gone (unmapped or idle)"
++                              : it->second.state != Binding::State::Queued ? "its binding is no longer queued"
++                                                                           : "its binding was queued again since";
++            std::printf("LOD gen: result discarded (%llu so far): vs %08llx %llx/%u, generation %u (binding %u): %s\n",
+                         static_cast<unsigned long long>(discarded),
+                         static_cast<unsigned long long>(r.vs & 0xffffffffull),
+                         static_cast<unsigned long long>(r.key.index_address), r.key.count, r.generation,
+-                        it == entries.end() ? 0u : it->second.generation, why);
++                        it == bindings.end() ? 0u : it->second.generation, why);
+         }
+         return;
+     }
+-    Entry& e = it->second;
++    Binding& b = it->second;
++    if (r.rejected == Unmapped) {
++        ++totals.unmapped;
++        bindings.erase(it);
++        return;
++    }
+     if (r.rejected != NoReason) {
+-        Reject(e, at, 0, r.rejected);
++        Reject(b, at, 0, r.rejected);
++        return;
++    }
++    b.index_begin = r.index_begin;
++    b.index_end = r.index_end;
++    b.vertex_begin = r.vertex_begin;
++    b.vertex_end = r.vertex_end;
++    b.index_hash = r.index_hash;
++    b.vertex_hash = r.vertex_hash;
++    b.checked = at - CheckFrames; // its first draw checks the source (mapped, not GPU-written, the samples)
++    if (const auto m = meshes.find(r.content); m != meshes.end() || r.reuse) {
++        // 0222: a mesh whose levels exist (bound elsewhere, or before): they serve this binding too.
++        if (m == meshes.end()) {
++            bindings.erase(it); // evicted since the worker looked: read again at its next sight
++            return;
++        }
++        b.state = Binding::State::Bound;
++        b.content = r.content;
++        ++totals.reused;
+         return;
+     }
+     const u32 index_bytes = r.fits16 ? 2 : 4;
+@@ -444,7 +676,7 @@ void Ds3LodGen::Install(Result& r, u32 at) {
+     }
+     if (!MakeRoom(bytes, at)) {
+         ++totals.over_cap;
+-        Reject(e, at, RetryAfter, OverCap);
++        Reject(b, at, RetryAfter, OverCap);
+         return;
+     }
+     const VkBufferCreateInfo buffer_ci{
+@@ -465,7 +697,7 @@ void Ds3LodGen::Install(Result& r, u32 at) {
+         if (buffer) {
+             vmaDestroyBuffer(instance.GetAllocator(), buffer, allocation);
+         }
+-        Reject(e, at, RetryAfter, NoBuffer);
++        Reject(b, at, RetryAfter, NoBuffer);
+         return;
+     }
+     // Written before the submission that first reads it (a queue submission makes host writes visible).
+@@ -482,9 +714,10 @@ void Ds3LodGen::Install(Result& r, u32 at) {
+         }
+     }
+     vmaFlushAllocation(instance.GetAllocator(), allocation, 0, VK_WHOLE_SIZE);
+-    e.state = Entry::State::Ready;
++    MeshEntry& e = meshes[r.content];
+     e.allocation = allocation;
+     e.bytes = bytes;
++    e.last_used = at;
+     e.mesh.buffer = vk::Buffer{buffer};
+     e.mesh.type = r.fits16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
+     e.mesh.distinct = r.distinct;
+@@ -496,6 +729,12 @@ void Ds3LodGen::Install(Result& r, u32 at) {
+     for (u32 k = 0; k < r.num_levels; ++k) {
+         e.mesh.levels[k] = {u32(r.levels[k].size()), r.distinct_levels[k], r.errors[k], offsets[k]};
+     }
++    {
++        std::lock_guard lock{mutex};
++        known.insert(r.content);
++    }
++    b.state = Binding::State::Bound;
++    b.content = r.content;
+     used_bytes += bytes;
+     ++totals.meshes;
+     totals.levels += r.num_levels;
+@@ -516,6 +755,16 @@ void Ds3LodGen::Install(Result& r, u32 at) {
+ }
+ 
+ void Ds3LodGen::NoteUnmap(VAddr address, u64 size) {
++    {
++        // 0222: logged for the worker's reads (it holds read_mutex while it reads: this waits for that read).
++        std::lock_guard read{read_mutex};
++        unmap_log.push_back({unmap_epoch.load(std::memory_order_relaxed) + 1, address, address + size});
++        unmap_epoch.fetch_add(1, std::memory_order_release);
++        if (unmap_log.size() > 1024) {
++            unmap_floor = unmap_log[511].epoch;
++            unmap_log.erase(unmap_log.begin(), unmap_log.begin() + 512);
++        }
++    }
+     std::lock_guard lock{unmap_mutex};
+     unmaps.emplace_back(address, address + size);
+     unmaps_pending.store(true, std::memory_order_release);
+@@ -528,16 +777,16 @@ void Ds3LodGen::ProcessUnmaps() {
+         ranges.swap(unmaps);
+         unmaps_pending.store(false, std::memory_order_relaxed);
+     }
+-    for (auto it = entries.begin(); it != entries.end();) {
+-        auto& e = it->second;
++    // 0222: the bindings go (a queued one's result is then dropped); the meshes' levels stay for their content.
++    for (auto it = bindings.begin(); it != bindings.end();) {
++        const auto& b = it->second;
+         bool hit = false;
+         for (const auto& [begin, end] : ranges) {
+-            hit |= (e.index_begin < end && begin < e.index_end) || (e.vertex_begin < end && begin < e.vertex_end);
++            hit |= (b.index_begin < end && begin < b.index_end) || (b.vertex_begin < end && begin < b.vertex_end);
+         }
+         if (hit) {
+             ++totals.unmapped;
+-            Free(e);
+-            it = entries.erase(it);
++            it = bindings.erase(it);
+         } else {
+             ++it;
+         }
+@@ -568,186 +817,65 @@ const Ds3LodGen::Mesh* Ds3LodGen::Find(const Source& s, u32 at, const std::funct
+         ProcessUnmaps();
+     }
+     const Key key{s.index_address, s.position_address, s.count, s.vertex_offset, s.position_stride, s.index_size};
+-    if (const auto it = entries.find(key); it != entries.end()) {
+-        Entry& e = it->second;
+-        switch (e.state) {
+-        case Entry::State::Queued:
++    if (const auto it = bindings.find(key); it != bindings.end()) {
++        Binding& b = it->second;
++        switch (b.state) {
++        case Binding::State::Queued:
+             return nullptr;
+-        case Entry::State::Rejected:
+-            if (e.retry_frame == 0 || at < e.retry_frame) {
+-                e.last_used = at;
++        case Binding::State::Rejected:
++            if (b.retry_frame == 0 || at < b.retry_frame) {
++                b.last_used = at;
+                 return nullptr;
+             }
+-            entries.erase(it); // read again below
++            bindings.erase(it); // queued again below
+             break;
+-        case Entry::State::Ready:
+-            e.last_used = at;
+-            if (at - e.checked >= CheckFrames) {
+-                e.checked = at;
+-                const bool same = readable(e.index_begin, e.index_end - e.index_begin) &&
+-                                  readable(e.vertex_begin, e.vertex_end - e.vertex_begin) &&
+-                                  SampleHash(e.index_begin, e.index_end) == e.index_hash &&
+-                                  SampleHash(e.vertex_begin, e.vertex_end) == e.vertex_hash;
+-                if (!same) {
++        case Binding::State::Bound: {
++            b.last_used = at;
++            const auto m = meshes.find(b.content);
++            if (m == meshes.end()) {
++                bindings.erase(it); // its levels made room: queued again below (the worker rebuilds them)
++                break;
++            }
++            if (at - b.checked >= CheckFrames) {
++                b.checked = at;
++                if (!readable(b.index_begin, b.index_end - b.index_begin) ||
++                    !readable(b.vertex_begin, b.vertex_end - b.vertex_begin)) {
++                    ++totals.invalidated;
++                    Reject(b, at, RetryAfter, Unreadable); // unmapped or GPU-written: tried again later
++                    return nullptr;
++                }
++                if (SampleHash(b.index_begin, b.index_end) != b.index_hash ||
++                    SampleHash(b.vertex_begin, b.vertex_end) != b.vertex_hash) {
+                     ++totals.invalidated;
+-                    Free(e);
+-                    entries.erase(it);
++                    bindings.erase(it); // another mesh here now: its next sight queues it
+                     return nullptr;
+                 }
+             }
+-            return &e.mesh;
++            m->second.last_used = at;
++            return &m->second.mesh;
++        }
+         }
+     }
+-    // First sight: read it (within the frame's budget; one mesh a frame at least) and queue it.
+-    const u64 index_bytes = u64(s.count) * s.index_size;
+-    if (queued >= MaxQueued || (frame_copy_bytes != 0 && frame_copy_bytes + index_bytes * 4 > copy_budget)) {
++    // 0222: first sight: only queued (the epoch first, then the index range's mapping); the worker reads it.
++    if (queued >= MaxQueued) {
+         return nullptr;
+     }
+-    const u64 begin = NowNs();
+-    Entry entry{};
+-    entry.vs = s.vs;
+-    entry.last_used = at;
+-    entry.checked = at;
+-    entry.index_begin = s.index_address;
+-    entry.index_end = s.index_address + index_bytes;
+-    const auto refuse = [&](u32 reason, u32 retry_after) -> const Mesh* {
+-        Reject(entry, at, retry_after, reason);
+-        entries.emplace(key, entry);
++    const u64 epoch = unmap_epoch.load(std::memory_order_acquire);
++    Binding b{};
++    b.last_used = at;
++    b.index_begin = s.index_address;
++    b.index_end = s.index_address + u64(s.count) * s.index_size;
++    if (!readable(b.index_begin, b.index_end - b.index_begin)) {
++        Reject(b, at, RetryAfter, Unreadable);
++        bindings.emplace(key, b);
+         return nullptr;
+-    };
+-    if (!readable(s.index_address, index_bytes)) {
+-        return refuse(Unreadable, RetryAfter);
+-    }
+-    const auto* index_data = reinterpret_cast<const u8*>(s.index_address);
+-    const auto index_at = [&](u32 i) -> u32 {
+-        if (s.index_size == 2) {
+-            u16 v;
+-            std::memcpy(&v, index_data + size_t(i) * 2, 2);
+-            return v;
+-        }
+-        u32 v;
+-        std::memcpy(&v, index_data + size_t(i) * 4, 4);
+-        return v;
+-    };
+-    const u32 restart_value = s.index_size == 2 ? 0xffffu : 0xffffffffu;
+-    u32 vmin = ~0u, vmax = 0;
+-    for (u32 i = 0; i < s.count; ++i) {
+-        const u32 v = index_at(i);
+-        if (s.restart && v == restart_value) {
+-            return refuse(Restart, 0); // it regroups a list's triangles: kept as it is
+-        }
+-        vmin = std::min(vmin, v);
+-        vmax = std::max(vmax, v);
+-    }
+-    if (vmax - vmin >= MaxVertices) {
+-        return refuse(TooManyVertices, 0);
+-    }
+-    if (u64(s.vertex_offset) + vmax >= s.vertex_limit) {
+-        return refuse(PastStreams, 0);
+-    }
+-    const u32 n = vmax - vmin + 1;
+-    const u64 first = u64(s.vertex_offset) + vmin;
+-    const auto range = [&](VAddr base, u32 stride, u32 element) {
+-        return std::pair<VAddr, VAddr>{base + first * stride, base + (first + n - 1) * stride + element};
+-    };
+-    const auto positions = range(s.position_address, s.position_stride, 12);
+-    entry.vertex_begin = positions.first;
+-    entry.vertex_end = positions.second;
+-    if (!readable(positions.first, positions.second - positions.first)) {
+-        return refuse(Unreadable, RetryAfter);
+-    }
+-    Job job{};
+-    job.key = key;
+-    job.vs = s.vs;
+-    entry.generation = next_generation++;
+-    job.generation = entry.generation; // 0220b: the result is matched to its entry by it (0220 left it 0)
+-    job.map_piece = s.vs == 0x612549bcull;
+-    job.vmin = vmin;
+-    job.vertices = n;
+-    job.indices.reserve(s.count);
+-    for (u32 i = 0; i + 2 < s.count; i += 3) {
+-        const u32 a = index_at(i) - vmin, b = index_at(i + 1) - vmin, c = index_at(i + 2) - vmin;
+-        if (a != b && b != c && a != c) {
+-            job.indices.insert(job.indices.end(), {a, b, c});
+-        }
+     }
+-    job.positions.resize(size_t(n) * 3);
+-    for (u32 v = 0; v < n; ++v) {
+-        std::memcpy(&job.positions[size_t(v) * 3],
+-                    reinterpret_cast<const void*>(s.position_address + (first + v) * s.position_stride), 12);
+-    }
+-    u64 read = index_bytes + u64(n) * 12;
+-    if (simplify != Simplify::Permissive) {
+-        const auto normals = range(s.normal_address, s.normal_stride, 4);
+-        const auto uvs = range(s.uv_address, s.uv_stride, 8);
+-        job.has[0] = s.normal_address && readable(normals.first, normals.second - normals.first);
+-        job.has[1] = s.uv_address && readable(uvs.first, uvs.second - uvs.first);
+-        if (job.has[0] || job.has[1]) {
+-            job.attributes.assign(size_t(n) * AttributeCount, 0.0f);
+-            for (u32 v = 0; v < n; ++v) {
+-                float* out = &job.attributes[size_t(v) * AttributeCount];
+-                if (job.has[0]) {
+-                    u8 b[4];
+-                    std::memcpy(b, reinterpret_cast<const void*>(s.normal_address + (first + v) * s.normal_stride), 4);
+-                    for (u32 c = 0; c < 3; ++c) {
+-                        out[c] = (float(b[c]) - 127.5f) / 127.5f;
+-                    }
+-                }
+-                if (job.has[1]) {
+-                    s16 t[4];
+-                    std::memcpy(t, reinterpret_cast<const void*>(s.uv_address + (first + v) * s.uv_stride), 8);
+-                    for (u32 c = 0; c < 4; ++c) {
+-                        out[3 + c] = float(t[c]) / 2048.0f;
+-                    }
+-                }
+-            }
+-            read += u64(n) * 12;
+-        }
+-    }
+-    if (s.bone_address) {
+-        // 0221: a skinned mesh's bone indices and weights (both needed).
+-        const auto bones = range(s.bone_address, s.bone_stride, 4 * s.bone_bytes);
+-        const auto weights = range(s.weight_address, s.weight_stride, 4 * s.weight_bytes);
+-        if (!s.weight_address || !readable(bones.first, bones.second - bones.first) ||
+-            !readable(weights.first, weights.second - weights.first)) {
+-            return refuse(Unreadable, RetryAfter);
+-        }
+-        job.skinned = true;
+-        job.bones.resize(size_t(n) * 4);
+-        job.weights.resize(size_t(n) * 4);
+-        for (u32 v = 0; v < n; ++v) {
+-            const auto* b = reinterpret_cast<const u8*>(s.bone_address + (first + v) * s.bone_stride);
+-            const auto* w = reinterpret_cast<const u8*>(s.weight_address + (first + v) * s.weight_stride);
+-            for (u32 c = 0; c < 4; ++c) {
+-                if (s.bone_bytes == 2) {
+-                    std::memcpy(&job.bones[size_t(v) * 4 + c], b + c * 2, 2);
+-                } else {
+-                    job.bones[size_t(v) * 4 + c] = b[c];
+-                }
+-                if (s.weight_bytes == 4) {
+-                    std::memcpy(&job.weights[size_t(v) * 4 + c], w + c * 4, 4);
+-                } else {
+-                    job.weights[size_t(v) * 4 + c] = float(w[c]) / 255.0f;
+-                }
+-            }
+-        }
+-        read += u64(n) * (4 * s.bone_bytes + 4 * s.weight_bytes);
+-    }
+-    entry.index_hash = SampleHash(entry.index_begin, entry.index_end);
+-    entry.vertex_hash = SampleHash(entry.vertex_begin, entry.vertex_end);
+-    entry.state = Entry::State::Queued;
+-    entries.emplace(key, entry);
++    b.generation = next_generation++;
++    bindings.emplace(key, b);
+     ++queued;
+-    frame_copy_bytes += read;
+-    const u64 ns = NowNs() - begin;
+-    totals.read_ns += ns;
+-    totals.read_bytes += read;
+-    ++totals.reads;
+-    window.read_ns += ns;
+-    window.read_bytes += read;
+     {
+         std::lock_guard lock{mutex};
+-        jobs.push_back(std::move(job));
++        jobs.push_back(Job{key, s, b.generation, epoch});
+     }
+     wake.notify_one();
+     return nullptr;
+@@ -823,12 +951,18 @@ void Ds3LodGen::BeginDraw(u32 new_frame) {
+         return;
+     }
+     frame = new_frame;
+-    frame_copy_bytes = 0;
++    // 0222: each frame's time (between the first draws of two frames), for the line's percentiles.
++    const u64 now = NowNs();
++    if (last_frame_ns != 0 && window.frame_ms.size() < 16384) {
++        window.frame_ms.push_back(float(double(now - last_frame_ns) / 1e6));
++    }
++    last_frame_ns = now;
+     if (!live_path.empty() && frame % 30 == 0) {
+         PollLive(); // 0221: the CTRL menu
+     }
+     if (window.first_frame == 0) {
+         window.first_frame = frame;
++        window.cpu_start = worker_cpu_ns.load(std::memory_order_relaxed);
+     }
+     std::vector<Result> results;
+     {
+@@ -847,6 +981,7 @@ void Ds3LodGen::BeginDraw(u32 new_frame) {
+         PrintLine(frame);
+         window = {};
+         window.first_frame = frame;
++        window.cpu_start = worker_cpu_ns.load(std::memory_order_relaxed);
+     }
+ }
+ 
+@@ -854,12 +989,12 @@ void Ds3LodGen::PrintLine(u32 at) {
+     const double frames = double(std::max<u32>(at - window.first_frame, 1));
+     const auto per_frame = [&](u64 v) { return double(v) / frames; };
+     const auto percent = [](u64 part, u64 whole) { return whole ? 100.0 * double(part) / double(whole) : 0.0; };
+-    u32 ready = 0, rejected = 0;
+-    for (const auto& [key, e] : entries) {
+-        ready += e.state == Entry::State::Ready ? 1 : 0;
+-        rejected += e.state == Entry::State::Rejected ? 1 : 0;
++    u32 bound = 0, refused = 0;
++    for (const auto& [key, b] : bindings) {
++        bound += b.state == Binding::State::Bound ? 1 : 0;
++        refused += b.state == Binding::State::Rejected ? 1 : 0;
+     }
+-    char reasons[256];
++    char reasons[320];
+     int at_char = 0;
+     reasons[0] = 0;
+     for (u32 r = 0; r < ReasonCount && at_char < int(sizeof(reasons)); ++r) {
+@@ -869,21 +1004,35 @@ void Ds3LodGen::PrintLine(u32 at) {
+                                      static_cast<unsigned long long>(totals.rejected_by[r]));
+         }
+     }
++    // 0222: the frame times' median and 95th percentile over the window.
++    auto& ms = window.frame_ms;
++    double p50 = 0.0, p95 = 0.0;
++    if (!ms.empty()) {
++        const size_t i50 = ms.size() / 2, i95 = std::min(ms.size() - 1, ms.size() * 95 / 100);
++        std::nth_element(ms.begin(), ms.begin() + i50, ms.end());
++        p50 = ms[i50];
++        std::nth_element(ms.begin(), ms.begin() + i95, ms.end());
++        p95 = ms[i95];
++    }
++    const u64 cpu = worker_cpu_ns.load(std::memory_order_relaxed) - window.cpu_start;
+     const auto& sk = window.skipped;
+     const auto& si = window.skipped_indices;
+     const auto ix = [&](Skip k) { return per_frame(si[u32(k)]) / 1e6; };
+     const auto dr = [&](Skip k) { return per_frame(sk[u32(k)]); };
+     std::printf(
+-        "LOD gen: last %u frames (DS3_LOD_GEN=%u, mode %s, <= %.2f px): meshes made %llu (%llu levels; %u held, "
+-        "%u refused now; refused so far %llu: %s), queued %u; memory %.1f of %llu MB (evicted %llu, source changed "
++        "LOD gen: last %u frames (DS3_LOD_GEN=%u, mode %s, <= %.2f px): frame time median %.2f ms, 95th %.2f ms; "
++        "meshes made %llu (%llu levels), held %zu, reused for another binding %llu; bindings %zu (%u bound, %u "
++        "refused; refused so far %llu: %s), queued %u; memory %.1f of %llu MB (evicted for room %llu, source changed "
+         "%llu, unmapped %llu); per frame: draws with levels %.1f, %s %.1f (%.1f instances; %.1f in runs), indices "
+         "%.3f M -> %.3f M (-%.1f%%), vertex-shader invocations by estimate %.3f M -> %.3f M (-%.3f M, -%.1f%%); "
+         "not swapped: characters %.1f (%.3f M indices), under %u indices %.1f (%.3f M), state %.1f (%.3f M), "
+-        "inputs %.1f (%.3f M), not ready %.1f (%.3f M), bounds %.1f (%.3f M), layout not decoded %.1f (%.3f M); CPU %.1f us a draw with levels; "
+-        "worker %llu meshes in %.0f ms (all: %llu meshes, %.0f ms, the largest %.0f ms); reads %.2f MB in %.1f ms\n",
+-        u32(at - window.first_frame), u32(mode), SimplifyName(simplify), double(max_px),
+-        static_cast<unsigned long long>(totals.meshes), static_cast<unsigned long long>(totals.levels), ready,
+-        rejected, static_cast<unsigned long long>(totals.rejected), at_char ? reasons : "none", queued,
++        "inputs %.1f (%.3f M), not ready %.1f (%.3f M), bounds %.1f (%.3f M), layout not decoded %.1f (%.3f M); "
++        "CPU %.1f us a draw with levels; worker (%s) %llu meshes, %.0f ms CPU (all: %llu meshes, %.0f ms, the "
++        "largest %.0f ms), reads %.2f MB in %.1f ms\n",
++        u32(at - window.first_frame), u32(mode), SimplifyName(simplify), double(max_px), p50, p95,
++        static_cast<unsigned long long>(totals.meshes), static_cast<unsigned long long>(totals.levels),
++        meshes.size(), static_cast<unsigned long long>(totals.reused), bindings.size(), bound, refused,
++        static_cast<unsigned long long>(totals.rejected), at_char ? reasons : "none", queued,
+         double(used_bytes) / double(1 << 20), static_cast<unsigned long long>(cap_bytes >> 20),
+         static_cast<unsigned long long>(totals.evicted), static_cast<unsigned long long>(totals.invalidated),
+         static_cast<unsigned long long>(totals.unmapped), per_frame(window.draws),
+@@ -897,9 +1046,10 @@ void Ds3LodGen::PrintLine(u32 at) {
+             (window.invocations_before ? 0.0 : 100.0),
+         dr(Skip::Character), ix(Skip::Character), min_indices, dr(Skip::Small), ix(Skip::Small), dr(Skip::State),
+         ix(Skip::State), dr(Skip::Inputs), ix(Skip::Inputs), dr(Skip::NotReady), ix(Skip::NotReady),
+-        dr(Skip::Bounds), ix(Skip::Bounds), dr(Skip::Layout), ix(Skip::Layout), window.draws ? double(window.ns) / double(window.draws) / 1e3 : 0.0,
+-        static_cast<unsigned long long>(window.worker_meshes), double(window.worker_ns) / 1e6,
+-        static_cast<unsigned long long>(totals.worker_meshes), double(totals.worker_ns) / 1e6,
++        dr(Skip::Bounds), ix(Skip::Bounds), dr(Skip::Layout), ix(Skip::Layout),
++        window.draws ? double(window.ns) / double(window.draws) / 1e3 : 0.0,
++        worker_cores.empty() ? "nice 15" : worker_cores.c_str(), static_cast<unsigned long long>(window.worker_meshes),
++        double(cpu) / 1e6, static_cast<unsigned long long>(totals.worker_meshes), double(totals.worker_ns) / 1e6,
+         double(totals.worker_max_ns) / 1e6, double(window.read_bytes) / double(1 << 20),
+         double(window.read_ns) / 1e6);
+ }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
+index 8f8e7ed..70491f3 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
+@@ -35,11 +35,15 @@
+ // it), a mesh with boxes for several matrices, or bounds not ready: the original. An instanced draw whose instances
+ // want different levels is drawn as up to 8 runs of instances in their order (more: the finest level for all).
+ //
+-// Lifetime and memory: the levels are freed when they were not drawn for 1800 frames (an area unloaded), when the
+-// game unmaps their source (Rasterizer::UnmapMemory), or when every 120 frames a sampled hash of the source indices
+-// and positions (and their mapping, and that the GPU writes neither) no longer matches: the mesh is read again at
+-// its next sight. Their memory is capped by DS3_LOD_GEN_MB (64): a new mesh past it evicts levels not drawn for 300
+-// frames, oldest first, else it waits (tried again 1800 frames later). Freed through Scheduler::DeferOperation.
++// Lifetime and memory (0222): a draw's mesh is found by its binding (the addresses it is drawn from); at its first
++// sight the render thread only queues it (pointers, the index range's mapping). The worker (nice 15, on the cores
++// below the fastest) reads it from the game's memory, keys it by its content (the indices, the vertex records they
++// span, the shader) and makes its levels unless that content has them already: a mesh streamed back in at another
++// address reuses them. Levels stay until the budget (DS3_LOD_GEN_MB) needs room for new ones, the least recently
++// drawn first (never one drawn this frame); else the new mesh waits 1800 frames. A binding goes when the game unmaps
++// its source (Rasterizer::UnmapMemory; the worker's reads wait for that and skip unmapped ranges), when its
++// 120-frame check (mapped, not GPU-written, sampled hashes of indices and positions) fails, or after 1800 frames
++// unused. Buffers are freed through Scheduler::DeferOperation.
+ //
+ // Switches (read once): DS3_LOD_GEN=0 off (the default), 1 draw the levels, 2 make them and choose, count what
+ // would change, draw the originals; DS3_LOD_GEN_PX (1.0), DS3_LOD_GEN_MODE (attr|strict|permissive),
+@@ -193,6 +197,7 @@ public:
+     void NoteUnmap(VAddr address, u64 size);
+ 
+ private:
++    /// 0222: a binding: the addresses a draw binds a mesh at (several may bind one mesh's content).
+     struct Key {
+         VAddr index_address;
+         VAddr position_address;
+@@ -205,12 +210,9 @@ private:
+     struct KeyHash {
+         size_t operator()(const Key& k) const noexcept;
+     };
+-    struct Entry {
+-        enum class State : u8 { Queued, Ready, Rejected } state = State::Queued;
+-        Mesh mesh{};
+-        VmaAllocation_T* allocation = nullptr;
+-        u64 bytes = 0;
+-        u64 vs = 0;
++    struct Binding {
++        enum class State : u8 { Queued, Bound, Rejected } state = State::Queued;
++        u64 content = 0; ///< Bound: its mesh's content key
+         u32 generation = 0;
+         u32 last_used = 0;
+         u32 checked = 0;     ///< frame of the last check of its source
+@@ -218,50 +220,68 @@ private:
+         VAddr index_begin = 0, index_end = 0, vertex_begin = 0, vertex_end = 0;
+         u64 index_hash = 0, vertex_hash = 0;
+     };
++    /// 0222: a mesh's levels, by its content (indices, vertex records, shader): kept until the budget needs room.
++    struct MeshEntry {
++        Mesh mesh{};
++        VmaAllocation_T* allocation = nullptr;
++        u64 bytes = 0;
++        u32 last_used = 0;
++    };
++    /// 0222: a queued binding: pointers only, the worker reads the game's memory.
+     struct Job {
+         Key key;
+-        u64 vs;
++        Source source;
+         u32 generation;
+-        bool map_piece;
+-        u32 vmin;
+-        u32 vertices;
+-        std::vector<u32> indices;   ///< relative to vmin
++        u64 epoch; ///< the unmap log's epoch when it was queued
++    };
++    /// The worker's copy of a mesh.
++    struct Work {
++        u32 vmin = 0;
++        u32 vertices = 0;
++        bool map_piece = false;
++        std::vector<u32> indices; ///< relative to vmin
+         std::vector<float> positions;
+         std::vector<float> attributes; ///< AttributeCount per vertex, or none
+-        std::array<bool, 2> has;       ///< normal, UV
++        std::array<bool, 2> has{};     ///< normal, UV
+         bool skinned = false;          ///< 0221: bones (4 per vertex) and weights (4 per vertex, as read)
+         std::vector<u16> bones;
+         std::vector<float> weights;
+     };
+     struct Result {
+         Key key;
+-        u64 vs;
+-        u32 generation;
+-        u32 vertices;
+-        u32 distinct;
+-        std::array<float, 3> extent;
++        u64 vs = 0;
++        u32 generation = 0;
++        u64 content = 0;
++        bool reuse = false; ///< 0222: its content was known: no levels made
++        u32 vertices = 0;
++        u32 distinct = 0;
++        std::array<float, 3> extent{};
+         std::array<std::vector<u32>, MaxLevels> levels; ///< as the draw indexes (vmin added)
+-        std::array<float, MaxLevels> errors;
+-        std::array<u32, MaxLevels> distinct_levels;
++        std::array<float, MaxLevels> errors{};
++        std::array<u32, MaxLevels> distinct_levels{};
+         u32 num_levels = 0;
+         bool fits16 = false;
+         u32 rejected = NoReason;
+         std::array<float, 3> low{};
+         bool skinned = false;
+         std::vector<u16> bones;
+-        u64 ns = 0;
++        VAddr index_begin = 0, index_end = 0, vertex_begin = 0, vertex_end = 0;
++        u64 index_hash = 0, vertex_hash = 0;
++        u64 ns = 0, read_ns = 0, read_bytes = 0;
+     };
+     static constexpr u32 AttributeCount = 7; ///< normal x y z, UV 0 u v, UV 1 u v
+ 
+     void Worker();
+-    void Build(const Job& job, Result& out) const;
++    u32 Read(const Job& job, Work& work, Result& out);
++    bool UnmappedSince(u64 epoch, VAddr begin, VAddr end) const;
++    void Build(const Work& work, Result& out) const;
+     void Install(Result& result, u32 frame);
+-    void Free(Entry& entry);
++    void Free(MeshEntry& entry);
+     void EvictIdle(u32 frame);
+     void ProcessUnmaps();
+     void PrintLine(u32 frame);
+     static u64 SampleHash(VAddr begin, VAddr end) noexcept;
+-    void Reject(Entry& entry, u32 frame, u32 retry_after, u32 reason);
++    void Reject(Binding& binding, u32 frame, u32 retry_after, u32 reason);
+     void PollLive();
+     bool MakeRoom(u64 bytes, u32 frame);
+ 
+@@ -272,7 +292,6 @@ private:
+     float max_px = 1.0f;
+     u32 min_indices = 900;
+     u64 cap_bytes = 64ull << 20;
+-    u64 copy_budget = 4ull << 20; ///< source bytes read per frame (at least one mesh)
+     // 0221: DS3_LOD_GEN_CHARACTERS, DS3_LOD_GEN_CHARACTER_PX; the CTRL menu's ctrl-live.state (DS3_CTRL_LIVE).
+     bool characters = false;
+     float character_px = 0.5f;
+@@ -282,33 +301,45 @@ private:
+     std::array<u64, 2> live_stamp{};
+     std::unordered_set<u64> layouts_said;
+ 
+-    std::unordered_map<Key, Entry, KeyHash> entries;
++    std::unordered_map<Key, Binding, KeyHash> bindings;
++    std::unordered_map<u64, MeshEntry> meshes;
+     u64 used_bytes = 0;
+     u32 frame = 0;
+-    u64 frame_copy_bytes = 0;
++    u64 last_frame_ns = 0;
+     u32 next_generation = 1;
+     u32 queued = 0;
+ 
+-    // The worker.
++    // The worker (its cores: below the fastest; nice 15).
+     std::mutex mutex;
+     std::condition_variable wake;
+     std::deque<Job> jobs;
+     std::vector<Result> done;
++    std::unordered_set<u64> known; ///< contents with levels (under `mutex`; the worker skips making them again)
+     bool stop = false;
+     std::thread thread;
++    std::atomic<u64> worker_cpu_ns{0};
++    std::string worker_cores;
+ 
+-    // Unmapped ranges (any thread).
++    // Unmapped ranges: the render thread's list (bindings) and the worker's log (reads), any thread.
+     std::mutex unmap_mutex;
+     std::vector<std::pair<VAddr, VAddr>> unmaps;
+     std::atomic<bool> unmaps_pending{false};
++    std::mutex read_mutex; ///< held by the worker while it reads the game's memory; NoteUnmap waits for it
++    struct UnmapNote {
++        u64 epoch;
++        VAddr begin, end;
++    };
++    std::vector<UnmapNote> unmap_log; ///< under read_mutex
++    u64 unmap_floor = 0;             ///< epochs at or below it are no longer in the log
++    std::atomic<u64> unmap_epoch{0};
+ 
+     // Totals and the 600-frame window.
+     struct Totals {
+         u64 meshes = 0, levels = 0, rejected = 0, evicted = 0, invalidated = 0, unmapped = 0, over_cap = 0;
++        u64 reused = 0;
+         u64 worker_ns = 0, worker_max_ns = 0, worker_meshes = 0;
+         u64 read_ns = 0, read_bytes = 0, reads = 0;
+-        u64 meshes_printed = 0;
+-        std::array<u64, 8> rejected_by{};
++        std::array<u64, 10> rejected_by{};
+     } totals;
+     struct Window {
+         u32 first_frame = 0;
+@@ -318,6 +349,8 @@ private:
+         std::array<u64, u32(Skip::Count)> skipped{};
+         std::array<u64, u32(Skip::Count)> skipped_indices{};
+         u64 worker_ns = 0, worker_meshes = 0, read_ns = 0, read_bytes = 0;
++        u64 cpu_start = 0;
++        std::vector<float> frame_ms; ///< 0222: each frame's time between its first draws
+     } window;
+ };
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index edb42f3..cc35c86 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -9769,6 +9769,15 @@ void Rasterizer::Ds3LodSkinned(const GraphicsPipeline* pipeline, const PreparedD
+         lod.NoteSkipped(Skip::Layout, indices);
+         return;
+     }
++    // 0222: the worker reads the streams: their buffers must be mapped now (it skips what is unmapped later).
++    for (u32 i = 0; i < fetch->attributes.size(); ++i) {
++        const auto& sharp = cull_vsharps[i];
++        if (!memory->IsValidGpuMapping(sharp.base_address, 0) ||
++            memory->ClampRangeSize(sharp.base_address, sharp.GetSize()) != sharp.GetSize()) {
++            lod.NoteSkipped(Skip::Inputs, indices);
++            return;
++        }
++    }
+     // The constant buffers as the draw binds them (BindBuffers: the prepared sharps if any), as EvaluateCull.
+     const PreparedStage* prepared_vs = nullptr;
+     if (prepared && !BbToggle::Disabled(BbToggle::PreparedResources)) {

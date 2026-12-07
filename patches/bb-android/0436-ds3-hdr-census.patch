@@ -1,0 +1,265 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_hdr_census.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_hdr_census.h
+new file mode 100644
+index 0000000..a5cb7ed
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_hdr_census.h
+@@ -0,0 +1,177 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0436, measurement only): DS3_HDR_CENSUS=<frames> (1: 300). The census before HDR targets at B10G11R11
++// (docs/analysis/hdr_half_bytes_study.md, section 5.4). Every colour target of format 16_16_16_16 float gets a
++// role: the pixel shader that first wrote it in the frame. Then, per role and per frame:
++// - its writers (pixel shaders, with blending on or off) and its size;
++// - every shader stage that binds its memory (sampled or as a storage image), with the view's format;
++// - every transfer that reads or writes it (copies, downloads into the game's memory, uploads, clears, resolves).
++// "HdrCensus:" lines every <frames> frames. Nothing is changed. Off (no cost but one load per draw) without the
++// variable.
++#pragma once
++
++#include <algorithm>
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <map>
++#include <mutex>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "bbport_toggles.h"
++#include "common/types.h"
++
++namespace Vulkan::Ds3HdrCensus {
++
++class Census {
++public:
++    static Census& Get() {
++        static Census census;
++        return census;
++    }
++
++    [[nodiscard]] bool On() const noexcept {
++        return every != 0;
++    }
++
++    /// A draw writing colour target `address` (`size` bytes, `w`x`h`) of format 16_16_16_16 float.
++    void Written(u64 ps, VAddr address, u64 size, u32 w, u32 h, bool blend) {
++        std::scoped_lock lock{mutex};
++        TickLocked();
++        const u32 frame = Frame();
++        auto& t = targets[address];
++        if (t.frame != frame) { // the first write of the frame names the role
++            t.frame = frame;
++            t.role = ps;
++            t.size = std::max<u64>(size, 1);
++            t.w = w;
++            t.h = h;
++            ++roles[ps].instances;
++            roles[ps].w = w;
++            roles[ps].h = h;
++        }
++        char key[96];
++        std::snprintf(key, sizeof(key), "ps %08llx writes it (blend %s)", static_cast<unsigned long long>(ps),
++                      blend ? "on" : "off");
++        ++roles[t.role].uses[key];
++    }
++
++    /// A shader stage binding memory at `address` as an image (BindTextures); `dfmt`/`nfmt`: the view's format.
++    void Bound(u64 hash, const char* stage, VAddr address, u32 dfmt, u32 nfmt, bool written) {
++        std::scoped_lock lock{mutex};
++        const Target* t = Find(address);
++        if (!t) {
++            return;
++        }
++        char key[128];
++        std::snprintf(key, sizeof(key), "%s %08llx %s it as %u/%u%s", stage, static_cast<unsigned long long>(hash),
++                      written ? "binds" : "samples", dfmt, nfmt,
++                      t->frame == Frame() ? "" : " (written in an earlier frame)");
++        ++roles[t->role].uses[key];
++    }
++
++    /// A transfer through the texture cache's runtime.
++    void Transfer(const char* what, VAddr src, u64 src_size, VAddr dst, u64 dst_size) {
++        if (!On()) {
++            return;
++        }
++        std::scoped_lock lock{mutex};
++        if (const Target* t = src ? Find(src, src_size) : nullptr) {
++            ++roles[t->role].uses[std::string{what} + " reads it"];
++        }
++        if (const Target* t = dst ? Find(dst, dst_size) : nullptr) {
++            ++roles[t->role].uses[std::string{what} + " writes it"];
++        }
++    }
++
++private:
++    struct Target {
++        u32 frame = ~0u;
++        u64 role = 0;
++        u64 size = 1;
++        u32 w = 0, h = 0;
++    };
++    struct Role {
++        u64 instances = 0; ///< frames x targets it named
++        u32 w = 0, h = 0;
++        std::map<std::string, u64> uses;
++    };
++
++    Census() {
++        if (const char* env = std::getenv("DS3_HDR_CENSUS"); env && env[0]) {
++            const u32 n = u32(std::strtoul(env, nullptr, 10));
++            every = n <= 1 ? 300u : n;
++            std::printf("HdrCensus: on, every %u frames (DS3_HDR_CENSUS): 16_16_16_16 float colour targets by first "
++                        "writer, their writers, binds and transfers\n",
++                        every);
++        }
++    }
++
++    static u32 Frame() noexcept {
++        return BbStats::frame_number.load(std::memory_order_relaxed);
++    }
++
++    /// The tracked target holding [address, address + size), if any (the latest one starting at or below it).
++    const Target* Find(VAddr address, u64 size = 1) const {
++        auto it = targets.upper_bound(address);
++        if (it == targets.begin()) {
++            return nullptr;
++        }
++        --it;
++        const VAddr end = address + std::max<u64>(size, 1);
++        return address < it->first + it->second.size && end > it->first ? &it->second : nullptr;
++    }
++
++    void TickLocked() {
++        const u32 frame = Frame();
++        if (!started) {
++            started = true;
++            window_start = frame;
++            return;
++        }
++        const u32 frames = frame - window_start;
++        if (frames < every) {
++            return;
++        }
++        std::vector<std::pair<u64, u64>> order; // instances, role
++        for (const auto& [ps, r] : roles) {
++            order.emplace_back(r.instances, ps);
++        }
++        std::sort(order.rbegin(), order.rend());
++        std::printf("HdrCensus: %u frames, %zu roles (16_16_16_16 float colour targets by first writer)\n", frames,
++                    roles.size());
++        for (const auto& [instances, ps] : order) {
++            const Role& r = roles[ps];
++            std::printf("HdrCensus: role ps %08llx: %ux%u, %.2f targets a frame\n",
++                        static_cast<unsigned long long>(ps), r.w, r.h, double(instances) / frames);
++            std::vector<std::pair<u64, std::string>> uses;
++            for (const auto& [key, n] : r.uses) {
++                uses.emplace_back(n, key);
++            }
++            std::sort(uses.rbegin(), uses.rend());
++            for (size_t i = 0; i < uses.size() && i < 40; ++i) {
++                std::printf("HdrCensus:   %8.2f  %s\n", double(uses[i].first) / frames, uses[i].second.c_str());
++            }
++            if (uses.size() > 40) {
++                std::printf("HdrCensus:   ... %zu more\n", uses.size() - 40);
++            }
++        }
++        std::fflush(stdout);
++        roles.clear();
++        // Targets not written for a window are forgotten (the game reuses memory).
++        for (auto it = targets.begin(); it != targets.end();) {
++            it = frame - it->second.frame > every ? targets.erase(it) : std::next(it);
++        }
++        window_start = frame;
++    }
++
++    u32 every = 0;
++    std::mutex mutex;
++    bool started = false;
++    u32 window_start = 0;
++    std::map<VAddr, Target> targets;
++    std::map<u64, Role> roles;
++};
++
++} // namespace Vulkan::Ds3HdrCensus
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 934b507..7a66de2 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -58,6 +58,7 @@
+ #include "video_core/renderer_vulkan/vk_ds3_temporal.h"
+ #include "video_core/renderer_vulkan/vk_ds3_geometry_stats.h"
+ #include "video_core/renderer_vulkan/vk_ds3_depth1080.h"
++#include "video_core/renderer_vulkan/vk_ds3_hdr_census.h"
+ #include "video_core/renderer_vulkan/vk_ds3_cluster_cull.h"
+ #include "video_core/renderer_vulkan/vk_ds3_hidden.h"
+ #include "video_core/renderer_vulkan/vk_ds3_lod_gen.h"
+@@ -7901,6 +7902,17 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
+                               stage.images[i].is_written || stage.images[i].is_atomic);
+         }
+     }
++    // DS3 port (0436, DS3_HDR_CENSUS; vk_ds3_hdr_census.h): the stage's images over a 16_16_16_16 float target.
++    if (auto& census = Ds3HdrCensus::Census::Get(); census.On()) {
++        const char* stage_name = stage.sw_stage == Shader::SwStage::Compute    ? "cs"
++                                 : stage.sw_stage == Shader::SwStage::Fragment ? "ps"
++                                                                               : "vs";
++        for (u32 i = 0; i < stage.images.size(); ++i) {
++            const auto sharp = prepared ? prepared->image_sharps[i] : stage.images[i].GetSharp(stage);
++            census.Bound(stage.pgm_hash, stage_name, sharp.Address(), u32(sharp.GetDataFmt()),
++                         u32(sharp.GetNumberFmt()), stage.images[i].is_written || stage.images[i].is_atomic);
++        }
++    }
+     const u32 first_image_idx = image_infos.size();
+     TextureSet* set_slot = nullptr;
+     if (!on_helper && BindTexturesFromSet(stage, prepared, first_image_idx, barrier, set_slot)) {
+@@ -9914,6 +9926,29 @@ void Rasterizer::Ds3NoteDraw(const GraphicsPipeline* pipeline, const RenderState
+                              bool view_draw, bool indirect) {
+     const ViewStretch& view = Ds3ViewStretch();
+     const auto& regs = Regs();
++    // DS3 port (0436, DS3_HDR_CENSUS; vk_ds3_hdr_census.h): the 16_16_16_16 float colour targets this draw writes.
++    if (auto& census = Ds3HdrCensus::Census::Get(); census.On()) {
++        const auto* census_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++        const u32 mrt = pipeline->GetGraphicsKey().mrt_mask;
++        if (regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Disable) {
++            for (u32 cb = 0; cb < u32(std::bit_width(mrt)) && cb < cb_descs.size(); ++cb) {
++                const auto& buffer = regs.color_buffers[cb];
++                if (!(mrt & (1u << cb)) || !buffer || !regs.color_target_mask.GetMask(cb) ||
++                    buffer.GetDataFmt() != AmdGpu::DataFormat::Format16_16_16_16 ||
++                    buffer.GetNumberFmt() != AmdGpu::NumberFormat::Float) {
++                    continue;
++                }
++                u32 w = 0, h = 0;
++                if (const auto id = cb_descs[cb].first) {
++                    const auto& info = texture_cache.GetImage(id).info;
++                    w = info.size.width;
++                    h = info.size.height;
++                }
++                census.Written(census_ps ? census_ps->pgm_hash : 0, buffer.Address(), buffer.GetColorSliceSize(), w,
++                               h, regs.blend_control[cb].enable && !buffer.info.blend_bypass);
++            }
++        }
++    }
+     const char* what = ds3_inplace ? "stretched in place" : "";
+     if (view.on && view_draw && regs.color_buffers[0]) {
+         const VAddr target = regs.color_buffers[0].Address();
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+index dfc1b3a..d37d055 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+@@ -16,6 +16,7 @@
+ #include "video_core/renderer_vulkan/vk_runtime.h"
+ #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+ #include "video_core/renderer_vulkan/vk_ds3_depth1080.h"
++#include "video_core/renderer_vulkan/vk_ds3_hdr_census.h"
+ #include "video_core/renderer_vulkan/vk_ds3_pass_audit.h"
+ #include "ds3_copy_census.h" // DS3 port (0412)
+ #include "video_core/renderer_vulkan/vk_scene_resolution.h"
+@@ -425,6 +426,9 @@ Runtime::TransferMark::~TransferMark() {
+ /// pass's target (one of its uses between two passes).
+ static void Ds3Depth1080Transfer(const char* what, const VideoCore::Image* src, const VideoCore::Image* dst,
+                                  bool clear = false) {
++    // DS3 port (0436, DS3_HDR_CENSUS; vk_ds3_hdr_census.h): the same transfers, for the HDR targets' census.
++    Ds3HdrCensus::Census::Get().Transfer(what, src ? src->info.guest_address : 0, src ? src->info.guest_size : 0,
++                                         dst ? dst->info.guest_address : 0, dst ? dst->info.guest_size : 0);
+     auto& tracker = Ds3Depth1080::Tracker::Get();
+     if (!tracker.Watching()) {
+         return;

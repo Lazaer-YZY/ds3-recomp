@@ -1,0 +1,838 @@
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index 540baff..0d6d38f 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -97,6 +97,19 @@ function(add_host_shader FILENAME SHADER_NAME)
+         DEPENDS ${SHADER_SRC}/${FILENAME} VERBATIM)
+     set(SHADER_HEADERS ${SHADER_HEADERS} ${OUT} PARENT_SCOPE)
+ endfunction()
++# DS3 port (0218): a shader compiled for another stage than its file's extension names (glslang -S STAGE).
++function(add_host_shader_stage FILENAME SHADER_NAME STAGE)
++    set(OUT ${SHADER_DIR}/${SHADER_NAME}.h)
++    string(TOUPPER ${SHADER_NAME} SYMBOL)
++    set(DEFINES ${ARGN})
++    list(TRANSFORM DEFINES PREPEND "-D")
++    add_custom_command(OUTPUT ${OUT}
++        COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_DIR}
++        COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -S ${STAGE} -o ${OUT} --vn ${SYMBOL} ${DEFINES} ${SHADER_SRC}/${FILENAME}
++        COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OUT}" -P ${SHADER_SRC}/AddShaderHeaderInclude.cmake
++        DEPENDS ${SHADER_SRC}/${FILENAME} VERBATIM)
++    set(SHADER_HEADERS ${SHADER_HEADERS} ${OUT} PARENT_SCOPE)
++endfunction()
+ add_host_shader(color_to_ms_depth.frag color_to_ms_depth_frag)
+ add_host_shader(ms_image_blit.frag ms_image_blit_frag)
+ add_host_shader(ms_image_blit.frag ms_image_blit_msaa_frag SRC_MSAA=1)
+@@ -133,6 +146,8 @@ add_host_shader(ds3_motion.comp ds3_motion_comp)
+ add_host_shader(ds3_motion.comp ds3_motion_debug_comp DEBUG_VIEW=1)
+ # DS3 port (0206): GSR 2's upscale pass writing an R8G8B8A8 output with the input's alpha (the view stretch).
+ add_host_shader(gsr2_upscale.comp gsr2_upscale_ds3_comp DS3_OUTPUT=1)
++# DS3 port (0218): the same pass as a fragment shader into colour attachments (DS3_UPSCALE_FRAG=1).
++add_host_shader_stage(gsr2_upscale.comp gsr2_upscale_ds3_frag frag DS3_OUTPUT=1 DS3_FRAGMENT=1)
+ # DS3 port (0211): GSR 2's convert pass taking the DS3 motion pass's history rejection as its depth clip.
+ add_host_shader(gsr2_convert.comp gsr2_convert_ds3_comp DS3_REJECT=1)
+ # DS3 port (0213): the reactive mask of blended effects (vk_ds3_temporal.cpp).
+diff --git a/gpu/shadps4/video_core/host_shaders/gsr2_upscale.comp b/gpu/shadps4/video_core/host_shaders/gsr2_upscale.comp
+index 15c3a7d..c99be14 100644
+--- a/gpu/shadps4/video_core/host_shaders/gsr2_upscale.comp
++++ b/gpu/shadps4/video_core/host_shaders/gsr2_upscale.comp
+@@ -17,6 +17,10 @@
+ // DS3 port (0206): DS3_OUTPUT (Dark Souls III's view stretch, vk_ds3_temporal.h): the output is R8G8B8A8 (the
+ // game's back buffer, or the input of RCAS) and keeps the colour input's alpha (binding 5: bilinear at the output
+ // pixel's centre, as FSR 1's EASU keeps it); the history stays RGBA16F.
++// DS3 port (0218): DS3_FRAGMENT (with DS3_OUTPUT; compiled as a fragment shader, glslang -S frag): the same pass
++// drawn as a full-screen triangle (fs_tri.vert) into two colour attachments instead of two storage images:
++// location 0 the RGBA8 output, location 1 the RGBA16F history. The pixel is gl_FragCoord's (render area and
++// viewport the output's size: every pixel once, no bounds check needed); the arithmetic is unchanged.
+ 
+ float FastLanczos(float base)
+ {
+@@ -39,17 +43,25 @@ vec3 DecodeColor(uint sample32)
+ 	return samplecolor;
+ }
+ 
++#ifndef DS3_FRAGMENT
+ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++#endif
+ layout(binding = 0) uniform sampler2D PrevHistoryOutput;
+ layout(binding = 1) uniform sampler2D MotionDepthClipAlphaBuffer;
+ layout(binding = 2) uniform usampler2D YCoCgColor;
+-#ifdef DS3_OUTPUT
++#ifdef DS3_FRAGMENT
++layout(location = 0) out vec4 SceneColorOutput;
++layout(location = 1) out vec4 HistoryOutput;
++layout(binding = 5) uniform sampler2D InputColor;
++#elif defined(DS3_OUTPUT)
+ layout(binding = 3, rgba8) uniform writeonly image2D SceneColorOutput;
+ layout(binding = 5) uniform sampler2D InputColor;
+ #else
+ layout(binding = 3, rgba16f) uniform writeonly image2D SceneColorOutput;
+ #endif
++#ifndef DS3_FRAGMENT
+ layout(binding = 4, rgba16f) uniform writeonly image2D HistoryOutput;
++#endif
+ 
+ layout(push_constant) uniform Params
+ {
+@@ -96,7 +108,12 @@ vec3 SampleHistoryCatmullRom(vec2 uv)
+ 
+ void main()
+ {
+-    if (any(greaterThanEqual(gl_GlobalInvocationID.xy, params.displaySize))) return;
++#ifdef DS3_FRAGMENT
++    const uvec2 OutputPixel = uvec2(gl_FragCoord.xy);
++#else
++    const uvec2 OutputPixel = gl_GlobalInvocationID.xy;
++    if (any(greaterThanEqual(OutputPixel, params.displaySize))) return;
++#endif
+     float Biasmax_viewportXScale = min(float(params.displaySize.x) / float(params.renderSize.x), 1.99);  //Biasmax_viewportXScale
+     float scalefactor = min(20.0, pow((float(params.displaySize.x) / float(params.renderSize.x)) * (float(params.displaySize.y) / float(params.renderSize.y)), 3.0));
+     float f2 = params.preExposure;            //1.0;   //preExposure
+@@ -104,7 +121,7 @@ void main()
+     vec2 HistoryInfoViewportSize = vec2(params.displaySize);
+     vec2 InputJitter = params.jitterOffset;
+     vec2 InputInfoViewportSize = vec2(params.renderSize);
+-    vec2 Hruv = (vec2(gl_GlobalInvocationID.xy) + vec2(0.5)) * HistoryInfoViewportSizeInverse;
++    vec2 Hruv = (vec2(OutputPixel) + vec2(0.5)) * HistoryInfoViewportSizeInverse;
+     vec2 Jitteruv;
+     Jitteruv.x = clamp(Hruv.x + (InputJitter.x * params.renderSizeRcp.x), 0.0, 1.0);
+     Jitteruv.y = clamp(Hruv.y + (InputJitter.y * params.renderSizeRcp.y), 0.0, 1.0);
+@@ -346,7 +363,11 @@ void main()
+     float alpha = clamp(Upsampledcw.w / alphasum + float(params.reset), 0.0, 1.0);
+     Upsampledcw.xyz = mix(HistoryColor, Upsampledcw.xyz, alpha);
+     
+-    imageStore(HistoryOutput, ivec2(gl_GlobalInvocationID.xy), vec4(Upsampledcw.xyz, Wfactor));
++#ifdef DS3_FRAGMENT
++    HistoryOutput = vec4(Upsampledcw.xyz, Wfactor);
++#else
++    imageStore(HistoryOutput, ivec2(OutputPixel), vec4(Upsampledcw.xyz, Wfactor));
++#endif
+ 
+     ////ycocg to rgb
+     float x_z = Upsampledcw.x - Upsampledcw.z;
+@@ -361,12 +382,16 @@ void main()
+ 
+     if (ColorMax > 4000.0f) scale = ColorMax;
+     Upsampledcw.xyz = Upsampledcw.xyz * scale;
+-#ifdef DS3_OUTPUT
++#if defined(DS3_OUTPUT) || defined(DS3_FRAGMENT)
+     const float input_alpha =
+         textureLod(InputColor, Hruv * InputInfoViewportSize / vec2(textureSize(InputColor, 0)), 0.0).a;
+-    imageStore(SceneColorOutput, ivec2(gl_GlobalInvocationID.xy), vec4(Upsampledcw.xyz, input_alpha));
++#endif
++#ifdef DS3_FRAGMENT
++    SceneColorOutput = vec4(Upsampledcw.xyz, input_alpha);
++#elif defined(DS3_OUTPUT)
++    imageStore(SceneColorOutput, ivec2(OutputPixel), vec4(Upsampledcw.xyz, input_alpha));
+ #else
+-    imageStore(SceneColorOutput, ivec2(gl_GlobalInvocationID.xy), vec4(Upsampledcw.xyz, 1.0));
++    imageStore(SceneColorOutput, ivec2(OutputPixel), vec4(Upsampledcw.xyz, 1.0));
+ #endif
+ 
+ }
+\ No newline at end of file
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
+index a3d3520..9416813 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
+@@ -719,7 +719,9 @@ bool Ds3Temporal::Gsr2Ready() {
+             return false;
+         }
+     }
+-    gsr2 = std::make_unique<GsrUpscaler>(instance, scheduler, true);
++    // 0218: DS3_UPSCALE_FRAG=1 (the default of run-bionic.sh since 0217): its upscale pass as a fragment shader too.
++    const char* frag_env = std::getenv("DS3_UPSCALE_FRAG");
++    gsr2 = std::make_unique<GsrUpscaler>(instance, scheduler, true, frag_env && frag_env[0] == '1');
+     if (!gsr2->Ready()) {
+         gsr2_failed = true;
+         std::printf("View upscale: GSR 2's pipelines could not be made: FSR 1 instead this session\n");
+@@ -730,21 +732,30 @@ bool Ds3Temporal::Gsr2Ready() {
+     return true;
+ }
+ 
++bool Ds3Temporal::Gsr2Fragment() const noexcept {
++    return gsr2 && gsr2->Fragment();
++}
++
+ bool Ds3Temporal::RecordGsr2(vk::ImageView color, vk::ImageView depth, u32 w, u32 h, vk::ImageView output,
+-                             vk::Image output_image, u32 ow, u32 oh, const Reprojection& r, bool reset) {
+-    if (!Gsr2Ready() || !motion_image || motion_w != w || motion_h != h || !color || !depth || !output) {
++                             vk::Image output_image, u32 ow, u32 oh, const Reprojection& r, bool reset,
++                             bool fragment) {
++    if (!Gsr2Ready() || !motion_image || motion_w != w || motion_h != h || !color || !depth || !output ||
++        (fragment && !Gsr2Fragment())) {
+         return false;
+     }
+     if (output_image) {
+-        // Rewritten whole: its last use (the previous frame's RCAS read) only has to be over.
+-        scheduler.Record([output_image](vk::CommandBuffer cmd) {
++        // Rewritten whole: its last use (the previous frame's RCAS read) only has to be over. (0218: written as a
++        // colour attachment by the fragment pass.)
++        scheduler.Record([output_image, fragment](vk::CommandBuffer cmd) {
+             const vk::ImageMemoryBarrier2 barrier{
+                 .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                 .srcAccessMask = vk::AccessFlagBits2::eNone,
+-                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+-                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
++                .dstStageMask = fragment ? vk::PipelineStageFlagBits2::eColorAttachmentOutput
++                                         : vk::PipelineStageFlagBits2::eComputeShader,
++                .dstAccessMask = fragment ? vk::AccessFlagBits2::eColorAttachmentWrite
++                                          : vk::AccessFlagBits2::eShaderStorageWrite,
+                 .oldLayout = vk::ImageLayout::eUndefined,
+-                .newLayout = vk::ImageLayout::eGeneral,
++                .newLayout = fragment ? vk::ImageLayout::eColorAttachmentOptimal : vk::ImageLayout::eGeneral,
+                 .image = output_image,
+                 .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+             };
+@@ -770,6 +781,7 @@ bool Ds3Temporal::RecordGsr2(vk::ImageView color, vk::ImageView depth, u32 w, u3
+         .vertical_fov = r.vertical_fov,
+         .camera_still = r.still,
+         .reset = reset,
++        .fragment = fragment,
+     });
+ }
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
+index bbb47a7..2c88551 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
+@@ -80,6 +80,15 @@
+ // joins the history rejection. The game's own see-through dither on the character near the camera is opaque
+ // G-buffer geometry with a fixed per-pixel pattern: the mask does not see it (nor should GSR 2 smooth a fixed
+ // pattern it cannot tell from detail).
++// DS3 port (0218): GSR 2's last writes through a render pass, as FSR 1's since 0214 (DS3_UPSCALE_FRAG=1, the
++// default since 0217): its upscale pass is also made as a fragment shader (gsr2_upscale.comp DS3_FRAGMENT, the same
++// source and arithmetic, the pixel from gl_FragCoord) drawn as a full-screen triangle into two colour attachments,
++// the RGBA8 output and the RGBA16F history (GsrUpscaler, Frame::fragment); RCAS after it is FSR 1's fragment RCAS
++// (Ds3Upscaler::RecordRcasFragment). The convert pass stays compute (view size, its own images). A frame whose
++// target cannot be a colour attachment, or a session whose pipeline was refused, takes the compute passes (the
++// history's layouts are tracked, so either may follow the other). GPU profile labels "view upscale (GSR 2 + RCAS,
++// fragment)" and "view upscale (GSR 2, fragment)"; the start line "Upscaler: GSR 2's upscale pass as a fragment
++// shader through a render pass ...".
+ 
+ #pragma once
+ 
+@@ -138,8 +147,14 @@ public:
+     /// depth's depth-aspect view, General) and this frame's motion (RecordMotion before) into `output` (an ow x oh
+     /// R8G8B8A8 storage view in General: the back buffer, whose barrier the caller made, or `output_image`, which
+     /// this makes ready for the write). `reset`: the history starts over.
++    /// 0218: `fragment` (only when Gsr2Fragment()): its upscale pass through a render pass, `output` a colour-
++    /// attachment view in ColorAttachmentOptimal (the caller's barrier, or this one's for `output_image`).
+     bool RecordGsr2(vk::ImageView color, vk::ImageView depth, u32 w, u32 h, vk::ImageView output,
+-                    vk::Image output_image, u32 ow, u32 oh, const Reprojection& reprojection, bool reset);
++                    vk::Image output_image, u32 ow, u32 oh, const Reprojection& reprojection, bool reset,
++                    bool fragment = false);
++    /// 0218: GSR 2's upscale pass can go through a render pass (DS3_UPSCALE_FRAG=1 and its pipeline made; after
++    /// Gsr2Ready).
++    [[nodiscard]] bool Gsr2Fragment() const noexcept;
+ 
+     /// A G-buffer draw's camera: the frame's first one is the frame's camera (DS3_CAMERA_LOG: later ones that
+     /// differ are counted).
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.cpp
+index da791e0..d910cc1 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.cpp
+@@ -640,6 +640,67 @@ Ds3Upscaler::Output Ds3Upscaler::Intermediate(u32 width, u32 height) {
+     return {static_cast<vk::Image>(intermediate), *intermediate_view};
+ }
+ 
++Ds3Upscaler::Output Ds3Upscaler::FragmentIntermediate(u32 width, u32 height) {
++    EnsureFragmentIntermediate(width, height);
++    return {static_cast<vk::Image>(frag_intermediate), *frag_intermediate_view};
++}
++
++void Ds3Upscaler::RecordRcasFragment(vk::ImageView target, u32 ow, u32 oh, float stops) {
++    EnsureFragmentIntermediate(ow, oh);
++    Constants constants{};
++    FsrRcasCon(constants.con0.data(), std::max(stops, 0.0f));
++    constants.size = {ow, oh, ow, oh};
++    scheduler.Record([pipeline = *rcas_frag, layout = *frag_layout, sampler = *sampler,
++                      mid = static_cast<vk::Image>(frag_intermediate), mid_view = *frag_intermediate_view, target,
++                      constants, ow, oh](vk::CommandBuffer cmd) {
++        // Written by GSR 2's fragment pass (a colour attachment): read by RCAS's fragment shader.
++        const vk::ImageMemoryBarrier2 to_read{
++            .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
++            .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
++            .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
++            .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
++            .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
++            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
++            .image = mid,
++            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
++        };
++        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_read});
++        const vk::RenderingAttachmentInfo attachment{
++            .imageView = target,
++            .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
++            .loadOp = vk::AttachmentLoadOp::eDontCare, // every pixel written
++            .storeOp = vk::AttachmentStoreOp::eStore,
++        };
++        cmd.beginRendering({
++            .renderArea = {{0, 0}, {ow, oh}},
++            .layerCount = 1,
++            .colorAttachmentCount = 1,
++            .pColorAttachments = &attachment,
++        });
++        const vk::DescriptorImageInfo input_info{.imageView = mid_view,
++                                                 .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
++        const vk::DescriptorImageInfo sampler_info{.sampler = sampler};
++        const std::array<vk::WriteDescriptorSet, 2> writes{{
++            {.dstBinding = 0,
++             .descriptorCount = 1,
++             .descriptorType = vk::DescriptorType::eSampledImage,
++             .pImageInfo = &input_info},
++            {.dstBinding = 2,
++             .descriptorCount = 1,
++             .descriptorType = vk::DescriptorType::eSampler,
++             .pImageInfo = &sampler_info},
++        }};
++        cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
++        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, layout, 0, writes);
++        cmd.pushConstants(layout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(Constants), &constants);
++        cmd.setViewportWithCount(vk::Viewport{0.0f, 0.0f, float(ow), float(oh), 0.0f, 1.0f});
++        cmd.setScissorWithCount(vk::Rect2D{{0, 0}, {ow, oh}});
++        cmd.draw(3, 1, 0, 0);
++        cmd.endRendering();
++    });
++    scheduler.GetDynamicState().Invalidate();
++}
++
+ void Ds3Upscaler::RecordRcas(vk::ImageView target, u32 ow, u32 oh, float stops) {
+     EnsureIntermediate(ow, oh);
+     Constants constants{};
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.h
+index e64b616..edd000d 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.h
+@@ -12,6 +12,8 @@
+ // (Adreno 640) FSR 1 costs 5.96 ms at 1080p against 1.18 ms on the AYN Thor, and the suspicion is the compute
+ // path's storage writes (no colour compression, no tiled memory). Its pipelines are made with their results
+ // checked: when they cannot be, the compute path (said). The temporal upscaler's RCAS stays compute.
++// DS3 port (0218): no longer: with GSR 2's fragment pass (vk_gsr2.h) RCAS after it is this fragment RCAS too
++// (FragmentIntermediate, RecordRcasFragment).
+ // DS3 port (0215): DS3_UPSCALER=sharpen, the cheapest of the upscalers for slower GPUs (the Galaxy S10): the
+ // linear stretch and RCAS at the sharpness in one pass (ds3_fsr1.comp/.frag RCAS_STRETCH: RCAS loads the view
+ // bilinearly at each output pixel), compute or, with DS3_UPSCALE_FRAG=1, fragment. Sharpness 0: the blit.
+@@ -63,6 +65,12 @@ public:
+     Output Intermediate(u32 width, u32 height);
+     /// RCAS alone, from the intermediate (written by compute shaders, in General) over `target` (as Record's).
+     void RecordRcas(vk::ImageView target, u32 ow, u32 oh, float stops);
++    /// DS3 port (0218): the same for GSR 2's fragment pass: the fragment path's output-size image (colour attachment
++    /// and sampled; GSR 2 writes it in ColorAttachmentOptimal when RCAS follows), and RCAS from it over `target` as
++    /// RecordFragment's second pass (`target` an AttachmentView in ColorAttachmentOptimal after the caller's barrier;
++    /// the scheduler's dynamic state invalidated). Only with Fragment().
++    Output FragmentIntermediate(u32 width, u32 height);
++    void RecordRcasFragment(vk::ImageView target, u32 ow, u32 oh, float stops);
+ 
+     /// DS3 port (0214): DS3_UPSCALE_FRAG=1 and its pipelines made: Record's fragment path is used.
+     [[nodiscard]] bool Fragment() const noexcept {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp
+index ca12767..40d3f90 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp
+@@ -15,6 +15,8 @@
+ #include "video_core/host_shaders/gsr2_convert_ds3_comp.h"
+ #include "video_core/host_shaders/gsr2_upscale_comp.h"
+ #include "video_core/host_shaders/gsr2_upscale_ds3_comp.h"
++#include "video_core/host_shaders/gsr2_upscale_ds3_frag.h"
++#include "video_core/host_shaders/fs_tri_vert.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_platform.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+@@ -51,6 +53,15 @@ struct GsrUpscaler::Impl {
+     Scheduler& scheduler;
+     vk::Device device;
+     const bool ds3_output; ///< DS3 port (0206): RGBA8 output with the input's alpha; checked pipelines
++    /// DS3 port (0218): the upscale pass also as a fragment shader into colour attachments (asked; made).
++    const bool want_fragment;
++    bool fragment_ok = false;
++    vk::UniqueDescriptorSetLayout upscale_frag_layout;
++    vk::UniquePipelineLayout upscale_frag_pipeline_layout;
++    vk::UniquePipeline upscale_frag_pipeline;
++    /// 0218: the layout each history image was left in by its last use (General after the compute pass or a
++    /// read, ColorAttachmentOptimal after the fragment pass), so that frames of either pass can follow each other.
++    std::array<vk::ImageLayout, 2> history_layout{vk::ImageLayout::eUndefined, vk::ImageLayout::eUndefined};
+ 
+     vk::UniqueDescriptorSetLayout convert_layout, upscale_layout;
+     vk::UniquePipelineLayout convert_pipeline_layout, upscale_pipeline_layout;
+@@ -98,9 +109,9 @@ struct GsrUpscaler::Impl {
+     u32 samples = 0;
+     std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
+ 
+-    Impl(const Instance& instance_, Scheduler& scheduler_, bool ds3_output_)
++    Impl(const Instance& instance_, Scheduler& scheduler_, bool ds3_output_, bool fragment_)
+         : instance{instance_}, scheduler{scheduler_}, device{instance_.GetDevice()},
+-          ds3_output{ds3_output_} {}
++          ds3_output{ds3_output_}, want_fragment{ds3_output_ && fragment_} {}
+ 
+     ~Impl() {
+         if (mdc_image || history_image[0]) {
+@@ -208,10 +219,127 @@ struct GsrUpscaler::Impl {
+                                                        .queryCount = kSlices * kQueries}));
+             period_ns = instance.GetPhysicalDevice().getProperties().limits.timestampPeriod;
+         }
++        // DS3 port (0218): DS3_UPSCALE_FRAG=1: the upscale pass through a render pass too.
++        if (want_fragment) {
++            fragment_ok = MakeFragmentPipeline();
++            std::printf("Upscaler: GSR 2's upscale pass %s\n",
++                        fragment_ok ? "as a fragment shader through a render pass (DS3_UPSCALE_FRAG=1): its output and "
++                                      "its history written as colour attachments"
++                                    : "fragment pipeline could not be made: the compute pass");
++        }
+         pipelines_ok = true;
+         return true;
+     }
+ 
++    /// DS3 port (0218): gsr2_upscale.comp DS3_FRAGMENT drawn as a full-screen triangle (fs_tri.vert) into two colour
++    /// attachments, R8G8B8A8 (the output) and R16G16B16A16 float (the history); inputs at bindings 0, 1, 2 and 5 as
++    /// the compute pass has them. Results checked: false when the driver refuses it.
++    bool MakeFragmentPipeline() {
++        std::array<vk::DescriptorSetLayoutBinding, 4> bindings{};
++        const std::array<u32, 4> numbers{0, 1, 2, 5};
++        for (u32 i = 0; i < 4; ++i) {
++            bindings[i] = {.binding = numbers[i],
++                           .descriptorType = vk::DescriptorType::eCombinedImageSampler,
++                           .descriptorCount = 1,
++                           .stageFlags = vk::ShaderStageFlagBits::eFragment};
++        }
++        auto set = device.createDescriptorSetLayoutUnique({
++            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
++            .bindingCount = u32(bindings.size()),
++            .pBindings = bindings.data(),
++        });
++        if (set.result != vk::Result::eSuccess) {
++            return false;
++        }
++        upscale_frag_layout = std::move(set.value);
++        const vk::PushConstantRange push{vk::ShaderStageFlagBits::eFragment, 0, sizeof(Params)};
++        auto layout = device.createPipelineLayoutUnique({
++            .setLayoutCount = 1,
++            .pSetLayouts = &*upscale_frag_layout,
++            .pushConstantRangeCount = 1,
++            .pPushConstantRanges = &push,
++        });
++        if (layout.result != vk::Result::eSuccess) {
++            return false;
++        }
++        upscale_frag_pipeline_layout = std::move(layout.value);
++        const std::span<const u32> vertex_code(FS_TRI_VERT);
++        const std::span<const u32> fragment_code(GSR2_UPSCALE_DS3_FRAG);
++        auto vertex = device.createShaderModuleUnique({
++            .codeSize = vertex_code.size_bytes(),
++            .pCode = vertex_code.data(),
++        });
++        auto fragment = device.createShaderModuleUnique({
++            .codeSize = fragment_code.size_bytes(),
++            .pCode = fragment_code.data(),
++        });
++        if (vertex.result != vk::Result::eSuccess || fragment.result != vk::Result::eSuccess) {
++            return false;
++        }
++        const std::array stages{
++            vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eVertex,
++                                              .module = *vertex.value,
++                                              .pName = "main"},
++            vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eFragment,
++                                              .module = *fragment.value,
++                                              .pName = "main"},
++        };
++        const std::array formats{vk::Format::eR8G8B8A8Unorm, vk::Format::eR16G16B16A16Sfloat};
++        const vk::PipelineRenderingCreateInfo rendering{
++            .colorAttachmentCount = u32(formats.size()),
++            .pColorAttachmentFormats = formats.data(),
++        };
++        const vk::PipelineVertexInputStateCreateInfo vertex_input{};
++        const vk::PipelineInputAssemblyStateCreateInfo input_assembly{
++            .topology = vk::PrimitiveTopology::eTriangleList,
++        };
++        const vk::PipelineViewportStateCreateInfo viewport_info{};
++        const vk::PipelineRasterizationStateCreateInfo raster{
++            .polygonMode = vk::PolygonMode::eFill,
++            .cullMode = vk::CullModeFlagBits::eNone,
++            .lineWidth = 1.0f,
++        };
++        const vk::PipelineMultisampleStateCreateInfo multisampling{
++            .rasterizationSamples = vk::SampleCountFlagBits::e1,
++        };
++        const vk::PipelineColorBlendAttachmentState blend{
++            .blendEnable = false,
++            .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
++                              vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
++        };
++        const std::array blends{blend, blend};
++        const vk::PipelineColorBlendStateCreateInfo color_blending{
++            .attachmentCount = u32(blends.size()),
++            .pAttachments = blends.data(),
++        };
++        const std::array dynamic_states{vk::DynamicState::eViewportWithCount,
++                                        vk::DynamicState::eScissorWithCount};
++        const vk::PipelineDynamicStateCreateInfo dynamic_info{
++            .dynamicStateCount = u32(dynamic_states.size()),
++            .pDynamicStates = dynamic_states.data(),
++        };
++        auto pipeline = device.createGraphicsPipelineUnique(VK_NULL_HANDLE, {
++            .pNext = &rendering,
++            .stageCount = u32(stages.size()),
++            .pStages = stages.data(),
++            .pVertexInputState = &vertex_input,
++            .pInputAssemblyState = &input_assembly,
++            .pViewportState = &viewport_info,
++            .pRasterizationState = &raster,
++            .pMultisampleState = &multisampling,
++            .pColorBlendState = &color_blending,
++            .pDynamicState = &dynamic_info,
++            .layout = *upscale_frag_pipeline_layout,
++        });
++        if (pipeline.result != vk::Result::eSuccess) {
++            std::printf("Upscaler: GSR 2's fragment upscale pipeline was refused (%s)\n",
++                        vk::to_string(pipeline.result).c_str());
++            return false;
++        }
++        upscale_frag_pipeline = std::move(pipeline.value);
++        return true;
++    }
++
+     void MakeImage(VideoCore::UniqueImage& image, vk::UniqueImageView& view, vk::Format format,
+                    u32 width, u32 height, vk::ImageUsageFlags usage) {
+         view.reset();
+@@ -255,9 +383,12 @@ struct GsrUpscaler::Impl {
+         const auto sampled_storage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled;
+         MakeImage(mdc_image, mdc_view, vk::Format::eR16G16B16A16Sfloat, rw, rh, sampled_storage);
+         MakeImage(ycocg_image, ycocg_view, vk::Format::eR32Uint, rw, rh, sampled_storage);
++        // (0218: written as colour attachments by the fragment pass; storage usage kept for the compute one.)
+         for (u32 i = 0; i < 2; ++i) {
+             MakeImage(history_image[i], history_view[i], vk::Format::eR16G16B16A16Sfloat, ow, oh,
+-                      sampled_storage | vk::ImageUsageFlagBits::eTransferDst);
++                      sampled_storage | vk::ImageUsageFlagBits::eTransferDst |
++                          (fragment_ok ? vk::ImageUsageFlagBits::eColorAttachment : vk::ImageUsageFlags{}));
++            history_layout[i] = vk::ImageLayout::eUndefined;
+         }
+         render_w = rw;
+         render_h = rh;
+@@ -316,6 +447,12 @@ struct GsrUpscaler::Impl {
+         bool clear, ds3_output;
+         vk::QueryPool pool; ///< BB_GSR2_PROFILE, else null
+         u32 query_base;
++        /// 0218: the upscale pass through a render pass, its pipeline, and the layouts the history images were
++        /// left in (history_layout).
++        bool fragment;
++        vk::Pipeline upscale_frag;
++        vk::PipelineLayout upscale_frag_layout;
++        vk::ImageLayout history_write_old, history_read_old;
+     };
+ 
+     /// The frame's state on this thread (pipelines, images, the profile, the history's turn).
+@@ -323,6 +460,9 @@ struct GsrUpscaler::Impl {
+         if (!CreatePipelines()) {
+             return false;
+         }
++        if (frame.fragment && !fragment_ok) {
++            return false; // (the caller asks only when Fragment() says so)
++        }
+         EnsureImages(frame.render_width, frame.render_height, frame.output_width,
+                      frame.output_height);
+         const u32 slice = u32(frames % kSlices);
+@@ -357,6 +497,16 @@ struct GsrUpscaler::Impl {
+         pass.output_width = frame.output_width;
+         pass.output_height = frame.output_height;
+         pass.ds3_output = ds3_output;
++        // 0218: the pass's kind and the history's layouts (written: the colour attachment's or General; read:
++        // General, as the compute pass samples it).
++        pass.fragment = frame.fragment;
++        pass.upscale_frag = *upscale_frag_pipeline;
++        pass.upscale_frag_layout = *upscale_frag_pipeline_layout;
++        pass.history_write_old = history_layout[current];
++        pass.history_read_old = history_layout[previous];
++        history_layout[current] =
++            frame.fragment ? vk::ImageLayout::eColorAttachmentOptimal : vk::ImageLayout::eGeneral;
++        history_layout[previous] = vk::ImageLayout::eGeneral;
+ 
+         Params& params = pass.params;
+         params = {};
+@@ -398,16 +548,23 @@ struct GsrUpscaler::Impl {
+         const auto all = vk::PipelineStageFlagBits2::eAllCommands;
+         const auto compute = vk::PipelineStageFlagBits2::eComputeShader;
+         const auto range = vk::ImageSubresourceRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
++        const auto rw = vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite;
++        const auto rw_all = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
++        // DS3 port (0218): the upscale pass's stage (its reads), and how the history it writes is written: as a
++        // colour attachment by the fragment pass, as a storage image by the compute one.
++        const bool frag = p.fragment;
++        const auto upscale_stage = frag ? vk::PipelineStageFlagBits2::eFragmentShader : compute;
++        const auto history_stage = frag ? vk::PipelineStageFlagBits2::eColorAttachmentOutput : compute;
++        const auto history_access = frag ? vk::AccessFlagBits2::eColorAttachmentWrite : rw;
++        const auto history_layout = frag ? vk::ImageLayout::eColorAttachmentOptimal : vk::ImageLayout::eGeneral;
+ 
+         // The scene, depth and motion writes, and last frame's history use, before this frame.
+         const vk::MemoryBarrier2 inputs{
+             .srcStageMask = all,
+             .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eShaderStorageWrite,
+-            .dstStageMask = compute,
++            .dstStageMask = compute | upscale_stage,
+             .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
+         };
+-        const auto rw = vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite;
+-        const auto rw_all = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+         std::array<vk::ImageMemoryBarrier2, 4> barriers{};
+         // Intermediates and the output: contents are rewritten every frame.
+         barriers[0] = {.srcStageMask = all, .srcAccessMask = rw_all, .dstStageMask = compute,
+@@ -417,14 +574,19 @@ struct GsrUpscaler::Impl {
+         barriers[1] = barriers[0];
+         barriers[1].image = p.ycocg;
+         // The history written this frame (read two frames ago); the one read keeps its contents
+-        // unless this frame starts over (then both are cleared below).
++        // unless this frame starts over (then both are cleared below). (0218: from the layout each was left
++        // in; the fragment pass rewrites its history whole, so it keeps nothing.)
+         barriers[2] = barriers[0];
+-        barriers[2].dstAccessMask = rw;
++        barriers[2].dstStageMask = history_stage;
++        barriers[2].dstAccessMask = history_access;
+         barriers[2].image = p.history_write;
+-        barriers[2].oldLayout = clear ? vk::ImageLayout::eUndefined : vk::ImageLayout::eGeneral;
+-        barriers[3] = barriers[2];
++        barriers[2].oldLayout = clear || frag ? vk::ImageLayout::eUndefined : p.history_write_old;
++        barriers[2].newLayout = history_layout;
++        barriers[3] = barriers[0];
++        barriers[3].dstStageMask = upscale_stage;
+         barriers[3].dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead;
+         barriers[3].image = p.history_read;
++        barriers[3].oldLayout = clear ? vk::ImageLayout::eUndefined : p.history_read_old;
+         if (clear) {
+             // No stale or uninitialized history (NaN would survive a zero weight).
+             for (auto* b : {&barriers[2], &barriers[3]}) {
+@@ -443,12 +605,12 @@ struct GsrUpscaler::Impl {
+             }
+             const std::array<vk::ImageMemoryBarrier2, 2> cleared{{
+                 {.srcStageMask = vk::PipelineStageFlagBits2::eClear,
+-                 .srcAccessMask = vk::AccessFlagBits2::eTransferWrite, .dstStageMask = compute,
+-                 .dstAccessMask = rw, .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+-                 .newLayout = vk::ImageLayout::eGeneral,
++                 .srcAccessMask = vk::AccessFlagBits2::eTransferWrite, .dstStageMask = history_stage,
++                 .dstAccessMask = history_access, .oldLayout = vk::ImageLayout::eTransferDstOptimal,
++                 .newLayout = history_layout,
+                  .image = p.history_write, .subresourceRange = range},
+                 {.srcStageMask = vk::PipelineStageFlagBits2::eClear,
+-                 .srcAccessMask = vk::AccessFlagBits2::eTransferWrite, .dstStageMask = compute,
++                 .srcAccessMask = vk::AccessFlagBits2::eTransferWrite, .dstStageMask = upscale_stage,
+                  .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
+                  .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                  .newLayout = vk::ImageLayout::eGeneral,
+@@ -489,11 +651,46 @@ struct GsrUpscaler::Impl {
+         const vk::MemoryBarrier2 converted{
+             .srcStageMask = compute,
+             .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+-            .dstStageMask = compute,
++            .dstStageMask = upscale_stage,
+             .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
+         };
+         cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &converted});
+-        {
++        if (frag) {
++            // 0218: one render pass, the output (the back buffer or RCAS's input, ColorAttachmentOptimal after the
++            // caller's barrier) and this frame's history as its two colour attachments; every pixel of both is
++            // drawn once (the full-screen triangle), so nothing is loaded.
++            const std::array<vk::RenderingAttachmentInfo, 2> attachments{{
++                {.imageView = p.output,
++                 .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
++                 .loadOp = vk::AttachmentLoadOp::eDontCare,
++                 .storeOp = vk::AttachmentStoreOp::eStore},
++                {.imageView = p.history_write_view,
++                 .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
++                 .loadOp = vk::AttachmentLoadOp::eDontCare,
++                 .storeOp = vk::AttachmentStoreOp::eStore},
++            }};
++            cmd.beginRendering({
++                .renderArea = {{0, 0}, {p.output_width, p.output_height}},
++                .layerCount = 1,
++                .colorAttachmentCount = u32(attachments.size()),
++                .pColorAttachments = attachments.data(),
++            });
++            const std::array<vk::DescriptorImageInfo, 4> infos{
++                image(p.linear, p.history_read_view), image(p.linear, p.mdc_view),
++                image(p.nearest, p.ycocg_view), image(p.linear, p.color)};
++            const std::array<vk::WriteDescriptorSet, 4> writes{
++                write(0, sampled, &infos[0]), write(1, sampled, &infos[1]),
++                write(2, sampled, &infos[2]), write(5, sampled, &infos[3])};
++            cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, p.upscale_frag);
++            cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, p.upscale_frag_layout, 0, writes);
++            cmd.pushConstants(p.upscale_frag_layout, vk::ShaderStageFlagBits::eFragment, 0,
++                              sizeof(p.params), &p.params);
++            cmd.setViewportWithCount(vk::Viewport{0.0f, 0.0f, float(p.output_width),
++                                                  float(p.output_height), 0.0f, 1.0f});
++            cmd.setScissorWithCount(vk::Rect2D{{0, 0}, {p.output_width, p.output_height}});
++            cmd.draw(3, 1, 0, 0);
++            cmd.endRendering();
++        } else {
+             // (DS3 port, 0206: binding 5, the colour input's alpha for an RGBA8 output.)
+             const std::array<vk::DescriptorImageInfo, 6> infos{
+                 image(p.linear, p.history_read_view), image(p.linear, p.mdc_view),
+@@ -531,12 +728,17 @@ struct GsrUpscaler::Impl {
+             return false;
+         }
+         scheduler.Record([pass](vk::CommandBuffer cmd) { Emit(cmd, pass); });
++        if (pass.fragment) {
++            // 0218: the guest pipelines' dynamic state is emitted again after this pass's own viewport and
++            // scissor (as vk_ds3_upscale.cpp's fragment passes).
++            scheduler.GetDynamicState().Invalidate();
++        }
+         return true;
+     }
+ };
+ 
+-GsrUpscaler::GsrUpscaler(const Instance& instance, Scheduler& scheduler, bool ds3_output)
+-    : impl{std::make_unique<Impl>(instance, scheduler, ds3_output)} {}
++GsrUpscaler::GsrUpscaler(const Instance& instance, Scheduler& scheduler, bool ds3_output, bool fragment)
++    : impl{std::make_unique<Impl>(instance, scheduler, ds3_output, fragment)} {}
+ 
+ GsrUpscaler::~GsrUpscaler() = default;
+ 
+@@ -552,4 +754,8 @@ bool GsrUpscaler::Ready() {
+     return impl->CreatePipelines();
+ }
+ 
++bool GsrUpscaler::Fragment() const noexcept {
++    return impl->fragment_ok;
++}
++
+ } // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.h b/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.h
+index 7e631e0..c273c34 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.h
+@@ -24,18 +24,25 @@ public:
+     /// an R8G8B8A8 output (the game's back buffer, or RCAS's input) with the colour input's alpha
+     /// (gsr2_upscale.comp DS3_OUTPUT), and its pipelines are made with their results checked (Ready).
+     /// 0211: its convert pass takes the motion image's z as a history rejection (gsr2_convert.comp DS3_REJECT).
+-    GsrUpscaler(const Instance& instance, Scheduler& scheduler, bool ds3_output = false);
++    /// DS3 port (0218): `fragment` (with `ds3_output`; DS3_UPSCALE_FRAG=1): the upscale pass is also made as a
++    /// fragment shader (gsr2_upscale.comp DS3_FRAGMENT, a full-screen triangle) writing its output and the history
++    /// as two colour attachments in one render pass, for frames whose Frame::fragment asks for it (Fragment()).
++    /// The history images then have colour attachment usage too; the convert pass stays compute.
++    GsrUpscaler(const Instance& instance, Scheduler& scheduler, bool ds3_output = false, bool fragment = false);
+     ~GsrUpscaler();
+ 
+     struct Frame {
+         vk::CommandBuffer cmdbuf;
+         /// Views in General layout: color and depth (depth aspect) sampled, motion (RG16F)
+         /// sampled, output (RGBA16F) written. Color and depth may be larger than the scene.
++        /// 0218: with `fragment`, `output` is a colour-attachment view (R8G8B8A8) in ColorAttachmentOptimal after
++        /// the caller's barrier for colour attachment writes, and stays so.
+         vk::ImageView color, depth, motion, output;
+         u32 render_width, render_height, output_width, output_height;
+         std::array<float, 2> jitter; ///< FSR's convention: pixels, the projection's shift
+         float vertical_fov;          ///< radians
+         bool camera_still, reset;
++        bool fragment = false; ///< 0218: the upscale pass through a render pass (Fragment() must be true)
+     };
+ 
+     /// Records both passes into `frame.cmdbuf`; the output stays in General. False when the
+@@ -46,6 +53,8 @@ public:
+     bool RecordScheduled(const Frame& frame);
+     /// DS3 port (0206): makes the pipelines now; false when they cannot be made.
+     bool Ready();
++    /// DS3 port (0218): the fragment upscale pipeline was asked for and made (after Ready).
++    [[nodiscard]] bool Fragment() const noexcept;
+ 
+ private:
+     struct Impl;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 1eccb3d..d7caa3e 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -8529,8 +8529,11 @@ void Rasterizer::Ds3StretchView(const char* why) {
+     }
+     // DS3 port (0214): DS3_UPSCALE_FRAG=1: FSR 1 (not the debug view, not GSR 2) through render passes, the
+     // target as a colour attachment (it is the UI's render target too).
++    // 0218: GSR 2 too, when its fragment upscale pipeline was made: its upscale pass writes the target (or RCAS's
++    // input) as a colour attachment, and RCAS is FSR 1's fragment RCAS.
+     vk::ImageView attachment_view{};
+-    if (spatial && !debug && !temporal && ds3_upscaler->Fragment() &&
++    const bool gsr2_fragment = temporal && ds3_temporal && ds3_temporal->Gsr2Fragment();
++    if (spatial && !debug && (!temporal || gsr2_fragment) && ds3_upscaler->Fragment() &&
+         (image->usage_flags & vk::ImageUsageFlagBits::eColorAttachment)) {
+         attachment_view = ds3_upscaler->AttachmentView(image->GetImage(), image->image_uid, format);
+     }
+@@ -8541,6 +8544,9 @@ void Rasterizer::Ds3StretchView(const char* why) {
+     // (Profiler labels by the string's address: one per method.)
+     const Runtime::TransferMark mark{runtime,
+                                      debug        ? "view upscale (motion debug view, FSR 1)"
++                                     : temporal && fragment
++                                         ? (stops >= 0 ? "view upscale (GSR 2 + RCAS, fragment)"
++                                                       : "view upscale (GSR 2, fragment)")
+                                      : temporal   ? (stops >= 0 ? "view upscale (GSR 2 + RCAS)"
+                                                                 : "view upscale (GSR 2)")
+                                      : !spatial   ? "view stretch"
+@@ -8648,17 +8654,30 @@ void Rasterizer::Ds3StretchView(const char* why) {
+     } else if (temporal) {
+         // 0206: GSR 2 over the whole target (a storage image): straight into it without sharpening, else
+         // into FSR 1's output-size image and RCAS from there into the target.
+-        runtime.Transit(image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+-                        vk::AccessFlagBits2::eShaderStorageWrite);
++        // 0218: with `fragment`, the same through render passes: the target as a colour attachment, GSR 2's upscale
++        // pass into it (or into the fragment path's output-size image), RCAS as FSR 1's fragment RCAS.
++        if (fragment) {
++            runtime.Transit(image, vk::ImageLayout::eColorAttachmentOptimal,
++                            vk::PipelineStageFlagBits2::eColorAttachmentOutput,
++                            vk::AccessFlagBits2::eColorAttachmentWrite);
++        } else {
++            runtime.Transit(image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
++                            vk::AccessFlagBits2::eShaderStorageWrite);
++        }
+         runtime.FlushBarriers();
+         const bool sharpen = stops >= 0;
+         const Ds3Upscaler::Output mid =
+-            sharpen ? ds3_upscaler->Intermediate(Ds3DisplayWidth, Ds3DisplayHeight) : Ds3Upscaler::Output{};
++            !sharpen  ? Ds3Upscaler::Output{}
++            : fragment ? ds3_upscaler->FragmentIntermediate(Ds3DisplayWidth, Ds3DisplayHeight)
++                       : ds3_upscaler->Intermediate(Ds3DisplayWidth, Ds3DisplayHeight);
+         gsr_done = ds3_temporal->RecordGsr2(*temp->view, motion.depth_view, w, h,
+-                                            sharpen ? mid.view : target_view, mid.image, Ds3DisplayWidth,
+-                                            Ds3DisplayHeight, motion.reprojection, reset);
++                                            sharpen ? mid.view : (fragment ? attachment_view : target_view),
++                                            mid.image, Ds3DisplayWidth, Ds3DisplayHeight, motion.reprojection,
++                                            reset, fragment);
+         if (gsr_done) {
+-            if (sharpen) {
++            if (sharpen && fragment) {
++                ds3_upscaler->RecordRcasFragment(attachment_view, Ds3DisplayWidth, Ds3DisplayHeight, stops);
++            } else if (sharpen) {
+                 ds3_upscaler->RecordRcas(target_view, Ds3DisplayWidth, Ds3DisplayHeight, stops);
+             }
+             ++ds3_counts.temporal;
+@@ -8666,8 +8685,14 @@ void Rasterizer::Ds3StretchView(const char* why) {
+             ds3_temporal_size = {w, h};
+             ds3_temporal_ran = true;
+         } else {
+-            // (Not expected after Ds3PrepareMotion.) FSR 1 from the copy instead.
++            // (Not expected after Ds3PrepareMotion.) FSR 1 from the copy instead (compute: the target a storage
++            // image again).
+             ++ds3_counts.temporal_fallbacks;
++            if (fragment) {
++                runtime.Transit(image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
++                                vk::AccessFlagBits2::eShaderStorageWrite);
++                runtime.FlushBarriers();
++            }
+             copy_from_general(true);
+             ds3_upscaler->Record(*temp->view, w, h, target_view, Ds3DisplayWidth, Ds3DisplayHeight,
+                                  stops);
+@@ -8728,6 +8753,7 @@ void Rasterizer::Ds3StretchView(const char* why) {
+     ++ds3_counts.stretches;
+     const bool fsr1 = spatial && !debug_view && !gsr_done;
+     const char* method = debug_view  ? "the motion debug view by FSR 1"
++                         : gsr_done && fragment ? (stops >= 0 ? "GSR 2 + RCAS (fragment)" : "GSR 2 (fragment)")
+                          : gsr_done   ? (stops >= 0 ? "GSR 2 + RCAS" : "GSR 2")
+                          : !spatial   ? (linear ? "linear" : "nearest")
+                          : sharpen_only ? (fragment ? "linear + RCAS (fragment)" : "linear + RCAS")
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 53cd50a..94586a1 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -652,7 +652,8 @@ if [ "$game_kind" = ds3 ] && [ "${1:-game}" = game ]; then
+         elif [ "$ds3_upscaler" = sharpen ]; then
+             echo "Upscaler: sharpen, the linear stretch from $DS3_VIEW_STRETCH to 1920x1080 + RCAS at sharpness $ds3_sharpness (ds3_upscaler, sharpness)$([ "${DS3_UPSCALE_FRAG:-}" = 1 ] && echo "; DS3_UPSCALE_FRAG=1: a fragment shader")"
+         elif [ "$ds3_upscaler" = temporal ]; then
+-            echo "Upscaler: temporal, GSR 2 from $DS3_VIEW_STRETCH to 1920x1080, sharpness $ds3_sharpness, jitter ${DS3_JITTER:-auto}, the game's antialiasing $([ "${DS3_TEMPORAL_AA:-}" = keep ] && echo "kept (DS3_TEMPORAL_AA=keep)" || echo "off while it runs") (ds3_upscaler, sharpness)"
++            # 0218: with DS3_UPSCALE_FRAG=1 (the default, set below) GSR 2's upscale pass and RCAS go through render passes.
++            echo "Upscaler: temporal, GSR 2 from $DS3_VIEW_STRETCH to 1920x1080, sharpness $ds3_sharpness, jitter ${DS3_JITTER:-auto}, the game's antialiasing $([ "${DS3_TEMPORAL_AA:-}" = keep ] && echo "kept (DS3_TEMPORAL_AA=keep)" || echo "off while it runs") (ds3_upscaler, sharpness)$([ "${DS3_UPSCALE_FRAG:-1}" = 1 ] && echo "; its output through a render pass (DS3_UPSCALE_FRAG)")"
+         else
+             echo "Upscaler: off, the linear stretch from $DS3_VIEW_STRETCH to 1920x1080 (ds3_upscaler=sharpen: + RCAS; spatial: FSR 1; temporal: GSR 2)"
+         fi

@@ -1,0 +1,486 @@
+From 79dc5ee2a213e8638119c71a2115c18618953cf5 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Tue, 1 Dec 2026 01:24:38 +0800
+Subject: [PATCH] DS3 port (0325, 0323 v3): DS3_GBUF_PRIME_TEST primes from a
+ depth snapshot: q181t showed 28 draws a frame outside the G-buffer writing
+ its depth after it, so the frame-end depth is not the G-buffer's. Before the
+ first pass after a G-buffer pass that uses its depth image, the depth aspect
+ is copied into a private snapshot image; a primed frame (1: alternate, 3:
+ three of four) copies it back before the first G-buffer segment, which then
+ loads depth (stencil still cleared). 4: both copies every frame, depth still
+ cleared (the copies' control arm). The copies have their own GPU profiler
+ labels. Per window: first segments cleared/primed, snapshots, copies back,
+ G-buffer draws by the game's compare op; once: the outside writers' shaders
+
+---
+ .../renderer_vulkan/vk_rasterizer.cpp         | 224 ++++++++++++++++--
+ .../renderer_vulkan/vk_rasterizer.h           |   2 +
+ .../renderer_vulkan/vk_scheduler.cpp          |  29 +--
+ gpu/shim/ds3_gbuf_prime.h                     |  75 +++---
+ 4 files changed, 258 insertions(+), 72 deletions(-)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 1867237..5cd80bc 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -2187,6 +2187,23 @@ Ds3StencilLog ds3_stencil_log;
+ /// one draw on the same thread), and the G-buffer's depth image.
+ bool ds3_prime_draw = false;
+ VideoCore::ImageId ds3_prime_depth{};
++/// DS3 port (0325): the private depth snapshot (created once, for the first G-buffer depth seen; never in the
++/// texture cache), its layout, whether a G-buffer pass ran since the last snapshot (one is due), whether it holds
++/// the last G-buffer depth of that image (valid until a first G-buffer segment uses it), and the priming run.
++struct Ds3PrimeSnapshot {
++    std::unique_ptr<VideoCore::UniqueImage> image;
++    vk::Format format{};
++    vk::Extent3D extent{};
++    u32 layers = 0;
++    vk::ImageLayout layout = vk::ImageLayout::eUndefined;
++    VideoCore::ImageId source{};
++    VideoCore::ImageId taken_from{};
++    bool pending = false;
++    bool valid = false;
++    u32 run = ~0u; ///< primed first segments since the last cleared one (~0u: none usable yet)
++    bool mismatch_logged = false;
++};
++Ds3PrimeSnapshot ds3_prime_snapshot;
+ /// The compare op with equality included (LESS -> LESS_OR_EQUAL, GREATER -> GREATER_OR_EQUAL), others as they are.
+ vk::CompareOp Ds3PrimeRelax(vk::CompareOp op) {
+     return op == vk::CompareOp::eLess      ? vk::CompareOp::eLessOrEqual
+@@ -2256,12 +2273,9 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
+     if (Ds3GbufPrime::Mode() != 0) [[unlikely]] {
+         const bool depth_test = regs.depth_control.depth_enable && regs.depth_buffer.DepthValid();
+         ds3_prime_draw = std::popcount(key.mrt_mask) == 5 && db_desc.first && depth_test;
++        const auto op = LiverpoolToVK::CompareOp(regs.depth_control.depth_func);
+         if (ds3_prime_draw) {
+-            const auto op = LiverpoolToVK::CompareOp(regs.depth_control.depth_func);
+-            (op == vk::CompareOp::eLess      ? Ds3GbufPrime::relaxed_less
+-             : op == vk::CompareOp::eGreater ? Ds3GbufPrime::relaxed_greater
+-                                             : Ds3GbufPrime::kept)
+-                .fetch_add(1, std::memory_order_relaxed);
++            Ds3GbufPrime::ops[u32(op) & 7u].fetch_add(1, std::memory_order_relaxed);
+             if (db_desc.first != ds3_prime_depth) {
+                 if (ds3_prime_depth) {
+                     Ds3GbufPrime::depth_changes.fetch_add(1, std::memory_order_relaxed);
+@@ -2281,6 +2295,23 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
+         } else if (db_desc.first && db_desc.first == ds3_prime_depth && depth_test &&
+                    regs.depth_control.depth_write_enable) {
+             Ds3GbufPrime::other_writes.fetch_add(1, std::memory_order_relaxed);
++            // The first 12 distinct (vs, ps, targets) of them, once each.
++            static std::array<std::array<u64, 3>, 12> seen{};
++            static u32 num_seen = 0;
++            const auto* fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++            const std::array<u64, 3> what = {pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
++                                             fs ? fs->pgm_hash : 0, u64(key.mrt_mask)};
++            if (num_seen < seen.size() &&
++                std::find(seen.begin(), seen.begin() + num_seen, what) == seen.begin() + num_seen) {
++                seen[num_seen++] = what;
++                std::printf("Depth prime (DS3_GBUF_PRIME_TEST): a draw outside the G-buffer writes its depth: vs "
++                            "%016llx ps %016llx, %d colour targets (mask %#llx), depth func %s, stencil %s, frame "
++                            "%u\n",
++                            static_cast<unsigned long long>(what[0]), static_cast<unsigned long long>(what[1]),
++                            std::popcount(key.mrt_mask), static_cast<unsigned long long>(what[2]),
++                            vk::to_string(op).c_str(), regs.depth_control.stencil_enable ? "on" : "off",
++                            unsigned(BbStats::frame_number.load(std::memory_order_relaxed)));
++            }
+         }
+     }
+     // DS3 port (0236): DS3_TEMPORAL_DYNMASK_LOG=1: the draws' stencil states (Ds3StencilLog).
+@@ -4512,6 +4543,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+             pass_counts.empty_kept_open += scheduler.IsRendering() ? 1 : 0;
+         }
+     } else {
++        Ds3PrimeBeforePass(state); // DS3 port (0325, DS3_GBUF_PRIME_TEST; nothing when off)
+         NotePassBegin(state);
+         MarkPass(pipeline, state);
+         if (Ds3PassAudit::On()) [[unlikely]] {
+@@ -4967,6 +4999,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
+             pass_counts.empty_kept_open += scheduler.IsRendering() ? 1 : 0;
+         }
+     } else {
++        Ds3PrimeBeforePass(state); // DS3 port (0325, DS3_GBUF_PRIME_TEST; nothing when off)
+         NotePassBegin(state);
+         MarkPass(pipeline, state);
+         if (Ds3PassAudit::On()) [[unlikely]] {
+@@ -5853,27 +5886,31 @@ void Rasterizer::PrintPassStats() {
+         last_passes = passes;
+         last_attachments = attachments;
+     }
+-    // DS3 port (0323): DS3_GBUF_PRIME_TEST (ds3_gbuf_prime.h).
++    // DS3 port (0323-0325): DS3_GBUF_PRIME_TEST (ds3_gbuf_prime.h).
+     if (const u32 prime = Ds3GbufPrime::Mode(); prime != 0) {
+         namespace P = Ds3GbufPrime;
+-        static std::array<u64, 8> last{};
+-        const std::array<u64, 8> now = {
+-            P::first_segments.load(std::memory_order_relaxed), P::depth_loads.load(std::memory_order_relaxed),
+-            P::relaxed_less.load(std::memory_order_relaxed),   P::relaxed_greater.load(std::memory_order_relaxed),
+-            P::kept.load(std::memory_order_relaxed),           P::other_writes.load(std::memory_order_relaxed),
++        static std::array<u64, 16> last{};
++        std::array<u64, 16> now = {
++            P::first_segments.load(std::memory_order_relaxed), P::cleared.load(std::memory_order_relaxed),
++            P::depth_loads.load(std::memory_order_relaxed),    P::snapshots.load(std::memory_order_relaxed),
++            P::copies_back.load(std::memory_order_relaxed),    P::other_writes.load(std::memory_order_relaxed),
+             P::other_clears.load(std::memory_order_relaxed),   P::depth_changes.load(std::memory_order_relaxed),
+         };
++        for (u32 i = 0; i < 8; ++i) {
++            now[8 + i] = P::ops[i].load(std::memory_order_relaxed);
++        }
++        const auto n = [&](u32 i) { return static_cast<unsigned long long>(now[i] - last[i]); };
+         const auto d = [&](u32 i) { return per(now[i] - last[i]); };
+-        const u64 firsts = now[0] - last[0], primed = now[1] - last[1];
+-        std::printf("  DS3_GBUF_PRIME_TEST=%u: first G-buffer segments in the window: %llu cleared, %llu primed "
+-                    "(%.0f%% primed)\n",
+-                    prime, static_cast<unsigned long long>(firsts - primed), static_cast<unsigned long long>(primed),
+-                    firsts ? 100.0 * double(primed) / double(firsts) : 0.0);
+-        std::printf("  DS3_GBUF_PRIME_TEST=%u: %.2f G-buffer first segments, %.2f with depth loaded (not cleared); "
+-                    "G-buffer draws relaxed %.1f LESS->LEQUAL, %.1f GREATER->GEQUAL, %.1f op kept; outside the "
+-                    "G-buffer %.2f draws wrote its depth, %.2f passes cleared it; depth image changed %llu times\n",
+-                    prime, d(0), d(1), d(2), d(3), d(4), d(5), d(6),
+-                    static_cast<unsigned long long>(now[7] - last[7]));
++        const u64 firsts = now[0] - last[0];
++        std::printf("  DS3_GBUF_PRIME_TEST=%u: first G-buffer segments %llu: %llu cleared, %llu primed (%.0f%% "
++                    "primed); %llu depth snapshots, %llu copies back; outside the G-buffer %.2f draws a frame "
++                    "wrote its depth, %.2f passes cleared it; depth image changed %llu times\n",
++                    prime, n(0), n(1), n(2), firsts ? 100.0 * double(now[2] - last[2]) / double(firsts) : 0.0,
++                    n(3), n(4), d(5), d(6), n(7));
++        std::printf("  DS3_GBUF_PRIME_TEST=%u: G-buffer draws a frame by the game's depth compare: never %.1f, less "
++                    "%.1f, equal %.1f, lequal %.1f, greater %.1f, notequal %.1f, gequal %.1f, always %.1f (less and "
++                    "greater are relaxed to include equality)\n",
++                    prime, d(8), d(9), d(10), d(11), d(12), d(13), d(14), d(15));
+         last = now;
+     }
+     // Who ended the passes begun again with the same state: the caller of EndRendering and its
+@@ -12547,6 +12584,151 @@ void Rasterizer::MarkPass(const GraphicsPipeline* pipeline, const RenderState& s
+     profiler->Mark(PassLabelKey(pipeline, state), [&] { return PassLabelText(pipeline, state); });
+ }
+ 
++void Rasterizer::Ds3PrimeBeforePass(const RenderState& state) {
++    // DS3 port (0325, DS3_GBUF_PRIME_TEST=1|3|4; measurement only, ds3_gbuf_prime.h). Before the pass label, outside
++    // any render pass: the snapshot of the G-buffer's depth before the first later pass on that image, and on a primed
++    // frame (or every frame at 4) its copy back before the first G-buffer segment. Not for scene proxies.
++    const u32 mode = Ds3GbufPrime::Mode();
++    if (mode == 0 || mode == 2 || !db_desc.first || push_data.scene_size != 0 ||
++        !scheduler.WillBeginRendering(state)) [[likely]] {
++        return;
++    }
++    const auto& db = state.depth_stencil_attachment;
++    if (!db.has_depth || !db.image_view) {
++        return;
++    }
++    u32 colors = 0;
++    for (u32 i = 0; i < state.num_color_attachments; ++i) {
++        colors += state.color_attachments[i].image_view ? 1u : 0u;
++    }
++    const bool gbuffer = colors == 5;
++    auto& snap = ds3_prime_snapshot;
++    if (!gbuffer && (!snap.pending || db_desc.first != snap.source)) {
++        return;
++    }
++    auto& image = texture_cache.GetImage(db_desc.first);
++    const auto& ci = image.backing->image.image_ci;
++    if (!(image.aspect_mask & vk::ImageAspectFlagBits::eDepth)) {
++        return;
++    }
++    if (!snap.image) {
++        auto info = ci;
++        info.pNext = nullptr;
++        info.flags = {};
++        info.mipLevels = 1;
++        info.usage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst;
++        info.initialLayout = vk::ImageLayout::eUndefined;
++        snap.image = std::make_unique<VideoCore::UniqueImage>(instance.GetDevice(), instance.GetAllocator());
++        snap.image->Create(info);
++        snap.format = ci.format;
++        snap.extent = ci.extent;
++        snap.layers = ci.arrayLayers;
++        std::printf("Depth prime (DS3_GBUF_PRIME_TEST): snapshot image %ux%u %s, %u layers\n", ci.extent.width,
++                    ci.extent.height, vk::to_string(ci.format).c_str(), ci.arrayLayers);
++    }
++    if (snap.format != ci.format || snap.extent != ci.extent || snap.layers != ci.arrayLayers) {
++        if (!snap.mismatch_logged) {
++            snap.mismatch_logged = true;
++            std::printf("Depth prime (DS3_GBUF_PRIME_TEST): a depth image of another size or format (%ux%u %s): "
++                        "not primed\n",
++                        ci.extent.width, ci.extent.height, vk::to_string(ci.format).c_str());
++        }
++        return;
++    }
++    const vk::ImageAspectFlags all_aspects = image.aspect_mask;
++    const vk::ImageCopy region = {
++        .srcSubresource = {vk::ImageAspectFlagBits::eDepth, 0, 0, ci.arrayLayers},
++        .srcOffset = {},
++        .dstSubresource = {vk::ImageAspectFlagBits::eDepth, 0, 0, ci.arrayLayers},
++        .dstOffset = {},
++        .extent = {ci.extent.width, ci.extent.height, 1},
++    };
++    const auto snap_to = [&](vk::ImageLayout layout, vk::AccessFlags2 access) {
++        runtime.AddImageBarrier(vk::ImageMemoryBarrier2{
++            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
++            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
++            .dstStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
++            .dstAccessMask = access,
++            .oldLayout = snap.layout,
++            .newLayout = layout,
++            .image = snap.image->image,
++            .subresourceRange = {all_aspects, 0, 1, 0, ci.arrayLayers},
++        });
++        snap.layout = layout;
++    };
++    // The game's depth back in the layout the pass expects (as BeginRenderingFull left it).
++    const auto image_back = [&] {
++        runtime.Transit(&image, db.image_layout,
++                        vk::PipelineStageFlagBits2::eEarlyFragmentTests |
++                            vk::PipelineStageFlagBits2::eLateFragmentTests,
++                        vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
++                            vk::AccessFlagBits2::eDepthStencilAttachmentRead);
++        runtime.FlushBarriers();
++    };
++    if (!gbuffer) {
++        // The first pass after a G-buffer pass on its depth image: the G-buffer's depth, before anything else writes it.
++        scheduler.EndRendering();
++        {
++            Runtime::TransferMark mark{runtime, "DS3 gbuf prime: depth snapshot", image};
++            runtime.Transit(&image, vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eAllTransfer,
++                            vk::AccessFlagBits2::eTransferRead);
++            snap_to(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite);
++            runtime.FlushBarriers();
++            scheduler.Record([src = vk::Image(image.backing->image), dst = snap.image->image,
++                              region](vk::CommandBuffer cmdbuf) {
++                cmdbuf.copyImage(src, vk::ImageLayout::eTransferSrcOptimal, dst,
++                                 vk::ImageLayout::eTransferDstOptimal, region);
++            });
++            image_back();
++        }
++        snap.pending = false;
++        snap.valid = true;
++        snap.taken_from = db_desc.first;
++        Ds3GbufPrime::snapshots.fetch_add(1, std::memory_order_relaxed);
++        return;
++    }
++    // A G-buffer pass: a snapshot is due at the next pass that uses its depth image otherwise.
++    snap.pending = true;
++    snap.source = db_desc.first;
++    if (!db.depth_clear) {
++        return;
++    }
++    // The frame's first G-buffer segment (it clears depth). Primed after a cleared one, at most 1 (mode 1) or 3
++    // (mode 3) in a row; never at 4.
++    Ds3GbufPrime::first_segments.fetch_add(1, std::memory_order_relaxed);
++    const bool usable = snap.valid && snap.taken_from == db_desc.first;
++    const u32 limit = mode == 1 ? 1u : mode == 3 ? 3u : 0u;
++    if (!usable) {
++        snap.run = ~0u;
++    }
++    const bool prime = usable && snap.run < limit;
++    snap.run = prime ? snap.run + 1 : 0u;
++    if (usable && (prime || mode == 4)) {
++        scheduler.EndRendering();
++        {
++            Runtime::TransferMark mark{runtime, "DS3 gbuf prime: depth copy back", image};
++            runtime.Transit(&image, vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eAllTransfer,
++                            vk::AccessFlagBits2::eTransferWrite);
++            snap_to(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
++            runtime.FlushBarriers();
++            scheduler.Record([src = snap.image->image, dst = vk::Image(image.backing->image),
++                              region](vk::CommandBuffer cmdbuf) {
++                cmdbuf.copyImage(src, vk::ImageLayout::eTransferSrcOptimal, dst,
++                                 vk::ImageLayout::eTransferDstOptimal, region);
++            });
++            image_back();
++        }
++        Ds3GbufPrime::copies_back.fetch_add(1, std::memory_order_relaxed);
++    }
++    snap.valid = false;
++    if (prime) {
++        Ds3GbufPrime::load_hint = true; // taken by the scheduler.BeginRendering that follows
++        Ds3GbufPrime::depth_loads.fetch_add(1, std::memory_order_relaxed);
++    } else {
++        Ds3GbufPrime::cleared.fetch_add(1, std::memory_order_relaxed);
++    }
++}
++
+ void Rasterizer::AuditPass(const GraphicsPipeline* pipeline, const RenderState& state) {
+     // DS3 port (0256, DS3_PASS_AUDIT; vk_ds3_pass_audit.h): the pass about to begin, under the GPU
+     // profiler's label, with its targets' formats (the bytes its load-op clears write).
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 201bed1..1525c61 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -494,6 +494,8 @@ private:
+     void NoteFrameStart();
+     /// BB_GPU_PROFILE: a timestamp where a render pass starts (vk_gpu_profiler.h).
+     void MarkPass(const GraphicsPipeline* pipeline, const RenderState& state);
++    /// DS3 port (0325, DS3_GBUF_PRIME_TEST; measurement only): the depth snapshot and its copy back around passes.
++    void Ds3PrimeBeforePass(const RenderState& state);
+     /// DS3 port (0256): the GPU profiler's label of the pass `state` begins (key and text), shared
+     /// with DS3_PASS_AUDIT (vk_ds3_pass_audit.h): AuditPass before the begin, AuditDraw after it.
+     u64 PassLabelKey(const GraphicsPipeline* pipeline, const RenderState& state);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+index 568199c..f022060 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -243,8 +243,6 @@ static u32 GbufClearMode() {
+ namespace {
+ /// DS3 port (0323, DS3_GBUF_PRIME_TEST): the depth view of the last G-buffer first segment.
+ vk::ImageView ds3_prime_view{};
+-/// DS3 port (0324): primed first segments since the last cleared one with that view (~0u: none cleared yet).
+-u32 ds3_prime_run = ~0u;
+ } // namespace
+ 
+ bool Scheduler::BeginRendering(const RenderState& new_state, bool allow_prepass_segment) {
+@@ -252,6 +250,8 @@ bool Scheduler::BeginRendering(const RenderState& new_state, bool allow_prepass_
+     const u32 overwrite = std::exchange(pass_overwrite_hint, 0u);
+     // DS3 port (0256, DS3_PASS_AUDIT): so is the draw's audit label (never set when it is off).
+     const bool audit_meta = std::exchange(pass_audit_pending, false);
++    // DS3 port (0325, DS3_GBUF_PRIME_TEST): so is the rasterizer's word that this pass starts from copied-back depth.
++    const bool prime_hint = std::exchange(Ds3GbufPrime::load_hint, false);
+     if (is_rendering && render_state == new_state) {
+         return false;
+     }
+@@ -363,32 +363,19 @@ bool Scheduler::BeginRendering(const RenderState& new_state, bool allow_prepass_
+     color_dont_care -= num_in_pass_clears; // DS3 port (0321): cleared, in the pass
+     color_clear += num_in_pass_clears;
+     const auto& db = render_state.depth_stencil_attachment;
+-    // DS3 port (0323, DS3_GBUF_PRIME_TEST=1; measurement only, not exact: ds3_gbuf_prime.h): the G-buffer segment
+-    // that clears depth (5 colour targets + depth: the frame's first) loads the previous frame's depth instead.
+-    // Stencil keeps its clear (its own load op). The view is remembered to count clears of it by other passes.
+-    bool prime_depth = false;
+-    if (const u32 prime = Ds3GbufPrime::Mode(); prime != 0 && !resume) [[unlikely]] {
++    // DS3 port (0323-0325, DS3_GBUF_PRIME_TEST; measurement only, not exact: ds3_gbuf_prime.h): the rasterizer
++    // copied the previous frame's G-buffer depth back into this first G-buffer segment's depth image (a primed
++    // frame): depth loads instead of clearing. Stencil keeps its clear (its own load op). Clears of the G-buffer's
++    // depth view by other passes are counted.
++    const bool prime_depth = prime_hint && !resume && db.has_depth && db.depth_clear;
++    if (Ds3GbufPrime::Mode() != 0 && !resume) [[unlikely]] {
+         u32 colors = 0;
+         for (u32 i = 0; i < render_state.num_color_attachments; ++i) {
+             colors += render_state.color_attachments[i].image_view ? 1u : 0u;
+         }
+         const bool gbuffer = colors == 5 && db.has_depth && db.image_view;
+         if (gbuffer && db.depth_clear) {
+-            Ds3GbufPrime::first_segments.fetch_add(1, std::memory_order_relaxed);
+-            // DS3 port (0324): prime only after a cleared first segment of the same view, at most 1 (mode 1) or 3
+-            // (mode 3) times in a row; otherwise the game's clear stands and resets any stale depth.
+-            const u32 limit = prime == 1 ? 1u : prime == 3 ? 3u : 0u;
+-            if (db.image_view != ds3_prime_view) {
+-                ds3_prime_run = ~0u;
+-            }
+             ds3_prime_view = db.image_view;
+-            if (ds3_prime_run < limit) {
+-                prime_depth = true;
+-                ++ds3_prime_run;
+-                Ds3GbufPrime::depth_loads.fetch_add(1, std::memory_order_relaxed);
+-            } else {
+-                ds3_prime_run = 0;
+-            }
+         } else if (!gbuffer && db.has_depth && db.depth_clear && db.image_view &&
+                    db.image_view == ds3_prime_view) {
+             Ds3GbufPrime::other_clears.fetch_add(1, std::memory_order_relaxed);
+diff --git a/gpu/shim/ds3_gbuf_prime.h b/gpu/shim/ds3_gbuf_prime.h
+index 983a8d5..780770f 100644
+--- a/gpu/shim/ds3_gbuf_prime.h
++++ b/gpu/shim/ds3_gbuf_prime.h
+@@ -1,27 +1,34 @@
+-// DS3 port (0323, measurement only): DS3_GBUF_PRIME_TEST=1|2|3, a ceiling test of the G-buffer's hidden-surface
++// DS3 port (0323, measurement only): DS3_GBUF_PRIME_TEST=1|2|3|4, a ceiling test of the G-buffer's hidden-surface
+ // shading (overdraw) at a standing view. The game's draw order shades 4.3-5.8 times the screen; an ideal
+ // front-to-back order would shade each pixel about once.
+-//   1: the frame's first G-buffer segment (5 colour targets + depth, the one that clears depth) loads the depth
+-//      the previous frame's G-buffer left instead of clearing it (stencil is still cleared as the game asks: depth
+-//      and stencil have their own load ops in dynamic rendering), and every G-buffer draw with the depth test on
+-//      has its compare op relaxed to include equality (LESS -> LESS_OR_EQUAL, GREATER -> GREATER_OR_EQUAL; the
+-//      compare op is dynamic state, so no pipeline changes). Early-Z then rejects every fragment behind last
+-//      frame's final surface, as an ideal order would.
++//   1: on primed frames the frame's first G-buffer segment (5 colour targets + depth, the one that clears depth)
++//      starts from the depth the previous frame's G-buffer ended with instead of a cleared depth (stencil is still
++//      cleared as the game asks: depth and stencil have their own load ops in dynamic rendering). Early-Z then
++//      rejects every fragment behind last frame's surfaces, as an ideal order would. G-buffer draws with the depth
++//      test on also compare with equality included (LESS -> LESS_OR_EQUAL, GREATER -> GREATER_OR_EQUAL; dynamic
++//      state, no pipeline changes; q181t: the game already uses or-equal ops, so this changes nothing there).
+ //   2: the control arm: only the relaxed compare op, depth cleared as before.
+ //   3: as 1, but three frames of every four are primed (clear, prime, prime, prime): a linearity cross-check.
+-// 0324: priming every frame gave a black scene on the Thor (q181t): with the depth never cleared, nothing resets
+-// depth that is nearer than the new scene. Now a frame is primed only when the previous G-buffer first segment
+-// used the same depth view and fewer than N primed ones followed its last clear (1: N = 1, clear and prime
+-// alternate; 3: N = 3). The profile averages both kinds of frame: the saving of priming is the difference of the
+-// means times 2 (mode 1) or times 4/3 (mode 3).
++//   4: the copies' control arm: the snapshot and the copy back below on every frame, but depth still cleared and
++//      never loaded (normal rendering, both copies paid).
++// 0324: priming every frame gave a black scene on the Thor (q181t). Frames are primed alternately (1) or 3 of 4 (3):
++// a primed frame follows a cleared one, so the game's clear resets stale depth. The profile averages both kinds of
++// frame: the saving of priming is the difference of the means times 2 (mode 1) or times 4/3 (mode 3).
++// 0325: q181t also showed 28 draws a frame outside the G-buffer writing its depth image after it, so the depth at
++// the frame's end is not the G-buffer's. Before the first pass after a G-buffer pass that uses the same depth image
++// (and so before those writers), the depth aspect is copied into a private snapshot image (same format and size,
++// never in the texture cache). A primed frame copies the snapshot back into the game's depth image before its first
++// G-buffer segment, which then loads depth. Each copy has its own GPU profiler label ("DS3 gbuf prime: depth
++// snapshot ..." and "... depth copy back ..."), to be subtracted: the real lever would not pay them.
+ // NOT exact, never a default: anything that moved since the last frame leaves stale depth (holes behind the idle
+-// character, wrong surfaces where the camera moved). Valid only with a static camera and no jitter (upscaler
+-// off: our jitter is on only with the temporal upscaler). Arm 1 also drops the depth plane's load-op clear
+-// (~0.1 ms of the first segment's 0.7 ms clears), which arm 2 keeps.
++// character). Valid only with a static camera and no jitter (upscaler off: our jitter is on only with the temporal
++// upscaler; scene proxies are not handled). Arm 1 also drops the depth plane's load-op clear (~0.1 ms), which
++// arms 2 and 4 keep.
+ // Unset or 0: nothing changes (one cached getenv). A line at start names the mode; every 5 s with the pass
+-// statistics (BB_FRAME_STATS) a "DS3_GBUF_PRIME_TEST" line counts what it did, so a run proves it applied.
++// statistics (BB_FRAME_STATS) "DS3_GBUF_PRIME_TEST" lines count what it did, so a run proves it applied.
+ #pragma once
+ 
++#include <array>
+ #include <atomic>
+ #include <cstdint>
+ #include <cstdio>
+@@ -33,27 +40,35 @@ inline unsigned Mode() {
+     static const unsigned mode = [] {
+         const char* env = std::getenv("DS3_GBUF_PRIME_TEST");
+         const int value = env ? std::atoi(env) : 0;
+-        const unsigned m = value >= 1 && value <= 3 ? unsigned(value) : 0u;
+-        std::printf("Rendering: DS3_GBUF_PRIME_TEST=%u (0323, measurement only, not exact: %s)\n", m,
+-                    m == 1   ? "every other frame the G-buffer starts from the previous frame's depth, "
+-                               "G-buffer depth compares relaxed to include equality"
+-                    : m == 2 ? "control arm, G-buffer depth compares relaxed to include equality, depth cleared"
+-                    : m == 3 ? "3 frames of 4 the G-buffer starts from the previous frame's depth, G-buffer depth "
+-                               "compares relaxed to include equality"
++        const unsigned m = value >= 1 && value <= 4 ? unsigned(value) : 0u;
++        std::printf("Rendering: DS3_GBUF_PRIME_TEST=%u (0323-0325, measurement only, not exact: %s)\n", m,
++                    m == 1   ? "every other frame the G-buffer starts from the snapshot of the previous frame's "
++                               "G-buffer depth; G-buffer depth compares include equality"
++                    : m == 2 ? "control arm, G-buffer depth compares include equality, depth cleared"
++                    : m == 3 ? "3 frames of 4 the G-buffer starts from the snapshot of the previous frame's G-buffer "
++                               "depth; G-buffer depth compares include equality"
++                    : m == 4 ? "copies' control arm: depth snapshot and copy back every frame, depth still cleared; "
++                               "G-buffer depth compares include equality"
+                              : "off");
+         return m;
+     }();
+     return mode;
+ }
+ 
++/// Set by the rasterizer right before Scheduler::BeginRendering of a primed first G-buffer segment (same thread);
++/// the scheduler takes it at once: that pass loads depth instead of clearing it.
++inline bool load_hint = false;
++
+ /// Counters, read by Rasterizer::PrintPassStats (cumulative; the print takes differences).
+ inline std::atomic<uint64_t> first_segments{0}; ///< G-buffer segments that clear depth (the frame's first)
+-inline std::atomic<uint64_t> depth_loads{0};    ///< of those, depth loaded instead (modes 1 and 3)
+-inline std::atomic<uint64_t> relaxed_less{0};    ///< G-buffer draws LESS -> LESS_OR_EQUAL
+-inline std::atomic<uint64_t> relaxed_greater{0}; ///< G-buffer draws GREATER -> GREATER_OR_EQUAL
+-inline std::atomic<uint64_t> kept{0};            ///< G-buffer draws with depth test whose op stayed (LEQUAL, EQUAL...)
+-inline std::atomic<uint64_t> other_writes{0};    ///< draws outside the G-buffer writing the G-buffer's depth image
+-inline std::atomic<uint64_t> other_clears{0};    ///< passes outside the G-buffer clearing its depth view
+-inline std::atomic<uint64_t> depth_changes{0};   ///< times the G-buffer's depth image changed
++inline std::atomic<uint64_t> cleared{0};        ///< of those, depth cleared as the game asks
++inline std::atomic<uint64_t> depth_loads{0};    ///< of those, primed: depth copied back and loaded
++inline std::atomic<uint64_t> snapshots{0};      ///< depth snapshots taken after a G-buffer pass
++inline std::atomic<uint64_t> copies_back{0};    ///< snapshots copied back before a first G-buffer segment
++inline std::atomic<uint64_t> other_writes{0};   ///< draws outside the G-buffer writing the G-buffer's depth image
++inline std::atomic<uint64_t> other_clears{0};   ///< passes outside the G-buffer clearing its depth view
++inline std::atomic<uint64_t> depth_changes{0};  ///< times the G-buffer's depth image changed
++/// G-buffer draws with the depth test on, by the game's compare op (vk::CompareOp 0-7, before relaxing).
++inline std::array<std::atomic<uint64_t>, 8> ops{};
+ 
+ } // namespace Ds3GbufPrime
+-- 
+2.43.0
+

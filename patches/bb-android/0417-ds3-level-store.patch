@@ -1,0 +1,507 @@
+From f4c0fe430bd2ecb452f94c270db88be595139a45 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Sat, 5 Dec 2026 02:19:17 +0800
+Subject: [PATCH] DS3 port (0417): the generated levels kept on disk by mesh
+ content (ds3-levels.bin; with DS3_LOD_GEN; capped at DS3_LEVEL_STORE_MB,
+ 1024; 0 off; payload hash, revised after the Fable review)
+
+---
+ .../renderer_vulkan/vk_ds3_lod_gen.cpp        | 443 +++++++++++++++++-
+ .../renderer_vulkan/vk_ds3_lod_gen.h          |   2 +
+ 2 files changed, 444 insertions(+), 1 deletion(-)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
+index f69bf60..900005b 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
+@@ -316,6 +316,395 @@ private:
+     std::vector<unsigned char> buffer;
+ };
+ ClusterStore cluster_store;
++// ---- DS3 port (0417): the generated levels on disk, by mesh content ----
++// q265s (the S10's Firelink walk, class-6 levels on): the one worker made ~1,000 meshes at ~175 ms of CPU each (~180 s
++// a session), re-made what the 128 MB budget evicted or a stream-in moved, and left up to 193 draws a frame "not
++// ready" (drawn whole, without the cluster cull). 0291 kept the clusters-only results; this keeps the whole result
++// of Build (levels, their errors and distinct vertices, level 0's and the levels' clusters, the cluster order, the
++// bones), so a content is simplified once per install and read back afterwards.
++// File ds3-levels.bin in the cache folder: a 16-byte header (magic, format, sizeof(Cluster), the recipe: a hash of
++// every setting and constant Build depends on), then records as 0291's (u64 content, u32 payload bytes, payload).
++// Payload: u32 rejected, vertices, distinct; float extent[3], low[3]; u32 fits16, skinned, num_levels, level_clusters;
++// u32 bones, the u16 bones; u32 clusters, the Cluster records; u32 level_first[MaxLevels + 1], level_count[MaxLevels
++// + 1], level_index_first[MaxLevels], level_index_count[MaxLevels]; float errors[MaxLevels]; u32
++// distinct_levels[MaxLevels]; u32 width (2 or 4); u32 the order's count, u32 each level's count; then the order and
++// the levels' indices, relative to vmin, width bytes each; then u64 XXH3 of the payload before it. The key is the
++// mesh content mixed with what Read decoded beside it (Worker: the normal/UV presence and the attributes' hash). Capped at DS3_LEVEL_STORE_MB (1024; 0: off); when full,
++// nothing more is added (what is on file stays). Read and written by the worker thread only.
++class LevelStore {
++public:
++    static constexpr u32 Magic = 0x4c335344; // "DS3L"
++    static constexpr u32 Format = 2; ///< 2: a payload hash after each payload (the Fable review)
++    static constexpr u32 MaxRecord = 64u << 20; ///< a larger result is not stored (read back with the same limit)
++
++    void Open(u32 recipe, u32 cluster_bytes) {
++        if (opened) {
++            return;
++        }
++        opened = true;
++        const char* env = std::getenv("DS3_LEVEL_STORE_MB");
++        const long mb = env && env[0] ? std::strtol(env, nullptr, 10) : 1024;
++        if (mb <= 0) {
++            std::printf("Level store: off (DS3_LEVEL_STORE_MB=0): every mesh is simplified again\n");
++            return;
++        }
++        max_bytes = u64(std::min(mb, 16384L)) << 20;
++        path = (Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / "ds3-levels.bin").string();
++        cluster_size = cluster_bytes;
++        const u32 want[4] = {Magic, Format, cluster_bytes, recipe};
++        file = std::fopen(path.c_str(), "r+b");
++        bool fresh = file == nullptr;
++        if (file) {
++            u32 have[4] = {};
++            if (std::fread(have, sizeof(have), 1, file) != 1 || std::memcmp(have, want, sizeof(want)) != 0) {
++                std::fclose(file);
++                file = nullptr;
++                fresh = true;
++            }
++        }
++        if (fresh) {
++            file = std::fopen(path.c_str(), "w+b");
++            if (!file || std::fwrite(want, sizeof(want), 1, file) != 1) {
++                std::printf("Level store: cannot write %s: off\n", path.c_str());
++                if (file) {
++                    std::fclose(file);
++                }
++                file = nullptr;
++                return;
++            }
++        }
++        // The index: every whole record; a record cut short (the game was stopped while appending) ends the file.
++        u64 at = sizeof(want);
++        for (;;) {
++            u64 content = 0;
++            u32 bytes = 0;
++            if (std::fseek(file, long(at), SEEK_SET) != 0 || std::fread(&content, 8, 1, file) != 1 ||
++                std::fread(&bytes, 4, 1, file) != 1 || bytes == 0) {
++                break;
++            }
++            if (std::fseek(file, long(at + 12 + bytes - 1), SEEK_SET) != 0) {
++                break;
++            }
++            unsigned char last;
++            if (std::fread(&last, 1, 1, file) != 1) {
++                break;
++            }
++            index[content] = at + 12;
++            at += 12 + bytes;
++        }
++        end = at;
++        if (ftruncate(fileno(file), off_t(end)) != 0) {
++            // a cut record stays behind the index's end: harmless, written over by the next append
++        }
++        std::printf("Level store: %zu meshes on file (%.1f MB of %llu, %s, recipe %08x; DS3_LEVEL_STORE_MB=0: off)\n",
++                    index.size(), double(end) / 1e6, (unsigned long long)(max_bytes >> 20), fresh ? "new" : "kept",
++                    recipe);
++        std::fflush(stdout);
++    }
++
++    /// R: Ds3LodGen::Result. On any mismatch `out`'s build fields are left empty and false is returned (Build runs).
++    template <typename R>
++    bool Find(u64 key, u32 vmin, u32 vertices, R& out) {
++        if (!file) {
++            return false;
++        }
++        const auto it = index.find(key);
++        if (it == index.end()) {
++            return false;
++        }
++        const u64 begin = NowNs();
++        const auto rejected = out.rejected; // Read's (no reason): Build leaves it as is on success
++        if (!Parse(it->second, vmin, out) || out.vertices != vertices) {
++            Clear(out);
++            out.rejected = rejected;
++            index.erase(it); // Add appends a fresh record (Open's scan lets the later one win)
++            ++bad;
++            return false;
++        }
++        ++hits;
++        read_ns += NowNs() - begin;
++        return true;
++    }
++
++    template <typename R>
++    void Add(u64 content, u32 vmin, const R& r) {
++        if (!file || end >= max_bytes || index.contains(content) || r.clusters.size() > (64u << 20) / cluster_size) {
++            return;
++        }
++        u32 high = 0;
++        for (const u32 v : r.cluster_order) {
++            high = std::max(high, v - vmin);
++        }
++        for (u32 k = 0; k < r.num_levels; ++k) {
++            for (const u32 v : r.levels[k]) {
++                high = std::max(high, v - vmin);
++            }
++        }
++        const u32 width = high < 0x10000 ? 2 : 4;
++        buffer.clear();
++        const auto put = [&](const void* from, size_t n) {
++            const auto* b = static_cast<const unsigned char*>(from);
++            buffer.insert(buffer.end(), b, b + n);
++        };
++        const u32 fits16 = r.fits16 ? 1 : 0, skinned = r.skinned ? 1 : 0, levels = r.num_levels,
++                  level_clusters = r.level_clusters ? 1 : 0, bones = u32(r.bones.size()),
++                  clusters = u32(r.clusters.size()), order = u32(r.cluster_order.size());
++        put(&r.rejected, 4);
++        put(&r.vertices, 4);
++        put(&r.distinct, 4);
++        put(r.extent.data(), 12);
++        put(r.low.data(), 12);
++        put(&fits16, 4);
++        put(&skinned, 4);
++        put(&levels, 4);
++        put(&level_clusters, 4);
++        put(&bones, 4);
++        put(r.bones.data(), r.bones.size() * 2);
++        put(&clusters, 4);
++        put(r.clusters.data(), r.clusters.size() * cluster_size);
++        put(r.level_first.data(), r.level_first.size() * 4);
++        put(r.level_count.data(), r.level_count.size() * 4);
++        put(r.level_index_first.data(), r.level_index_first.size() * 4);
++        put(r.level_index_count.data(), r.level_index_count.size() * 4);
++        put(r.errors.data(), r.errors.size() * 4);
++        put(r.distinct_levels.data(), r.distinct_levels.size() * 4);
++        put(&width, 4);
++        put(&order, 4);
++        for (size_t k = 0; k < r.levels.size(); ++k) {
++            const u32 count = k < levels ? u32(r.levels[k].size()) : 0;
++            put(&count, 4);
++        }
++        const auto put_indices = [&](const std::vector<u32>& list) {
++            for (const u32 v : list) {
++                const u32 rel = v - vmin;
++                put(&rel, width); // little-endian: the low bytes
++            }
++        };
++        put_indices(r.cluster_order);
++        for (u32 k = 0; k < levels; ++k) {
++            put_indices(r.levels[k]);
++        }
++        const u64 check = XXH3_64bits(buffer.data(), buffer.size());
++        put(&check, 8);
++        if (buffer.size() > MaxRecord) {
++            Shrink();
++            return;
++        }
++        const u32 bytes = u32(buffer.size());
++        if (std::fseek(file, long(end), SEEK_SET) != 0 || std::fwrite(&content, 8, 1, file) != 1 ||
++            std::fwrite(&bytes, 4, 1, file) != 1 || std::fwrite(buffer.data(), bytes, 1, file) != 1 ||
++            std::fflush(file) != 0) {
++            std::printf("Level store: write failed: off for this session\n");
++            std::fclose(file);
++            file = nullptr;
++            return;
++        }
++        index[content] = end + 12;
++        end += 12 + bytes;
++        ++added;
++        Shrink();
++        if (end >= max_bytes) {
++            std::printf("Level store: full (%.1f MB, DS3_LEVEL_STORE_MB): nothing more is added this install\n",
++                        double(end) / 1e6);
++        }
++    }
++
++    void Say() {
++        if (file && ((hits + added + bad) % 200) == 0 && hits + added + bad != said) {
++            said = hits + added + bad;
++            std::printf("Level store: %llu meshes from the file (%.1f ms a mesh), %llu simplified and added, %llu "
++                        "records unusable; %zu on file (%.1f MB)\n",
++                        (unsigned long long)hits, hits ? double(read_ns) / 1e6 / double(hits) : 0.0,
++                        (unsigned long long)added, (unsigned long long)bad, index.size(), double(end) / 1e6);
++            std::fflush(stdout);
++        }
++    }
++
++private:
++    void Shrink() {
++        if (buffer.capacity() > (4u << 20)) {
++            buffer.clear();
++            buffer.shrink_to_fit();
++        }
++    }
++
++    template <typename R>
++    static void Clear(R& out) {
++        out.clusters.clear();
++        out.cluster_order.clear();
++        for (auto& level : out.levels) {
++            level.clear();
++        }
++        out.bones.clear();
++        out.num_levels = 0;
++        out.level_clusters = false;
++        out.skinned = false;
++        out.level_first.fill(0);
++        out.level_count.fill(0);
++        out.level_index_first.fill(0);
++        out.level_index_count.fill(0);
++        out.errors.fill(0.0f);
++        out.distinct_levels.fill(0);
++    }
++
++    template <typename R>
++    bool Parse(u64 offset, u32 vmin, R& out) {
++        if (std::fseek(file, long(offset - 4), SEEK_SET) != 0) {
++            return false;
++        }
++        u32 bytes = 0;
++        if (std::fread(&bytes, 4, 1, file) != 1 || bytes <= 8 || bytes > MaxRecord) {
++            return false;
++        }
++        buffer.resize(bytes);
++        if (std::fread(buffer.data(), bytes, 1, file) != 1) {
++            Shrink();
++            return false;
++        }
++        u64 check = 0;
++        std::memcpy(&check, buffer.data() + bytes - 8, 8);
++        if (check != XXH3_64bits(buffer.data(), bytes - 8)) {
++            Shrink();
++            return false;
++        }
++        buffer.resize(bytes - 8);
++        const bool parsed = Decode(vmin, out);
++        Shrink();
++        return parsed;
++    }
++
++    template <typename R>
++    bool Decode(u32 vmin, R& out) {
++        size_t at = 0;
++        bool ok = true;
++        const auto take = [&](void* to, size_t n) {
++            if (!ok || n > buffer.size() - at) {
++                ok = false;
++                return;
++            }
++            std::memcpy(to, buffer.data() + at, n);
++            at += n;
++        };
++        u32 fits16 = 0, skinned = 0, levels = 0, level_clusters = 0, bones = 0, clusters = 0, width = 0, order = 0;
++        take(&out.rejected, 4);
++        take(&out.vertices, 4);
++        take(&out.distinct, 4);
++        take(out.extent.data(), 12);
++        take(out.low.data(), 12);
++        take(&fits16, 4);
++        take(&skinned, 4);
++        take(&levels, 4);
++        take(&level_clusters, 4);
++        take(&bones, 4);
++        if (!ok || levels > out.levels.size() || bones > 0x10000) {
++            return false;
++        }
++        out.bones.resize(bones);
++        take(out.bones.data(), size_t(bones) * 2);
++        take(&clusters, 4);
++        if (!ok || clusters > (64u << 20) / cluster_size) {
++            return false;
++        }
++        out.clusters.resize(clusters);
++        take(out.clusters.data(), size_t(clusters) * cluster_size);
++        take(out.level_first.data(), out.level_first.size() * 4);
++        take(out.level_count.data(), out.level_count.size() * 4);
++        take(out.level_index_first.data(), out.level_index_first.size() * 4);
++        take(out.level_index_count.data(), out.level_index_count.size() * 4);
++        take(out.errors.data(), out.errors.size() * 4);
++        take(out.distinct_levels.data(), out.distinct_levels.size() * 4);
++        take(&width, 4);
++        take(&order, 4);
++        std::array<u32, std::tuple_size_v<decltype(out.errors)>> counts{};
++        take(counts.data(), counts.size() * 4);
++        if (!ok || (width != 2 && width != 4)) {
++            return false;
++        }
++        u64 total = order;
++        for (u32 k = 0; k < counts.size(); ++k) {
++            if (k >= levels && counts[k] != 0) {
++                return false;
++            }
++            total += counts[k];
++        }
++        if (total * width != buffer.size() - at) {
++            return false;
++        }
++        const auto take_indices = [&](std::vector<u32>& list, u32 count) {
++            list.resize(count);
++            for (u32 i = 0; i < count; ++i) {
++                u32 v = 0;
++                std::memcpy(&v, buffer.data() + at + size_t(i) * width, width);
++                list[i] = v + vmin;
++            }
++            at += size_t(count) * width;
++        };
++        take_indices(out.cluster_order, order);
++        for (u32 k = 0; k < levels; ++k) {
++            take_indices(out.levels[k], counts[k]);
++        }
++        // The level tables must stay within what was read (Install trusts them); without level clusters Install
++        // ignores them (Build's fallback leaves them pointing past the cut tables): zeroed.
++        if (level_clusters != 0) {
++            for (u32 k = 0; k < out.level_first.size(); ++k) {
++                if (u64(out.level_first[k]) + out.level_count[k] > clusters) {
++                    return false;
++                }
++            }
++            for (u32 k = 0; k < out.level_index_first.size(); ++k) {
++                if (u64(out.level_index_first[k]) + out.level_index_count[k] > order) {
++                    return false;
++                }
++            }
++        } else {
++            out.level_first.fill(0);
++            out.level_count.fill(0);
++            out.level_index_first.fill(0);
++            out.level_index_count.fill(0);
++        }
++        // Each cluster's triangles within the order, every index within the mesh's vertices.
++        for (const auto& c : out.clusters) {
++            if (u64(c.first) + u64(c.triangles) * 3 > order) {
++                return false;
++            }
++        }
++        const u64 limit = u64(vmin) + out.vertices;
++        const auto inside = [&](const std::vector<u32>& list) {
++            for (const u32 v : list) {
++                if (v < vmin || v >= limit) {
++                    return false;
++                }
++            }
++            return true;
++        };
++        if (!inside(out.cluster_order)) {
++            return false;
++        }
++        for (u32 k = 0; k < levels; ++k) {
++            if (!inside(out.levels[k])) {
++                return false;
++            }
++        }
++        // As Build computes it: from this binding's vmin (the same content can sit at another vmin).
++        out.fits16 = out.vertices > 0 && u64(vmin) + out.vertices - 1 < 0xffffull;
++        (void)fits16;
++        out.skinned = skinned != 0;
++        out.num_levels = levels;
++        out.level_clusters = level_clusters != 0;
++        return true;
++    }
++
++    bool opened = false;
++    u32 cluster_size = 1;
++    u64 max_bytes = 0;
++    std::string path;
++    std::FILE* file = nullptr;
++    std::unordered_map<u64, u64> index; ///< content -> the payload's offset
++    u64 end = 0;
++    u64 hits = 0, added = 0, bad = 0, said = 0, read_ns = 0;
++    std::vector<unsigned char> buffer;
++};
++LevelStore level_store;
+ } // namespace
+ 
+ Ds3LodGen::Mode Ds3LodGen::Setting() noexcept {
+@@ -509,6 +898,36 @@ Ds3LodGen::~Ds3LodGen() {
+     }
+ }
+ 
++u32 Ds3LodGen::LevelRecipe() const noexcept {
++    // DS3 port (0417): every setting and constant Build's result depends on; another value starts a new level file.
++    // Bump Version when Build, BuildClusters or AppendClusters change what they make.
++    constexpr u32 Version = 1;
++    struct {
++        u32 version, simplify, cluster, cluster_gpu, level_cull, max_levels, cluster_vertices, cluster_triangles,
++            attribute_count, meshopt_version;
++        float errors[MaxLevels], normal, uv, weight, keep, cone;
++    } r{};
++    r.version = Version;
++    r.simplify = u32(simplify);
++    r.cluster = cluster ? 1 : 0;
++    r.cluster_gpu = cluster_gpu ? 1 : 0;
++    r.level_cull = level_cull ? 1 : 0;
++    r.max_levels = MaxLevels;
++    r.cluster_vertices = ClusterVertices;
++    r.cluster_triangles = ClusterTriangles;
++    r.attribute_count = AttributeCount;
++    r.meshopt_version = MESHOPTIMIZER_VERSION;
++    for (u32 k = 0; k < MaxLevels; ++k) {
++        r.errors[k] = LevelErrors[k];
++    }
++    r.normal = NormalError;
++    r.uv = UvError;
++    r.weight = WeightError;
++    r.keep = KeepShare;
++    r.cone = ClusterConeWeight;
++    return u32(XXH64(&r, sizeof(r), 0x0417));
++}
++
+ void Ds3LodGen::Worker() {
+     pthread_setname_np(pthread_self(), "ds3-lod-gen");
+     // 0222: low priority, on the cores below the fastest, so it never competes with the game's main threads.
+@@ -551,18 +970,40 @@ void Ds3LodGen::Worker() {
+             if (!result.reuse) {
+                 // DS3 port (0291): clusters only: from the file when this content was clustered before.
+                 const bool storable = cluster && (!make_levels || work.clusters_only);
++                // DS3 port (0417): with the levels: from the level file when this content was simplified before.
++                const bool level_storable = !storable && make_levels && !work.clusters_only;
+                 if (storable) {
+                     cluster_store.Open(cluster_gpu, u32(sizeof(Cluster)));
+                 }
+-                if (!storable || !cluster_store.Find(result.content, work.vmin, result)) {
++                u64 level_key = 0;
++                if (level_storable) {
++                    static const u32 recipe = LevelRecipe();
++                    level_store.Open(recipe, u32(sizeof(Cluster)));
++                    // 0417 (Fable review): the store's key adds what Read decoded beside the content hash (a stream
++                    // unmapped at read time, attributes outside the positions' span), so a record made from a
++                    // partial read is never taken for the whole mesh's.
++                    const u64 parts[3] = {result.content, u64(work.has[0]) | u64(work.has[1]) << 1 |
++                                                              u64(work.skinned) << 2,
++                                          XXH3_64bits(work.attributes.data(), work.attributes.size() * sizeof(float))};
++                    level_key = XXH3_64bits(parts, sizeof(parts));
++                }
++                const bool found =
++                    storable ? cluster_store.Find(result.content, work.vmin, result)
++                             : level_storable && level_store.Find(level_key, work.vmin, work.vertices, result);
++                if (!found) {
+                     Build(work, result);
+                     if (storable) {
+                         cluster_store.Add(result.content, work.vmin, result);
++                    } else if (level_storable) {
++                        level_store.Add(level_key, work.vmin, result);
+                     }
+                 }
+                 if (storable) {
+                     cluster_store.Say();
+                 }
++                if (level_storable) {
++                    level_store.Say();
++                }
+             }
+         }
+         result.ns = NowNs() - begin;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
+index 63bde78..9daa6b7 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
+@@ -456,6 +456,8 @@ private:
+     static constexpr u32 AttributeCount = 7; ///< normal x y z, UV 0 u v, UV 1 u v
+ 
+     void Worker();
++    /// 0417: the level file's recipe (a hash of what Build's result depends on).
++    u32 LevelRecipe() const noexcept;
+     u32 Read(const Job& job, Work& work, Result& out);
+     bool UnmappedSince(u64 epoch, VAddr begin, VAddr end) const;
+     void Build(const Work& work, Result& out) const;
+-- 
+2.43.0
+

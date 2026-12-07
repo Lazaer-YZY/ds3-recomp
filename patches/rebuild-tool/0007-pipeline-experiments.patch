@@ -1,0 +1,73 @@
+Pipeline experiments for the rebuild tool (docs/analysis/recomp_pipeline_2026-12-01.md): BBR_PIPE=pipe1 replaces the -O1/-O2 function pipeline with LLVM's O2 function simplification passes minus the inliner, loop-idiom, full unrolling and the vectorisers; BBR_PIPE_TEXT=<text> takes any new-PM pipeline; BBR_TUNE_CPU=<cpu> sets the AArch64 "tune-cpu" attribute (scheduling and tuning only, the instruction set is unchanged). All do nothing when unset; a pipeline that does not parse stops the tool. Applies on top of 0001-0006 (-p1 in the rebuild-tool tree).
+
+--- a/src/codegen.cpp
++++ b/src/codegen.cpp
+@@ -24,6 +24,7 @@
+ 
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstring>
+ #include <mutex>
+ 
+ using namespace llvm;
+@@ -83,7 +84,38 @@
+   m.setDataLayout(tm.createDataLayout());
+ }
+ 
++// Experimental pipelines (DS3 port: docs/analysis/recomp_pipeline_2026-12-01.md). All off unless the environment asks for them;
++// unset, the tool builds exactly what it built before. None of these variables enters the --resume shard key: do not resume a build
++// made with other settings.
++//   BBR_PIPE=pipe1       replaces the -O1/-O2 function pipeline with pipe1 below: LLVM's O2 function simplification passes
++//                        (PassBuilderPipelines.cpp, buildFunctionSimplificationPipeline) without the inliner, loop-idiom (it would
++//                        create memset/memcpy calls), full unrolling and the vectorisers.
++//   BBR_PIPE_TEXT=<text> replaces it with any new-PM pipeline text (wins over BBR_PIPE).
++//   BBR_TUNE_CPU=<cpu>   AArch64 only: the "tune-cpu" attribute on every unit (scheduling model and tuning flags of that CPU, e.g.
++//                        cortex-a76). The instruction set stays the target's feature list, so the code runs wherever it ran before.
++// A pipeline that does not parse stops the tool (an unoptimised library must not come out of a typo).
++static const char* kPipe1 =
++    "function("
++    "sroa<modify-cfg>,early-cse<memssa>,jump-threading,correlated-propagation,simplifycfg,instcombine<no-verify-fixpoint>,"
++    "simplifycfg,reassociate,constraint-elimination,"
++    "loop-mssa(loop-instsimplify,loop-simplifycfg,licm<no-allowspeculation>,loop-rotate<header-duplication;no-prepare-for-lto>,"
++    "licm<allowspeculation>,simple-loop-unswitch<no-nontrivial;trivial>),"
++    "simplifycfg,instcombine<no-verify-fixpoint>,"
++    "loop(indvars,loop-deletion),"
++    "sroa<modify-cfg>,mldst-motion<no-split-footer-bb>,gvn,sccp,bdce,instcombine<no-verify-fixpoint>,jump-threading,correlated-propagation,"
++    "adce,memcpyopt,dse,loop-mssa(licm<allowspeculation>),"
++    "simplifycfg<bonus-inst-threshold=1;no-forward-switch-cond;switch-range-to-icmp;no-switch-to-lookup;keep-loops;hoist-common-insts;sink-common-insts>,"
++    "instcombine<no-verify-fixpoint>)";
++
++static const char* envOn(const char* n) {
++  const char* v = getenv(n);
++  return v && *v && strcmp(v, "0") != 0 ? v : nullptr;
++}
++
+ void optimizeModule(Module& m, TargetMachine& tm, int level) {
++  if (const char* tune = envOn("BBR_TUNE_CPU"); tune && tm.getTargetTriple().isAArch64())
++    for (Function& f : m)
++      if (!f.isDeclaration()) f.addFnAttr("tune-cpu", tune);
+   if (level <= 0) return;
+   PassBuilder pb(&tm);
+   LoopAnalysisManager lam; FunctionAnalysisManager fam; CGSCCAnalysisManager cgam; ModuleAnalysisManager mam;
+@@ -93,9 +125,20 @@
+   const char* o1 = "function(sroa<modify-cfg>,early-cse<memssa>,simplifycfg,instcombine<no-verify-fixpoint>,dse,adce,simplifycfg)";
+   const char* o2 = "function(sroa<modify-cfg>,early-cse<memssa>,simplifycfg,instcombine<no-verify-fixpoint>,correlated-propagation,reassociate,gvn,"
+                    "dse,instcombine<no-verify-fixpoint>,simplifycfg,adce,instcombine<no-verify-fixpoint>)";
++  const char* pipe = level == 1 ? o1 : o2;
++  const char* pipeText = envOn("BBR_PIPE_TEXT");
++  const char* pipeName = envOn("BBR_PIPE");
++  if (pipeText) pipe = pipeText;
++  else if (pipeName && strcmp(pipeName, "pipe1") == 0) pipe = kPipe1;
++  else if (pipeName) { bbrError("BBR_PIPE=%s: unknown pipeline (pipe1)", pipeName); std::abort(); }
++  if (pipeText || pipeName) {
++    static std::once_flag said;
++    std::call_once(said, [&] { fprintf(stderr, "bb-recomp: experimental pass pipeline (%s): %s\n", pipeText ? "BBR_PIPE_TEXT" : pipeName, pipe); });
++  }
+   ModulePassManager mpm;
+-  if (auto e = pb.parsePassPipeline(mpm, level == 1 ? o1 : o2)) {
++  if (auto e = pb.parsePassPipeline(mpm, pipe)) {
+     bbrError("bad pass pipeline: %s", toString(std::move(e)).c_str());
++    if (pipeText || pipeName) std::abort();
+     return;
+   }
+   // Profile-guided optimisation (docs/analysis/pgo_setup_2026-12-01.md). Both off unless the environment asks for them:

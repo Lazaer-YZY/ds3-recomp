@@ -1,0 +1,110 @@
+diff --git a/gpu/shadps4/core/libraries/videoout/driver.cpp b/gpu/shadps4/core/libraries/videoout/driver.cpp
+index b6a084e..ed2adbf 100644
+--- a/gpu/shadps4/core/libraries/videoout/driver.cpp
++++ b/gpu/shadps4/core/libraries/videoout/driver.cpp
+@@ -16,6 +16,8 @@
+ #include <unistd.h>
+ #include "common/assert.h"
+ #include "bbport_tex_home.h"
++extern "C" void runtime_memory_lock_stats(uint64_t* protect_wait_ns, uint64_t* protect_call_ns, uint64_t* hold_max_ns,
++                                          uintptr_t* hold_max_caller_offset, int* hold_max_tid, int reset); // 0224
+ #include "bbport_adpf.h"
+ #include "bbport_toggles.h"
+ #include "bbport_guest_memory.h"
+@@ -743,6 +745,24 @@ void VideoOutDriver::Flip(const Request& req) {
+                         (sys_us - last_sys) / 1e3, static_cast<unsigned long long>(invol - last_invol),
+                         static_cast<unsigned long long>(vol - last_vol));
+         }
++        // DS3 port (0224): the protect time split into waiting for the runtime's region lock and mprotect itself,
++        // and the longest exclusive hold of that lock this frame (its caller as an offset from
++        // runtime_memory_lock_stats in bb-probe: llvm-nm bb-probe | grep runtime_memory_lock_stats, then add).
++        {
++            static u64 last_lock_wait = 0, last_lock_call = 0;
++            u64 lock_wait = 0, lock_call = 0, hold_max = 0;
++            uintptr_t hold_caller = 0;
++            int hold_tid = 0;
++            runtime_memory_lock_stats(&lock_wait, &lock_call, &hold_max, &hold_caller, &hold_tid, 1);
++            if (frame_ms > 40.0 && last_gpu_ns != 0) {
++                std::printf("       protect split: lock wait %.1f ms, mprotect %.1f ms; longest region-lock hold %.1f ms "
++                            "(caller runtime_memory_lock_stats%+lld, thread %d)\n",
++                            (lock_wait - last_lock_wait) / 1e6, (lock_call - last_lock_call) / 1e6, hold_max / 1e6,
++                            static_cast<long long>(static_cast<intptr_t>(hold_caller)), hold_tid);
++            }
++            last_lock_wait = lock_wait;
++            last_lock_call = lock_call;
++        }
+         if (frame_ms > 40.0 && last_gpu_ns != 0) {
+             std::printf("       ms in: resident %.1f, protect %.1f, image create %.1f, "
+                         "image refresh %.1f, staging %.1f, waiting for host copies %.1f\n",
+diff --git a/src/runtime_memory.c b/src/runtime_memory.c
+index cfff2eb..d480e69 100644
+--- a/src/runtime_memory.c
++++ b/src/runtime_memory.c
+@@ -70,11 +70,45 @@ static pthread_rwlock_t lock=PTHREAD_RWLOCK_INITIALIZER;
+ static __thread unsigned exclusive_depth;
+ /* Odd while a writer holds the lock; readers' region caches are valid for one even value. */
+ static uint64_t table_generation;
+-static void write_lock(void) {
+-    if (!exclusive_depth++) { pthread_rwlock_wrlock(&lock); __atomic_add_fetch(&table_generation,1,__ATOMIC_ACQ_REL); }
++/* DS3 port (0224): what the GPU page protection waits for. The longest exclusive hold since the last
++ * runtime_memory_lock_stats(reset) with its caller (an address in bb-probe), and the GPU side's time waiting for
++ * the lock against its time in mprotect (runtime_memory_gpu_protect). Read by the GPU library's stall lines. */
++static _Atomic uint64_t lock_protect_wait_ns, lock_protect_call_ns, lock_hold_max_ns;
++static _Atomic uintptr_t lock_hold_max_caller;
++static _Atomic int lock_hold_max_tid;
++static __thread uint64_t write_since;
++static __thread uintptr_t write_caller;
++static uint64_t lock_now_ns(void) {
++    struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
++    return (uint64_t)t.tv_sec*UINT64_C(1000000000)+(uint64_t)t.tv_nsec;
++}
++static __attribute__((noinline)) void write_lock(void) {
++    if (!exclusive_depth++) {
++        pthread_rwlock_wrlock(&lock); __atomic_add_fetch(&table_generation,1,__ATOMIC_ACQ_REL);
++        write_since=lock_now_ns(); write_caller=(uintptr_t)__builtin_return_address(0);
++    }
+ }
+ static void write_unlock(void) {
+-    if (!--exclusive_depth) { __atomic_add_fetch(&table_generation,1,__ATOMIC_RELEASE); pthread_rwlock_unlock(&lock); }
++    if (!--exclusive_depth) {
++        const uint64_t held=lock_now_ns()-write_since;
++        if (held>atomic_load_explicit(&lock_hold_max_ns,memory_order_relaxed)) {
++            atomic_store_explicit(&lock_hold_max_ns,held,memory_order_relaxed);
++            atomic_store_explicit(&lock_hold_max_caller,write_caller,memory_order_relaxed);
++            atomic_store_explicit(&lock_hold_max_tid,(int)gettid(),memory_order_relaxed);
++        }
++        __atomic_add_fetch(&table_generation,1,__ATOMIC_RELEASE); pthread_rwlock_unlock(&lock);
++    }
++}
++void runtime_memory_lock_stats(uint64_t *protect_wait_ns, uint64_t *protect_call_ns, uint64_t *hold_max_ns,
++                               uintptr_t *hold_max_caller_offset, int *hold_max_tid, int reset) {
++    *protect_wait_ns=atomic_load_explicit(&lock_protect_wait_ns,memory_order_relaxed);
++    *protect_call_ns=atomic_load_explicit(&lock_protect_call_ns,memory_order_relaxed);
++    *hold_max_ns=atomic_load_explicit(&lock_hold_max_ns,memory_order_relaxed);
++    const uintptr_t caller=atomic_load_explicit(&lock_hold_max_caller,memory_order_relaxed);
++    /* As an offset from this function: llvm-nm bb-probe gives this function's address, so caller = that + offset. */
++    *hold_max_caller_offset=caller ? caller-(uintptr_t)&runtime_memory_lock_stats : 0;
++    *hold_max_tid=atomic_load_explicit(&lock_hold_max_tid,memory_order_relaxed);
++    if (reset) { atomic_store_explicit(&lock_hold_max_ns,0,memory_order_relaxed); atomic_store_explicit(&lock_hold_max_caller,0,memory_order_relaxed); }
+ }
+ static void read_lock(void) { if (!exclusive_depth) pthread_rwlock_rdlock(&lock); }
+ static void read_unlock(void) { if (!exclusive_depth) pthread_rwlock_unlock(&lock); }
+@@ -1316,7 +1350,9 @@ int runtime_memory_region(uintptr_t address, uintptr_t *start, uintptr_t *end, i
+ }
+ /* GPU page tracking: restrict host access, never beyond the guest's own protection. */
+ void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int write) {
++    const uint64_t t0=lock_now_ns(); /* 0224: the lock wait and the mprotect time, apart */
+     read_lock();
++    const uint64_t t1=lock_now_ns();
+     for (size_t i=vma_index(address); i<vma_count && vmas[i].start<address+size; ++i) {
+         if (vmas[i].kind==KIND_RESERVED) continue;
+         uintptr_t a=vmas[i].start>address ? vmas[i].start : address;
+@@ -1333,6 +1369,8 @@ void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int
+         }
+     }
+     read_unlock();
++    atomic_fetch_add_explicit(&lock_protect_wait_ns,t1-t0,memory_order_relaxed);
++    atomic_fetch_add_explicit(&lock_protect_call_ns,lock_now_ns()-t1,memory_order_relaxed);
+ }
+ /* ---- bbport BB_TEX_HOME: textures homed in the GPU (docs/ANDROID_UNIFIED_MEMORY_PLAN.md, "Plan A") ----
+  * A texture the game no longer touches exists twice: its tiled bytes here (the memfd) and the GPU's

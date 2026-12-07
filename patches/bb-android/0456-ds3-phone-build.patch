@@ -1,0 +1,95 @@
+diff --git a/tools/android/build_frontend.sh b/tools/android/build_frontend.sh
+index e6f8d3f..e3d63d2 100644
+--- a/tools/android/build_frontend.sh
++++ b/tools/android/build_frontend.sh
+@@ -64,6 +64,9 @@ if [[ ${BB_SKIP_RECOMP:-} != 1 ]]; then
+     cp "$recomp/libbbrecomp.so" "$out/lib/arm64-v8a/"
+     mkdir -p "$out/assets/recomp" && cp -r "$recomp/bundle" "$recomp/variants" "$recomp/VERSION" "$out/assets/recomp/"
+     [[ -d $recomp/manifest ]] && cp -r "$recomp/manifest" "$out/assets/recomp/" # optional: the PC-made shard manifest
++    # DS3 port (0456): the DS3 package (DS3 repo tools/wsl/make_ds3_recomp_package.sh) adds ds3/: the inputs of the PC build of the native code
++    # (extra entries, dispatch guard list, PGO profile; no game bytes), which AotBuildService passes as the PC build does.
++    [[ -d $recomp/ds3 ]] && cp -r "$recomp/ds3" "$out/assets/recomp/"
+     # The PC-made shard manifest (bb-recomp --manifest-out; hashes and keys only, no game bytes) of Bloodborne 1.09 (CUSA03173), bundled as manifest/<name>.json
+     # (RecompAssets picks the first *.json): tools/android/recomp-manifest/CUSA03173-01.09.json, written by the release tool. BB_RECOMP_MANIFEST=<file> bundles another one.
+     manifest=${BB_RECOMP_MANIFEST:-$PWD/tools/android/recomp-manifest/CUSA03173-01.09.json}
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/AotBuild.java b/tools/android/frontend/src/com/lazaer/ds3/AotBuild.java
+index d7527a1..5dd5846 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/AotBuild.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/AotBuild.java
+@@ -52,6 +52,27 @@ final class AotBuild {
+         return c;
+     }
+ 
++    /** DS3 port (0456): the options of the PC build of the play library (tools/wsl/aot_ds3_o2_pgo_use.sh + aot_ds3_o2_pgo_guard.sh), when the APK
++     *  carries the DS3 package's ds3/ folder: ARMv8.2 code (every supported phone, the S10's Cortex-A76 included; the same as the Thor's library),
++     *  the TSO level the ARM devices were validated with, and the extra entry points. The profile and guard list go through env (ds3Env). */
++    static List<String> ds3Args(File recompRoot) {
++        List<String> c = new ArrayList<>();
++        File ds3 = new File(recompRoot, "ds3");
++        if (!ds3.isDirectory()) return c;
++        c.addAll(Arrays.asList("--host", "armv8.2", "--tso=mono"));
++        File extra = new File(ds3, "extra_entries.txt");
++        if (extra.isFile()) c.addAll(Arrays.asList("--extra-entries", extra.getPath()));
++        return c;
++    }
++
++    /** DS3 port (0456): the PGO profile and the dispatch guard list of the PC build (BBR_PGO_USE, BBR_DISPATCH_GUARDS, base "reuse"). */
++    static void ds3Env(File recompRoot, java.util.Map<String, String> env) {
++        File ds3 = new File(recompRoot, "ds3");
++        File prof = new File(ds3, "profile.profdata"), guards = new File(ds3, "dispatch_guards.tsv");
++        if (prof.isFile()) env.put("BBR_PGO_USE", prof.getPath());
++        if (guards.isFile()) { env.put("BBR_DISPATCH_GUARDS", guards.getPath()); env.put("BBR_DISPATCH_GUARD_BASE", "reuse"); }
++    }
++
+     /** The work folder of a game image: it is kept across builds and app updates (files/bbport/aot-build/<image hash>/, app-private, not cache/);
+      *  the tool itself decides per shard what it can reuse (inputs, catalogs, compiler version). */
+     static String workName(String imageHash) { return imageHash; }
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/AotBuildService.java b/tools/android/frontend/src/com/lazaer/ds3/AotBuildService.java
+index 4003fb2..1746e2d 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/AotBuildService.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/AotBuildService.java
+@@ -280,6 +280,7 @@ public final class AotBuildService extends Service {
+         List<String> cmd = AotBuild.command(program.getPath(), NativeCpu.bootImage(base).getPath(), gameCopy.getPath(),
+             new File(recomp, "bundle").getPath(), new File(recomp, "variants").getPath(), work.getPath(), jobs, keepWork,
+             RecompAssets.manifest(recomp) == null ? null : RecompAssets.manifest(recomp).getPath());
++        cmd.addAll(AotBuild.ds3Args(recomp)); // 0456: the PC build's DS3 options
+         say(log, String.join(" ", cmd) + (resuming ? "  (resuming: " + AotBuild.shardsDone(work) + " shards)" : ""));
+         ProcessBuilder pb = new ProcessBuilder(cmd).directory(work).redirectErrorStream(true);
+         Map<String, String> env = pb.environment(); env.clear();
+@@ -287,6 +288,9 @@ public final class AotBuildService extends Service {
+         new File(files, "tmp").mkdirs(); env.put("TMPDIR", files + "/tmp");
+         // The program is a static glibc one: the app's seccomp policy may not know rseq (glibc 2.35 registers it at start); this turns it off.
+         env.put("GLIBC_TUNABLES", "glibc.pthread.rseq=0");
++        AotBuild.ds3Env(recomp, env); // 0456: profile and guard list
++        env.put("BB_SKIP_GAME_CHECK", "1"); // 0456: as the PC build (aot_ds3_o2_pgo_use.sh) and run-bionic.sh run the tools for DS3
++        if (env.containsKey("BBR_PGO_USE")) say(log, "DS3 inputs: " + env.get("BBR_PGO_USE") + " " + env.getOrDefault("BBR_DISPATCH_GUARDS", "(no guards)"));
+ 
+         final long t0 = System.currentTimeMillis();
+         AotBuild.Tracker tracker = new AotBuild.Tracker();
+@@ -346,6 +350,9 @@ public final class AotBuildService extends Service {
+         ProcessBuilder pb = new ProcessBuilder(prepare.getPath(), gameDir.getPath(), new File(base, "data").getPath()).directory(base).redirectErrorStream(true);
+         Map<String, String> env = pb.environment(); env.clear();
+         env.put("PATH", "/system/bin"); env.put("HOME", getFilesDir() + "/home/bbport"); env.put("TMPDIR", getFilesDir() + "/tmp"); env.put("LANG", "C.UTF-8");
++        // 0456: bb-prepare's own check knows only Bloodborne; the app's GameCheck already accepted this folder, and run-bionic.sh runs
++        // bb-prepare with the same setting at every game start.
++        env.put("BB_SKIP_GAME_CHECK", "1");
+         new File(base, "data").mkdirs(); new File(getFilesDir(), "tmp").mkdirs();
+         Process p;
+         try { p = pb.start(); } catch (IOException e) { return "The game preparation tool could not be started: " + e.getMessage(); }
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/RecompAssets.java b/tools/android/frontend/src/com/lazaer/ds3/RecompAssets.java
+index a6cf6fe..32156eb 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/RecompAssets.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/RecompAssets.java
+@@ -74,6 +74,12 @@ final class RecompAssets {
+             if (!out.isDirectory() && !out.mkdirs()) throw new IOException("Cannot create " + out);
+             for (String name : manifests) copy(am, ASSET + "/manifest/" + name, new File(out, name));
+         }
++        String[] ds3 = am.list(ASSET + "/ds3"); // 0456, optional: the PC build's DS3 inputs (AotBuild.ds3Args / ds3Env)
++        if (ds3 != null && ds3.length > 0) {
++            File out = new File(root, "ds3");
++            if (!out.isDirectory() && !out.mkdirs()) throw new IOException("Cannot create " + out);
++            for (String name : ds3) copy(am, ASSET + "/ds3/" + name, new File(out, name));
++        }
+         SafeWrite.write(marker, text);
+         return root;
+     }

@@ -1,0 +1,46 @@
+diff --git a/src/runtime_memory.c b/src/runtime_memory.c
+index 0cfadef..cfff2eb 100644
+--- a/src/runtime_memory.c
++++ b/src/runtime_memory.c
+@@ -1114,6 +1114,29 @@ int runtime_memory_direct_phys(uintptr_t address, uint64_t *phys, uintptr_t *end
+  * (SEEK_DATA counts them). A hole written right after this looked is the race the caller's copy has
+  * anyway: the write is tracked and uploaded again. Holes reported add to runtime_memory_hole_bytes. */
+ static uint64_t hole_bytes;
++/* DS3 port (0161): DS3_HOLE_DATA_RUN_KB=N (a power of two, e.g. 128; unset or 0: as before). A run that
++ * starts on data ended at the next hole, found with lseek(SEEK_HOLE): the kernel walks every page
++ * between, and in play nearly all of the memfd is data, so one lookup walked from the copy's address
++ * to the end of the game's populated memory. Measured on the Thor (simpleperf, DS3 standing in the
++ * level): 80% of the copy thread's CPU time and 20% of the Vulkan recording thread's wall time were in
++ * lseek, 190-230 ms of kernel time a second, and the GPU thread waited for those copies. With N the
++ * data run ends at the next N KiB boundary instead (no SEEK_HOLE): the caller asks again there, and a
++ * SEEK_DATA on a data page returns at once. Holes are still found wherever a lookup lands on one; a
++ * hole inside a data run is read as zeros (and commits its pages), as every copy did before 0133. */
++static uint64_t hole_data_run(void) {
++    static _Atomic int64_t cached=-1;
++    int64_t value=atomic_load_explicit(&cached,memory_order_relaxed);
++    if (value<0) {
++        const char *env=getenv("DS3_HOLE_DATA_RUN_KB");
++        uint64_t kib=env ? strtoull(env,NULL,10) : 0;
++        if (kib>1024*1024) kib=1024*1024;
++        while (kib & (kib-1)) kib&=kib-1; /* a power of two (rounded down) */
++        value=(int64_t)(kib<<10);
++        if (kib) printf("Runtime: hole lookups: data runs end at %" PRIu64 " KiB boundaries (DS3_HOLE_DATA_RUN_KB)\n",kib);
++        atomic_store_explicit(&cached,value,memory_order_relaxed);
++    }
++    return (uint64_t)value;
++}
+ uint64_t runtime_memory_hole_run(uintptr_t address, uint64_t size, int *hole) {
+     *hole=0;
+     if (!size || pool_fd<0 || chunk_alloc || atomic_load_explicit(&home_pages,memory_order_relaxed)) return 0;
+@@ -1139,6 +1162,11 @@ uint64_t runtime_memory_hole_run(uintptr_t address, uint64_t size, int *hole) {
+     const off_t data=lseek(pool_fd,(off_t)phys,SEEK_DATA);
+     if (data<0 && errno!=ENXIO) return 0;
+     if (data>=0 && (uint64_t)data<=phys) {
++        const uint64_t bound=hole_data_run(); /* DS3 port (0161) */
++        if (bound) {
++            const uint64_t stop=(phys|(bound-1))+1;
++            return stop-phys<n ? stop-phys : n;
++        }
+         const off_t end=lseek(pool_fd,(off_t)phys,SEEK_HOLE);
+         if (end<0 || (uint64_t)end<=phys) return 0;
+         return (uint64_t)end-phys<n ? (uint64_t)end-phys : n;

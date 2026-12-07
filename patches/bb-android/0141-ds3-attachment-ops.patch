@@ -1,0 +1,336 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 5a1599e..b5c189f 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -41,6 +41,8 @@
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+ #include "video_core/renderer_vulkan/vk_shader_hle.h"
+ #include "video_core/renderer_vulkan/vk_copy_filter.h"
++
++#include <vulkan/vulkan_format_traits.hpp>
+ #include "video_core/renderer_vulkan/vk_gpu_labels.h"
+ #include "video_core/renderer_vulkan/vk_indirect_guard.h"
+ #include "video_core/renderer_vulkan/vk_occlusion.h"
+@@ -1968,6 +1970,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     } else {
+         NotePassBegin(state);
+         MarkPass(pipeline, state);
++        // DS3 port (stage 2, DS3_LOAD_DONT_CARE): attachments this draw overwrites whole.
++        scheduler.SetPassOverwriteHint(OverwriteMask(pipeline, state, no_effect));
+         if (scheduler.BeginRendering(state, true)) {
+             // DS3 port (DS3_HOIST_SEGMENT): the pass began in a new command buffer segment, behind
+             // the one reserved for its prepass: the draw's vertex and index buffers and dynamic
+@@ -2648,6 +2652,96 @@ void Rasterizer::NotePassBegin(const RenderState& state) {
+     pending_break_hash = 0;
+ }
+ 
++namespace {
++/// DS3 port (stage 2): DS3_LOAD_DONT_CARE=0 (default), 1 or 2: see Rasterizer::OverwriteMask.
++u32 LoadDontCareMode() {
++    static const u32 mode = [] {
++        const char* env = std::getenv("DS3_LOAD_DONT_CARE");
++        const u32 value = env ? u32(std::clamp(std::atoi(env), 0, 2)) : 0u;
++        std::printf("GPU: colour attachments a pass's first draw overwrites whole %s "
++                    "(DS3_LOAD_DONT_CARE=%u)\n",
++                    value == 0   ? "load as before"
++                    : value == 1 ? "load nothing when its vertex shader reads no vertex buffer"
++                                 : "load nothing",
++                    value);
++        return value;
++    }();
++    return mode;
++}
++} // namespace
++
++u32 Rasterizer::OverwriteMask(const GraphicsPipeline* pipeline, const RenderState& state,
++                              bool no_effect) {
++    const u32 mode = LoadDontCareMode();
++    if ((mode == 0 && !BbStats::enabled) || no_effect || attachment_feedback_loop ||
++        !scheduler.WillBeginRendering(state) || push_data.scene_size != 0 ||
++        target_scale[0] != 1.0f || target_scale[1] != 1.0f) {
++        return 0;
++    }
++    const auto& regs = Regs();
++    using AmdGpu::PrimitiveType;
++    const auto prim = regs.primitive_type;
++    if ((prim != PrimitiveType::RectList && prim != PrimitiveType::TriangleList &&
++         prim != PrimitiveType::TriangleStrip && prim != PrimitiveType::TriangleFan &&
++         prim != PrimitiveType::QuadList) ||
++        regs.num_indices < 3 || regs.num_indices > 6 || regs.num_instances.NumInstances() != 1 ||
++        regs.polygon_control.cull_front || regs.polygon_control.cull_back) {
++        return 0;
++    }
++    const auto& key = pipeline->GetGraphicsKey();
++    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++    if (key.num_samples > 1 || key.logic_op != AmdGpu::ColorControl::LogicOp::Copy || !ps ||
++        ps->has_discard) {
++        return 0;
++    }
++    const auto& ds = scheduler.GetDynamicState();
++    if (ds.depth_test_enabled || ds.stencil_test_enabled || ds.depth_bounds_test_enabled ||
++        ds.rasterizer_discard_enable || ds.viewports.size() != 1 || ds.scissors.empty()) {
++        return 0;
++    }
++    const float width = float(state.width), height = float(state.height);
++    const auto& vp = ds.viewports[0];
++    if (std::min(vp.x, vp.x + vp.width) > 0.0f || std::min(vp.y, vp.y + vp.height) > 0.0f ||
++        std::max(vp.x, vp.x + vp.width) < width || std::max(vp.y, vp.y + vp.height) < height) {
++        return 0;
++    }
++    const auto& sc = ds.scissors[0];
++    if (sc.offset.x > 0 || sc.offset.y > 0 ||
++        s64(sc.offset.x) + s64(sc.extent.width) < s64(state.width) ||
++        s64(sc.offset.y) + s64(sc.extent.height) < s64(state.height)) {
++        return 0;
++    }
++    u32 mask = 0;
++    for (u32 i = 0; i < state.num_color_attachments && i < AmdGpu::NUM_COLOR_BUFFERS; ++i) {
++        const auto& cb = state.color_attachments[i];
++        const auto image_id = cb_descs[i].first;
++        if (!cb.image_view || cb.is_clear || !((key.mrt_mask >> i) & 1) ||
++            key.blend_controls[i].enable || !image_id) {
++            continue;
++        }
++        const auto& image = texture_cache.GetImage(image_id);
++        if (image.binding.is_bound || image.info.num_samples > 1) {
++            continue; // sampled by this draw (a feedback loop), or multisampled
++        }
++        using Bits = vk::ColorComponentFlagBits;
++        const u32 components = vk::componentCount(image.info.pixel_format);
++        const vk::ColorComponentFlags needed =
++            components >= 4   ? Bits::eR | Bits::eG | Bits::eB | Bits::eA
++            : components == 3 ? Bits::eR | Bits::eG | Bits::eB
++            : components == 2 ? Bits::eR | Bits::eG
++                              : vk::ColorComponentFlags{Bits::eR};
++        if ((key.write_masks[i] & needed) != needed) {
++            continue;
++        }
++        mask |= 1u << i;
++    }
++    const auto& fetch = pipeline->GetFetchShader();
++    const bool strict = !fetch || fetch->attributes.empty();
++    pass_counts.overwrite_loose += std::popcount(mask);
++    pass_counts.overwrite_strict += strict ? std::popcount(mask) : 0;
++    return mode == 2 || (mode == 1 && strict) ? mask : 0u;
++}
++
+ void Rasterizer::PrintPassStats() {
+     const auto now = std::chrono::steady_clock::now();
+     if (pass_stats_time == std::chrono::steady_clock::time_point{}) {
+@@ -2722,6 +2816,24 @@ void Rasterizer::PrintPassStats() {
+     pass_stats_reserved = reserved;
+     pass_stats_used = used;
+     pass_stats_kept = kept;
++    // DS3 port (stage 2): attachment load and store ops of the passes begun.
++    const std::array<u64, 7> ops = {
++        Scheduler::ops_depth.load(std::memory_order_relaxed),
++        Scheduler::ops_depth_store_none.load(std::memory_order_relaxed),
++        Scheduler::ops_stencil.load(std::memory_order_relaxed),
++        Scheduler::ops_stencil_store_none.load(std::memory_order_relaxed),
++        Scheduler::ops_color_load.load(std::memory_order_relaxed),
++        Scheduler::ops_color_clear.load(std::memory_order_relaxed),
++        Scheduler::ops_color_dont_care.load(std::memory_order_relaxed),
++    };
++    const auto op = [&](u32 i) { return per(ops[i] - pass_stats_ops[i]); };
++    std::printf("  attachment ops: depth %.1f, %.1f of them not stored (read-only, eNone); stencil "
++                "%.1f, %.1f not stored; colour %.1f loaded, %.1f cleared, %.1f not loaded "
++                "(eDontCare); overwritten whole by the pass's first draw: %.1f (strict), %.1f "
++                "(loose) (DS3_STORE_NONE, DS3_LOAD_DONT_CARE)\n",
++                op(0), op(1), op(2), op(3), op(4), op(5), op(6), per(c.overwrite_strict),
++                per(c.overwrite_loose));
++    pass_stats_ops = ops;
+     // Who ended the passes begun again with the same state: the caller of EndRendering and its
+     // caller, as exported symbols of this library (plus the offset in it).
+     const auto where = [](const void* address) -> std::string {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 5a26196..4d48512 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -505,7 +505,21 @@ private:
+         u64 in_pass = 0, hoisted = 0;
+         u64 breaks_after_dispatch = 0; ///< the pass a dispatch ended begun again by the next draw
+         std::array<u64, RefusalCount> refused{};
++        /// DS3 port (stage 2): colour attachments of passes begun by a draw that overwrites them
++        /// whole (OverwriteMask), counted whether DS3_LOAD_DONT_CARE is on or not: by the strict
++        /// test (a vertex shader without vertex buffers), and by the loose one (any).
++        u64 overwrite_strict = 0, overwrite_loose = 0;
+     } pass_counts{};
++    /// DS3 port (stage 2): Scheduler attachment op counters at the last print.
++    std::array<u64, 7> pass_stats_ops{};
++    /// DS3 port (stage 2, DS3_LOAD_DONT_CARE): the colour attachments (bit i: attachment i) of
++    /// `state` that this draw, beginning a new pass, overwrites whole: one opaque instance of at
++    /// most 6 vertices (a full-screen triangle or rectangle), no blending, logic op or feedback
++    /// loop, every component of the format written, no depth, stencil or bounds test, no discard,
++    /// no culling, and the viewport and scissor covering the pass's area. Not provable (the vertex
++    /// shader places the vertices): 0 unless DS3_LOAD_DONT_CARE is 1 (and the vertex shader reads
++    /// no vertex buffer) or 2 (any); the candidates are counted for the statistics either way.
++    u32 OverwriteMask(const GraphicsPipeline* pipeline, const RenderState& state, bool no_effect);
+     std::array<std::pair<u64, u64>, 4> break_hashes{}; ///< (hash, breaks) of the most frequent
+     u64 pending_break_hash = 0;        ///< the dispatch that ended the open pass (break attribution)
+     u64 pass_attachments_window = ~0ull; ///< Scheduler::HoistWindowId of NotePassAttachments
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+index ffa7683..8a2afc6 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -194,9 +194,29 @@ bool PrepassSegmentsOn() {
+     }();
+     return on;
+ }
++
++/// DS3 port (stage 2): DS3_STORE_NONE=1 (run-bionic.sh sets it for Dark Souls III; default off): a
++/// depth or stencil aspect attached in a read-only layout and not cleared by the pass is stored
++/// with eNone. The pass cannot write it (the layout forbids writes; the rasterizer derives the
++/// layout from the same registers that enable the writes, and a draw that writes it begins a pass
++/// of its own, the layout being part of the pass's state), so its memory keeps what the load
++/// found; a tiler (Turnip's GMEM) then skips writing the tiles back. Lighting passes test the
++/// G-buffer's depth and stencil without writing them.
++bool StoreNoneOn() {
++    static const bool on = [] {
++        const char* env = std::getenv("DS3_STORE_NONE");
++        const bool enabled = env && env[0] == '1';
++        std::printf("GPU: read-only depth and stencil attachments are %s (DS3_STORE_NONE=%d)\n",
++                    enabled ? "not stored (eNone)" : "stored", enabled ? 1 : 0);
++        return enabled;
++    }();
++    return on;
++}
+ } // namespace
+ 
+ bool Scheduler::BeginRendering(const RenderState& new_state, bool allow_prepass_segment) {
++    // DS3 port (stage 2): the overwrite hint is for this call only.
++    const u32 overwrite = std::exchange(pass_overwrite_hint, 0u);
+     if (is_rendering && render_state == new_state) {
+         return false;
+     }
+@@ -251,25 +271,63 @@ bool Scheduler::BeginRendering(const RenderState& new_state, bool allow_prepass_
+     OpenHoistWindow();
+ 
+     std::array<vk::RenderingAttachmentInfo, 8> color_attachments;
++    u64 color_load = 0, color_clear = 0, color_dont_care = 0;
+     for (u32 i = 0; i < render_state.num_color_attachments; ++i) {
+         const auto& cb = render_state.color_attachments[i];
++        // DS3 port (stage 2, DS3_LOAD_DONT_CARE): an attachment the pass's first draw overwrites
++        // whole loads nothing. Not when the pass resumes after a cut (its first part stored it).
++        const vk::AttachmentLoadOp load_op =
++            cb.is_clear && !resume                       ? vk::AttachmentLoadOp::eClear
++            : !resume && cb.image_view && ((overwrite >> i) & 1) ? vk::AttachmentLoadOp::eDontCare
++                                                         : vk::AttachmentLoadOp::eLoad;
++        if (cb.image_view) {
++            ++(load_op == vk::AttachmentLoadOp::eClear      ? color_clear
++               : load_op == vk::AttachmentLoadOp::eDontCare ? color_dont_care
++                                                            : color_load);
++        }
+         color_attachments[i] = vk::RenderingAttachmentInfo{
+             .imageView = cb.image_view,
+             .imageLayout = cb.image_layout,
+-            .loadOp = cb.is_clear && !resume ? vk::AttachmentLoadOp::eClear
+-                                             : vk::AttachmentLoadOp::eLoad,
++            .loadOp = load_op,
+             .storeOp = vk::AttachmentStoreOp::eStore,
+             .clearValue = vk::ClearValue{.color = vk::ClearColorValue{.uint32 = cb.clear_value}},
+         };
+     }
+ 
+     const auto& db = render_state.depth_stencil_attachment;
++    // DS3 port (stage 2, DS3_STORE_NONE; see StoreNoneOn): read-only aspects the pass does not
++    // clear (in any part of it: a resumed pass keeps its clear flags) are not stored.
++    const bool depth_read_only = db.image_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
++                                 db.image_layout == vk::ImageLayout::eDepthReadOnlyOptimal ||
++                                 db.image_layout ==
++                                     vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal;
++    const bool stencil_read_only =
++        db.image_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
++        db.image_layout == vk::ImageLayout::eStencilReadOnlyOptimal ||
++        db.image_layout == vk::ImageLayout::eDepthAttachmentStencilReadOnlyOptimal;
++    const bool depth_store_none =
++        db.has_depth && db.image_view && !db.depth_clear && depth_read_only && StoreNoneOn();
++    const bool stencil_store_none =
++        db.has_stencil && db.image_view && !db.stencil_clear && stencil_read_only && StoreNoneOn();
++    if (count_passes) {
++        ops_color_load.fetch_add(color_load, std::memory_order_relaxed);
++        ops_color_clear.fetch_add(color_clear, std::memory_order_relaxed);
++        ops_color_dont_care.fetch_add(color_dont_care, std::memory_order_relaxed);
++        if (db.has_depth && db.image_view) {
++            ops_depth.fetch_add(1, std::memory_order_relaxed);
++            ops_depth_store_none.fetch_add(depth_store_none ? 1 : 0, std::memory_order_relaxed);
++        }
++        if (db.has_stencil && db.image_view) {
++            ops_stencil.fetch_add(1, std::memory_order_relaxed);
++            ops_stencil_store_none.fetch_add(stencil_store_none ? 1 : 0, std::memory_order_relaxed);
++        }
++    }
+     const vk::RenderingAttachmentInfo depth_attachment = {
+         .imageView = db.image_view,
+         .imageLayout = db.image_layout,
+         .loadOp = db.depth_clear && !resume ? vk::AttachmentLoadOp::eClear
+                                             : vk::AttachmentLoadOp::eLoad,
+-        .storeOp = vk::AttachmentStoreOp::eStore,
++        .storeOp = depth_store_none ? vk::AttachmentStoreOp::eNone : vk::AttachmentStoreOp::eStore,
+         .clearValue =
+             vk::ClearValue{.depthStencil = vk::ClearDepthStencilValue{.depth = std::bit_cast<float>(
+                                                                           db.clear_value[0])}},
+@@ -279,7 +337,8 @@ bool Scheduler::BeginRendering(const RenderState& new_state, bool allow_prepass_
+         .imageLayout = db.image_layout,
+         .loadOp = db.stencil_clear && !resume ? vk::AttachmentLoadOp::eClear
+                                               : vk::AttachmentLoadOp::eLoad,
+-        .storeOp = vk::AttachmentStoreOp::eStore,
++        .storeOp =
++            stencil_store_none ? vk::AttachmentStoreOp::eNone : vk::AttachmentStoreOp::eStore,
+         .clearValue = vk::ClearValue{.depthStencil =
+                                          vk::ClearDepthStencilValue{.stencil = db.clear_value[1]}},
+     };
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+index 7bed750..5293431 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+@@ -1047,6 +1047,19 @@ public:
+     void CountPasses(bool on) noexcept {
+         count_passes = on;
+     }
++    /// DS3 port (stage 2, attachment ops; DS3_LOAD_DONT_CARE): the colour attachments (bit i:
++    /// attachment i) the draw about to call BeginRendering overwrites whole
++    /// (Rasterizer::OverwriteMask). If that call begins a new pass (not one resumed after a cut),
++    /// they load nothing (eDontCare). Every BeginRendering takes the hint, used or not.
++    void SetPassOverwriteHint(u32 color_mask) noexcept {
++        pass_overwrite_hint = color_mask;
++    }
++    /// DS3 port (stage 2, BB_FRAME_STATS): attachment ops of the passes begun (resumed ones too):
++    /// depth and stencil aspects attached, of them stored with eNone (DS3_STORE_NONE: a read-only
++    /// layout, no clear: the pass cannot write them); colour attachments that loaded (eLoad),
++    /// cleared (eClear) or loaded nothing (eDontCare, DS3_LOAD_DONT_CARE).
++    static inline std::atomic<u64> ops_depth{0}, ops_depth_store_none{0}, ops_stencil{0},
++        ops_stencil_store_none{0}, ops_color_load{0}, ops_color_clear{0}, ops_color_dont_care{0};
+     /// DS3 port (BB_FRAME_STATS): who ended a pass that was begun again with the same state: the
+     /// caller of EndRendering and its caller, and how often since the last call (which clears).
+     struct PassBreakCaller {
+@@ -1480,6 +1493,7 @@ private:
+     bool prepass_compute = false;
+     u64 hoist_window_id = 0;   ///< DS3 port: HoistWindowId()
+     bool count_passes = false; ///< DS3 port: CountPasses()
++    u32 pass_overwrite_hint = 0; ///< DS3 port: SetPassOverwriteHint()
+     /// DS3 port (DS3_HOIST_SEGMENT): the segment reserved for the open window's prepass.
+     static constexpr u32 NoPrepassSegment = ~0u;
+     u32 prepass_segment = NoPrepassSegment;
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 89bf58a..1510506 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -618,10 +618,16 @@ fi
+ # front of the pass when it cannot conflict with it (DS3_HOIST_DISPATCH); a pass broken because its hoist
+ # window was closed (by a fence signal, ~400 a frame) gets a command buffer segment for its prepass from
+ # then on, which keeps its window open (DS3_HOIST_SEGMENT, vk_scheduler.cpp). bionic-local.sh can set any to 0.
++# Stage 2: prepass segments are off by default (the Thor A/B of 0140: re-begun passes 24 -> 14 a frame, no
++# frame-rate gain; DS3_HOIST_SEGMENT=1 turns them on). Depth and stencil attached read-only are not stored
++# (DS3_STORE_NONE, vk_scheduler.cpp: provably unwritten). Colour attachments a pass's first draw overwrites
++# whole load nothing only when asked (DS3_LOAD_DONT_CARE=1: the vertex shader reads no vertex buffer; 2: any;
++# a heuristic, so off by default: check by screenshot).
+ if [ "$game_kind" = ds3 ]; then
+     export DS3_SKIP_EMPTY_PASS="${DS3_SKIP_EMPTY_PASS:-1}" DS3_HOIST_DISPATCH="${DS3_HOIST_DISPATCH:-1}" \
+-        DS3_HOIST_SEGMENT="${DS3_HOIST_SEGMENT:-1}"
+-    echo "Render passes: empty passes skipped $DS3_SKIP_EMPTY_PASS, dispatches hoisted $DS3_HOIST_DISPATCH, prepass segments $DS3_HOIST_SEGMENT (DS3_SKIP_EMPTY_PASS, DS3_HOIST_DISPATCH, DS3_HOIST_SEGMENT)"
++        DS3_HOIST_SEGMENT="${DS3_HOIST_SEGMENT:-0}" DS3_STORE_NONE="${DS3_STORE_NONE:-1}" \
++        DS3_LOAD_DONT_CARE="${DS3_LOAD_DONT_CARE:-0}"
++    echo "Render passes: empty passes skipped $DS3_SKIP_EMPTY_PASS, dispatches hoisted $DS3_HOIST_DISPATCH, prepass segments $DS3_HOIST_SEGMENT (DS3_SKIP_EMPTY_PASS, DS3_HOIST_DISPATCH, DS3_HOIST_SEGMENT); read-only depth/stencil not stored $DS3_STORE_NONE, overwritten colour not loaded $DS3_LOAD_DONT_CARE (DS3_STORE_NONE, DS3_LOAD_DONT_CARE)"
+ fi
+ 
+ # The Bionic libraries only: the app's own environment has no library path.

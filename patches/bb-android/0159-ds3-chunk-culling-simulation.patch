@@ -1,0 +1,411 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
+index c9e988e..ba41703 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
+@@ -4,6 +4,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <unordered_set>
++#include <unordered_set>
+ #include <fmt/format.h>
+ 
+ #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+@@ -135,6 +136,7 @@ void GpuProfiler::BeginFrame() {
+         pending[slice] = true;
+     }
+     slice = (slice + 1) % NumSlices;
++    ++frame_counter;
+     // The oldest slice: its frame was submitted four frames ago.
+     if (pending[slice]) {
+         Collect(slice);
+@@ -226,6 +228,186 @@ void GpuProfiler::Collect(u32 which) {
+     ++frames;
+ }
+ 
++namespace {
++u32 OutCode(const float* m, const std::array<float, 3>& camera, const std::array<float, 16>& p,
++            float x, float y, float z) {
++    // The vertex shader's position: world = M (3x4) * position, relative to the camera, then the
++    // projection's four rows.
++    const float wx = m[0] * x + m[1] * y + m[2] * z + m[3] - camera[0];
++    const float wy = m[4] * x + m[5] * y + m[6] * z + m[7] - camera[1];
++    const float wz = m[8] * x + m[9] * y + m[10] * z + m[11] - camera[2];
++    const float cx = p[0] * wx + p[1] * wy + p[2] * wz + p[3];
++    const float cy = p[4] * wx + p[5] * wy + p[6] * wz + p[7];
++    const float cz = p[8] * wx + p[9] * wy + p[10] * wz + p[11];
++    const float cw = p[12] * wx + p[13] * wy + p[14] * wz + p[15];
++    return u32(cx < -cw) | u32(cx > cw) << 1 | u32(cy < -cw) << 2 | u32(cy > cw) << 3 |
++           u32(cz < -cw) << 4 | u32(cz > cw) << 5;
++}
++u64 NowNs() {
++    return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                   std::chrono::steady_clock::now().time_since_epoch())
++                   .count());
++}
++} // namespace
++
++void GpuProfiler::NoteChunkDraw(const ChunkDraw& d) {
++    if (!geometry_deep || d.count < 3) {
++        return;
++    }
++    if (chunk_last_frame != frame_counter) {
++        chunk_last_frame = frame_counter;
++        ++chunk_sums.frames;
++    }
++    const auto read_index = [&](u32 i) {
++        u32 value = 0;
++        std::memcpy(&value, reinterpret_cast<const u8*>(d.index_address) + size_t(i) * d.index_size,
++                    d.index_size);
++        return value;
++    };
++    const auto position = [&](u32 vertex) {
++        std::array<float, 3> p;
++        std::memcpy(p.data(),
++                    reinterpret_cast<const u8*>(d.position_address) +
++                        size_t(vertex) * d.position_stride,
++                    sizeof(p));
++        return p;
++    };
++    const auto matrix_of = [&](u32 vertex) {
++        return u32(*(reinterpret_cast<const u8*>(d.matrix_index_address) +
++                     size_t(vertex) * d.matrix_index_stride));
++    };
++    const u32 triangles = d.count / 3;
++    auto [it, fresh] = chunk_meshes.try_emplace(
++        std::tuple<u64, u32, u64>{d.index_address, d.count, d.position_address});
++    ChunkMesh& mesh = it->second;
++    if (fresh && chunk_meshes.size() <= 4096) {
++        // Once per mesh: the chunks' bounds and the duplicate vertices.
++        const u64 begin = NowNs();
++        u32 highest = 0;
++        for (u32 i = 0; i < triangles * 3; ++i) {
++            highest = std::max(highest, read_index(i));
++        }
++        if (u64(highest) + d.vertex_offset < d.vertex_limit && highest < (1u << 24)) {
++            mesh.valid = true;
++            mesh.triangles = triangles;
++            for (u32 level = 0; level < ChunkTriangles.size(); ++level) {
++                const u32 size = ChunkTriangles[level];
++                auto& boxes = mesh.levels[level];
++                boxes.reserve(triangles / size + 1);
++                for (u32 first = 0; first < triangles; first += size) {
++                    const u32 last = std::min(first + size, triangles);
++                    ChunkBox box{};
++                    box.triangles = last - first;
++                    for (u32 i = first * 3; i < last * 3; ++i) {
++                        const u32 vertex = read_index(i) + d.vertex_offset;
++                        const auto p = position(vertex);
++                        const s32 matrix = s32(matrix_of(vertex));
++                        if (i == first * 3) {
++                            box.low = box.high = p;
++                            box.matrix = matrix;
++                        } else {
++                            for (u32 axis = 0; axis < 3; ++axis) {
++                                box.low[axis] = std::min(box.low[axis], p[axis]);
++                                box.high[axis] = std::max(box.high[axis], p[axis]);
++                            }
++                            if (box.matrix != matrix) {
++                                box.matrix = -1;
++                            }
++                        }
++                    }
++                    boxes.push_back(box);
++                }
++            }
++            // Vertices that are copies of another: every attribute stream's bytes hashed.
++            // Streams interleaved in one buffer (same stride, starts within one stride) are
++            // hashed once, from the lowest start.
++            std::array<std::pair<u64, u32>, 8> streams = d.streams;
++            std::sort(streams.begin(), streams.begin() + d.num_streams);
++            std::array<std::pair<u64, u32>, 8> groups{};
++            u32 num_groups = 0;
++            for (u32 s = 0; s < d.num_streams; ++s) {
++                if (num_groups != 0 && groups[num_groups - 1].second == streams[s].second &&
++                    streams[s].first - groups[num_groups - 1].first < streams[s].second) {
++                    continue;
++                }
++                groups[num_groups++] = streams[s];
++            }
++            std::vector<u8> seen(size_t(highest) + 1, 0);
++            std::unordered_set<u64> contents;
++            for (u32 i = 0; i < triangles * 3; ++i) {
++                const u32 index = read_index(i);
++                if (seen[index]) {
++                    continue;
++                }
++                seen[index] = 1;
++                ++mesh.distinct_index;
++                u64 hash = 0xcbf29ce484222325ull;
++                for (u32 g = 0; g < num_groups; ++g) {
++                    const u8* bytes = reinterpret_cast<const u8*>(groups[g].first) +
++                                      size_t(index + d.vertex_offset) * groups[g].second;
++                    for (u32 b = 0; b < groups[g].second; ++b) {
++                        hash = (hash ^ bytes[b]) * 0x100000001b3ull;
++                    }
++                }
++                contents.insert(hash);
++            }
++            mesh.distinct_content = u32(contents.size());
++        }
++        chunk_sums.build_ns += NowNs() - begin;
++        ++chunk_sums.builds;
++    }
++    if (!mesh.valid) {
++        ++chunk_sums.draws_invalid;
++        return;
++    }
++    ++chunk_sums.draws;
++    chunk_sums.triangles += triangles;
++    for (u32 level = 0; level < ChunkTriangles.size(); ++level) {
++        const u64 begin = NowNs();
++        for (const ChunkBox& box : mesh.levels[level]) {
++            ++chunk_sums.boxes[level];
++            if (box.matrix < 0 || d.matrix_base + u32(box.matrix) >= d.matrix_count) {
++                chunk_sums.mixed[level] += box.triangles;
++                continue;
++            }
++            const float* m = d.matrices + size_t(d.matrix_base + u32(box.matrix)) * 12;
++            u32 all = 0x3f;
++            for (u32 corner = 0; corner < 8 && all != 0; ++corner) {
++                all &= OutCode(m, d.camera, d.projection,
++                               (corner & 1) ? box.high[0] : box.low[0],
++                               (corner & 2) ? box.high[1] : box.low[1],
++                               (corner & 4) ? box.high[2] : box.low[2]);
++            }
++            if (all != 0) {
++                chunk_sums.culled[level] += box.triangles;
++            }
++        }
++        chunk_sums.test_ns[level] += NowNs() - begin;
++    }
++    // Every 64th frame: triangle by triangle, the ceiling (and the check against the GPU's
++    // clipper counters).
++    if (frame_counter % 64 == 0) {
++        const u64 begin = NowNs();
++        for (u32 t = 0; t < triangles; ++t) {
++            u32 all = 0x3f;
++            for (u32 k = 0; k < 3 && all != 0; ++k) {
++                const u32 vertex = read_index(t * 3 + k) + d.vertex_offset;
++                const u32 matrix = d.matrix_base + matrix_of(vertex);
++                if (matrix >= d.matrix_count) {
++                    all = 0;
++                    break;
++                }
++                const auto p = position(vertex);
++                all &= OutCode(d.matrices + size_t(matrix) * 12, d.camera, d.projection, p[0], p[1],
++                               p[2]);
++            }
++            chunk_sums.exact_outside += all != 0;
++        }
++        chunk_sums.exact_triangles += triangles;
++        chunk_sums.exact_ns += NowNs() - begin;
++    }
++}
++
+ void GpuProfiler::NoteIndexBuffer(u64 vs, u64 ps, u64 address, u32 count, u32 index_size,
+                                   u32 instances) {
+     if (!geometry_deep || count < 3) {
+@@ -440,6 +622,53 @@ void GpuProfiler::PrintGeometry(FILE* out) {
+                              fmt::format("{:x}/{:x}", use.vs, use.ps).c_str());
+             }
+         }
++        {
++            const auto& c = chunk_sums;
++            const double simulated = double(std::max<u64>(c.frames, 1));
++            const double tri = double(std::max<u64>(c.triangles, 1));
++            std::fprintf(out,
++                         "# chunk culling simulation (vs 612549bc, draws of 30000 indices or more, "
++                         "every 8th frame; nothing is culled): %.0f triangles in %.1f draws per "
++                         "simulated frame (%llu draws not simulated: vertex data not readable); "
++                         "triangle by triangle %.1f%% are outside the view volume (the ceiling; "
++                         "compare the clipper counters; %.2f ms per frame it ran)\n",
++                         double(c.triangles) / simulated, double(c.draws) / simulated,
++                         static_cast<unsigned long long>(c.draws_invalid),
++                         c.exact_triangles ? 100.0 * double(c.exact_outside) / double(c.exact_triangles)
++                                           : 0.0,
++                         c.exact_triangles ? double(c.exact_ns) / 1e6 /
++                                                 std::max(1.0, simulated / 8.0)
++                                           : 0.0);
++            for (u32 level = 0; level < ChunkTriangles.size(); ++level) {
++                std::fprintf(out,
++                             "  chunks of %u triangles: %.1f%% of the triangles in chunks wholly "
++                             "outside; %.1f%% in chunks with mixed matrices (not testable); %.0f "
++                             "chunks and %.3f ms of tests per simulated frame\n",
++                             ChunkTriangles[level], 100.0 * double(c.culled[level]) / tri,
++                             100.0 * double(c.mixed[level]) / tri,
++                             double(c.boxes[level]) / simulated,
++                             double(c.test_ns[level]) / 1e6 / simulated);
++            }
++            u64 by_index = 0, by_content = 0, meshes = 0;
++            for (const auto& [key, mesh] : chunk_meshes) {
++                if (mesh.valid) {
++                    by_index += mesh.distinct_index;
++                    by_content += mesh.distinct_content;
++                    ++meshes;
++                }
++            }
++            std::fprintf(out,
++                         "# duplicate vertices (the same meshes, %llu so far): %llu vertices "
++                         "referenced, %llu different byte for byte (%.1f%% are copies of another); "
++                         "mesh analysis %.1f ms in all for %llu meshes this window\n",
++                         static_cast<unsigned long long>(meshes),
++                         static_cast<unsigned long long>(by_index),
++                         static_cast<unsigned long long>(by_content),
++                         by_index ? 100.0 * double(by_index - by_content) / double(by_index) : 0.0,
++                         double(c.build_ns) / 1e6, static_cast<unsigned long long>(c.builds));
++            chunk_sums = {};
++            chunk_last_frame = ~0ull;
++        }
+         stat_by_label.clear();
+         index_uses.clear();
+     }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
+index e0ff392..2c6491d 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
+@@ -119,6 +119,37 @@ public:
+     /// The index buffer of a large draw (readable guest memory), analysed once and cached.
+     void NoteIndexBuffer(u64 vs, u64 ps, u64 address, u32 count, u32 index_size, u32 instances);
+ 
++    /// DS3 port (BB_GEOMETRY_STATS=2, measurement only; nothing about a draw changes): a large
++    /// draw of the map piece vertex shader (612549bc), with what its position needs: per vertex a
++    /// float position and a matrix index byte; a 3x4 matrix per index; the camera position and
++    /// the projection. Simulated: how many triangles lie in index chunks of 300, 1000 and 3000
++    /// triangles whose bounds are wholly outside the view volume (what chunk culling would not
++    /// submit), against the triangles outside it one by one (the ceiling, the clipper's own
++    /// count); and, once per mesh, the vertices that are byte for byte copies of another.
++    struct ChunkDraw {
++        u64 index_address;
++        u32 count;
++        u32 index_size;
++        u32 vertex_offset;
++        u64 position_address; ///< float x, y, z
++        u32 position_stride;
++        u64 matrix_index_address; ///< the byte holding the vertex's matrix index
++        u32 matrix_index_stride;
++        std::array<std::pair<u64, u32>, 8> streams; ///< (address, stride) of every vertex attribute
++        u32 num_streams;
++        u32 vertex_limit; ///< vertices readable in every stream
++        u32 matrix_base;  ///< added to the vertex's matrix index
++        const float* matrices; ///< 12 floats each: three rows of four
++        u32 matrix_count;
++        std::array<float, 3> camera;
++        std::array<float, 16> projection; ///< rows x, y, z, w
++    };
++    void NoteChunkDraw(const ChunkDraw& draw);
++    /// Whether this frame's draws are simulated (every 8th frame).
++    [[nodiscard]] bool ChunkFrame() const noexcept {
++        return geometry_deep && frame_counter % 8 == 0;
++    }
++
+     /// The game's conditional rendering, counted by the command processor (any thread).
+     static inline std::atomic<u64> predication_sets{0};    ///< SET_PREDICATION packets (not clears)
+     static inline std::atomic<u64> predicated{0};          ///< draws and dispatches under one
+@@ -233,6 +264,32 @@ private:
+         u64 vs = 0, ps = 0;
+     };
+     std::map<std::tuple<u64, u32, u32>, IndexUse> index_uses; ///< in the window
++
++    // DS3 port: the chunk culling simulation (NoteChunkDraw).
++    static constexpr std::array<u32, 3> ChunkTriangles{300, 1000, 3000};
++    struct ChunkBox {
++        std::array<float, 3> low, high;
++        s32 matrix; ///< the matrix index of all its vertices, -1: mixed (never culled)
++        u32 triangles;
++    };
++    struct ChunkMesh {
++        bool valid = false;
++        u32 triangles = 0;
++        u32 distinct_index = 0;   ///< vertices referenced
++        u32 distinct_content = 0; ///< of those: different byte for byte
++        std::array<std::vector<ChunkBox>, 3> levels;
++    };
++    std::map<std::tuple<u64, u32, u64>, ChunkMesh> chunk_meshes; ///< (indices, count, positions)
++    u64 frame_counter = 0;
++    struct ChunkSums {
++        u64 draws = 0, draws_invalid = 0, triangles = 0;
++        std::array<u64, 3> culled{}, mixed{}, boxes{};
++        std::array<u64, 3> test_ns{};
++        u64 exact_triangles = 0, exact_outside = 0, exact_ns = 0; ///< every 64th frame
++        u64 build_ns = 0, builds = 0;
++        u64 frames = 0; ///< simulated frames in the window
++    } chunk_sums;
++    u64 chunk_last_frame = ~0ull;
+ };
+ 
+ } // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 43cae56..c678831 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -2135,6 +2135,70 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+                     profiler->NoteIndexBuffer(vs_info.pgm_hash, ps_info ? ps_info->pgm_hash : 0,
+                                               index_address, num_indices, index_size,
+                                               std::max<u32>(num_instances, 1));
++                    // The chunk culling simulation, for the map piece shader only (its position
++                    // path is the one read from its SPIR-V): buffers 0..2 of the stage hold the
++                    // matrix base (word 20), the 3x4 matrices, and the camera position (words
++                    // 12..14) with the projection (words 96..111).
++                    if (vs_info.pgm_hash == 0x612549bcull && profiler->ChunkFrame() &&
++                        fetch_shader && vs_info.buffers.size() >= 3) {
++                        GpuProfiler::ChunkDraw draw{};
++                        draw.index_address = index_address;
++                        draw.count = num_indices;
++                        draw.index_size = index_size;
++                        draw.vertex_offset = first_vertex;
++                        draw.vertex_limit = ~0u;
++                        bool usable = true;
++                        const auto readable = [&](VAddr address, u64 bytes) {
++                            return address != 0 && bytes != 0 &&
++                                   memory->IsValidGpuMapping(address, 0) &&
++                                   memory->ClampRangeSize(address, bytes) == bytes;
++                        };
++                        for (const auto& attrib : fetch_shader->attributes) {
++                            const auto sharp = attrib.GetSharp(vs_info);
++                            const u32 stride = sharp.GetStride();
++                            if (attrib.GetStepRate() != Shader::Gcn::VertexAttribute::None ||
++                                stride == 0 || !readable(sharp.base_address, sharp.GetSize()) ||
++                                draw.num_streams == draw.streams.size()) {
++                                usable = false;
++                                break;
++                            }
++                            draw.vertex_limit = std::min<u32>(draw.vertex_limit,
++                                                              sharp.GetSize() / stride);
++                            draw.streams[draw.num_streams++] = {sharp.base_address, stride};
++                            if (attrib.semantic == 0) {
++                                const auto format = sharp.GetDataFmt();
++                                usable &= sharp.GetNumberFmt() == AmdGpu::NumberFormat::Float &&
++                                          (format == AmdGpu::DataFormat::Format32_32_32 ||
++                                           format == AmdGpu::DataFormat::Format32_32_32_32);
++                                draw.position_address = sharp.base_address;
++                                draw.position_stride = stride;
++                            } else if (attrib.semantic == 1) {
++                                usable &= sharp.GetDataFmt() == AmdGpu::DataFormat::Format8_8_8_8;
++                                draw.matrix_index_address = sharp.base_address + 3;
++                                draw.matrix_index_stride = stride;
++                            }
++                        }
++                        usable &= draw.position_address != 0 && draw.matrix_index_address != 0;
++                        std::array<AmdGpu::Buffer, 3> constants{};
++                        for (u32 i = 0; usable && i < 3; ++i) {
++                            constants[i] = vs_info.buffers[i].GetSharp(vs_info);
++                            usable &= !vs_info.buffers[i].IsSpecial() &&
++                                      readable(constants[i].base_address, constants[i].GetSize());
++                        }
++                        usable = usable && constants[0].GetSize() >= 21 * 4 &&
++                                 constants[1].GetSize() >= 48 && constants[2].GetSize() >= 112 * 4;
++                        if (usable) {
++                            std::memcpy(&draw.matrix_base,
++                                        reinterpret_cast<const u8*>(constants[0].base_address) + 20 * 4,
++                                        4);
++                            draw.matrices = reinterpret_cast<const float*>(constants[1].base_address);
++                            draw.matrix_count = constants[1].GetSize() / 48;
++                            const auto* view = reinterpret_cast<const float*>(constants[2].base_address);
++                            draw.camera = {view[12], view[13], view[14]};
++                            std::memcpy(draw.projection.data(), view + 96, sizeof(draw.projection));
++                            profiler->NoteChunkDraw(draw);
++                        }
++                    }
+                 }
+             }
+         }

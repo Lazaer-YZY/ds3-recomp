@@ -1,0 +1,1235 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index 2e81a91..c597400 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -554,6 +554,13 @@ GraphicsPipeline::GraphicsPipeline(
+                vk::to_string(pipeline_result));
+     pipeline = std::move(pipe);
+     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
++    // DS3 port (0263): its programs, for the hooks' "Pipeline switches" line (nothing without the hooks).
++    {
++        const auto* vs = infos[u32(Shader::SwStage::Vertex)];
++        const auto* ps = infos[u32(Shader::SwStage::Fragment)];
++        Ds3BindElide::NotePipelineProgram(static_cast<VkPipeline>(*pipeline), vs ? vs->pgm_hash : 0,
++                                          ps ? ps->pgm_hash : 0);
++    }
+     if (capture_stats) {
+         const auto* vs_info = infos[u32(Shader::SwStage::Vertex)];
+         LogWaveStats(device, *pipeline, vs_info ? vs_info->pgm_hash : 0, ps_info->pgm_hash,
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+index a37900e..0de17b1 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+@@ -126,6 +126,76 @@ int cost_test = 0; ///< PushCostTest(), set before the hooks
+ std::atomic<u64> test_draws{0}, test_gbuffer{0}, test_ineligible{0}, test_repushed{0},
+     test_repush_missed{0};
+ 
++/// DS3 port (0263): SaveDescriptors' pointers again, into this copy's own arrays (after a copy of a SavedPush).
++void Relink(SavedPush& s) {
++    size_t image = 0, buffer = 0, view = 0;
++    for (VkWriteDescriptorSet& w : s.writes) {
++        if (w.pImageInfo) {
++            w.pImageInfo = s.images.data() + image;
++            image += w.descriptorCount;
++        }
++        if (w.pBufferInfo) {
++            w.pBufferInfo = s.buffers.data() + buffer;
++            buffer += w.descriptorCount;
++        }
++        if (w.pTexelBufferView) {
++            w.pTexelBufferView = s.views.data() + view;
++            view += w.descriptorCount;
++        }
++    }
++}
++
++// DS3 port (0263, DS3_PUSH_COST_TEST=5): per command buffer, the graphics pipeline bound now and the different one
++// bound before it, each with the descriptor set and constants its last bind found pushed (a draw pushes, then binds),
++// and whether the rasterizer found it fit for a degenerate draw (`ok`: SwitchToPrevious). Forgotten with the rest at
++// every command buffer and pass boundary, so the previous pipeline is always one of this pass.
++struct SwitchState {
++    VkPipeline cur = VK_NULL_HANDLE, prev = VK_NULL_HANDLE;
++    SavedPush cur_push, prev_push;
++    bool cur_ok = false, prev_ok = false;
++};
++std::unordered_map<VkCommandBuffer, SwitchState> switch_states;
++std::atomic<u64> test_switched{0}, test_switch_missed{0};
++
++// DS3 port (0263, Fable's re-plan Q3): what the pipeline switches are, counted whenever the hooks are in (no GPU
++// work, no extra binds): binds of another handle than the bound one, and those whose old and new pipeline run the
++// same vertex and pixel programs (a permutation of one program pair: NotePipelineProgram), and the distinct handles
++// bound per pass segment (between two of the boundaries Forget sees), also for G-buffer segments (a pass begun with
++// 5+ colour targets and depth). Under `mutex`.
++struct ProgramPair {
++    u64 vs = 0, ps = 0;
++};
++std::unordered_map<VkPipeline, ProgramPair> programs;
++std::atomic<bool> programs_on{false}; ///< the hooks are in: NotePipelineProgram records
++struct SegmentStats {
++    std::vector<VkPipeline> handles;
++    bool gbuffer = false;
++};
++std::unordered_map<VkCommandBuffer, SegmentStats> segments;
++u64 switch_count = 0, switch_same_program = 0, switch_unknown = 0;
++u64 segment_count = 0, segment_handles = 0, gbuffer_segments = 0, gbuffer_handles = 0;
++u32 segment_max = 0, gbuffer_max = 0;
++
++/// Under `mutex`: the segment of `cmdbuf` ends (its counts join the window's).
++void EndSegment(VkCommandBuffer cmdbuf) {
++    const auto it = segments.find(cmdbuf);
++    if (it == segments.end()) {
++        return;
++    }
++    const u32 n = static_cast<u32>(it->second.handles.size());
++    if (n != 0) {
++        ++segment_count;
++        segment_handles += n;
++        segment_max = std::max(segment_max, n);
++        if (it->second.gbuffer) {
++            ++gbuffer_segments;
++            gbuffer_handles += n;
++            gbuffer_max = std::max(gbuffer_max, n);
++        }
++    }
++    segments.erase(it);
++}
++
+ void SaveDescriptors(SavedPush& s, VkPipelineLayout layout, uint32_t set, uint32_t count,
+                      const VkWriteDescriptorSet* writes) {
+     s.valid = false;
+@@ -194,9 +264,29 @@ void Forget(VkCommandBuffer cmdbuf) {
+     if (cost_test >= 2) {
+         saved.erase(cmdbuf); // 0255: a pass's first draw pushes again (after the pass begins)
+     }
++    if (cost_test == 5) {
++        switch_states.erase(cmdbuf); // 0263: the previous pipeline is one of this pass
++    }
++    EndSegment(cmdbuf); // 0263
++}
++
++/// DS3 port (0263): a pass begins in `cmdbuf` (after Forget): a G-buffer segment when it has 5+ colour targets
++/// and depth (as the rasterizer's G-buffer draws: 5+ render targets and a depth buffer).
++void NoteSegmentBegin(VkCommandBuffer cmdbuf, const VkRenderingInfo* info) {
++    if (!info) {
++        return;
++    }
++    u32 colours = 0;
++    for (u32 i = 0; i < info->colorAttachmentCount; ++i) {
++        colours += info->pColorAttachments && info->pColorAttachments[i].imageView != VK_NULL_HANDLE ? 1 : 0;
++    }
++    const bool depth = info->pDepthAttachment && info->pDepthAttachment->imageView != VK_NULL_HANDLE;
++    std::scoped_lock lk{mutex};
++    segments[cmdbuf].gbuffer = colours >= 5 && depth;
+ }
+ 
+ /// DS3 port (0259): what DS3_PUSH_COST_TEST=n does before its degenerate draw (the start-up and 5-s lines).
++/// 0263: 5-8.
+ const char* CostTestWhat(int mode) {
+     switch (mode) {
+     case 1:
+@@ -207,6 +297,15 @@ const char* CostTestWhat(int mode) {
+         return "constants re-pushed";
+     case 4:
+         return "set re-pushed";
++    case 5:
++        return "the previous pipeline bound with its set and constants, a degenerate draw, the draw's own bound "
++               "with its set and constants, a degenerate draw";
++    case 6:
++        return "set and constants re-pushed and a degenerate draw, twice (the control of 5)";
++    case 7:
++        return "each G-buffer draw as two draws of half its triangles";
++    case 8:
++        return "vertex input and vertex buffers set again";
+     default:
+         return "off";
+     }
+@@ -232,6 +331,28 @@ void Report() {
+                 "bound (%s)\n",
+                 double(now - last) / 1e9, (unsigned long long)n, (unsigned long long)m,
+                 skip ? "skipped: DS3_BIND_ELIDE=1" : "counted only");
++    // DS3 port (0263): the switches and the handles per pass segment.
++    {
++        u64 sw, same_program, unknown, segs, handles, gsegs, ghandles;
++        u32 smax, gmax;
++        {
++            std::scoped_lock lk{mutex};
++            sw = switch_count, same_program = switch_same_program, unknown = switch_unknown;
++            segs = segment_count, handles = segment_handles, gsegs = gbuffer_segments, ghandles = gbuffer_handles;
++            smax = segment_max, gmax = gbuffer_max;
++            switch_count = switch_same_program = switch_unknown = 0;
++            segment_count = segment_handles = gbuffer_segments = gbuffer_handles = 0;
++            segment_max = gbuffer_max = 0;
++        }
++        std::printf("Pipeline switches (%.1f s): %llu binds of another pipeline than the one bound, %llu of them "
++                    "between two pipelines of the same vertex and pixel programs (%.1f%%; %llu with a pipeline of "
++                    "unknown programs); distinct pipelines per pass segment %.1f (max %u, %llu segments), per "
++                    "G-buffer segment %.1f (max %u, %llu segments)\n",
++                    double(now - last) / 1e9, (unsigned long long)sw, (unsigned long long)same_program,
++                    sw ? 100.0 * double(same_program) / double(sw) : 0.0, (unsigned long long)unknown,
++                    segs ? double(handles) / double(segs) : 0.0, smax, (unsigned long long)segs,
++                    gsegs ? double(ghandles) / double(gsegs) : 0.0, gmax, (unsigned long long)gsegs);
++    }
+     // DS3 port (0248): the per-draw pushes, counted. 0255: also the pushes that would repeat the
+     // previous one with the ring buffers' offsets left out ("ring-normalised"), and the ring
+     // descriptors per push.
+@@ -258,6 +379,15 @@ void Report() {
+                     double(now - last) / 1e9, cost_test, CostTestWhat(cost_test), (unsigned long long)td,
+                     (unsigned long long)tg, (unsigned long long)ti, (unsigned long long)tr,
+                     (unsigned long long)tm);
++        if (cost_test == 5) {
++            // DS3 port (0263): draws that switched to the previous pipeline and back, and those that had none to
++            // switch to (no different fit pipeline before them in the pass segment, or its pushes were not kept):
++            // those did 6's work instead (re-push and degenerate draw, twice).
++            const u64 ts = test_switched.exchange(0), tsm = test_switch_missed.exchange(0);
++            std::printf("Push cost test (%.1f s, DS3_PUSH_COST_TEST=5): %llu draws switched to the previous "
++                        "pipeline and back (2 binds each), %llu with none to switch to (6's work)\n",
++                        double(now - last) / 1e9, (unsigned long long)ts, (unsigned long long)tsm);
++        }
+     }
+ }
+ 
+@@ -314,7 +444,8 @@ VKAPI_ATTR void VKAPI_CALL PushDescriptors(VkCommandBuffer cmdbuf, VkPipelineBin
+         memo.desc_layout = layout;
+         memo.desc_hash = h;
+         memo.desc_norm_hash = n;
+-        if ((cost_test == 2 || cost_test == 4) && point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
++        if ((cost_test == 2 || cost_test == 4 || cost_test == 5 || cost_test == 6) && // 0263: 5, 6
++            point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+             SaveDescriptors(saved[cmdbuf], layout, set, count, writes);
+         }
+     }
+@@ -341,7 +472,8 @@ VKAPI_ATTR void VKAPI_CALL PushConstants(VkCommandBuffer cmdbuf, VkPipelineLayou
+         repeat = memo.const_layout == layout && memo.const_hash == h;
+         memo.const_layout = layout;
+         memo.const_hash = h;
+-        if ((cost_test == 2 || cost_test == 3) && (stages & VK_SHADER_STAGE_ALL_GRAPHICS) != 0) { // 0255
++        if ((cost_test == 2 || cost_test == 3 || cost_test == 5 || cost_test == 6) && // 0255; 0263: 5, 6
++            (stages & VK_SHADER_STAGE_ALL_GRAPHICS) != 0) {
+             SavedPush& s = saved[cmdbuf];
+             s.const_layout = layout;
+             s.const_stages = stages;
+@@ -364,7 +496,38 @@ VKAPI_ATTR void VKAPI_CALL Bind(VkCommandBuffer cmdbuf, VkPipelineBindPoint poin
+             std::scoped_lock lk{mutex};
+             auto [it, inserted] = bound.try_emplace(cmdbuf, pipeline);
+             repeat = !inserted && it->second == pipeline;
++            // DS3 port (0263): a switch, and the pass segment's distinct handles.
++            if (!inserted && !repeat) {
++                ++switch_count;
++                const auto from = programs.find(it->second), to = programs.find(pipeline);
++                if (from == programs.end() || to == programs.end()) {
++                    ++switch_unknown;
++                } else if (from->second.vs == to->second.vs && from->second.ps == to->second.ps) {
++                    ++switch_same_program;
++                }
++            }
++            auto& handles = segments[cmdbuf].handles;
++            if (std::find(handles.begin(), handles.end(), pipeline) == handles.end()) {
++                handles.push_back(pipeline);
++            }
+             it->second = pipeline;
++            if (cost_test == 5) {
++                // DS3 port (0263): the pipeline bound now (with the pushes this draw made before its bind), and the
++                // different one before it, kept one switch longer.
++                SwitchState& sw = switch_states[cmdbuf];
++                if (pipeline != sw.cur) {
++                    if (sw.cur != VK_NULL_HANDLE) {
++                        sw.prev = sw.cur;
++                        sw.prev_push = std::move(sw.cur_push); // the vectors move: their pointers stay valid
++                        sw.prev_ok = sw.cur_ok;
++                    }
++                    sw.cur = pipeline;
++                    sw.cur_ok = false;
++                }
++                const auto pushed = saved.find(cmdbuf);
++                sw.cur_push = pushed != saved.end() ? pushed->second : SavedPush{};
++                Relink(sw.cur_push);
++            }
+         }
+         same.fetch_add(repeat ? 1 : 0, std::memory_order_relaxed);
+         if (((binds.fetch_add(1, std::memory_order_relaxed) + 1) & 1023) == 0) {
+@@ -391,10 +554,12 @@ VKAPI_ATTR void VKAPI_CALL Execute(VkCommandBuffer cmdbuf, uint32_t count,
+ }
+ VKAPI_ATTR void VKAPI_CALL BeginRendering(VkCommandBuffer cmdbuf, const VkRenderingInfo* info) {
+     Forget(cmdbuf);
++    NoteSegmentBegin(cmdbuf, info); // 0263
+     real_begin_rendering(cmdbuf, info);
+ }
+ VKAPI_ATTR void VKAPI_CALL BeginRenderingKhr(VkCommandBuffer cmdbuf, const VkRenderingInfo* info) {
+     Forget(cmdbuf);
++    NoteSegmentBegin(cmdbuf, info); // 0263
+     real_begin_rendering_khr(cmdbuf, info);
+ }
+ VKAPI_ATTR void VKAPI_CALL EndRendering(VkCommandBuffer cmdbuf) {
+@@ -447,9 +612,26 @@ int PushCostTest() {
+     // dirty Turnip's constants, nor a constant push its descriptors), so 3 and 4 against 1 split
+     // mode 2's cost into the constants' share (the constant write and the preambles it re-runs)
+     // and the set's (the new bindless base, SP_UPDATE_CNTL, the prefetch list on A6XX).
++    // DS3 port (0263, Fable's re-plan Q3: what the G-buffer's per-draw residual is), each against its control:
++    //   5: after the draw, the previous different pipeline of the pass segment is pushed (its last set and
++    //      constants, kept one switch longer by the hooks) and bound, a degenerate draw runs with it, then the draw's
++    //      own pipeline is pushed and bound again and a second degenerate draw runs: two real program switches a
++    //      draw. Its control is 6. A draw with no such pipeline before it (or whose pushes were not kept) does 6's
++    //      work. The previous pipeline must have been fit for a degenerate draw itself (triangles, filled, no
++    //      geometry or tessellation stage, a vertex shader that writes nothing) and the vertex input dynamic: its
++    //      one vertex is fetched through the draw's vertex input (Turnip reads whatever is bound; zero area, no
++    //      fragment). A test switch only.
++    //   6: mode 2 twice (re-push, degenerate draw, re-push, degenerate draw): 5's draws and pushes without the
++    //      switches. 5 - 6 = two binds that change the program.
++    //   7: each eligible G-buffer draw (indexed triangle list, one instance, no primitive restart, no shader that
++    //      reads the primitive ID, at least two triangles) is issued as two draws, the first half of its triangles
++    //      and the rest, nothing between them: the same triangles in the same order, so the picture is the same
++    //      (a screenshot checks it). 7 - 0 = the cost of a draw boundary with real vertex work.
++    //   8: mode 1 with the draw's vertex input (setVertexInputEXT) and vertex buffers set again before the
++    //      degenerate draw. 8 - 1 = vertex-input state per draw.
+     static const int mode = [] {
+         const char* env = std::getenv("DS3_PUSH_COST_TEST");
+-        const int value = env && env[0] >= '1' && env[0] <= '4' ? env[0] - '0' : 0;
++        const int value = env && env[0] >= '1' && env[0] <= '8' && env[1] == '\0' ? env[0] - '0' : 0;
+         std::printf("Push cost test (DS3_PUSH_COST_TEST=%d, %s): %s\n", value, CostTestWhat(value),
+                     value == 0   ? "off"
+                     : value == 1 ? "an extra degenerate draw after every eligible graphics draw"
+@@ -457,14 +639,73 @@ int PushCostTest() {
+                                    "then an extra degenerate draw"
+                     : value == 3 ? "the draw's push constants pushed again (not its set), then an "
+                                    "extra degenerate draw"
+-                                 : "the draw's descriptor set pushed again (not its constants), "
+-                                   "then an extra degenerate draw");
++                    : value == 4 ? "the draw's descriptor set pushed again (not its constants), "
++                                   "then an extra degenerate draw"
++                    : value == 5 ? "two program switches after every eligible graphics draw (against 6)"
++                    : value == 6 ? "two re-pushes and degenerate draws after every eligible graphics draw "
++                                   "(the control of 5)"
++                    : value == 7 ? "every eligible G-buffer draw split in two (against 0; the picture is "
++                                   "the same)"
++                                 : "an extra degenerate draw after the vertex input and buffers are set again "
++                                   "(against 1)");
+         std::fflush(stdout);
+         return value;
+     }();
+     return mode;
+ }
+ 
++void NotePipelineProgram(VkPipeline pipeline, u64 vs_hash, u64 ps_hash) {
++    if (pipeline == VK_NULL_HANDLE || !programs_on.load(std::memory_order_acquire)) {
++        return;
++    }
++    std::scoped_lock lk{mutex};
++    programs[pipeline] = {vs_hash, ps_hash};
++}
++
++bool SwitchToPrevious(VkCommandBuffer cmdbuf, bool ok) {
++    if (cost_test != 5 || !real_push_desc || !real_push_const || !real_bind) {
++        return false;
++    }
++    std::scoped_lock lk{mutex};
++    const auto it = switch_states.find(cmdbuf);
++    if (it == switch_states.end()) {
++        test_switch_missed.fetch_add(1, std::memory_order_relaxed);
++        return false;
++    }
++    SwitchState& sw = it->second;
++    sw.cur_ok = ok;
++    const SavedPush& p = sw.prev_push;
++    if (!ok || sw.prev == VK_NULL_HANDLE || !sw.prev_ok || !p.valid || p.const_layout == VK_NULL_HANDLE ||
++        !sw.cur_push.valid || sw.cur_push.const_layout == VK_NULL_HANDLE) {
++        test_switch_missed.fetch_add(1, std::memory_order_relaxed);
++        return false;
++    }
++    // As a draw of the previous pipeline records it: its pushes, then its bind (straight to the driver: not
++    // counted, and the hooks' state stays the current pipeline's).
++    real_push_desc(cmdbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, p.set, static_cast<uint32_t>(p.writes.size()),
++                   p.writes.data());
++    real_push_const(cmdbuf, p.const_layout, p.const_stages, p.const_offset,
++                    static_cast<uint32_t>(p.const_bytes.size()), p.const_bytes.data());
++    real_bind(cmdbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, sw.prev);
++    test_switched.fetch_add(1, std::memory_order_relaxed);
++    return true;
++}
++
++void SwitchBack(VkCommandBuffer cmdbuf) {
++    std::scoped_lock lk{mutex};
++    const auto it = switch_states.find(cmdbuf);
++    if (it == switch_states.end() || it->second.cur == VK_NULL_HANDLE) {
++        return; // cannot happen after SwitchToPrevious returned true (the same lambda, no boundary between)
++    }
++    const SwitchState& sw = it->second;
++    const SavedPush& p = sw.cur_push;
++    real_push_desc(cmdbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, p.set, static_cast<uint32_t>(p.writes.size()),
++                   p.writes.data());
++    real_push_const(cmdbuf, p.const_layout, p.const_stages, p.const_offset,
++                    static_cast<uint32_t>(p.const_bytes.size()), p.const_bytes.data());
++    real_bind(cmdbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, sw.cur);
++}
++
+ void NoteRingBuffer(VkBuffer buffer) {
+     if (buffer == VK_NULL_HANDLE) {
+         return;
+@@ -481,9 +722,9 @@ bool Repush(VkCommandBuffer cmdbuf, VkPipelineLayout layout) {
+     if (cost_test < 2 || !real_push_desc || !real_push_const) {
+         return false;
+     }
+-    // 2: the set and the constants; 3 (0259): the constants only; 4 (0259): the set only.
+-    const bool set = cost_test == 2 || cost_test == 4;
+-    const bool constants = cost_test == 2 || cost_test == 3;
++    // 2: the set and the constants; 3 (0259): the constants only; 4 (0259): the set only; 5 and 6 (0263): both.
++    const bool set = cost_test == 2 || cost_test == 4 || cost_test == 5 || cost_test == 6;
++    const bool constants = cost_test == 2 || cost_test == 3 || cost_test == 5 || cost_test == 6;
+     std::scoped_lock lk{mutex};
+     const auto it = saved.find(cmdbuf);
+     if (it == saved.end() || (set && (!it->second.valid || it->second.layout != layout)) ||
+@@ -554,6 +795,7 @@ void Install(Dispatcher& d) {
+     // The bind last: every way a command buffer's state ends is hooked before any bind is seen.
+     DS3_BIND_HOOK(vkCmdBindPipeline, Bind, real_bind)
+ #undef DS3_BIND_HOOK
++    programs_on.store(true, std::memory_order_release); // 0263: pipelines made from now on are named
+ }
+ } // namespace Ds3BindElide
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
+index 6793989..0bc92d9 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
+@@ -23,7 +23,8 @@ VK_DEFINE_HANDLE(VmaAllocator)
+ 
+ // DS3 port (0255): what the rasterizer asks of the device dispatcher's hooks (vk_instance.cpp).
+ namespace Ds3BindElide {
+-/// DS3_PUSH_COST_TEST (0: off, the default; 1 to 4, 3 and 4 since 0259), read once with its start-up line.
++/// DS3_PUSH_COST_TEST (0: off, the default; 1 to 4, 3 and 4 since 0259, 5 to 8 since 0263), read
++/// once with its start-up line.
+ int PushCostTest();
+ /// A buffer whose binding offset changes with every binding (the constant ring, the stream
+ /// buffer): the push counter also hashes its descriptors without the offset.
+@@ -35,6 +36,15 @@ bool Repush(VkCommandBuffer cmdbuf, VkPipelineLayout layout);
+ /// DS3_PUSH_COST_TEST: a graphics draw recorded with (`drawn`) or without its extra degenerate
+ /// draw; `gbuffer`: a G-buffer draw (5+ colour targets and depth).
+ void NoteCostTestDraw(bool drawn, bool gbuffer);
++/// DS3 port (0263): a graphics pipeline was made with these vertex and pixel programs (the 5 s
++/// "Pipeline switches" line tells switches between permutations of one program pair apart).
++void NotePipelineProgram(VkPipeline pipeline, u64 vs_hash, u64 ps_hash);
++/// DS3 port (0263, DS3_PUSH_COST_TEST=5): the previous different pipeline of the pass segment,
++/// pushed (its last set and constants) and bound, when one fit for a degenerate draw is known
++/// (`ok`: the current pipeline is, for later draws); false: nothing recorded.
++bool SwitchToPrevious(VkCommandBuffer cmdbuf, bool ok);
++/// After SwitchToPrevious: the current pipeline's set and constants pushed and the pipeline bound.
++void SwitchBack(VkCommandBuffer cmdbuf);
+ } // namespace Ds3BindElide
+ 
+ namespace Vulkan {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+index 1dba232..51e8ede 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+@@ -129,7 +129,7 @@ static vk::Rect2D FitImage(s32 frame_width, s32 frame_height, s32 swapchain_widt
+                          dst_rect.offset.x, dst_rect.offset.y);
+ }
+ 
+-// ---- DS3 port (0260): DS3_PRESENT_LEAN (default off) ----
++// ---- DS3 port (0260): DS3_PRESENT_LEAN (default 1 since 0263) ----
+ // After the game's display pass the presenter (1920x1080 on the Thor) ran: the post process pass into the presentation
+ // frame, whose load-op clear its draw overwrites; a clearColorImage of the presentation buffer right before a blit
+ // that covers all of it; and the overlay's load/store pass (FPS counter, CTRL menu) also when it draws nothing (pass
+@@ -144,15 +144,25 @@ static vk::Rect2D FitImage(s32 frame_width, s32 frame_height, s32 swapchain_widt
+ // The pre-rotated draw into the buffer already loads nothing when it covers it (Ds3Prerotate::Draw). Display direct
+ // (0257) on or off: its frames take the same blit and overlay; the post process pass is what it leaves out.
+ // Log: a start-up line, and every 5 s while on a count line ("Present lean ... in 5 s").
++// DS3 port (0263): 1 is the default (q118: 28.00 against 28.24 ms busy; exact: each step left out is overwritten
++// whole by the next); DS3_PRESENT_LEAN=0 gives the old chain. The 5 s count line only when the variable is set.
++namespace {
++bool present_lean_set = false; ///< DS3_PRESENT_LEAN given (0263: the 5 s line only then)
++} // namespace
++
+ int Ds3PresentLean() {
+     static const int level = [] {
+         const char* env = std::getenv("DS3_PRESENT_LEAN");
+-        const int want = env && (env[0] == '1' || env[0] == '2') ? env[0] - '0' : 0;
++        present_lean_set = env && (env[0] == '0' || env[0] == '1' || env[0] == '2');
++        const int want = present_lean_set ? env[0] - '0' : 1;
+         if (want != 0) {
+-            std::printf("Present lean: on (DS3_PRESENT_LEAN=%d): no clear in the post process pass (its draw covers "
+-                        "the frame), no clear of the presentation buffer under a blit that covers it (kept for "
+-                        "bars), no overlay pass when it draws nothing%s\n",
+-                        want, want == 2 ? "; the overlay pass's render area only where it draws" : "");
++            std::printf("Present lean: on (DS3_PRESENT_LEAN=%d%s): no clear in the post process pass (its draw "
++                        "covers the frame), no clear of the presentation buffer under a blit that covers it (kept "
++                        "for bars), no overlay pass when it draws nothing%s\n",
++                        want, present_lean_set ? "" : ", the default since 0263; =0: off",
++                        want == 2 ? "; the overlay pass's render area only where it draws" : "");
++        } else {
++            std::printf("Present lean: off (DS3_PRESENT_LEAN=0): the presenter's chain as before 0260\n");
+         }
+         return want;
+     }();
+@@ -189,6 +199,10 @@ void NotePresentLean(int cleared, int overlay) {
+         return;
+     }
+     last = now;
++    if (!present_lean_set) {
++        st = {}; // DS3 port (0263): the default: counted, not printed
++        return;
++    }
+     std::printf("Present lean (DS3_PRESENT_LEAN=%d) in 5 s: %llu presents; presentation clears left out %llu, kept "
+                 "for bars %llu; overlay passes %llu (render area %.0f%% of the buffer on average), left out with "
+                 "nothing to draw %llu\n",
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h
+index 0d5393f..3278237 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h
+@@ -64,8 +64,8 @@ enum SchedulerType {
+     CpuFlip,
+ };
+ 
+-/// DS3 port (0260): DS3_PRESENT_LEAN=1|2 (default off; vk_presenter.cpp, "DS3_PRESENT_LEAN"): the presenter's chain
+-/// without the work its next step overwrites. 0: off.
++/// DS3 port (0260): DS3_PRESENT_LEAN=1|2 (1 the default since 0263; vk_presenter.cpp, "DS3_PRESENT_LEAN"): the
++/// presenter's chain without the work its next step overwrites. 0: off.
+ int Ds3PresentLean();
+ 
+ class Rasterizer;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 1295439..b6835af 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -803,6 +803,12 @@ Ds3CopyPlan Ds3PlanCopy(const Shader::Info& cs, const AmdGpu::ComputeProgram& pr
+ // Any doubt (a piece out of order, another image at either address, another layout or format, a CPU write, a scene
+ // proxy, a hoisted dispatch...): the dispatch runs as before, and the reason is counted.
+ // Log: a start-up line; while on, the first copies and pieces seen, and every 5 s a count line.
++// DS3 port (0263, Fable's re-plan Q2 steps 1-3): the pair's guest sizes may differ by padding rows (a copy between
++// the smaller and the larger is a whole copy: Ds3CopyImageOver); Keep sets a GPU-modified destination's missing hash
++// as the refresh it replaces would, so such a destination runs at level 1 instead of as before; at 2 a destination
++// without a hash gets one seeded by Skip (DS3_DEPTH_COPY_SEED, texture_cache.cpp: by default only while no GPU data
++// in its memory is newer than the guest's bytes), and until then runs at level 1. The first 12 refusals of each
++// reason name the pair (addresses, sizes, pitch, tile mode, format, flags, hash).
+ int Ds3DepthCopyLevel() {
+     static const int level = [] {
+         const char* env = std::getenv("DS3_DEPTH_IMAGE_COPY");
+@@ -824,6 +830,14 @@ int Ds3DepthCopyLevel() {
+                                 "memory copy stays and the image is copied after it"
+                               : "also copies the image after the memory copy: the destination is not uploaded "
+                                 "again");
++        // DS3 port (0263)
++        const int seed = VideoCore::Ds3DepthCopySeedMode();
++        std::printf("Depth image copy (0263): sizes from the smaller to the larger guest size accepted; at 2 a "
++                    "destination without a hash %s (DS3_DEPTH_COPY_SEED=%d)\n",
++                    seed == 0   ? "keeps the memory copy, as 0260"
++                    : seed == 1 ? "gets one seeded while no GPU data in its memory is newer than the guest's bytes"
++                                : "gets one seeded as a refresh would hash it (not exact after a later flush)",
++                    seed);
+         return want;
+     }();
+     return level;
+@@ -862,6 +876,8 @@ const char* Ds3ImageCopyName(VideoCore::TextureCache::ImageCopy why) {
+         return "no hash yet";
+     case IC::NotGpu:
+         return "destination never GPU-written";
++    case IC::Unsettled:
++        return "no hash to seed yet (GPU data in its memory newer than the guest's bytes)"; // 0263
+     default:
+         return "?";
+     }
+@@ -871,6 +887,7 @@ const char* Ds3ImageCopyName(VideoCore::TextureCache::ImageCopy why) {
+ struct Ds3DepthCopyStats {
+     u64 seen = 0, replaced = 0, kept_whole = 0, kept_runs = 0, kept_pieces = 0, bytes = 0;
+     u64 not_plain = 0, runs = 0, broken = 0, hoisted = 0, unbound = 0, off_stage = 0;
++    u64 seeded = 0, keep_hashed = 0, padded = 0; ///< 0263: Skip seeds, Keep's hashes, copies of differing sizes
+     std::array<u64, u32(VideoCore::TextureCache::ImageCopy::Count)> left{};      ///< left as before, by reason
+     std::array<u64, u32(VideoCore::TextureCache::ImageCopy::Count)> skip_kept{}; ///< 2: kept as 1, by reason
+     VAddr last_src = 0, last_dst = 0;
+@@ -902,7 +919,9 @@ void Ds3DepthCopyReport() {
+                 "a dispatch, %llu after the memory copy (%llu of one dispatch, %llu of a run of pieces, %llu "
+                 "pieces); %llu dispatches of cs 12b159b3 (%llu not a plain copy), %llu runs of pieces begun, %llu "
+                 "broken, %llu with a hoisted or unrecorded piece, %llu pieces off the recording thread; left as "
+-                "before: %s; at 2 kept as memory copies: %s; last %#llx -> %#llx %ux%u %s -> %s\n",
++                "before: %s; at 2 kept as memory copies: %s; last %#llx -> %#llx %ux%u %s -> %s; 0263: hashes "
++                "seeded by the image copy %llu (DS3_DEPTH_COPY_SEED=%d), set by the copy after the memory copy %llu, "
++                "copies of guest sizes that differ (padding rows) %llu\n",
+                 Ds3DepthCopyLevel(), (unsigned long long)copies, double(st.bytes) / (1024.0 * 1024.0),
+                 (unsigned long long)st.replaced, (unsigned long long)(st.kept_whole + st.kept_runs),
+                 (unsigned long long)st.kept_whole, (unsigned long long)st.kept_runs,
+@@ -911,10 +930,34 @@ void Ds3DepthCopyReport() {
+                 (unsigned long long)(st.hoisted + st.unbound), (unsigned long long)st.off_stage,
+                 Ds3ImageCopyReasons(st.left).c_str(), Ds3ImageCopyReasons(st.skip_kept).c_str(),
+                 (unsigned long long)st.last_src, (unsigned long long)st.last_dst, st.last.width, st.last.height,
+-                vk::to_string(st.last.src_format).c_str(), vk::to_string(st.last.dst_format).c_str());
++                vk::to_string(st.last.src_format).c_str(), vk::to_string(st.last.dst_format).c_str(),
++                (unsigned long long)st.seeded, VideoCore::Ds3DepthCopySeedMode(), (unsigned long long)st.keep_hashed,
++                (unsigned long long)st.padded);
+     st = {};
+ }
+ 
++/// DS3 port (0263, Fable's re-plan Q2 step 0): the first 12 refusals of each reason, with both images as far as
++/// they were found, so that each count of the 5 s line can be tied to its pair. `stage`: where it was refused
++/// (check: before the dispatch; skip: at 2, the memory copy kept; keep: after the memory copy).
++void Ds3DepthCopyNoteRefusal(VideoCore::TextureCache::ImageCopy why, const char* stage, u64 bytes,
++                             const VideoCore::TextureCache::ImageCopyInfo& info) {
++    static std::array<u32, u32(VideoCore::TextureCache::ImageCopy::Count)> lines{};
++    if (u32(why) >= lines.size() || lines[u32(why)] >= 12) {
++        return;
++    }
++    ++lines[u32(why)];
++    const auto side = [](const VideoCore::TextureCache::ImageCopySide& s) {
++        if (s.guest_size == 0) {
++            return fmt::format("{:#x} (no image)", s.address);
++        }
++        return fmt::format("{:#x} ({}{}x{} {} guest {} pitch {} tile {} flags {:#x} hash {})", s.address,
++                           s.found ? "" : "not taken: ", s.width, s.height, vk::to_string(s.format), s.guest_size,
++                           s.pitch, s.tile_mode, s.flags, s.hashed ? "set" : "none");
++    };
++    std::printf("Depth image copy: refused (%s, %s, %u of 12): %llu bytes from %s over %s\n", Ds3ImageCopyName(why),
++                stage, lines[u32(why)], (unsigned long long)bytes, side(info.src).c_str(), side(info.dst).c_str());
++}
++
+ /// The first copies and pieces seen (a few lines in all): what the images are.
+ void Ds3DepthCopyNoteFirst(const char* what, VAddr src, VAddr dst, u64 bytes, u64 image_size,
+                            const VideoCore::TextureCache::ImageCopyInfo& info) {
+@@ -977,10 +1020,16 @@ bool Rasterizer::Ds3DepthCopyBefore(const Shader::Info& cs, const AmdGpu::Comput
+     const IC why = texture_cache.Ds3CopyImageOver(piece.src, piece.dst, 0, Mode::Check, &image_size, &info);
+     if (why != IC::Done) {
+         ++st.left[u32(why)];
++        Ds3DepthCopyNoteRefusal(why, "check", piece.size, info); // DS3 port (0263)
+         Ds3DepthCopyReport();
+         return false;
+     }
+-    if (piece.size < image_size) {
++    // DS3 port (0263): `image_size` is the destination's guest size; a whole copy is any size from the smaller of
++    // the two guest sizes to the larger (padding rows: Ds3CopyImageOver), a smaller piece begins a run that ends at
++    // the destination's size.
++    const u64 whole_min = std::min<u64>(info.src.guest_size, info.dst.guest_size);
++    const u64 whole_max = std::max<u64>(info.src.guest_size, info.dst.guest_size);
++    if (piece.size < whole_min) {
+         // The first piece of a run (the image copy follows its last piece).
+         if (!stage_b) {
+             ++st.off_stage;
+@@ -992,24 +1041,32 @@ bool Rasterizer::Ds3DepthCopyBefore(const Shader::Info& cs, const AmdGpu::Comput
+         Ds3DepthCopyReport();
+         return false;
+     }
+-    if (piece.size != image_size) {
++    if (piece.size > whole_max) {
+         ++st.left[u32(IC::Size)];
++        Ds3DepthCopyNoteRefusal(IC::Size, "check", piece.size, info); // DS3 port (0263)
+         Ds3DepthCopyReport();
+         return false;
+     }
++    if (info.src.guest_size != info.dst.guest_size) {
++        ++st.padded; // DS3 port (0263)
++    }
+     if (Ds3DepthCopyLevel() >= 2) {
+         const IC skip = texture_cache.Ds3CopyImageOver(piece.src, piece.dst, piece.size, Mode::Skip, nullptr, &info);
+         if (skip == IC::Done) {
+             ++st.replaced;
++            st.seeded += info.seeded == 1 ? 1 : 0; // DS3 port (0263)
+             st.bytes += piece.size;
+             st.last_src = piece.src;
+             st.last_dst = piece.dst;
+             st.last = info;
+-            Ds3DepthCopyNoteFirst("in place of the dispatch", piece.src, piece.dst, piece.size, image_size, info);
++            Ds3DepthCopyNoteFirst(info.seeded == 1 ? "in place of the dispatch, the destination's hash seeded"
++                                                   : "in place of the dispatch",
++                                  piece.src, piece.dst, piece.size, image_size, info);
+             Ds3DepthCopyReport();
+             return true;
+         }
+         ++st.skip_kept[u32(skip)];
++        Ds3DepthCopyNoteRefusal(skip, "skip (the memory copy stays, level 1)", piece.size, info); // DS3 port (0263)
+     }
+     keep = {piece.src, piece.dst, piece.size, 1};
+     Ds3DepthCopyReport();
+@@ -1032,6 +1089,7 @@ void Rasterizer::Ds3DepthCopyAfter(const Ds3DepthKeep& keep) {
+         } else {
+             ++st.kept_whole;
+         }
++        st.keep_hashed += info.seeded == 2 ? 1 : 0; // DS3 port (0263)
+         st.bytes += keep.size;
+         st.last_src = keep.src;
+         st.last_dst = keep.dst;
+@@ -1040,6 +1098,7 @@ void Rasterizer::Ds3DepthCopyAfter(const Ds3DepthKeep& keep) {
+                               keep.dst, keep.size, keep.size, info);
+     } else {
+         ++st.left[u32(why)];
++        Ds3DepthCopyNoteRefusal(why, "keep (after the memory copy)", keep.size, info); // DS3 port (0263)
+     }
+     Ds3DepthCopyReport();
+ }
+@@ -4069,23 +4128,31 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+         // the constants only, 4 the set only), inside the same breadcrumb, outside its occlusion
+         // query. Indices 0,0,0 from a zero buffer with the draw's vertex offset: three equal
+         // vertices, zero area, no fragment.
++        // DS3 port (0263): modes 5-8 (vk_instance.cpp PushCostTest): 7 splits the draw itself (`cost.split`), 5, 6
++        // and 8 add their work after it (RecordPushCostExtra).
+         const PushCostDraw cost =
+             Ds3BindElide::PushCostTest() != 0
+                 ? PushCostTestDraw(pipeline, is_indexed,
+                                    std::popcount(pipeline->GetGraphicsKey().mrt_mask) >= 5 &&
+-                                       db_desc.first)
++                                       db_desc.first,
++                                   num_instances, drawn_indices)
+                 : PushCostDraw{};
+         scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
+             cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+             occ.Begin(cmdbuf);
+-            if (is_indexed) {
++            if (cost.split != 0) {
++                // 0263, DS3_PUSH_COST_TEST=7: the same triangles in the same order, as two draws.
++                cmdbuf.drawIndexed(cost.split, 1, 0, s32(first_vertex), first_instance);
++                cmdbuf.drawIndexed(drawn_indices - cost.split, 1, cost.split, s32(first_vertex),
++                                   first_instance);
++            } else if (is_indexed) {
+                 cmdbuf.drawIndexed(drawn_indices, num_instances, 0, s32(first_vertex),
+                                    first_instance);
+             } else {
+                 cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
+             }
+             occ.End(cmdbuf);
+-            if (cost.mode != 0) {
++            if (cost.mode >= 1 && cost.mode <= 4) {
+                 if (cost.mode >= 2) {
+                     Ds3BindElide::Repush(static_cast<VkCommandBuffer>(cmdbuf),
+                                          static_cast<VkPipelineLayout>(cost.layout));
+@@ -4093,6 +4160,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+                 cmdbuf.bindIndexBuffer(cost.zeros, 0, cost.own.type);
+                 cmdbuf.drawIndexed(3, 1, 0, s32(first_vertex), first_instance);
+                 cmdbuf.bindIndexBuffer(cost.own.handle, cost.own.offset, cost.own.type);
++            } else if (cost.mode == 5 || cost.mode == 6 || cost.mode == 8) {
++                RecordPushCostExtra(cmdbuf, cost, first_vertex, first_instance); // 0263
+             }
+         });
+     }
+@@ -6067,7 +6136,8 @@ void Rasterizer::EmitIndexBuffer() {
+ // modes and geometry or tessellation stages could turn equal vertices into pixels), and a vertex
+ // shader that writes no buffer or image (the vertex runs once more; the pixel shader never runs).
+ Rasterizer::PushCostDraw Rasterizer::PushCostTestDraw(const GraphicsPipeline* pipeline,
+-                                                      bool plain_indexed, bool gbuffer) {
++                                                      bool plain_indexed, bool gbuffer, u32 num_instances,
++                                                      u32 drawn_indices) {
+     PushCostDraw cost{};
+     const int mode = Ds3BindElide::PushCostTest();
+     if (mode == 0) {
+@@ -6076,6 +6146,31 @@ Rasterizer::PushCostDraw Rasterizer::PushCostTestDraw(const GraphicsPipeline* pi
+     const auto& key = pipeline->GetGraphicsKey();
+     const auto stages = pipeline->GetStages();
+     const auto stage = [&](Shader::SwStage s) { return stages[static_cast<u32>(s)]; };
++    if (mode == 7) {
++        // DS3 port (0263): G-buffer draws only (the others are neither split nor counted). Two draws of the same
++        // index list's halves give the same triangles in the same order (a split at a triangle boundary of a list:
++        // nothing carries from one triangle to the next) when nothing numbers the triangles (the primitive ID
++        // restarts at the second draw), no restart index changes where triangles begin, and one instance (two would
++        // interleave the halves of the instances).
++        if (!gbuffer) {
++            return cost;
++        }
++        const Shader::Info* vs = stage(Shader::SwStage::Vertex);
++        const Shader::Info* ps = stage(Shader::SwStage::Fragment);
++        const bool split = plain_indexed && index_bind.handle && num_instances == 1 && drawn_indices >= 6 &&
++                           key.prim_type == AmdGpu::PrimitiveType::TriangleList &&
++                           (Regs().enable_primitive_restart & 1) == 0 && !stage(Shader::SwStage::Geometry) &&
++                           !stage(Shader::SwStage::TessellationControl) &&
++                           !stage(Shader::SwStage::TessellationEval) &&
++                           !(vs && vs->loads.GetAny(Shader::IR::Attribute::PrimitiveId)) &&
++                           !(ps && ps->loads.GetAny(Shader::IR::Attribute::PrimitiveId));
++        Ds3BindElide::NoteCostTestDraw(split, gbuffer);
++        if (split) {
++            cost.mode = 7;
++            cost.split = (drawn_indices / 3 / 2) * 3;
++        }
++        return cost;
++    }
+     bool eligible = plain_indexed && index_bind.handle &&
+                     (key.prim_type == AmdGpu::PrimitiveType::TriangleList ||
+                      key.prim_type == AmdGpu::PrimitiveType::TriangleStrip ||
+@@ -6084,6 +6179,11 @@ Rasterizer::PushCostDraw Rasterizer::PushCostTestDraw(const GraphicsPipeline* pi
+                     !stage(Shader::SwStage::Geometry) &&
+                     !stage(Shader::SwStage::TessellationControl) &&
+                     !stage(Shader::SwStage::TessellationEval);
++    // DS3 port (0263): mode 5 draws with another pipeline through this draw's vertex input: only where that is
++    // dynamic state (a pipeline bind leaves it as it is).
++    if (mode == 5 && !instance.IsVertexInputDynamicState()) {
++        eligible = false;
++    }
+     if (eligible) {
+         const Shader::Info* vs = stage(Shader::SwStage::Vertex);
+         eligible = vs && !vs->has_storage_images &&
+@@ -6108,9 +6208,82 @@ Rasterizer::PushCostDraw Rasterizer::PushCostTestDraw(const GraphicsPipeline* pi
+         cost.layout = pipeline->GetLayout();
+         cost.own = index_bind;
+     }
++    if (eligible && mode == 8) {
++        // DS3 port (0263): the draw's vertex input and vertex buffers, as EmitVertexBuffers recorded them (the room
++        // reserved first, so that the data and the draw's command stay in one recording chunk).
++        auto& v = vertex_binds;
++        const u32 num_buffers = v.num_buffers;
++        cost.dynamic_input = instance.IsVertexInputDynamicState();
++        scheduler.ReserveRecordData(
++            v.bindings.size() * sizeof(v.bindings[0]) + v.attributes.size() * sizeof(v.attributes[0]) +
++            num_buffers * (sizeof(vk::Buffer) + 3 * sizeof(vk::DeviceSize)) + 256);
++        if (cost.dynamic_input) {
++            cost.vi_bindings = scheduler.RecordData(
++                std::span<const vk::VertexInputBindingDescription2EXT>{v.bindings.data(), v.bindings.size()});
++            cost.vi_attributes = scheduler.RecordData(
++                std::span<const vk::VertexInputAttributeDescription2EXT>{v.attributes.data(), v.attributes.size()});
++        }
++        if (num_buffers != 0) {
++            cost.vb_buffers = scheduler.RecordData(std::span<const vk::Buffer>{v.host_buffers.data(), num_buffers});
++            cost.vb_offsets =
++                scheduler.RecordData(std::span<const vk::DeviceSize>{v.host_offsets.data(), num_buffers});
++            if (!cost.dynamic_input) {
++                cost.vb_sizes =
++                    scheduler.RecordData(std::span<const vk::DeviceSize>{v.host_sizes.data(), num_buffers});
++                cost.vb_strides =
++                    scheduler.RecordData(std::span<const vk::DeviceSize>{v.host_strides.data(), num_buffers});
++            }
++        }
++    }
+     return cost;
+ }
+ 
++void Rasterizer::RecordPushCostExtra(vk::CommandBuffer cmdbuf, const PushCostDraw& cost, u32 first_vertex,
++                                     u32 first_instance) {
++    // DS3 port (0263, DS3_PUSH_COST_TEST=5, 6, 8; vk_instance.cpp PushCostTest): inside the draw's breadcrumb,
++    // outside its occlusion query, the draw's own index buffer bound again at the end.
++    const auto raw = static_cast<VkCommandBuffer>(cmdbuf);
++    const auto layout = static_cast<VkPipelineLayout>(cost.layout);
++    const auto degenerate = [&] { cmdbuf.drawIndexed(3, 1, 0, s32(first_vertex), first_instance); };
++    cmdbuf.bindIndexBuffer(cost.zeros, 0, cost.own.type);
++    switch (cost.mode) {
++    case 5:
++        // Two real program switches: to the previous pipeline (its pushes, its bind, a draw) and back (the draw's
++        // pushes and bind, a draw). None known: 6's work, so that 5 and 6 differ by the switches only.
++        if (Ds3BindElide::SwitchToPrevious(raw, true)) {
++            degenerate();
++            Ds3BindElide::SwitchBack(raw);
++            degenerate();
++            break;
++        }
++        [[fallthrough]];
++    case 6:
++        for (int i = 0; i < 2; ++i) {
++            Ds3BindElide::Repush(raw, layout);
++            degenerate();
++        }
++        break;
++    case 8:
++        if (cost.dynamic_input) {
++            cmdbuf.setVertexInputEXT(cost.vi_bindings, cost.vi_attributes);
++        }
++        if (!cost.vb_buffers.empty()) {
++            if (cost.dynamic_input) {
++                cmdbuf.bindVertexBuffers(0, u32(cost.vb_buffers.size()), cost.vb_buffers.data(),
++                                         cost.vb_offsets.data());
++            } else {
++                cmdbuf.bindVertexBuffers2(0, u32(cost.vb_buffers.size()), cost.vb_buffers.data(),
++                                          cost.vb_offsets.data(), cost.vb_sizes.data(), cost.vb_strides.data());
++            }
++        }
++        degenerate();
++        break;
++    default:
++        break;
++    }
++    cmdbuf.bindIndexBuffer(cost.own.handle, cost.own.offset, cost.own.type);
++}
++
+ void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
+     BB_SECTION(ResolveIndexBuffer);
+     const auto& regs = Regs();
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 3388b42..dce8fea 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -966,10 +966,24 @@ private:
+     struct PushCostDraw {
+         int mode = 0;
+         vk::Buffer zeros{};         ///< three zero indices of any type
+-        vk::PipelineLayout layout{}; ///< the draw's (modes 2-4 re-push its set and/or constants)
++        vk::PipelineLayout layout{}; ///< the draw's (modes 2-6 re-push its set and/or constants)
+         IndexBind own{};            ///< the draw's index buffer, bound again after
++        /// DS3 port (0263): mode 7, the first of the two draws' index count (0: the draw as it is).
++        u32 split = 0;
++        /// DS3 port (0263): mode 8, the draw's vertex input and vertex buffers (as EmitVertexBuffers
++        /// recorded them; recording data of the draw's chunk).
++        bool dynamic_input = false;
++        std::span<const vk::VertexInputBindingDescription2EXT> vi_bindings{};
++        std::span<const vk::VertexInputAttributeDescription2EXT> vi_attributes{};
++        std::span<const vk::Buffer> vb_buffers{};
++        std::span<const vk::DeviceSize> vb_offsets{}, vb_sizes{}, vb_strides{};
+     };
+-    PushCostDraw PushCostTestDraw(const GraphicsPipeline* pipeline, bool plain_indexed, bool gbuffer);
++    /// DS3 port (0263): `num_instances` and `drawn_indices` (mode 7's split).
++    PushCostDraw PushCostTestDraw(const GraphicsPipeline* pipeline, bool plain_indexed, bool gbuffer,
++                                  u32 num_instances, u32 drawn_indices);
++    /// DS3 port (0263): modes 5, 6 and 8 after the draw (in its recording lambda).
++    static void RecordPushCostExtra(vk::CommandBuffer cmdbuf, const PushCostDraw& cost, u32 first_vertex,
++                                    u32 first_instance);
+     std::unique_ptr<VideoCore::Buffer> push_cost_zeros;
+     /// The direct draw whose vertex/index buffers BindResources may resolve early.
+     struct DrawInputs {
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index c83b105..7bf6076 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -542,27 +542,84 @@ bool Ds3CopyFormatsMatch(vk::Format a, vk::Format b) {
+     };
+     return (colour32(a) && colour32(b)) || (depth32(a) && colour32(b)) || (colour32(a) && depth32(b));
+ }
++
++/// DS3 port (0263): what the refusal lines say of one image of a pair.
++void Ds3DescribeSide(TextureCache::ImageCopySide& side, const Image& image, bool found) {
++    const ImageInfo& i = image.info;
++    side.found = found;
++    side.hashed = !image.mip_hashes.empty() && image.mip_hashes[0] != 0;
++    side.width = i.size.width;
++    side.height = i.size.height;
++    side.pitch = i.pitch;
++    side.tile_mode = u32(i.tile_mode);
++    side.flags = u32(image.flags);
++    side.guest_size = i.guest_size;
++    side.format = i.pixel_format;
++}
+ } // namespace
+ 
++// ---- DS3 port (0263): DS3_DEPTH_COPY_SEED (Skip's hash for a destination that has none) ----
++// Why Skip needs a hash. Skip leaves the destination's memory as it was (stale: the image is newer). The memory can
++// still reach the image through one path: a refresh for a CPU write (CpuDirty, or MaybeCpuDirty) uploads the memory
++// unless the image's mip_hashes say that the guest's bytes in its range did not change (RefreshImage: a GPU-modified
++// image's bytes are hashed and compared). A GPU write to the memory as a buffer is new data and uploads whatever the
++// hash says (GpuDirty). So Skip is exact as long as the guest's bytes in the destination's range change only by CPU
++// writes from the moment the hash describes them on.
++// What can change them otherwise: GPU data for the range that the guest's memory does not have yet, which a later
++// flush writes over the guest's bytes (copy mode: the memory tracker's GPU-modified pages, read back when the CPU
++// writes into such a page; in place (BB_GUEST_IN_PLACE): a GPU write whose submission has not retired). With such
++// data pending, a hash of today's bytes would not match the bytes after the flush, and the next CPU-write refresh
++// would upload the flushed memory - data older than the image - over it.
++// The rule (mode 1, the default; Fable's re-plan Q2 step 3): a destination without a hash gets one at Skip only when
++// BufferCache::IsRegionGpuModified(dst, its guest size) is false - no GPU-modified page in the range, no in-place GPU
++// write still in flight (the previous copy's submission retired), no VRAM copy the GPU wrote there - and the CPU
++// side is clean (not CPU-dirty, State; no CPU-modified page, CpuBuffer, checked after TrackImage so that a CPU write
++// from then on marks the image). It is hashed exactly as RefreshImage hashes it (XXH3 of level 0's bytes), under the
++// cache's lock, after those checks. Otherwise Skip refuses (Unsettled) and the caller keeps the memory copy (level 1,
++// Keep) for that dispatch; a later dispatch tries again. Rasterizer::PendingWriteOverlaps is not used: it orders the
++// GPU command thread's ring copies against the recording thread's packets, and on the recording thread, where this
++// runs, every earlier packet has run and the running dispatch's own write (the copy being replaced) is the newest.
++// Mode 2 seeds whatever the memory tracker says, as a refresh does (a GpuDirty refresh hashes the guest's bytes while
++// the GPU's data is in VRAM; 0260's Skip already trusts such hashes for destinations a refresh hashed): it applies
++// sooner, and is not exact if a CPU write into the destination's pages later flushes older GPU data there. Mode 0:
++// 0260 (no seed). A destination that has a hash (a refresh's, or Keep's below) is guarded as in 0260 in every mode.
++int Ds3DepthCopySeedMode() {
++    static const int mode = [] {
++        const char* env = std::getenv("DS3_DEPTH_COPY_SEED");
++        return env && env[0] >= '0' && env[0] <= '2' && env[1] == '\0' ? env[0] - '0' : 1;
++    }();
++    return mode;
++}
++
+ TextureCache::ImageCopy TextureCache::Ds3CopyImageOver(VAddr src, VAddr dst, u64 size, ImageCopyMode mode,
+                                                        u64* image_size, ImageCopyInfo* copy_info) {
+     using R = ImageCopy;
+     std::scoped_lock lock{mutex};
++    ImageCopyInfo scratch{};
++    ImageCopyInfo& info = copy_info ? *copy_info : scratch; // 0263: filled as far as the pair is found
++    info.src.address = src;
++    info.dst.address = dst;
+     if (src == dst) {
+         return R::Overlap;
+     }
+     // The source: the image a read of its memory downloads first (FindImageFromRange's choice), one only.
+-    ImageId src_id{}, dst_id{};
++    ImageId src_id{}, dst_id{}, src_any{};
+     u32 sources = 0, destinations = 0;
+     ForEachImageInRegion(src, 1, [&](ImageId image_id, Image& image) {
+         if (image.info.guest_address == src && image.info.skip_levels == 0 && image.SafeToDownload()) {
+             src_id = image_id;
+             ++sources;
++        } else if (image.info.guest_address == src) {
++            src_any = image_id; // 0263: named in the refusal line
+         }
+     });
+     if (sources == 0) {
++        if (src_any) {
++            Ds3DescribeSide(info.src, slot_images[src_any], false);
++        }
+         return R::NoSource;
+     }
++    Ds3DescribeSide(info.src, slot_images[src_id], true);
+     if (sources > 1) {
+         return R::SourceAlias;
+     }
+@@ -577,6 +634,7 @@ TextureCache::ImageCopy TextureCache::Ds3CopyImageOver(VAddr src, VAddr dst, u64
+     if (destinations == 0) {
+         return R::NoDestination;
+     }
++    Ds3DescribeSide(info.dst, slot_images[dst_id], true);
+     if (destinations > 1) {
+         return R::DestinationAlias;
+     }
+@@ -584,17 +642,28 @@ TextureCache::ImageCopy TextureCache::Ds3CopyImageOver(VAddr src, VAddr dst, u64
+     Image& target = slot_images[dst_id];
+     const ImageInfo& s = source.info;
+     const ImageInfo& d = target.info;
+-    if (copy_info) {
+-        *copy_info = {s.size.width, s.size.height, s.pixel_format, d.pixel_format};
+-    }
++    info.width = s.size.width;
++    info.height = s.size.height;
++    info.src_format = s.pixel_format;
++    info.dst_format = d.pixel_format;
+     if (image_size) {
+-        *image_size = s.guest_size;
+-    }
+-    if (src < dst + s.guest_size && dst < src + s.guest_size) {
++        *image_size = d.guest_size;
++    }
++    // DS3 port (0263): the two guest sizes may differ by padding rows (Fable's re-plan Q2 step 1): a depth buffer's
++    // size comes from its registers (1280x720 D32: 3,686,400 bytes), a texture's from its T# with the height padded
++    // (1280x720: 3,932,160 = 768 rows). The checks below make the layouts equal texel for texel (width, height,
++    // pitch, level 0's pitch, tile and array mode, bank swizzle, one level and layer, 2D): texel (x, y) is at the
++    // same offset in both, and every texel of either lies below its own guest size, so below the smaller one. A
++    // copy of `lo` to `hi` bytes then moves every texel of the source onto the same texel of the destination; the
++    // rest is padding rows. Skip (no memory copy) also needs the copy to end inside the destination's memory: bytes
++    // past it belong to something else, which the memory copy would have written.
++    const u64 lo = std::min<u64>(s.guest_size, d.guest_size);
++    const u64 hi = std::max<u64>(s.guest_size, d.guest_size);
++    if (src < dst + hi && dst < src + hi) {
+         return R::Overlap;
+     }
+-    // The bytes copied are the whole memory of both.
+-    if (s.guest_size != d.guest_size || (size != 0 && size != s.guest_size)) {
++    if (lo == 0 ||
++        (size != 0 && (size < lo || size > hi || (mode == ImageCopyMode::Skip && size > d.guest_size)))) {
+         return R::Size;
+     }
+     if (s.type != d.type || s.props.is_volume || d.props.is_volume || s.props.is_block || d.props.is_block ||
+@@ -635,18 +704,31 @@ TextureCache::ImageCopy TextureCache::Ds3CopyImageOver(VAddr src, VAddr dst, u64
+     }
+     const bool has_hash = !target.mip_hashes.empty() && target.mip_hashes[0] != 0;
+     const bool target_gpu = True(target.flags & ImageFlagBits::GpuModified);
+-    // Skip: the destination's memory goes stale. Only an image the GPU wrote before (its refresh hashed the memory
+-    // then, so a CPU write elsewhere in its pages does not upload that memory over the image unless it changed).
+-    if (mode == ImageCopyMode::Skip && !target_gpu) {
+-        return R::NotGpu;
+-    }
+-    // A GPU-modified image without a hash yet: its refresh hashes the guest's bytes; that refresh runs as before.
+     static const bool rehash_gpu_dirty = [] {
+         const char* env = std::getenv("BB_GPU_DIRTY_REHASH");
+         return env && env[0] == '1';
+     }();
+-    if (target_gpu && (!has_hash || rehash_gpu_dirty)) {
+-        return R::Hash;
++    // DS3 port (0263): Keep stands in for the refresh the memory copy marked (GpuDirty, no CPU flag: checked above),
++    // and that refresh hashes a GPU-modified image's guest bytes when it has no hash yet (or BB_GPU_DIRTY_REHASH=1):
++    // Keep does the same after its copy (0260 refused such a destination instead, Hash).
++    const bool keep_hashes = mode == ImageCopyMode::Keep && target_gpu && (!has_hash || rehash_gpu_dirty);
++    // Skip: the destination's memory goes stale. Only with a hash that guards it (see Ds3DepthCopySeedMode above):
++    // an image the GPU wrote before, hashed by a refresh (0260), or one seeded here.
++    bool seed = false;
++    if (mode == ImageCopyMode::Skip) {
++        if (rehash_gpu_dirty) {
++            return R::Hash; // every refresh hashes again: no hash stays to guard the memory (0260)
++        }
++        if (!target_gpu || !has_hash) {
++            const int seed_mode = Ds3DepthCopySeedMode();
++            if (seed_mode == 0) {
++                return target_gpu ? R::Hash : R::NotGpu; // 0260
++            }
++            if (seed_mode == 1 && buffer_cache.IsRegionGpuModified(dst, d.guest_size)) {
++                return R::Unsettled; // GPU data for the range that the guest's bytes do not have yet
++            }
++            seed = true;
++        }
+     }
+     if (mode == ImageCopyMode::Check) {
+         return R::Done;
+@@ -654,12 +736,25 @@ TextureCache::ImageCopy TextureCache::Ds3CopyImageOver(VAddr src, VAddr dst, u64
+     // As UpdateImage before a refresh: tracked again, so a CPU write from here on marks it dirty. A CPU write the
+     // buffer cache saw over its memory: the memory path, as before.
+     TrackImage(dst_id);
+-    if (buffer_cache.IsRegionCpuModified(dst, s.guest_size)) {
++    if (buffer_cache.IsRegionCpuModified(dst, d.guest_size)) {
+         return R::CpuBuffer;
+     }
+-    WatchImage(target, mode == ImageCopyMode::Skip
+-                           ? "copied from an image in place of a memory copy (DS3_DEPTH_IMAGE_COPY=2)"
+-                           : "copied from an image after a memory copy, as refreshed (DS3_DEPTH_IMAGE_COPY)");
++    // Level 0's guest bytes, hashed as RefreshImage hashes them (one level: Layout).
++    const auto hash_guest = [&d] {
++        const auto& mip = d.mips_layout[0];
++        return XXH3_64bits(std::bit_cast<const u8*>(d.guest_address) + mip.offset, mip.size);
++    };
++    if (seed) {
++        // DS3 port (0263): the seed. The image is tracked and not CPU-dirty (State), under this lock: a CPU write's
++        // invalidation takes it too, so a write racing with the hash marks the image after it, and the refresh that
++        // follows finds other bytes than these.
++        target.mip_hashes[0] = hash_guest();
++        info.seeded = 1;
++    }
++    WatchImage(target, mode != ImageCopyMode::Skip
++                           ? "copied from an image after a memory copy, as refreshed (DS3_DEPTH_IMAGE_COPY)"
++                       : seed ? "copied from an image in place of a memory copy, hash seeded (DS3_DEPTH_IMAGE_COPY=2)"
++                              : "copied from an image in place of a memory copy (DS3_DEPTH_IMAGE_COPY=2)");
+     const Ds3PassAudit::CallerScope audit_caller{"Ds3CopyImageOver"};
+     // A GPU profile label of its own (BB_GPU_PROFILE), the one before it resumed after.
+     scheduler.EndRendering();
+@@ -679,6 +774,10 @@ TextureCache::ImageCopy TextureCache::Ds3CopyImageOver(VAddr src, VAddr dst, u64
+         if (!target_gpu) {
+             target.flags &= ~ImageFlagBits::GpuModified;
+         }
++        if (keep_hashes) {
++            target.mip_hashes[0] = hash_guest(); // DS3 port (0263): as RefreshImage would
++            info.seeded = 2;
++        }
+         target.tex_home_stamp = u32(std::chrono::duration_cast<std::chrono::seconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch())
+                                         .count()) | 1u;
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.h b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+index f4813a6..e796c86 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.h
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+@@ -41,6 +41,11 @@ namespace VideoCore {
+ class BufferCache;
+ class PageManager;
+ 
++/// DS3 port (0263, DS3_DEPTH_COPY_SEED; texture_cache.cpp): how TextureCache::Ds3CopyImageOver's Skip seeds a
++/// destination's missing hash. 0: never (0260: refused, the memory copy stays); 1 (the default): only while no GPU
++/// data in the destination's memory is newer than the guest's bytes; 2: always, as a refresh would hash them.
++int Ds3DepthCopySeedMode();
++
+ class TextureCache {
+     // Default values for garbage collection
+     static constexpr s64 DEFAULT_PRESSURE_GC_MEMORY = 1_GB + 512_MB;
+@@ -152,14 +157,32 @@ public:
+     ///         GPU wrote before and whose hash guards it against a stale upload (else NotGpu/Hash:
+     ///         the caller keeps the memory copy).
+     /// Anything else (and any doubt) changes nothing and says why.
++    /// DS3 port (0263): the two images' guest sizes may differ by padding rows (a depth buffer's
++    /// size from its registers, a texture's from its T#): with the layout equal texel for texel,
++    /// a copy of any size from the smaller to the larger of the two is accepted (Skip: not past the
++    /// destination's memory), and `image_size` gets the destination's. Keep sets a GPU-modified
++    /// destination's hash as the refresh it stands in for would (RefreshImage hashes the guest's
++    /// bytes when the image has no hash). Skip seeds a missing hash (DS3_DEPTH_COPY_SEED,
++    /// Ds3DepthCopySeedMode) instead of refusing; see the rule in texture_cache.cpp.
+     enum class ImageCopy : u8 {
+         Done, NoSource, SourceAlias, NoDestination, DestinationAlias, Overlap, Size, Layout, Tiling,
+-        Format, Special, State, CpuBuffer, Hash, NotGpu, Count
++        Format, Special, State, CpuBuffer, Hash, NotGpu, Unsettled, Count
+     };
+     enum class ImageCopyMode : u8 { Check, Keep, Skip };
++    /// DS3 port (0263): one image of a pair, as far as it was found (the refusal lines name both).
++    struct ImageCopySide {
++        VAddr address = 0;
++        bool found = false;
++        bool hashed = false; ///< mip_hashes[0] set
++        u32 width = 0, height = 0, pitch = 0, tile_mode = 0, flags = 0;
++        u64 guest_size = 0;
++        vk::Format format{};
++    };
+     struct ImageCopyInfo {
+         u32 width = 0, height = 0;
+         vk::Format src_format{}, dst_format{};
++        ImageCopySide src{}, dst{}; ///< 0263
++        u8 seeded = 0;              ///< 0263: 1 Skip seeded the hash, 2 Keep set it as a refresh would
+     };
+     ImageCopy Ds3CopyImageOver(VAddr src, VAddr dst, u64 size, ImageCopyMode mode,
+                                u64* image_size = nullptr, ImageCopyInfo* info = nullptr);
+diff --git a/tools/android/build_turnip_android.sh b/tools/android/build_turnip_android.sh
+index a836be0..37e7ad9 100644
+--- a/tools/android/build_turnip_android.sh
++++ b/tools/android/build_turnip_android.sh
+@@ -10,6 +10,12 @@
+ # replace their namesake.
+ # DS3 port (0259): main also takes android/0012, the measurement switches TU_DS3_NO_PUSH_PREFETCH and
+ # TU_DS3_BASE_MASK (both off by default; one "Turnip DS3 switches" line on stderr names the build).
++# DS3 port (0263): two build knobs, both off by default (the default build is unchanged; BUILD-INFO.json lists the
++# patches and androidStrict):
++#   BB_TURNIP_MAINTENANCE8=1: main also takes android/0013 (VK_KHR_maintenance8 on the Android allow list from API
++#     30: the strict build exposes it, and nothing else new);
++#   BB_TURNIP_ANDROID_STRICT=false: Mesa's -Dandroid-strict=false (every extension Turnip supports, also the KHR ones
++#     the allow list puts above the build's API level: maintenance4-9, workgroup_memory_explicit_layout, ...).
+ # Output: out/bionic/turnip-<variant>/{libvulkan_freedreno.so,BUILD-INFO.json}
+ # Packaging: release_turnip_android.py.
+ set -euo pipefail
+@@ -28,6 +34,10 @@ case $variant in
+                0010-android-stub-lazy-hw_get_module-without-libhardware-needed.patch
+                0011-vulkan-android-export-the-icd-entry-points.patch
+                0012-tu-ds3-measurement-switches.patch)
++        # DS3 port (0263): VK_KHR_maintenance8 allowed at API 30, only when asked for.
++        if [[ ${BB_TURNIP_MAINTENANCE8:-0} == 1 ]]; then
++            names+=(0013-vulkan-android-allow-maintenance8-at-api-30.patch)
++        fi
+         pre=() ;;
+     gen8)
+         repo=https://github.com/whitebelyash/mesa-unified.git
+@@ -55,6 +65,9 @@ llvm=$ndk/toolchains/llvm/prebuilt/linux-x86_64
+ src=$deps/src/mesa-android-$variant
+ build=$PWD/out/bionic/turnip-$variant-build
+ out=$PWD/out/bionic/turnip-$variant
++# DS3 port (0263): Mesa's android-strict (true, Mesa's default and ours, unless BB_TURNIP_ANDROID_STRICT=false).
++strict=${BB_TURNIP_ANDROID_STRICT:-true}
++[[ $strict == true || $strict == false ]] || { echo "BB_TURNIP_ANDROID_STRICT: true or false" >&2; exit 2; }
+ run() { nice -n 19 "$@"; }
+ 
+ venv=$deps/mesa-venv
+@@ -110,7 +123,8 @@ rm -rf "$build" "$out"
+ # -Dexpat: the NDK has no libexpat; the wrap builds it static (no extra NEEDED).
+ run meson setup "$build" "$src" --cross-file "$cross" --prefix=/usr --libdir=lib \
+     --wrap-mode=default --force-fallback-for=expat --buildtype=release -Db_ndebug=true -Db_lto=false \
+-    -Dplatforms=android -Dplatform-sdk-version=$api -Dandroid-stub=true -Dandroid-libbacktrace=disabled \
++    -Dplatforms=android -Dplatform-sdk-version=$api -Dandroid-strict=$strict -Dandroid-stub=true \
++    -Dandroid-libbacktrace=disabled \
+     -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl -Dgallium-drivers= \
+     -Dopengl=false -Degl=disabled -Dgles1=disabled -Dgles2=disabled -Dglx=disabled -Dgbm=disabled \
+     -Dllvm=disabled -Dvalgrind=disabled -Dlibunwind=disabled -Dlmsensors=disabled \
+@@ -133,9 +147,9 @@ done
+ "$llvm/bin/llvm-nm" -D --defined-only "$out/$library" | grep -q ' vk_icdGetInstanceProcAddr$' \
+     || { echo "$library does not export vk_icdGetInstanceProcAddr" >&2; exit 1; }
+ python3 - "$variant" "$repo" "$(git -C "$src" rev-parse HEAD)" "$(<"$src/VERSION")" "$library" \
+-    "$out" "$api" "${patches[@]}" <<'PY'
++    "$out" "$api" "$strict" "${patches[@]}" <<'PY'
+ import datetime, hashlib, json, sys
+-variant, repo, commit, version, library, out, api, *patches = sys.argv[1:]
++variant, repo, commit, version, library, out, api, strict, *patches = sys.argv[1:]
+ sha256 = lambda path: hashlib.sha256(open(path, 'rb').read()).hexdigest()
+ info = {
+     'variant': variant, 'target': f'android-arm64-api{api}', 'mesaRepository': repo,
+@@ -144,6 +158,9 @@ info = {
+     'patches': [{'file': p, 'sha256': sha256(p)} for p in patches],
+     'library': library, 'librarySha256': sha256(f'{out}/{library}'),
+ }
++if strict != 'true':
++    info['androidStrict'] = False  # DS3 port (0263): only a non-default build says so
++
+ with open(f'{out}/BUILD-INFO.json', 'w') as f:
+     json.dump(info, f, indent=2)
+     f.write('\n')
+diff --git a/tools/android/mesa-patches/android/0013-vulkan-android-allow-maintenance8-at-api-30.patch b/tools/android/mesa-patches/android/0013-vulkan-android-allow-maintenance8-at-api-30.patch
+new file mode 100644
+index 0000000..3a3eacf
+--- /dev/null
++++ b/tools/android/mesa-patches/android/0013-vulkan-android-allow-maintenance8-at-api-30.patch
+@@ -0,0 +1,29 @@
++From: DS3 port
++Subject: [PATCH] vulkan/android: allow VK_KHR_maintenance8 from API level 30
++
++DS3 port 0263. With android-strict (the default) an API 30 build hides every KHR extension whose
++Android allow-list entry is newer than API 30. Turnip supports VK_KHR_maintenance8 (depth/stencil
++and colour images copied into each other with vkCmdCopyImage), which the renderer uses for a depth
++copy as an image copy; this entry alone moves to API 30, so the build exposes it and nothing else
++that the strict build hides (VK_KHR_maintenance5, VK_KHR_workgroup_memory_explicit_layout,
++VK_KHR_compute_shader_derivatives and the rest stay hidden). build_turnip_android.sh applies it
++only with BB_TURNIP_MAINTENANCE8=1; the default build is unchanged.
++
++Local patch, not upstream.
++---
++diff --git a/src/vulkan/util/vk_extensions.py b/src/vulkan/util/vk_extensions.py
++index 75125d8..c5a8087 100644
++--- a/src/vulkan/util/vk_extensions.py
+++++ b/src/vulkan/util/vk_extensions.py
++@@ -394,7 +394,10 @@ ALLOWED_ANDROID_VERSION = {
++     # on Vulkan Profile Android 17 allow list
++     "VK_KHR_copy_memory_indirect": 37,
++     "VK_KHR_depth_clamp_zero_one": 37,
++-    "VK_KHR_maintenance8": 37,
+++    # DS3 port (0263, mesa-patches/android/0013, only with BB_TURNIP_MAINTENANCE8=1): allowed from API 30, so
+++    # that an API 30 build that keeps android-strict exposes it (depth/colour vkCmdCopyImage) and nothing else
+++    # new.
+++    "VK_KHR_maintenance8": 30,
++     "VK_KHR_maintenance9": 37,
++     "VK_KHR_maintenance10": 37,
++     "VK_KHR_robustness2": 37,

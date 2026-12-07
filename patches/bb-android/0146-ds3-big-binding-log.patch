@@ -1,0 +1,73 @@
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index 9b91c1d..d6e03d4 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -1382,6 +1382,16 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
+                                                         bool is_written, bool is_texel_buffer,
+                                                         bool force_resident) {
+     BB_SECTION(ObtainBuffer);
++    // DS3 port (device-lost diagnosis): every request of 64 MiB or more (the rasterizer's
++    // "Big binding" lines name the vertex ranges and shader buffers among them).
++    if (size >= (64u << 20)) {
++        static std::atomic<u32> logged{0};
++        if (logged.fetch_add(1, std::memory_order_relaxed) < 48) {
++            std::printf("Big buffer request: %#llx + %u MiB, %s%s\n", (unsigned long long)device_addr,
++                        size >> 20, is_written ? "written" : "read",
++                        is_texel_buffer ? ", texel" : "");
++        }
++    }
+     // bbport BB_TEX_HOME: homed texture pages back before anything reads (or the GPU writes) them.
+     BbTexHome::BeforeAccess(device_addr, size);
+     const bool stats = BufferStatsEnabled();
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 7a00e52..73f6ccb 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -3661,6 +3661,23 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
+     // Map buffers for merged ranges
+     for (auto& range : ranges_merged) {
+         const u64 size = memory->ClampRangeSize(range.base_address, range.GetSize());
++        // DS3 port (device-lost diagnosis): a vertex range of 64 MiB or more, with its streams.
++        if (size >= (64ull << 20)) {
++            static u32 logged = 0;
++            if (logged < 24) {
++                ++logged;
++                std::printf("Big binding: vertex range %#llx + %llu MiB (unclamped %llu MiB), vs "
++                            "%016llx; streams:",
++                            (unsigned long long)range.base_address, (unsigned long long)(size >> 20),
++                            (unsigned long long)(range.GetSize() >> 20),
++                            (unsigned long long)pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash);
++                for (const auto& vb : guest_buffers) {
++                    std::printf(" %#llx size %u stride %u;", (unsigned long long)vb.base_address,
++                                u32(vb.GetSize()), u32(vb.GetStride()));
++                }
++                std::printf("\n");
++            }
++        }
+         const BbUma::ClassScope vertex_class{BbUma::Class::Vertex}; // bbport BB_UMA
+         std::tie(range.buffer, range.offset) =
+             buffer_cache.ObtainBuffer(range.base_address, size, false);
+@@ -4281,6 +4298,23 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
+                         ? BbUma::Class::None // see uma_written above
+                     : desc.is_formatted ? BbUma::Class::Texel
+                                         : BbUma::Class::Constant};
++                // DS3 port (device-lost diagnosis): a binding of 64 MiB or more (the Adreno
++                // 6xx and 7xx take storage buffer ranges up to 128 MiB).
++                if (size >= (64ull << 20)) {
++                    static u32 logged = 0;
++                    if (logged < 24) {
++                        ++logged;
++                        std::printf("Big binding: shader %016llx stage %u slot %u: %#llx + %llu MiB, "
++                                    "stride %u, %s%s (maxStorageBufferRange %u MiB)\n",
++                                    (unsigned long long)stage.pgm_hash, u32(stage.sw_stage),
++                                    binding.buffer, (unsigned long long)vsharp.base_address,
++                                    (unsigned long long)(size >> 20), u32(vsharp.GetStride()),
++                                    desc.is_written ? "written" : "read",
++                                    desc.is_formatted ? ", formatted" : "",
++                                    instance.GetPhysicalDevice().getProperties().limits
++                                            .maxStorageBufferRange >> 20);
++                    }
++                }
+                 const auto [buffer, offset] = buffer_cache.ObtainBuffer(
+                     vsharp.base_address, size, desc.is_written, desc.is_formatted);
+                 TraceShaderBinding(stage, vsharp.base_address, size, desc.is_written, buffer_cache);

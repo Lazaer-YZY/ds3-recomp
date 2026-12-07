@@ -1,0 +1,613 @@
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index 4d74cad..cb8ab34 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -2099,7 +2099,24 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
+                 rest_ranges.Add({block, range.end});
+             }
+         }
+-        if (vram_blocks != 0) {
++        if (vram_blocks != 0 && staging_pool.PaceEnabled()) {
++            // DS3 port (0133): in pieces of at most one residency block (the rest of the current
++            // one first, then 64 MiB each), each once the load pacer lets it (it may sleep: nothing
++            // of this binding is recorded yet). As one allocation, DS3's level load put three
++            // texel buffers of ~310 MiB on the kernel within one frame.
++            const u64 piece_blocks = std::max<u64>(1, 64_MB >> block_shift);
++            for (const auto& range : rest_ranges) {
++                for (u64 start = range.start; start < range.end;) {
++                    const u64 room =
++                        residency_size > residency_used ? (residency_size - residency_used) >> block_shift : 0;
++                    const u64 take = std::min(range.end - start, room != 0 ? room : piece_blocks);
++                    staging_pool.Pace();
++                    const auto [memory, memory_offset] = AllocateResidency(take << block_shift);
++                    binds.push_back({start, start + take, memory, memory_offset});
++                    start += take;
++                }
++            }
++        } else if (vram_blocks != 0) {
+             auto [memory, memory_offset] = AllocateResidency(vram_blocks << block_shift);
+             for (const auto& range : rest_ranges) {
+                 binds.push_back({range.start, range.end, memory, memory_offset});
+@@ -5294,6 +5311,11 @@ void BufferCache::UploadChunked(const Buffer* arena, std::span<const vk::BufferC
+         if (piece.empty()) {
+             return;
+         }
++        // DS3 port (0133): the load budget (and pacer) between the pieces too. Checked only at the
++        // start of each sync, one ~310 MiB texel buffer sync staged all of it between two checks
++        // (DS3's level load: 1,375 MiB staged in one frame with 0132). Here nothing of this upload
++        // is held unrecorded: each piece's copy is recorded before the next asks for staging.
++        staging_pool.Throttle();
+         const auto staging = staging_pool.RequestChunk(piece_bytes, MemoryType::HostUncached);
+         StageCopies(staging, arena, piece, piece_bytes);
+         runtime.CopyBuffer(staging.buffer, arena, piece);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+index fda272c..c388dcb 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+@@ -8,6 +8,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <thread>
+ 
+ #include "common/alignment.h"
+ #include "common/assert.h"
+@@ -18,6 +19,9 @@
+ #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
+ 
+ extern "C" int runtime_game(void); // src/runtime_game.c: 1 is Bloodborne
++// DS3 port (0133): for the "Load memory:" line (src/runtime_file.c, src/runtime_memory.c).
++extern "C" uint64_t runtime_file_bytes_read(void);
++extern "C" uint64_t runtime_memory_hole_bytes(void);
+ 
+ namespace Vulkan {
+ 
+@@ -108,6 +112,35 @@ StagingBufferPool::StagingBufferPool(const Instance& instance_, Scheduler& sched
+                 "idle %llu frames go while loading (0: off)\n",
+                 (unsigned long long)(load_upload_budget >> 20), (unsigned long long)(ring_max >> 20),
+                 (unsigned long long)load_idle_frames);
++    // DS3 port (0133): with 0132, DS3's load was still killed in about half the runs. One frame
++    // made ~930 MiB of arena residency (three texel buffers of ~310 MiB, each one allocation) and
++    // ~230 MB of images, Vulkan memory the kernel cannot page out, and spike 2 another ~600 MiB
++    // some seconds later: reclaim could not keep up. The pacer (Pace) spreads that over seconds:
++    // new GPU memory at most BB_LOAD_PACE_MB_S (128) MiB a second after BB_LOAD_PACE_BURST_MB
++    // (128), the GPU thread sleeping where it may. And a load is now told by new GPU memory,
++    // BB_LOAD_NEW_MB (96) MiB within a second, lasting BB_LOAD_HOLD_S (5) s after the last such
++    // second: the old test (a request over a ring block) held in gameplay, where DS3 uploads a
++    // 26 MB image every frame, and gameplay frames waited for the load budget. Bloodborne keeps
++    // its test and has no pacer unless BB_LOAD_PACE_MB_S is set.
++    load_by_new_memory = !bloodborne;
++    load_new_bytes = env_number("BB_LOAD_NEW_MB", 96) * 1_MB;
++    load_hold = std::chrono::seconds(std::max<u64>(env_number("BB_LOAD_HOLD_S", 5), 1));
++    pace_rate = env_number("BB_LOAD_PACE_MB_S", bloodborne ? 0 : 128) * 1_MB;
++    pace_burst = static_cast<s64>(std::max<u64>(env_number("BB_LOAD_PACE_BURST_MB", 128), 16) * 1_MB);
++    pace_tokens = pace_burst;
++    pace_active = load_by_new_memory || pace_rate != 0;
++    std::printf("Load pacer: new GPU memory (images, arena residency) at most %llu MiB/s after a "
++                "burst of %llu MiB (0: off); a load: ",
++                (unsigned long long)(pace_rate >> 20), (unsigned long long)(pace_burst >> 20));
++    if (load_by_new_memory) {
++        std::printf("%llu MiB of new GPU memory within a second (0: never), for %llu s after\n",
++                    (unsigned long long)(load_new_bytes >> 20),
++                    (unsigned long long)std::chrono::duration_cast<std::chrono::seconds>(load_hold)
++                        .count());
++    } else {
++        std::printf("a large or chunked upload in the last %llu frames\n",
++                    (unsigned long long)LOAD_FRAMES);
++    }
+     Ring& ring = rings[u32(MemoryType::HostUncached)];
+     for (u64 i = 0; i < PREWARM_BLOCKS; ++i) {
+         auto& block = ring.blocks.emplace_back(Block{
+@@ -284,7 +317,7 @@ void StagingBufferPool::LogDedicated() {
+         }
+     }
+     const u64 activity = chunk_pieces + chunk_allocs + cap_freed + cap_over + ring_blocks_freed +
+-                         throttle_waits + ring_cap_waits;
++                         throttle_waits + ring_cap_waits + pace_sleeps;
+     // DS3 port (0132): a frame that staged a quarter of the load budget (16 MiB) or more is worth
+     // a line too (the per-frame peak below).
+     const u64 frame_peak = std::max(window_frame_peak, frame_staged);
+@@ -322,17 +355,26 @@ void StagingBufferPool::LogDedicated() {
+                 n(chunk_pieces), mib(chunk_bytes), mib(chunked_bytes), n(chunk_allocs),
+                 n(chunk_waits), n(chunk_submits), n(cap_freed), n(cap_waits), n(cap_over));
+     // DS3 port (0132): the throttle (counts since the start; the waits of the last 10 s apart).
++    // 0133: and the most staged between two waits (what the load budget bounds: a frame may stage
++    // more, with waits in between), the pacer's sleeps and the new GPU memory.
+     const u64 waits = throttle_waits + ring_cap_waits;
++    const u64 between_peak = std::max(throttle_window_peak, throttle_staged);
+     std::printf("Staging throttle: %s; per-frame staging peak %llu MiB in the last 10 s, %llu MiB "
+-                "overall; %llu waits in the last 10 s, %llu overall (%llu for the load budget of "
++                "overall; staged between waits at most %llu MiB in the last 10 s, %llu MiB overall; "
++                "%llu waits in the last 10 s, %llu overall (%llu for the load budget of "
+                 "%llu MiB a frame, %llu for the ring cap of %llu MiB), %.1f ms waited, %llu ring "
+-                "blocks freed after them; rings %llu MiB\n",
++                "blocks freed after them; rings %llu MiB; pacer: %llu sleeps, %.1f ms, new GPU "
++                "memory %llu MiB so far\n",
+                 Loading() ? "loading" : "not loading", mib(frame_peak),
+-                mib(std::max(frame_staged_peak, frame_staged)), n(waits - window_waits_logged),
++                mib(std::max(frame_staged_peak, frame_staged)), mib(between_peak),
++                mib(std::max(throttle_staged_max, between_peak)), n(waits - window_waits_logged),
+                 n(waits), n(throttle_waits), mib(load_upload_budget), n(ring_cap_waits), mib(ring_max),
+-                double(throttle_wait_ns) / 1e6, n(throttle_blocks_freed), mib(RingBytes()));
++                double(throttle_wait_ns) / 1e6, n(throttle_blocks_freed), mib(RingBytes()),
++                n(pace_sleeps), double(pace_sleep_ns) / 1e6, mib(new_memory_total));
+     window_waits_logged = waits;
+     window_frame_peak = 0;
++    throttle_staged_max = std::max(throttle_staged_max, between_peak);
++    throttle_window_peak = 0;
+     std::fflush(stdout);
+     window_peak = bytes;
+ }
+@@ -491,9 +533,16 @@ void StagingBufferPool::FreeDeferred(const StagingBufferRef& ref) {
+ }
+ 
+ void StagingBufferPool::TickFrame() {
++    // DS3 port (0133): new GPU memory of a frame without uploads counts too; the load line.
++    if (pace_active) {
++        const auto now = Clock::now();
++        NoteNewMemory(now);
++        LogLoadMemory(now);
++    }
+     // DS3 port (0132): the frame's staged bytes (the throttle's budget is per frame).
+     frame_staged_peak = std::max(frame_staged_peak, frame_staged);
+     window_frame_peak = std::max(window_frame_peak, frame_staged);
++    throttle_window_peak = std::max(throttle_window_peak, throttle_staged);
+     frame_staged = 0;
+     throttle_staged = 0;
+     ++frame;
+@@ -547,9 +596,168 @@ void StagingBufferPool::TickFrame() {
+ }
+ 
+ bool StagingBufferPool::Loading() const noexcept {
++    if (load_by_new_memory) { // DS3 port (0133): by new GPU memory (NoteNewMemory)
++        return last_load_time != Clock::time_point{} && Clock::now() - last_load_time < load_hold;
++    }
+     return last_load_frame != 0 && frame - last_load_frame < LOAD_FRAMES;
+ }
+ 
++void StagingBufferPool::NoteNewMemory(Clock::time_point now) {
++    // Images and arena residency: the Vulkan memory a load makes (the kernel cannot page it out).
++    // Only growth counts; what was made before the first look is not paced.
++    const u64 total = BbStats::vk_image_bytes.load(std::memory_order_relaxed) +
++                      BbStats::residency_alloc_bytes.load(std::memory_order_relaxed);
++    const u64 grown =
++        pace_last_total != ~0ULL && total > pace_last_total ? total - pace_last_total : 0;
++    pace_last_total = total;
++    if (pace_rate != 0) {
++        // Tokens: pace_rate a second, at most pace_burst; new memory takes them (into debt).
++        if (pace_time == Clock::time_point{}) {
++            pace_time = now;
++        }
++        const double earned = std::min(
++            std::chrono::duration<double>(now - pace_time).count() * double(pace_rate),
++            double(pace_burst));
++        pace_time = now;
++        pace_tokens = std::min<s64>(pace_burst, pace_tokens + static_cast<s64>(earned)) -
++                      static_cast<s64>(grown);
++    }
++    if (grown == 0) {
++        return;
++    }
++    new_memory_total += grown;
++    if (now - load_window_start >= std::chrono::seconds(1)) {
++        load_window_start = now;
++        load_window_bytes = 0;
++    }
++    load_window_bytes += grown;
++    if (load_by_new_memory && load_new_bytes != 0 && load_window_bytes >= load_new_bytes) {
++        last_load_time = now;
++    }
++}
++
++void StagingBufferPool::Pace() {
++    if (!pace_active) {
++        return;
++    }
++    const auto now = Clock::now();
++    NoteNewMemory(now);
++    if (pace_rate != 0 && pace_tokens < 0) {
++        // In debt: sleep until it is paid, at most 1 s a call (the next call sleeps on). Nothing
++        // is submitted or waited for: the caller holds nothing the GPU or another thread needs
++        // from it, only time passes, and the kernel reclaims meanwhile.
++        const double seconds = std::min(double(-pace_tokens) / double(pace_rate), 1.0);
++        std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
++        const auto after = Clock::now();
++        ++pace_sleeps;
++        pace_sleep_ns += static_cast<u64>(
++            std::chrono::duration_cast<std::chrono::nanoseconds>(after - now).count());
++        NoteNewMemory(after);
++        LogLoadMemory(after);
++        return;
++    }
++    LogLoadMemory(now);
++}
++
++void StagingBufferPool::LogLoadMemory(Clock::time_point now) {
++    // Once a second while a load streams or the pacer slept since the last line (BB_LOAD_MEMORY_LOG=0:
++    // never): where the process's memory is (kernel counters, no page walk), the GPU's (ours), what
++    // the game read from files, and the system's state, so the next kill shows what grew.
++    static const bool enabled = [] {
++        const char* env = std::getenv("BB_LOAD_MEMORY_LOG");
++        return !(env && env[0] == '0');
++    }();
++    if (!enabled ||
++        (load_log_time != Clock::time_point{} && now - load_log_time < std::chrono::seconds(1))) {
++        return;
++    }
++    if (!Loading() && pace_sleeps == load_log_sleeps) {
++        return;
++    }
++    const double seconds = load_log_time == Clock::time_point{}
++                               ? 0.0
++                               : std::chrono::duration<double>(now - load_log_time).count();
++    load_log_time = now;
++    unsigned long long rss = 0, anon = 0, file = 0, shmem = 0, swap = 0;
++    if (FILE* status = std::fopen("/proc/self/status", "r")) {
++        char line[160];
++        unsigned long long kib;
++        while (std::fgets(line, sizeof(line), status)) {
++            if (std::sscanf(line, "VmRSS: %llu", &kib) == 1) {
++                rss = kib;
++            } else if (std::sscanf(line, "RssAnon: %llu", &kib) == 1) {
++                anon = kib;
++            } else if (std::sscanf(line, "RssFile: %llu", &kib) == 1) {
++                file = kib;
++            } else if (std::sscanf(line, "RssShmem: %llu", &kib) == 1) {
++                shmem = kib;
++            } else if (std::sscanf(line, "VmSwap: %llu", &kib) == 1) {
++                swap = kib;
++            }
++        }
++        std::fclose(status);
++    }
++    unsigned long long mem_free = 0, mem_available = 0, swap_free = 0;
++    if (FILE* meminfo = std::fopen("/proc/meminfo", "r")) {
++        char line[160];
++        unsigned long long kib;
++        while (std::fgets(line, sizeof(line), meminfo)) {
++            if (std::sscanf(line, "MemFree: %llu", &kib) == 1) {
++                mem_free = kib;
++            } else if (std::sscanf(line, "MemAvailable: %llu", &kib) == 1) {
++                mem_available = kib;
++            } else if (std::sscanf(line, "SwapFree: %llu", &kib) == 1) {
++                swap_free = kib;
++            }
++        }
++        std::fclose(meminfo);
++    }
++    // An app may be denied PSI: tried once, then not again (no denial logged every second).
++    char psi[96] = "n/a";
++    if (load_log_psi) {
++        if (FILE* pressure = std::fopen("/proc/pressure/memory", "r")) {
++            char line[160];
++            double some = -1.0, full = -1.0, value;
++            while (std::fgets(line, sizeof(line), pressure)) {
++                if (std::sscanf(line, "some avg10=%lf", &value) == 1) {
++                    some = value;
++                } else if (std::sscanf(line, "full avg10=%lf", &value) == 1) {
++                    full = value;
++                }
++            }
++            std::fclose(pressure);
++            std::snprintf(psi, sizeof(psi), "some %.2f%%, full %.2f%% (avg10)", some, full);
++        } else {
++            load_log_psi = false;
++        }
++    }
++    const u64 files = runtime_file_bytes_read();
++    const u64 holes = runtime_memory_hole_bytes();
++    const auto mib = [](u64 v) { return static_cast<unsigned long long>(v >> 20); };
++    std::printf(
++        "Load memory (%s, %.1f s since the last line): process Rss %llu MiB (anon %llu, file %llu, "
++        "shmem %llu: the game's memory), swap %llu MiB; GPU images %llu, arena residency %llu, "
++        "staging %llu MiB, %llu MiB new (%llu so far); pacer slept %llu times, %.0f ms (%.0f so "
++        "far), tokens %lld MiB; the game read %llu MiB of files; copies skipped %llu MiB of "
++        "never-written guest memory (%llu so far); system MemAvailable %llu, MemFree %llu, "
++        "SwapFree %llu MiB; PSI memory %s\n",
++        Loading() ? "loading" : "not loading", seconds, rss >> 10, anon >> 10, file >> 10,
++        shmem >> 10, swap >> 10, mib(BbStats::vk_image_bytes.load(std::memory_order_relaxed)),
++        mib(BbStats::residency_alloc_bytes.load(std::memory_order_relaxed)),
++        mib(RingBytes() + DedicatedBytes()), mib(new_memory_total - load_log_new),
++        mib(new_memory_total), static_cast<unsigned long long>(pace_sleeps - load_log_sleeps),
++        double(pace_sleep_ns - load_log_sleep_ns) / 1e6, double(pace_sleep_ns) / 1e6,
++        static_cast<long long>(pace_tokens / s64(1_MB)), mib(files - load_log_files),
++        mib(holes - load_log_holes), mib(holes), mem_available >> 10, mem_free >> 10,
++        swap_free >> 10, psi);
++    std::fflush(stdout);
++    load_log_new = new_memory_total;
++    load_log_sleeps = pace_sleeps;
++    load_log_sleep_ns = pace_sleep_ns;
++    load_log_files = files;
++    load_log_holes = holes;
++}
++
+ u64 StagingBufferPool::RingBytes() const noexcept {
+     u64 blocks = 0;
+     for (const Ring& ring : rings) {
+@@ -592,8 +800,13 @@ u64 StagingBufferPool::TrimFreeRingBlocks(u64 target) {
+ }
+ 
+ void StagingBufferPool::Throttle() {
+-    const bool budget = load_upload_budget != 0 && throttle_staged >= load_upload_budget && Loading();
+-    const bool rings_over = ring_max != 0 && RingBytes() > ring_max;
++    Pace(); // DS3 port (0133): may sleep first (no GPU wait)
++    const bool loading = Loading();
++    const bool budget = load_upload_budget != 0 && throttle_staged >= load_upload_budget && loading;
++    // DS3 port (0133): the ring cap only while a load streams. In DS3's gameplay the rings sat at
++    // the cap (the 26 MB image a frame detiles through the device-local ring) and frames waited
++    // for it ~10 times a second, a whole GPU frame each.
++    const bool rings_over = ring_max != 0 && loading && RingBytes() > ring_max;
+     if (!budget && !rings_over) {
+         return;
+     }
+@@ -613,6 +826,7 @@ void StagingBufferPool::Throttle() {
+                                              std::chrono::steady_clock::now() - start)
+                                              .count());
+     ++(budget ? throttle_waits : ring_cap_waits);
++    throttle_window_peak = std::max(throttle_window_peak, throttle_staged); // DS3 port (0133)
+     throttle_staged = 0;
+     TrimFreeRingBlocks(ring_max); // without a cap (0): every free block over the keeps
+ }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+index aac87c5..d202f5e 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+@@ -73,18 +73,36 @@ public:
+     /// Releases idle memory.
+     void TickFrame();
+ 
+-    /// DS3 port: a load streams (a chunked upload, or an upload over a ring block, in the last
+-    /// ~300 frames): the test the ring trimming uses since 0122.
++    /// DS3 port: a load streams: the test the ring trimming uses since 0122. Bloodborne: a chunked
++    /// upload, or an upload over a ring block, in the last ~300 frames. Other games (0133): at
++    /// least BB_LOAD_NEW_MB (96) MiB of new GPU memory (images, arena residency) within a second,
++    /// in the last BB_LOAD_HOLD_S (5) seconds. DS3's gameplay uploads one 26 MB image a frame over
++    /// a ring block, which kept every frame "loading" (and waiting) with the old test.
+     [[nodiscard]] bool Loading() const noexcept;
+ 
+     /// DS3 port (0132): called where the caller holds no staging whose use it has not recorded yet
+-    /// (the start of BufferCache::SynchronizeMemory, before any of its uploads). While a load
+-    /// streams and BB_LOAD_UPLOAD_MB_PER_FRAME (64) MiB were staged in this frame since the last
+-    /// wait, or whenever the rings hold over BB_STAGING_RING_MAX_MB (256), the current command
+-    /// buffer is submitted and waited for: the staging it used is free for the next uploads (the
+-    /// rings stop growing), and ring blocks over what each keeps go at once.
++    /// (the start of BufferCache::SynchronizeMemory, before any of its uploads, and between the
++    /// pieces of a chunked upload since 0133). While a load streams and BB_LOAD_UPLOAD_MB_PER_FRAME
++    /// (64) MiB were staged since the last wait, or the rings hold over BB_STAGING_RING_MAX_MB (256;
++    /// 0133: only while a load streams), the current command buffer is submitted and waited for:
++    /// the staging it used is free for the next uploads (the rings stop growing), and ring blocks
++    /// over what each keeps go at once. Paces first (Pace).
+     void Throttle();
+ 
++    /// DS3 port (0133): the load pacer. New GPU memory (images and arena residency: Vulkan memory
++    /// the kernel cannot page out) goes at most BB_LOAD_PACE_MB_S (128) MiB a second after a burst
++    /// of BB_LOAD_PACE_BURST_MB (128); over it this sleeps (no GPU wait, nothing submitted) up to
++    /// 1 s a call until it is back in. Called where the caller may sleep: Throttle's callers, and
++    /// before each piece (at most 64 MiB) of an arena residency allocation. Every game but
++    /// Bloodborne, which has it off unless set. Also keeps the load test (Loading) and the
++    /// once-a-second "Load memory:" line while a load streams.
++    void Pace();
++
++    /// DS3 port (0133): the pacer is on (BufferCache::EnsureResident then allocates in pieces).
++    [[nodiscard]] bool PaceEnabled() const noexcept {
++        return pace_rate != 0;
++    }
++
+ private:
+     struct Block {
+         std::unique_ptr<VideoCore::StreamBuffer> buffer;
+@@ -185,6 +203,32 @@ private:
+     u64 throttle_blocks_freed = 0;
+     u64 throttle_wait_ns = 0;
+     u64 window_waits_logged = 0;
++
++    // DS3 port (0133): the load pacer and load test (Pace, Loading), the "Load memory:" line.
++    using Clock = std::chrono::steady_clock;
++    /// New GPU memory since the last look (counted against the pacer's tokens and the load test).
++    void NoteNewMemory(Clock::time_point now);
++    /// The "Load memory:" line, at most once a second, while a load streams or the pacer slept.
++    void LogLoadMemory(Clock::time_point now);
++    bool load_by_new_memory = false; ///< Loading: by new GPU memory (not Bloodborne)
++    bool pace_active = false;        ///< the pacer or the load test by new memory is on
++    u64 load_new_bytes = 0;          ///< new GPU memory within a second that makes a load
++    Clock::duration load_hold{};     ///< how long a load lasts after the last such second
++    Clock::time_point last_load_time{};
++    Clock::time_point load_window_start{};
++    u64 load_window_bytes = 0;
++    u64 pace_rate = 0;               ///< bytes a second (0: off)
++    s64 pace_burst = 0, pace_tokens = 0;
++    Clock::time_point pace_time{};
++    u64 pace_last_total = ~0ULL;     ///< images + arena residency at the last look (~0: none)
++    u64 new_memory_total = 0;        ///< new GPU memory so far (growth only)
++    u64 pace_sleeps = 0, pace_sleep_ns = 0;
++    u64 throttle_window_peak = 0;    ///< the most staged between two waits since the last line
++    u64 throttle_staged_max = 0;     ///< the same, overall
++    Clock::time_point load_log_time{};
++    u64 load_log_new = 0, load_log_sleeps = 0, load_log_sleep_ns = 0, load_log_files = 0,
++        load_log_holes = 0;
++    bool load_log_psi = true; ///< /proc/pressure/memory readable (an app may be denied it)
+ };
+ 
+ } // namespace Vulkan
+diff --git a/gpu/shim/bbgpu.cpp b/gpu/shim/bbgpu.cpp
+index d13253b..dfe5e19 100644
+--- a/gpu/shim/bbgpu.cpp
++++ b/gpu/shim/bbgpu.cpp
+@@ -64,6 +64,8 @@ void runtime_memory_set_gpu_hooks(RuntimeGpuRange map, RuntimeGpuRange unmap, Ru
+ void runtime_memory_set_note_write_hook(RuntimeGpuRange note);
+ void runtime_memory_set_cpu_write_hook(RuntimeGpuRange hook);
+ void runtime_memory_set_prepare_write_hook(RuntimeGpuRange hook);
++// DS3 port (0133): runtime_memory.c, the holes of guest memory (never written: reads as zeros)
++uint64_t runtime_memory_hole_run(uintptr_t address, uint64_t size, int* hole);
+ // runtime_game.c: the game this process runs (1: Bloodborne)
+ int runtime_game(void);
+ }
+@@ -174,6 +176,43 @@ u64 MemoryManager::ClampRangeSize(VAddr virtual_addr, u64 size) {
+     }
+     return runtime_memory_clamp(virtual_addr, size);
+ }
++// DS3 port (0133): copies of the game's memory (uploads into staging, texture snapshots) write zeros
++// for its holes instead of reading them. A read of a page the game never wrote commits a zeroed page
++// in the guest memfd: DS3's level load binds ~330 MiB of texel buffers only the GPU writes, and their
++// upload committed that much guest memory for nothing in the burst that got the game killed. On for
++// every game but Bloodborne (src/runtime_game.c: 1); BB_UPLOAD_SKIP_HOLES=0/1 to choose. Copies under
++// 64 KiB read as before (the lookup would cost more than it saves).
++static bool SkipHoles() {
++    static const bool on = [] {
++        const char* env = std::getenv("BB_UPLOAD_SKIP_HOLES");
++        if (env && *env) {
++            return env[0] == '1';
++        }
++        return runtime_game() != 1;
++    }();
++    return on;
++}
++static void CopySkippingHoles(VAddr source, u8* dest, u64 size) {
++    // At most 32 runs looked up per copy (the copy threads see 512 KiB pieces): the rest is read.
++    for (int runs = 0; size && runs < 32; ++runs) {
++        int hole = 0;
++        const u64 n = runtime_memory_hole_run(source, size, &hole);
++        if (n == 0) {
++            break;
++        }
++        if (hole) {
++            std::memset(dest, 0, n);
++        } else {
++            std::memcpy(dest, reinterpret_cast<const void*>(source), n);
++        }
++        source += n;
++        dest += n;
++        size -= n;
++    }
++    if (size) {
++        std::memcpy(dest, reinterpret_cast<const void*>(source), size);
++    }
++}
+ static void CopySparseSerial(VAddr source, u8* dest, u64 size) {
+     // BB_READBACKS=2 protects GPU-written pages against reads: the copy threads and recorders
+     // read through the backing view, as a read fault on them would wait for the GPU thread,
+@@ -185,6 +224,10 @@ static void CopySparseSerial(VAddr source, u8* dest, u64 size) {
+         return;
+     }
+     if (size && CachedMapped(source, size)) {
++        if (size >= 64 * 1024 && SkipHoles()) {
++            CopySkippingHoles(source, dest, size); // DS3 port (0133)
++            return;
++        }
+         std::memcpy(dest, reinterpret_cast<const void*>(source), size);
+         return;
+     }
+diff --git a/src/runtime.h b/src/runtime.h
+index 7ae4179..b909b31 100644
+--- a/src/runtime.h
++++ b/src/runtime.h
+@@ -67,6 +67,11 @@ int runtime_memory_set_granule_allocator(int (*alloc)(uint64_t phys, uint64_t si
+ int runtime_memory_promote(uint64_t phys, uint64_t size);
+ /* 1 if the granule holding phys is SHARED (lock-free, any thread). */
+ int runtime_memory_granule_shared(uint64_t phys);
++/* DS3 port (0133): the run at address (at most size) that is a hole of guest memory (*hole=1: never
++ * written, reads as zeros; reading it would commit it) or may hold data (*hole=0); 0 when unknown.
++ * runtime_memory_hole_bytes: bytes reported as holes so far (copies that wrote zeros instead). */
++uint64_t runtime_memory_hole_run(uintptr_t address, uint64_t size, int *hole);
++uint64_t runtime_memory_hole_bytes(void);
+ typedef struct {
+     uint64_t granule_bytes, shared_granules, shared_bytes, promotions, promotion_failures,
+              refused_exec, refused_busy, freeze_faults, io_waits, promote_ns_total, promote_ns_max;
+@@ -212,6 +217,7 @@ int32_t runtime_thread_spawn(void **thread, void *(ABI *entry)(void *), void *ar
+ int32_t runtime_thread_spawn_guest(void **thread, void *(ABI *entry)(void *), void *argument, uint64_t stack, const char *name);
+ int32_t runtime_thread_join_spawned(void *thread, void **result);
+ void runtime_file_report(void);
++uint64_t runtime_file_bytes_read(void); /* DS3 port (0133): bytes the game read from files so far */
+ void runtime_file_configure(const char *app0, const char *user);
+ int runtime_file_mount(const char *guest, const char *host);
+ void runtime_file_unmount(const char *guest);
+diff --git a/src/runtime_file.c b/src/runtime_file.c
+index 38e4920..a6e6644 100644
+--- a/src/runtime_file.c
++++ b/src/runtime_file.c
+@@ -752,9 +752,11 @@ void runtime_file_report(void) {
+     printf("Runtime: files opened=%zu, reads=%zu (%llu bytes), writes=%zu, not found=%zu, failed reads=%zu, short reads=%zu\n",
+            opens,reads,(unsigned long long)bytes_read,writes,missing,failed_reads,short_reads);
+ }
++uint64_t runtime_file_bytes_read(void) { return __atomic_load_n(&bytes_read,__ATOMIC_RELAXED); }
+ #else
+ uintptr_t runtime_file_resolve(const char *name) { (void)name; return 0; }
+ void runtime_file_report(void) {}
++uint64_t runtime_file_bytes_read(void) { return 0; }
+ void runtime_file_configure(const char *a,const char *u) { (void)a; (void)u; }
+ size_t runtime_panic_text(char *out,size_t size) { if (size) out[0]=0; return 0; }
+ #endif
+diff --git a/src/runtime_memory.c b/src/runtime_memory.c
+index 0675041..0cfadef 100644
+--- a/src/runtime_memory.c
++++ b/src/runtime_memory.c
+@@ -1101,6 +1101,60 @@ int runtime_memory_direct_phys(uintptr_t address, uint64_t *phys, uintptr_t *end
+     read_unlock();
+     return ok;
+ }
++/* DS3 port (0133): guest memory the game never wrote (or released) is a hole of the memfd, and a read
++ * of it through a mapping commits a zeroed page all the same (shmem allocates on read faults too). A
++ * GPU upload of a range only the GPU writes therefore committed that much guest memory for zeros: in
++ * DS3's level load ~330 MiB of texel buffers at once ("GPU-only" in the arena's split; Private_Clean
++ * grew ~450 MiB in the burst), seconds before lmkd killed the game. This gives the length of the run
++ * at address (at most size) that is all hole (*hole=1: it reads as zeros, the caller writes zeros
++ * without reading it) or that may hold data (*hole=0, read it); 0 when unknown (not the memfd's
++ * memory: the caller reads it all). Data, to be safe: shared UMA granules, the GPU library's chunks,
++ * pages with a trap (their data may be elsewhere until the handler brings it back) and anything while
++ * textures are homed (their pages are holes with the data elsewhere). Swapped-out pages are data
++ * (SEEK_DATA counts them). A hole written right after this looked is the race the caller's copy has
++ * anyway: the write is tracked and uploaded again. Holes reported add to runtime_memory_hole_bytes. */
++static uint64_t hole_bytes;
++uint64_t runtime_memory_hole_run(uintptr_t address, uint64_t size, int *hole) {
++    *hole=0;
++    if (!size || pool_fd<0 || chunk_alloc || atomic_load_explicit(&home_pages,memory_order_relaxed)) return 0;
++    read_lock();
++    const size_t i=vma_index(address);
++    const int ok=i<vma_count && vmas[i].start<=address && address<vmas[i].end &&
++                 (vmas[i].kind==KIND_DIRECT || vmas[i].kind==KIND_FLEXIBLE);
++    uint64_t phys=0, n=0;
++    if (ok) {
++        phys=vmas[i].phys+(address-vmas[i].start);
++        n=vmas[i].end-address<size ? vmas[i].end-address : size;
++    }
++    read_unlock();
++    if (!ok) return 0;
++    if (phys<POOL_SIZE) { /* direct memory; flexible memory lies above it, always in the memfd */
++        if (phys+n>POOL_SIZE) n=POOL_SIZE-phys;
++        if (__atomic_load_n(&granule_fd,__ATOMIC_ACQUIRE)) {
++            int shared;
++            n=uma_run(phys,phys+n,&shared,0);
++            if (shared) return n;
++        }
++    }
++    const off_t data=lseek(pool_fd,(off_t)phys,SEEK_DATA);
++    if (data<0 && errno!=ENXIO) return 0;
++    if (data>=0 && (uint64_t)data<=phys) {
++        const off_t end=lseek(pool_fd,(off_t)phys,SEEK_HOLE);
++        if (end<0 || (uint64_t)end<=phys) return 0;
++        return (uint64_t)end-phys<n ? (uint64_t)end-phys : n;
++    }
++    const uint64_t run=data<0 || (uint64_t)data-phys>n ? n : (uint64_t)data-phys;
++    const uint8_t *traps=__atomic_load_n(&trap_reasons,__ATOMIC_ACQUIRE);
++    if (traps && address<TRAP_LIMIT) {
++        const uintptr_t last=(address+run-1<TRAP_LIMIT ? address+run-1 : TRAP_LIMIT-1)>>12;
++        for (uintptr_t p=address>>12;p<=last;++p)
++            if (__atomic_load_n(&traps[p],__ATOMIC_RELAXED)) return run;
++    }
++    *hole=1;
++    __atomic_add_fetch(&hole_bytes,run,__ATOMIC_RELAXED);
++    return run;
++}
++uint64_t runtime_memory_hole_bytes(void) { return __atomic_load_n(&hole_bytes,__ATOMIC_RELAXED); }
+ /* bbport: protection and direct memory type of the mapping at address (type -1: not direct
+  * memory); 0 when nothing is mapped there. */
+ int runtime_memory_vma_info(uintptr_t address, int *prot, int *type, uintptr_t *end) {
+@@ -2439,6 +2493,8 @@ int runtime_memory_set_granule_allocator(int (*alloc)(uint64_t, uint64_t), void
+ }
+ int runtime_memory_promote(uint64_t phys, uint64_t size) { (void)phys; (void)size; return 0; }
+ int runtime_memory_granule_shared(uint64_t phys) { (void)phys; return 0; }
++uint64_t runtime_memory_hole_run(uintptr_t address, uint64_t size, int *hole) { (void)address; (void)size; *hole=0; return 0; }
++uint64_t runtime_memory_hole_bytes(void) { return 0; }
+ void runtime_memory_uma_stats(RuntimeUmaStats *out) { memset(out,0,sizeof(*out)); }
+ int runtime_memory_promotion_fault(void *address) { (void)address; return 0; }
+ int runtime_memory_compact_granule(uint64_t phys) { (void)phys; return 0; }

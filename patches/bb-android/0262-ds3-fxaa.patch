@@ -1,0 +1,1842 @@
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index 0826454..3a40ed3 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -165,6 +165,12 @@ add_host_shader(ds3_cluster_cull.comp ds3_cluster_cull_emit_comp DS3_EMIT=1)
+ # DS3 port (0249): the present pre-rotation draw (vk_ds3_prerotate.cpp, BB_PRESENT_PREROTATE).
+ add_host_shader(ds3_prerotate.vert ds3_prerotate_vert)
+ add_host_shader(ds3_prerotate.frag ds3_prerotate_frag)
++# DS3 port (0262): our FXAA 3.11 in place of the game's antialiasing pass (vk_ds3_fxaa.cpp), one per quality preset
++# (DS3_FXAA_PRESET; 29 by default).
++add_host_shader(ds3_fxaa.frag ds3_fxaa_p12_frag FXAA_QUALITY_PRESET=12)
++add_host_shader(ds3_fxaa.frag ds3_fxaa_p23_frag FXAA_QUALITY_PRESET=23)
++add_host_shader(ds3_fxaa.frag ds3_fxaa_p29_frag FXAA_QUALITY_PRESET=29)
++add_host_shader(ds3_fxaa.frag ds3_fxaa_p39_frag FXAA_QUALITY_PRESET=39)
+ add_host_shader(post_process.frag post_process_frag)
+ add_host_shader(camera_motion.comp camera_motion_comp)
+ add_host_shader(upscale_merge.comp upscale_merge_comp)
+diff --git a/gpu/shadps4/video_core/host_shaders/ds3_fxaa.frag b/gpu/shadps4/video_core/host_shaders/ds3_fxaa.frag
+new file mode 100644
+index 0000000..9869334
+--- /dev/null
++++ b/gpu/shadps4/video_core/host_shaders/ds3_fxaa.frag
+@@ -0,0 +1,690 @@
++/**
++ * @license
++ * Copyright (c) 2014-2015, NVIDIA CORPORATION. All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ *  * Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ *  * Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *  * Neither the name of NVIDIA CORPORATION nor the names of its
++ *    contributors may be used to endorse or promote products derived
++ *    from this software without specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY
++ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
++ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
++ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++// NVIDIA GameWorks Graphics Samples GitHub link: https://github.com/NVIDIAGameWorks/GraphicsSamples
++// Original source (archived): https://archive.org/details/nvidiagame-works-graphics-samples-master
++// Original FXAA 3.11 shader link: https://github.com/NVIDIAGameWorks/GraphicsSamples/blob/master/samples/es3-kepler/FXAA/FXAA3_11.h
++
++// Steps used to integrate into Cesium:
++// * The following defines are set:
++//       #define FXAA_PC 1
++//       #define FXAA_WEBGL_1 1
++//       #define FXAA_GREEN_AS_LUMA 1
++//       #define FXAA_EARLY_EXIT 1
++//       #define FXAA_GLSL_120 1
++// * All other preprocessor directives besides the FXAA_QUALITY__P* directives were removed.
++// * Double underscores are invalid for preprocessor directives so replace them with a single underscore. Replace
++//   /FXAA_QUALITY__P(.*)/g with /FXAA_QUALITY__P$1/.
++// * There are no implicit conversions from ivec* to vec* so replace:
++//       #define FxaaInt2 ivec2
++//           with
++//       #define FxaaInt2 vec2
++// * The texture2DLod function is only available in vertex shaders so replace:
++//       #define FxaaTexTop(t, p) texture2DLod(t, p, 0.0)
++//       #define FxaaTexOff(t, p, o, r) texture2DLod(t, p + (o * r), 0.0)
++//           with
++//       #define FxaaTexTop(t, p) texture(t, p)
++//       #define FxaaTexOff(t, p, o, r) texture(t, p + (o * r))
++// * FXAA_QUALITY_PRESET is prepended in the javascript code. We may want to expose that setting in the future.
++// * The following parameters to FxaaPixelShader are unused and can be removed:
++//       fxaaConsolePosPos
++//       fxaaConsoleRcpFrameOpt
++//       fxaaConsoleRcpFrameOpt2
++//       fxaaConsole360RcpFrameOpt2
++//       fxaaConsoleEdgeSharpness
++//       fxaaConsoleEdgeThreshold
++//       fxaaConsoleEdgeThresholdMi
++//       fxaaConsole360ConstDir
++
++// DS3 port (0262): this file is CesiumJS's FXAA3_11.glsl (packages/engine/Source/Shaders/FXAA3_11.glsl on its main
++// branch, SHA-256 1a2c31a0f29043c69608f5566b379e30ceeba25ef200f76840125c39e23ab3a6), a host shader of libbbgpu for
++// Dark Souls III (vk_ds3_fxaa.h: our FXAA in place of the game's own antialiasing pass). Steps used on top of Cesium's:
++// * Cesium's link to a fork of the samples repository is left out; NVIDIA's notice above is as Cesium has it.
++// * #version 450 below (Vulkan GLSL), and our own main() at the end: a full-screen triangle (fs_tri.vert), the pixel
++//   from gl_FragCoord, the input a combined image sampler (binding 0; linear, clamped to the edge), the constants in
++//   push constants, the output FXAA's colour with alpha 1 (as the game's own pass writes it).
++// * FXAA_QUALITY_PRESET comes from the build (gpu/CMakeLists.txt: -DFXAA_QUALITY_PRESET=12, 23, 29 or 39); 29 when
++//   it is not given.
++// * NVIDIA's GLSL 1.30 forms of the type and fetch macros instead of Cesium's WebGL 1 ones (Vulkan GLSL has integer
++//   vectors and textureLodOffset in fragment shaders):
++//       #define FxaaInt2 vec2                              ->  #define FxaaInt2 ivec2
++//       #define FxaaTexTop(t, p) texture(t, p)             ->  #define FxaaTexTop(t, p) textureLod(t, p, 0.0)
++//       #define FxaaTexOff(t, p, o, r) texture(t, p + (o * r))  ->  #define FxaaTexOff(t, p, o, r) textureLodOffset(t, p, 0.0, o)
++// * Luma from all three channels instead of the green one (Cesium defines FXAA_GREEN_AS_LUMA 1): FxaaLuma returns
++//   dot(rgb, (0.299, 0.587, 0.114)), the weights of the game's own antialiasing pass, and lumaM is FxaaLuma(rgbyM)
++//   instead of rgbyM.y. Dark Souls III's picture is mostly not green (fire, stone, dusk skies), which the green channel
++//   alone shows too dark: its edges would be missed. The cost is one dot product per fetch.
++
++#version 450
++
++//
++// Choose the quality preset.
++// This needs to be compiled into the shader as it effects code.
++// Best option to include multiple presets is to
++// in each shader define the preset, then include this file.
++//
++// OPTIONS
++// -----------------------------------------------------------------------
++// 10 to 15 - default medium dither (10=fastest, 15=highest quality)
++// 20 to 29 - less dither, more expensive (20=fastest, 29=highest quality)
++// 39       - no dither, very expensive
++//
++// NOTES
++// -----------------------------------------------------------------------
++// 12 = slightly faster then FXAA 3.9 and higher edge quality (default)
++// 13 = about same speed as FXAA 3.9 and better than 12
++// 23 = closest to FXAA 3.9 visually and performance wise
++//  _ = the lowest digit is directly related to performance
++// _  = the highest digit is directly related to style
++//
++//#define FXAA_QUALITY_PRESET 12
++#ifndef FXAA_QUALITY_PRESET
++    #define FXAA_QUALITY_PRESET 29
++#endif
++
++
++#if (FXAA_QUALITY_PRESET == 10)
++    #define FXAA_QUALITY_PS 3
++    #define FXAA_QUALITY_P0 1.5
++    #define FXAA_QUALITY_P1 3.0
++    #define FXAA_QUALITY_P2 12.0
++#endif
++#if (FXAA_QUALITY_PRESET == 11)
++    #define FXAA_QUALITY_PS 4
++    #define FXAA_QUALITY_P0 1.0
++    #define FXAA_QUALITY_P1 1.5
++    #define FXAA_QUALITY_P2 3.0
++    #define FXAA_QUALITY_P3 12.0
++#endif
++#if (FXAA_QUALITY_PRESET == 12)
++    #define FXAA_QUALITY_PS 5
++    #define FXAA_QUALITY_P0 1.0
++    #define FXAA_QUALITY_P1 1.5
++    #define FXAA_QUALITY_P2 2.0
++    #define FXAA_QUALITY_P3 4.0
++    #define FXAA_QUALITY_P4 12.0
++#endif
++#if (FXAA_QUALITY_PRESET == 13)
++    #define FXAA_QUALITY_PS 6
++    #define FXAA_QUALITY_P0 1.0
++    #define FXAA_QUALITY_P1 1.5
++    #define FXAA_QUALITY_P2 2.0
++    #define FXAA_QUALITY_P3 2.0
++    #define FXAA_QUALITY_P4 4.0
++    #define FXAA_QUALITY_P5 12.0
++#endif
++#if (FXAA_QUALITY_PRESET == 14)
++    #define FXAA_QUALITY_PS 7
++    #define FXAA_QUALITY_P0 1.0
++    #define FXAA_QUALITY_P1 1.5
++    #define FXAA_QUALITY_P2 2.0
++    #define FXAA_QUALITY_P3 2.0
++    #define FXAA_QUALITY_P4 2.0
++    #define FXAA_QUALITY_P5 4.0
++    #define FXAA_QUALITY_P6 12.0
++#endif
++#if (FXAA_QUALITY_PRESET == 15)
++    #define FXAA_QUALITY_PS 8
++    #define FXAA_QUALITY_P0 1.0
++    #define FXAA_QUALITY_P1 1.5
++    #define FXAA_QUALITY_P2 2.0
++    #define FXAA_QUALITY_P3 2.0
++    #define FXAA_QUALITY_P4 2.0
++    #define FXAA_QUALITY_P5 2.0
++    #define FXAA_QUALITY_P6 4.0
++    #define FXAA_QUALITY_P7 12.0
++#endif
++#if (FXAA_QUALITY_PRESET == 20)
++    #define FXAA_QUALITY_PS 3
++    #define FXAA_QUALITY_P0 1.5
++    #define FXAA_QUALITY_P1 2.0
++    #define FXAA_QUALITY_P2 8.0
++#endif
++#if (FXAA_QUALITY_PRESET == 21)
++    #define FXAA_QUALITY_PS 4
++    #define FXAA_QUALITY_P0 1.0
++    #define FXAA_QUALITY_P1 1.5
++    #define FXAA_QUALITY_P2 2.0
++    #define FXAA_QUALITY_P3 8.0
++#endif
++#if (FXAA_QUALITY_PRESET == 22)
++    #define FXAA_QUALITY_PS 5
++    #define FXAA_QUALITY_P0 1.0
++    #define FXAA_QUALITY_P1 1.5
++    #define FXAA_QUALITY_P2 2.0
++    #define FXAA_QUALITY_P3 2.0
++    #define FXAA_QUALITY_P4 8.0
++#endif
++#if (FXAA_QUALITY_PRESET == 23)
++    #define FXAA_QUALITY_PS 6
++    #define FXAA_QUALITY_P0 1.0
++    #define FXAA_QUALITY_P1 1.5
++    #define FXAA_QUALITY_P2 2.0
++    #define FXAA_QUALITY_P3 2.0
++    #define FXAA_QUALITY_P4 2.0
++    #define FXAA_QUALITY_P5 8.0
++#endif
++#if (FXAA_QUALITY_PRESET == 24)
++    #define FXAA_QUALITY_PS 7
++    #define FXAA_QUALITY_P0 1.0
++    #define FXAA_QUALITY_P1 1.5
++    #define FXAA_QUALITY_P2 2.0
++    #define FXAA_QUALITY_P3 2.0
++    #define FXAA_QUALITY_P4 2.0
++    #define FXAA_QUALITY_P5 3.0
++    #define FXAA_QUALITY_P6 8.0
++#endif
++#if (FXAA_QUALITY_PRESET == 25)
++    #define FXAA_QUALITY_PS 8
++    #define FXAA_QUALITY_P0 1.0
++    #define FXAA_QUALITY_P1 1.5
++    #define FXAA_QUALITY_P2 2.0
++    #define FXAA_QUALITY_P3 2.0
++    #define FXAA_QUALITY_P4 2.0
++    #define FXAA_QUALITY_P5 2.0
++    #define FXAA_QUALITY_P6 4.0
++    #define FXAA_QUALITY_P7 8.0
++#endif
++#if (FXAA_QUALITY_PRESET == 26)
++    #define FXAA_QUALITY_PS 9
++    #define FXAA_QUALITY_P0 1.0
++    #define FXAA_QUALITY_P1 1.5
++    #define FXAA_QUALITY_P2 2.0
++    #define FXAA_QUALITY_P3 2.0
++    #define FXAA_QUALITY_P4 2.0
++    #define FXAA_QUALITY_P5 2.0
++    #define FXAA_QUALITY_P6 2.0
++    #define FXAA_QUALITY_P7 4.0
++    #define FXAA_QUALITY_P8 8.0
++#endif
++#if (FXAA_QUALITY_PRESET == 27)
++    #define FXAA_QUALITY_PS 10
++    #define FXAA_QUALITY_P0 1.0
++    #define FXAA_QUALITY_P1 1.5
++    #define FXAA_QUALITY_P2 2.0
++    #define FXAA_QUALITY_P3 2.0
++    #define FXAA_QUALITY_P4 2.0
++    #define FXAA_QUALITY_P5 2.0
++    #define FXAA_QUALITY_P6 2.0
++    #define FXAA_QUALITY_P7 2.0
++    #define FXAA_QUALITY_P8 4.0
++    #define FXAA_QUALITY_P9 8.0
++#endif
++#if (FXAA_QUALITY_PRESET == 28)
++    #define FXAA_QUALITY_PS 11
++    #define FXAA_QUALITY_P0 1.0
++    #define FXAA_QUALITY_P1 1.5
++    #define FXAA_QUALITY_P2 2.0
++    #define FXAA_QUALITY_P3 2.0
++    #define FXAA_QUALITY_P4 2.0
++    #define FXAA_QUALITY_P5 2.0
++    #define FXAA_QUALITY_P6 2.0
++    #define FXAA_QUALITY_P7 2.0
++    #define FXAA_QUALITY_P8 2.0
++    #define FXAA_QUALITY_P9 4.0
++    #define FXAA_QUALITY_P10 8.0
++#endif
++#if (FXAA_QUALITY_PRESET == 29)
++    #define FXAA_QUALITY_PS 12
++    #define FXAA_QUALITY_P0 1.0
++    #define FXAA_QUALITY_P1 1.5
++    #define FXAA_QUALITY_P2 2.0
++    #define FXAA_QUALITY_P3 2.0
++    #define FXAA_QUALITY_P4 2.0
++    #define FXAA_QUALITY_P5 2.0
++    #define FXAA_QUALITY_P6 2.0
++    #define FXAA_QUALITY_P7 2.0
++    #define FXAA_QUALITY_P8 2.0
++    #define FXAA_QUALITY_P9 2.0
++    #define FXAA_QUALITY_P10 4.0
++    #define FXAA_QUALITY_P11 8.0
++#endif
++#if (FXAA_QUALITY_PRESET == 39)
++    #define FXAA_QUALITY_PS 12
++    #define FXAA_QUALITY_P0 1.0
++    #define FXAA_QUALITY_P1 1.0
++    #define FXAA_QUALITY_P2 1.0
++    #define FXAA_QUALITY_P3 1.0
++    #define FXAA_QUALITY_P4 1.0
++    #define FXAA_QUALITY_P5 1.5
++    #define FXAA_QUALITY_P6 2.0
++    #define FXAA_QUALITY_P7 2.0
++    #define FXAA_QUALITY_P8 2.0
++    #define FXAA_QUALITY_P9 2.0
++    #define FXAA_QUALITY_P10 4.0
++    #define FXAA_QUALITY_P11 8.0
++#endif
++
++#define FxaaBool bool
++#define FxaaFloat float
++#define FxaaFloat2 vec2
++#define FxaaFloat3 vec3
++#define FxaaFloat4 vec4
++#define FxaaHalf float
++#define FxaaHalf2 vec2
++#define FxaaHalf3 vec3
++#define FxaaHalf4 vec4
++#define FxaaInt2 ivec2
++#define FxaaTex sampler2D
++
++#define FxaaSat(x) clamp(x, 0.0, 1.0)
++#define FxaaTexTop(t, p) textureLod(t, p, 0.0)
++#define FxaaTexOff(t, p, o, r) textureLodOffset(t, p, 0.0, o)
++
++FxaaFloat FxaaLuma(FxaaFloat4 rgba) { return dot(rgba.rgb, FxaaFloat3(0.299, 0.587, 0.114)); }
++
++FxaaFloat4 FxaaPixelShader(
++    //
++    // Use noperspective interpolation here (turn off perspective interpolation).
++    // {xy} = center of pixel
++    FxaaFloat2 pos,
++    //
++    // Input color texture.
++    // {rgb_} = color in linear or perceptual color space
++    // if (FXAA_GREEN_AS_LUMA == 0)
++    //     {___a} = luma in perceptual color space (not linear)
++    FxaaTex tex,
++    //
++    // Only used on FXAA Quality.
++    // This must be from a constant/uniform.
++    // {x_} = 1.0/screenWidthInPixels
++    // {_y} = 1.0/screenHeightInPixels
++    FxaaFloat2 fxaaQualityRcpFrame,
++    //
++    // Only used on FXAA Quality.
++    // This used to be the FXAA_QUALITY_SUBPIX define.
++    // It is here now to allow easier tuning.
++    // Choose the amount of sub-pixel aliasing removal.
++    // This can effect sharpness.
++    //   1.00 - upper limit (softer)
++    //   0.75 - default amount of filtering
++    //   0.50 - lower limit (sharper, less sub-pixel aliasing removal)
++    //   0.25 - almost off
++    //   0.00 - completely off
++    FxaaFloat fxaaQualitySubpix,
++    //
++    // Only used on FXAA Quality.
++    // This used to be the FXAA_QUALITY_EDGE_THRESHOLD define.
++    // It is here now to allow easier tuning.
++    // The minimum amount of local contrast required to apply algorithm.
++    //   0.333 - too little (faster)
++    //   0.250 - low quality
++    //   0.166 - default
++    //   0.125 - high quality
++    //   0.063 - overkill (slower)
++    FxaaFloat fxaaQualityEdgeThreshold,
++    //
++    // Only used on FXAA Quality.
++    // This used to be the FXAA_QUALITY_EDGE_THRESHOLD_MIN define.
++    // It is here now to allow easier tuning.
++    // Trims the algorithm from processing darks.
++    //   0.0833 - upper limit (default, the start of visible unfiltered edges)
++    //   0.0625 - high quality (faster)
++    //   0.0312 - visible limit (slower)
++    // Special notes when using FXAA_GREEN_AS_LUMA,
++    //   Likely want to set this to zero.
++    //   As colors that are mostly not-green
++    //   will appear very dark in the green channel!
++    //   Tune by looking at mostly non-green content,
++    //   then start at zero and increase until aliasing is a problem.
++    FxaaFloat fxaaQualityEdgeThresholdMin
++) {
++/*--------------------------------------------------------------------------*/
++    FxaaFloat2 posM;
++    posM.x = pos.x;
++    posM.y = pos.y;
++    FxaaFloat4 rgbyM = FxaaTexTop(tex, posM);
++    FxaaFloat lumaM = FxaaLuma(rgbyM);
++    FxaaFloat lumaS = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2( 0, 1), fxaaQualityRcpFrame.xy));
++    FxaaFloat lumaE = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2( 1, 0), fxaaQualityRcpFrame.xy));
++    FxaaFloat lumaN = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2( 0,-1), fxaaQualityRcpFrame.xy));
++    FxaaFloat lumaW = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2(-1, 0), fxaaQualityRcpFrame.xy));
++/*--------------------------------------------------------------------------*/
++    FxaaFloat maxSM = max(lumaS, lumaM);
++    FxaaFloat minSM = min(lumaS, lumaM);
++    FxaaFloat maxESM = max(lumaE, maxSM);
++    FxaaFloat minESM = min(lumaE, minSM);
++    FxaaFloat maxWN = max(lumaN, lumaW);
++    FxaaFloat minWN = min(lumaN, lumaW);
++    FxaaFloat rangeMax = max(maxWN, maxESM);
++    FxaaFloat rangeMin = min(minWN, minESM);
++    FxaaFloat rangeMaxScaled = rangeMax * fxaaQualityEdgeThreshold;
++    FxaaFloat range = rangeMax - rangeMin;
++    FxaaFloat rangeMaxClamped = max(fxaaQualityEdgeThresholdMin, rangeMaxScaled);
++    FxaaBool earlyExit = range < rangeMaxClamped;
++/*--------------------------------------------------------------------------*/
++    if(earlyExit)
++        return rgbyM;
++/*--------------------------------------------------------------------------*/
++    FxaaFloat lumaNW = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2(-1,-1), fxaaQualityRcpFrame.xy));
++    FxaaFloat lumaSE = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2( 1, 1), fxaaQualityRcpFrame.xy));
++    FxaaFloat lumaNE = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2( 1,-1), fxaaQualityRcpFrame.xy));
++    FxaaFloat lumaSW = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2(-1, 1), fxaaQualityRcpFrame.xy));
++/*--------------------------------------------------------------------------*/
++    FxaaFloat lumaNS = lumaN + lumaS;
++    FxaaFloat lumaWE = lumaW + lumaE;
++    FxaaFloat subpixRcpRange = 1.0/range;
++    FxaaFloat subpixNSWE = lumaNS + lumaWE;
++    FxaaFloat edgeHorz1 = (-2.0 * lumaM) + lumaNS;
++    FxaaFloat edgeVert1 = (-2.0 * lumaM) + lumaWE;
++/*--------------------------------------------------------------------------*/
++    FxaaFloat lumaNESE = lumaNE + lumaSE;
++    FxaaFloat lumaNWNE = lumaNW + lumaNE;
++    FxaaFloat edgeHorz2 = (-2.0 * lumaE) + lumaNESE;
++    FxaaFloat edgeVert2 = (-2.0 * lumaN) + lumaNWNE;
++/*--------------------------------------------------------------------------*/
++    FxaaFloat lumaNWSW = lumaNW + lumaSW;
++    FxaaFloat lumaSWSE = lumaSW + lumaSE;
++    FxaaFloat edgeHorz4 = (abs(edgeHorz1) * 2.0) + abs(edgeHorz2);
++    FxaaFloat edgeVert4 = (abs(edgeVert1) * 2.0) + abs(edgeVert2);
++    FxaaFloat edgeHorz3 = (-2.0 * lumaW) + lumaNWSW;
++    FxaaFloat edgeVert3 = (-2.0 * lumaS) + lumaSWSE;
++    FxaaFloat edgeHorz = abs(edgeHorz3) + edgeHorz4;
++    FxaaFloat edgeVert = abs(edgeVert3) + edgeVert4;
++/*--------------------------------------------------------------------------*/
++    FxaaFloat subpixNWSWNESE = lumaNWSW + lumaNESE;
++    FxaaFloat lengthSign = fxaaQualityRcpFrame.x;
++    FxaaBool horzSpan = edgeHorz >= edgeVert;
++    FxaaFloat subpixA = subpixNSWE * 2.0 + subpixNWSWNESE;
++/*--------------------------------------------------------------------------*/
++    if(!horzSpan) lumaN = lumaW;
++    if(!horzSpan) lumaS = lumaE;
++    if(horzSpan) lengthSign = fxaaQualityRcpFrame.y;
++    FxaaFloat subpixB = (subpixA * (1.0/12.0)) - lumaM;
++/*--------------------------------------------------------------------------*/
++    FxaaFloat gradientN = lumaN - lumaM;
++    FxaaFloat gradientS = lumaS - lumaM;
++    FxaaFloat lumaNN = lumaN + lumaM;
++    FxaaFloat lumaSS = lumaS + lumaM;
++    FxaaBool pairN = abs(gradientN) >= abs(gradientS);
++    FxaaFloat gradient = max(abs(gradientN), abs(gradientS));
++    if(pairN) lengthSign = -lengthSign;
++    FxaaFloat subpixC = FxaaSat(abs(subpixB) * subpixRcpRange);
++/*--------------------------------------------------------------------------*/
++    FxaaFloat2 posB;
++    posB.x = posM.x;
++    posB.y = posM.y;
++    FxaaFloat2 offNP;
++    offNP.x = (!horzSpan) ? 0.0 : fxaaQualityRcpFrame.x;
++    offNP.y = ( horzSpan) ? 0.0 : fxaaQualityRcpFrame.y;
++    if(!horzSpan) posB.x += lengthSign * 0.5;
++    if( horzSpan) posB.y += lengthSign * 0.5;
++/*--------------------------------------------------------------------------*/
++    FxaaFloat2 posN;
++    posN.x = posB.x - offNP.x * FXAA_QUALITY_P0;
++    posN.y = posB.y - offNP.y * FXAA_QUALITY_P0;
++    FxaaFloat2 posP;
++    posP.x = posB.x + offNP.x * FXAA_QUALITY_P0;
++    posP.y = posB.y + offNP.y * FXAA_QUALITY_P0;
++    FxaaFloat subpixD = ((-2.0)*subpixC) + 3.0;
++    FxaaFloat lumaEndN = FxaaLuma(FxaaTexTop(tex, posN));
++    FxaaFloat subpixE = subpixC * subpixC;
++    FxaaFloat lumaEndP = FxaaLuma(FxaaTexTop(tex, posP));
++/*--------------------------------------------------------------------------*/
++    if(!pairN) lumaNN = lumaSS;
++    FxaaFloat gradientScaled = gradient * 1.0/4.0;
++    FxaaFloat lumaMM = lumaM - lumaNN * 0.5;
++    FxaaFloat subpixF = subpixD * subpixE;
++    FxaaBool lumaMLTZero = lumaMM < 0.0;
++/*--------------------------------------------------------------------------*/
++    lumaEndN -= lumaNN * 0.5;
++    lumaEndP -= lumaNN * 0.5;
++    FxaaBool doneN = abs(lumaEndN) >= gradientScaled;
++    FxaaBool doneP = abs(lumaEndP) >= gradientScaled;
++    if(!doneN) posN.x -= offNP.x * FXAA_QUALITY_P1;
++    if(!doneN) posN.y -= offNP.y * FXAA_QUALITY_P1;
++    FxaaBool doneNP = (!doneN) || (!doneP);
++    if(!doneP) posP.x += offNP.x * FXAA_QUALITY_P1;
++    if(!doneP) posP.y += offNP.y * FXAA_QUALITY_P1;
++/*--------------------------------------------------------------------------*/
++    if(doneNP) {
++        if(!doneN) lumaEndN = FxaaLuma(FxaaTexTop(tex, posN.xy));
++        if(!doneP) lumaEndP = FxaaLuma(FxaaTexTop(tex, posP.xy));
++        if(!doneN) lumaEndN = lumaEndN - lumaNN * 0.5;
++        if(!doneP) lumaEndP = lumaEndP - lumaNN * 0.5;
++        doneN = abs(lumaEndN) >= gradientScaled;
++        doneP = abs(lumaEndP) >= gradientScaled;
++        if(!doneN) posN.x -= offNP.x * FXAA_QUALITY_P2;
++        if(!doneN) posN.y -= offNP.y * FXAA_QUALITY_P2;
++        doneNP = (!doneN) || (!doneP);
++        if(!doneP) posP.x += offNP.x * FXAA_QUALITY_P2;
++        if(!doneP) posP.y += offNP.y * FXAA_QUALITY_P2;
++/*--------------------------------------------------------------------------*/
++        #if (FXAA_QUALITY_PS > 3)
++        if(doneNP) {
++            if(!doneN) lumaEndN = FxaaLuma(FxaaTexTop(tex, posN.xy));
++            if(!doneP) lumaEndP = FxaaLuma(FxaaTexTop(tex, posP.xy));
++            if(!doneN) lumaEndN = lumaEndN - lumaNN * 0.5;
++            if(!doneP) lumaEndP = lumaEndP - lumaNN * 0.5;
++            doneN = abs(lumaEndN) >= gradientScaled;
++            doneP = abs(lumaEndP) >= gradientScaled;
++            if(!doneN) posN.x -= offNP.x * FXAA_QUALITY_P3;
++            if(!doneN) posN.y -= offNP.y * FXAA_QUALITY_P3;
++            doneNP = (!doneN) || (!doneP);
++            if(!doneP) posP.x += offNP.x * FXAA_QUALITY_P3;
++            if(!doneP) posP.y += offNP.y * FXAA_QUALITY_P3;
++/*--------------------------------------------------------------------------*/
++            #if (FXAA_QUALITY_PS > 4)
++            if(doneNP) {
++                if(!doneN) lumaEndN = FxaaLuma(FxaaTexTop(tex, posN.xy));
++                if(!doneP) lumaEndP = FxaaLuma(FxaaTexTop(tex, posP.xy));
++                if(!doneN) lumaEndN = lumaEndN - lumaNN * 0.5;
++                if(!doneP) lumaEndP = lumaEndP - lumaNN * 0.5;
++                doneN = abs(lumaEndN) >= gradientScaled;
++                doneP = abs(lumaEndP) >= gradientScaled;
++                if(!doneN) posN.x -= offNP.x * FXAA_QUALITY_P4;
++                if(!doneN) posN.y -= offNP.y * FXAA_QUALITY_P4;
++                doneNP = (!doneN) || (!doneP);
++                if(!doneP) posP.x += offNP.x * FXAA_QUALITY_P4;
++                if(!doneP) posP.y += offNP.y * FXAA_QUALITY_P4;
++/*--------------------------------------------------------------------------*/
++                #if (FXAA_QUALITY_PS > 5)
++                if(doneNP) {
++                    if(!doneN) lumaEndN = FxaaLuma(FxaaTexTop(tex, posN.xy));
++                    if(!doneP) lumaEndP = FxaaLuma(FxaaTexTop(tex, posP.xy));
++                    if(!doneN) lumaEndN = lumaEndN - lumaNN * 0.5;
++                    if(!doneP) lumaEndP = lumaEndP - lumaNN * 0.5;
++                    doneN = abs(lumaEndN) >= gradientScaled;
++                    doneP = abs(lumaEndP) >= gradientScaled;
++                    if(!doneN) posN.x -= offNP.x * FXAA_QUALITY_P5;
++                    if(!doneN) posN.y -= offNP.y * FXAA_QUALITY_P5;
++                    doneNP = (!doneN) || (!doneP);
++                    if(!doneP) posP.x += offNP.x * FXAA_QUALITY_P5;
++                    if(!doneP) posP.y += offNP.y * FXAA_QUALITY_P5;
++/*--------------------------------------------------------------------------*/
++                    #if (FXAA_QUALITY_PS > 6)
++                    if(doneNP) {
++                        if(!doneN) lumaEndN = FxaaLuma(FxaaTexTop(tex, posN.xy));
++                        if(!doneP) lumaEndP = FxaaLuma(FxaaTexTop(tex, posP.xy));
++                        if(!doneN) lumaEndN = lumaEndN - lumaNN * 0.5;
++                        if(!doneP) lumaEndP = lumaEndP - lumaNN * 0.5;
++                        doneN = abs(lumaEndN) >= gradientScaled;
++                        doneP = abs(lumaEndP) >= gradientScaled;
++                        if(!doneN) posN.x -= offNP.x * FXAA_QUALITY_P6;
++                        if(!doneN) posN.y -= offNP.y * FXAA_QUALITY_P6;
++                        doneNP = (!doneN) || (!doneP);
++                        if(!doneP) posP.x += offNP.x * FXAA_QUALITY_P6;
++                        if(!doneP) posP.y += offNP.y * FXAA_QUALITY_P6;
++/*--------------------------------------------------------------------------*/
++                        #if (FXAA_QUALITY_PS > 7)
++                        if(doneNP) {
++                            if(!doneN) lumaEndN = FxaaLuma(FxaaTexTop(tex, posN.xy));
++                            if(!doneP) lumaEndP = FxaaLuma(FxaaTexTop(tex, posP.xy));
++                            if(!doneN) lumaEndN = lumaEndN - lumaNN * 0.5;
++                            if(!doneP) lumaEndP = lumaEndP - lumaNN * 0.5;
++                            doneN = abs(lumaEndN) >= gradientScaled;
++                            doneP = abs(lumaEndP) >= gradientScaled;
++                            if(!doneN) posN.x -= offNP.x * FXAA_QUALITY_P7;
++                            if(!doneN) posN.y -= offNP.y * FXAA_QUALITY_P7;
++                            doneNP = (!doneN) || (!doneP);
++                            if(!doneP) posP.x += offNP.x * FXAA_QUALITY_P7;
++                            if(!doneP) posP.y += offNP.y * FXAA_QUALITY_P7;
++/*--------------------------------------------------------------------------*/
++    #if (FXAA_QUALITY_PS > 8)
++    if(doneNP) {
++        if(!doneN) lumaEndN = FxaaLuma(FxaaTexTop(tex, posN.xy));
++        if(!doneP) lumaEndP = FxaaLuma(FxaaTexTop(tex, posP.xy));
++        if(!doneN) lumaEndN = lumaEndN - lumaNN * 0.5;
++        if(!doneP) lumaEndP = lumaEndP - lumaNN * 0.5;
++        doneN = abs(lumaEndN) >= gradientScaled;
++        doneP = abs(lumaEndP) >= gradientScaled;
++        if(!doneN) posN.x -= offNP.x * FXAA_QUALITY_P8;
++        if(!doneN) posN.y -= offNP.y * FXAA_QUALITY_P8;
++        doneNP = (!doneN) || (!doneP);
++        if(!doneP) posP.x += offNP.x * FXAA_QUALITY_P8;
++        if(!doneP) posP.y += offNP.y * FXAA_QUALITY_P8;
++/*--------------------------------------------------------------------------*/
++        #if (FXAA_QUALITY_PS > 9)
++        if(doneNP) {
++            if(!doneN) lumaEndN = FxaaLuma(FxaaTexTop(tex, posN.xy));
++            if(!doneP) lumaEndP = FxaaLuma(FxaaTexTop(tex, posP.xy));
++            if(!doneN) lumaEndN = lumaEndN - lumaNN * 0.5;
++            if(!doneP) lumaEndP = lumaEndP - lumaNN * 0.5;
++            doneN = abs(lumaEndN) >= gradientScaled;
++            doneP = abs(lumaEndP) >= gradientScaled;
++            if(!doneN) posN.x -= offNP.x * FXAA_QUALITY_P9;
++            if(!doneN) posN.y -= offNP.y * FXAA_QUALITY_P9;
++            doneNP = (!doneN) || (!doneP);
++            if(!doneP) posP.x += offNP.x * FXAA_QUALITY_P9;
++            if(!doneP) posP.y += offNP.y * FXAA_QUALITY_P9;
++/*--------------------------------------------------------------------------*/
++            #if (FXAA_QUALITY_PS > 10)
++            if(doneNP) {
++                if(!doneN) lumaEndN = FxaaLuma(FxaaTexTop(tex, posN.xy));
++                if(!doneP) lumaEndP = FxaaLuma(FxaaTexTop(tex, posP.xy));
++                if(!doneN) lumaEndN = lumaEndN - lumaNN * 0.5;
++                if(!doneP) lumaEndP = lumaEndP - lumaNN * 0.5;
++                doneN = abs(lumaEndN) >= gradientScaled;
++                doneP = abs(lumaEndP) >= gradientScaled;
++                if(!doneN) posN.x -= offNP.x * FXAA_QUALITY_P10;
++                if(!doneN) posN.y -= offNP.y * FXAA_QUALITY_P10;
++                doneNP = (!doneN) || (!doneP);
++                if(!doneP) posP.x += offNP.x * FXAA_QUALITY_P10;
++                if(!doneP) posP.y += offNP.y * FXAA_QUALITY_P10;
++/*--------------------------------------------------------------------------*/
++                #if (FXAA_QUALITY_PS > 11)
++                if(doneNP) {
++                    if(!doneN) lumaEndN = FxaaLuma(FxaaTexTop(tex, posN.xy));
++                    if(!doneP) lumaEndP = FxaaLuma(FxaaTexTop(tex, posP.xy));
++                    if(!doneN) lumaEndN = lumaEndN - lumaNN * 0.5;
++                    if(!doneP) lumaEndP = lumaEndP - lumaNN * 0.5;
++                    doneN = abs(lumaEndN) >= gradientScaled;
++                    doneP = abs(lumaEndP) >= gradientScaled;
++                    if(!doneN) posN.x -= offNP.x * FXAA_QUALITY_P11;
++                    if(!doneN) posN.y -= offNP.y * FXAA_QUALITY_P11;
++                    doneNP = (!doneN) || (!doneP);
++                    if(!doneP) posP.x += offNP.x * FXAA_QUALITY_P11;
++                    if(!doneP) posP.y += offNP.y * FXAA_QUALITY_P11;
++/*--------------------------------------------------------------------------*/
++                    #if (FXAA_QUALITY_PS > 12)
++                    if(doneNP) {
++                        if(!doneN) lumaEndN = FxaaLuma(FxaaTexTop(tex, posN.xy));
++                        if(!doneP) lumaEndP = FxaaLuma(FxaaTexTop(tex, posP.xy));
++                        if(!doneN) lumaEndN = lumaEndN - lumaNN * 0.5;
++                        if(!doneP) lumaEndP = lumaEndP - lumaNN * 0.5;
++                        doneN = abs(lumaEndN) >= gradientScaled;
++                        doneP = abs(lumaEndP) >= gradientScaled;
++                        if(!doneN) posN.x -= offNP.x * FXAA_QUALITY_P12;
++                        if(!doneN) posN.y -= offNP.y * FXAA_QUALITY_P12;
++                        doneNP = (!doneN) || (!doneP);
++                        if(!doneP) posP.x += offNP.x * FXAA_QUALITY_P12;
++                        if(!doneP) posP.y += offNP.y * FXAA_QUALITY_P12;
++/*--------------------------------------------------------------------------*/
++                    }
++                    #endif
++/*--------------------------------------------------------------------------*/
++                }
++                #endif
++/*--------------------------------------------------------------------------*/
++            }
++            #endif
++/*--------------------------------------------------------------------------*/
++        }
++        #endif
++/*--------------------------------------------------------------------------*/
++    }
++    #endif
++/*--------------------------------------------------------------------------*/
++                        }
++                        #endif
++/*--------------------------------------------------------------------------*/
++                    }
++                    #endif
++/*--------------------------------------------------------------------------*/
++                }
++                #endif
++/*--------------------------------------------------------------------------*/
++            }
++            #endif
++/*--------------------------------------------------------------------------*/
++        }
++        #endif
++/*--------------------------------------------------------------------------*/
++    }
++/*--------------------------------------------------------------------------*/
++    FxaaFloat dstN = posM.x - posN.x;
++    FxaaFloat dstP = posP.x - posM.x;
++    if(!horzSpan) dstN = posM.y - posN.y;
++    if(!horzSpan) dstP = posP.y - posM.y;
++/*--------------------------------------------------------------------------*/
++    FxaaBool goodSpanN = (lumaEndN < 0.0) != lumaMLTZero;
++    FxaaFloat spanLength = (dstP + dstN);
++    FxaaBool goodSpanP = (lumaEndP < 0.0) != lumaMLTZero;
++    FxaaFloat spanLengthRcp = 1.0/spanLength;
++/*--------------------------------------------------------------------------*/
++    FxaaBool directionN = dstN < dstP;
++    FxaaFloat dst = min(dstN, dstP);
++    FxaaBool goodSpan = directionN ? goodSpanN : goodSpanP;
++    FxaaFloat subpixG = subpixF * subpixF;
++    FxaaFloat pixelOffset = (dst * (-spanLengthRcp)) + 0.5;
++    FxaaFloat subpixH = subpixG * fxaaQualitySubpix;
++/*--------------------------------------------------------------------------*/
++    FxaaFloat pixelOffsetGood = goodSpan ? pixelOffset : 0.0;
++    FxaaFloat pixelOffsetSubpix = max(pixelOffsetGood, subpixH);
++    if(!horzSpan) posM.x += pixelOffsetSubpix * lengthSign;
++    if( horzSpan) posM.y += pixelOffsetSubpix * lengthSign;
++    return FxaaFloat4(FxaaTexTop(tex, posM).xyz, lumaM);
++}
++
++// DS3 port (0262): the pass (vk_ds3_fxaa.cpp). The input is the image the game's antialiasing pass samples, the
++// size of the target; each pixel is filtered at its centre.
++layout(set = 0, binding = 0) uniform sampler2D ds3_input;
++layout(push_constant) uniform Ds3FxaaParams {
++    vec2 rcp_frame; // 1 / the input's width and height
++    float subpix;   // fxaaQualitySubpix
++    float edge;     // fxaaQualityEdgeThreshold
++    float edge_min; // fxaaQualityEdgeThresholdMin
++} ds3_params;
++layout(location = 0) out vec4 ds3_color;
++
++void main() {
++    vec2 pos = gl_FragCoord.xy * ds3_params.rcp_frame;
++    ds3_color = vec4(FxaaPixelShader(pos, ds3_input, ds3_params.rcp_frame, ds3_params.subpix, ds3_params.edge,
++                                     ds3_params.edge_min).rgb, 1.0);
++}
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_fxaa.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_fxaa.cpp
+new file mode 100644
+index 0000000..f84c4b3
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_fxaa.cpp
+@@ -0,0 +1,458 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0262): our FXAA 3.11 in place of Dark Souls III's own antialiasing (vk_ds3_fxaa.h).
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <span>
++#include <sys/stat.h>
++
++#include "video_core/host_shaders/ds3_fxaa_p12_frag.h"
++#include "video_core/host_shaders/ds3_fxaa_p23_frag.h"
++#include "video_core/host_shaders/ds3_fxaa_p29_frag.h"
++#include "video_core/host_shaders/ds3_fxaa_p39_frag.h"
++#include "video_core/host_shaders/fs_tri_vert.h"
++#include "video_core/renderer_vulkan/vk_ds3_fxaa.h"
++#include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
++#include "video_core/renderer_vulkan/vk_instance.h"
++#include "video_core/renderer_vulkan/vk_platform.h"
++#include "video_core/renderer_vulkan/vk_scheduler.h"
++
++namespace Vulkan {
++
++namespace {
++/// ds3_fxaa.frag's push constants.
++struct Params {
++    std::array<float, 2> rcp_frame;
++    float subpix, edge, edge_min;
++};
++static_assert(sizeof(Params) == 20);
++
++constexpr auto WindowLength = std::chrono::seconds(20);
++
++/// A number from the environment within [low, high], else `def`.
++float EnvFloat(const char* name, float def, float low, float high) {
++    const char* text = std::getenv(name);
++    if (!text || !text[0]) {
++        return def;
++    }
++    char* end = nullptr;
++    const float value = std::strtof(text, &end);
++    if (end == text || !(value >= low && value <= high)) {
++        std::printf("FXAA: %s=%s is not a number from %g to %g: %g\n", name, text, double(low), double(high),
++                    double(def));
++        return def;
++    }
++    return value;
++}
++
++Ds3Fxaa::Mode ParseMode(const char* text, bool& known) {
++    known = true;
++    if (!text || !text[0] || std::strcmp(text, "game") == 0) {
++        return Ds3Fxaa::Mode::Game;
++    }
++    if (std::strcmp(text, "fxaa") == 0) {
++        return Ds3Fxaa::Mode::Fxaa;
++    }
++    if (std::strcmp(text, "off") == 0) {
++        return Ds3Fxaa::Mode::Off;
++    }
++    known = false;
++    return Ds3Fxaa::Mode::Game;
++}
++
++/// The file's identity (inode, size, modification time); false when it is not there.
++bool Stamp(const std::string& path, std::array<u64, 4>& out) {
++    struct stat st{};
++    if (path.empty() || ::stat(path.c_str(), &st) != 0) {
++        out = {};
++        return false;
++    }
++    out = {u64(st.st_ino), u64(st.st_size), u64(st.st_mtim.tv_sec), u64(st.st_mtim.tv_nsec)};
++    return true;
++}
++
++bool EightBitUnorm(vk::Format format) {
++    return format == vk::Format::eR8G8B8A8Unorm || format == vk::Format::eB8G8R8A8Unorm ||
++           format == vk::Format::eA8B8G8R8UnormPack32;
++}
++} // namespace
++
++const char* Ds3Fxaa::ModeName(Mode m) {
++    switch (m) {
++    case Mode::Fxaa:
++        return "fxaa";
++    case Mode::Off:
++        return "off";
++    default:
++        return "game";
++    }
++}
++
++const char* Ds3Fxaa::ReasonName(Reason reason) {
++    switch (reason) {
++    case Reason::Temporal:
++        return "GSR 2 runs";
++    case Reason::Shape:
++        return "pass shape";
++    case Reason::Size:
++        return "input size";
++    case Reason::Feedback:
++        return "reads its target";
++    case Reason::Pipeline:
++        return "no pipeline";
++    default:
++        return "?";
++    }
++}
++
++bool Ds3Fxaa::Wanted() {
++    const char* mode = std::getenv("DS3_AA_MODE");
++    const char* live = std::getenv("DS3_CTRL_LIVE");
++    return (mode && mode[0]) || (live && live[0]);
++}
++
++Ds3Fxaa::Ds3Fxaa(const Instance& instance_, Scheduler& scheduler_) : instance{instance_}, scheduler{scheduler_} {
++    const char* text = std::getenv("DS3_AA_MODE");
++    bool known = true;
++    mode = ParseMode(text, known);
++    if (!known) {
++        std::printf("FXAA: DS3_AA_MODE=%s is not game, fxaa or off: game\n", text);
++    }
++    subpix = EnvFloat("DS3_FXAA_SUBPIX", 0.25f, 0.0f, 1.0f);
++    edge = EnvFloat("DS3_FXAA_EDGE", 0.166f, 0.063f, 0.333f);
++    edge_min = EnvFloat("DS3_FXAA_EDGE_MIN", 0.0625f, 0.0f, 0.1f);
++    if (const char* p = std::getenv("DS3_FXAA_PRESET"); p && p[0]) {
++        const long value = std::strtol(p, nullptr, 10);
++        if (value == 12 || value == 23 || value == 29 || value == 39) {
++            preset = u32(value);
++        } else {
++            std::printf("FXAA: DS3_FXAA_PRESET=%s is not 12, 23, 29 or 39: 29\n", p);
++        }
++    }
++    const char* log = std::getenv("DS3_FXAA_LOG");
++    log_always = log && std::strcmp(log, "1") == 0;
++    if (const char* live = std::getenv("DS3_CTRL_LIVE"); live && live[0]) {
++        live_path = live;
++        Stamp(live_path, live_stamp); // the start's content: what DS3_AA_MODE gave (run-bionic.sh)
++    }
++    live_checked = std::chrono::steady_clock::now();
++    window_start = live_checked;
++    std::printf("FXAA: DS3_AA_MODE=%s: %s; ours: FXAA 3.11 quality preset %u, subpixel %.3g, edge threshold %.3g, "
++                "min %.4g (DS3_FXAA_PRESET, DS3_FXAA_SUBPIX, DS3_FXAA_EDGE, DS3_FXAA_EDGE_MIN)%s\n",
++                ModeName(mode),
++                mode == Mode::Fxaa ? "our FXAA draws in place of the game's antialiasing pass (DLAA, ps e16d5650; its "
++                                     "copy ps 42f4d1da kept), not while GSR 2 runs"
++                : mode == Mode::Off ? "no antialiasing (the game's level 0: run-bionic.sh, src/probe.c)"
++                                    : "the game's own antialiasing (DLAA, ps e16d5650)",
++                preset, double(subpix), double(edge), double(edge_min),
++                live_path.empty() ? "" : "; the CTRL menu changes the mode while the game runs");
++    std::fflush(stdout);
++}
++
++Ds3Fxaa::~Ds3Fxaa() = default;
++
++Ds3Fxaa::Mode Ds3Fxaa::Follow() {
++    if (live_path.empty()) {
++        return mode;
++    }
++    const auto now = std::chrono::steady_clock::now();
++    if (now - live_checked < std::chrono::seconds(1)) {
++        return mode;
++    }
++    live_checked = now;
++    std::array<u64, 4> stamp{};
++    const bool exists = Stamp(live_path, stamp);
++    if (stamp == live_stamp) {
++        return mode;
++    }
++    live_stamp = stamp;
++    if (!exists) {
++        return mode; // between the app's write and its rename: the next content counts
++    }
++    std::string text;
++    if (FILE* file = std::fopen(live_path.c_str(), "rb")) {
++        char buffer[4096];
++        const size_t got = std::fread(buffer, 1, sizeof(buffer) - 1, file);
++        std::fclose(file);
++        text.assign(buffer, got);
++    } else {
++        return mode;
++    }
++    // NAME=value lines (CtrlSettings.java): DS3_AA_MODE=game|fxaa|off; missing: game.
++    std::string value;
++    size_t at = 0;
++    while (at < text.size()) {
++        size_t end = text.find('\n', at);
++        if (end == std::string::npos) {
++            end = text.size();
++        }
++        std::string line = text.substr(at, end - at);
++        at = end + 1;
++        if (!line.empty() && line.back() == '\r') {
++            line.pop_back();
++        }
++        if (line.rfind("DS3_AA_MODE=", 0) == 0) {
++            value = line.substr(12);
++        }
++    }
++    bool known = true;
++    const Mode chosen = ParseMode(value.c_str(), known);
++    if (chosen != mode) {
++        std::printf("FXAA: the CTRL menu changes the antialiasing from %s to %s while the game runs%s\n",
++                    ModeName(mode), ModeName(chosen), known ? "" : " (an unknown value: game)");
++        std::fflush(stdout);
++        mode = chosen;
++    }
++    return mode;
++}
++
++bool Ds3Fxaa::MakeObjects() {
++    if (objects_tried) {
++        return objects_ok;
++    }
++    objects_tried = true;
++    const vk::Device device = instance.GetDevice();
++    auto made_sampler = device.createSamplerUnique({
++        .magFilter = vk::Filter::eLinear,
++        .minFilter = vk::Filter::eLinear,
++        .mipmapMode = vk::SamplerMipmapMode::eNearest,
++        .addressModeU = vk::SamplerAddressMode::eClampToEdge,
++        .addressModeV = vk::SamplerAddressMode::eClampToEdge,
++        .addressModeW = vk::SamplerAddressMode::eClampToEdge,
++        .maxAnisotropy = 1.0f,
++        .minLod = 0.0f,
++        .maxLod = 0.0f,
++    });
++    if (made_sampler.result != vk::Result::eSuccess) {
++        return false;
++    }
++    sampler = std::move(made_sampler.value);
++    const vk::DescriptorSetLayoutBinding binding{
++        .binding = 0,
++        .descriptorType = vk::DescriptorType::eCombinedImageSampler,
++        .descriptorCount = 1,
++        .stageFlags = vk::ShaderStageFlagBits::eFragment,
++        .pImmutableSamplers = &*sampler,
++    };
++    auto set = device.createDescriptorSetLayoutUnique({
++        .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
++        .bindingCount = 1,
++        .pBindings = &binding,
++    });
++    if (set.result != vk::Result::eSuccess) {
++        return false;
++    }
++    set_layout = std::move(set.value);
++    const vk::PushConstantRange range{
++        .stageFlags = vk::ShaderStageFlagBits::eFragment,
++        .offset = 0,
++        .size = sizeof(Params),
++    };
++    auto made_layout = device.createPipelineLayoutUnique({
++        .setLayoutCount = 1,
++        .pSetLayouts = &*set_layout,
++        .pushConstantRangeCount = 1,
++        .pPushConstantRanges = &range,
++    });
++    if (made_layout.result != vk::Result::eSuccess) {
++        return false;
++    }
++    layout = std::move(made_layout.value);
++    auto made_vertex = device.createShaderModuleUnique({
++        .codeSize = sizeof(FS_TRI_VERT),
++        .pCode = FS_TRI_VERT,
++    });
++    if (made_vertex.result != vk::Result::eSuccess) {
++        return false;
++    }
++    vertex = std::move(made_vertex.value);
++    std::span<const u32> code;
++    switch (preset) {
++    case 12:
++        code = DS3_FXAA_P12_FRAG;
++        break;
++    case 23:
++        code = DS3_FXAA_P23_FRAG;
++        break;
++    case 39:
++        code = DS3_FXAA_P39_FRAG;
++        break;
++    default:
++        code = DS3_FXAA_P29_FRAG;
++        break;
++    }
++    auto made_fragment = device.createShaderModuleUnique({
++        .codeSize = code.size() * sizeof(u32),
++        .pCode = code.data(),
++    });
++    if (made_fragment.result != vk::Result::eSuccess) {
++        return false;
++    }
++    fragment = std::move(made_fragment.value);
++    objects_ok = true;
++    return true;
++}
++
++vk::Pipeline Ds3Fxaa::Get(const PipelineRenderingFormats& formats, vk::ColorComponentFlags mask, Reason& why) {
++    why = Reason::Shape;
++    if (formats.num_colors != 1 || !EightBitUnorm(formats.colors[0]) || formats.depth != vk::Format::eUndefined ||
++        formats.stencil != vk::Format::eUndefined || formats.samples != vk::SampleCountFlagBits::e1 ||
++        formats.mixed_samples) {
++        return {};
++    }
++    why = Reason::Pipeline;
++    for (u32 i = 0; i < num_pipelines; ++i) {
++        if (pipelines[i].format == formats.colors[0] && pipelines[i].mask == mask) {
++            return pipelines[i].pipeline ? *pipelines[i].pipeline : vk::Pipeline{};
++        }
++    }
++    if (num_pipelines == pipelines.size()) {
++        return {};
++    }
++    Entry& entry = pipelines[num_pipelines++];
++    entry.format = formats.colors[0];
++    entry.mask = mask;
++    if (!MakeObjects()) {
++        if (!pipeline_failed_said) {
++            pipeline_failed_said = true;
++            std::printf("FXAA: its sampler, layout or shaders could not be made: the game's own antialiasing draws\n");
++        }
++        return {};
++    }
++    const vk::Device device = instance.GetDevice();
++    const std::array stages{
++        vk::PipelineShaderStageCreateInfo{
++            .stage = vk::ShaderStageFlagBits::eVertex, .module = *vertex, .pName = "main"},
++        vk::PipelineShaderStageCreateInfo{
++            .stage = vk::ShaderStageFlagBits::eFragment, .module = *fragment, .pName = "main"},
++    };
++    const vk::Format color_format = formats.colors[0];
++    const vk::PipelineRenderingCreateInfo rendering{
++        .colorAttachmentCount = 1,
++        .pColorAttachmentFormats = &color_format,
++    };
++    const vk::PipelineVertexInputStateCreateInfo vertex_input{};
++    const vk::PipelineInputAssemblyStateCreateInfo input_assembly{
++        .topology = vk::PrimitiveTopology::eTriangleList,
++    };
++    const vk::PipelineViewportStateCreateInfo viewport_info{};
++    const vk::PipelineRasterizationStateCreateInfo raster{
++        .polygonMode = vk::PolygonMode::eFill,
++        .cullMode = vk::CullModeFlagBits::eNone,
++        .lineWidth = 1.0f,
++    };
++    const vk::PipelineMultisampleStateCreateInfo multisampling{
++        .rasterizationSamples = vk::SampleCountFlagBits::e1,
++    };
++    const vk::PipelineDepthStencilStateCreateInfo depth_stencil{};
++    const vk::PipelineColorBlendAttachmentState blend_attachment{
++        .blendEnable = false,
++        .colorWriteMask = mask, // the game's pipeline's: what its draw would write
++    };
++    const vk::PipelineColorBlendStateCreateInfo color_blending{
++        .attachmentCount = 1,
++        .pAttachments = &blend_attachment,
++    };
++    const std::array dynamic_states{vk::DynamicState::eViewportWithCount, vk::DynamicState::eScissorWithCount};
++    const vk::PipelineDynamicStateCreateInfo dynamic_info{
++        .dynamicStateCount = u32(dynamic_states.size()),
++        .pDynamicStates = dynamic_states.data(),
++    };
++    auto made = device.createGraphicsPipelineUnique(VK_NULL_HANDLE, {
++        .pNext = &rendering,
++        .stageCount = u32(stages.size()),
++        .pStages = stages.data(),
++        .pVertexInputState = &vertex_input,
++        .pInputAssemblyState = &input_assembly,
++        .pViewportState = &viewport_info,
++        .pRasterizationState = &raster,
++        .pMultisampleState = &multisampling,
++        .pDepthStencilState = &depth_stencil,
++        .pColorBlendState = &color_blending,
++        .pDynamicState = &dynamic_info,
++        .layout = *layout,
++    });
++    if (made.result != vk::Result::eSuccess) {
++        std::printf("FXAA: the pipeline for %s targets (write mask %#x) could not be made (%s): the game's own "
++                    "antialiasing draws into them\n",
++                    vk::to_string(color_format).c_str(), u32(mask), vk::to_string(made.result).c_str());
++        std::fflush(stdout);
++        return {};
++    }
++    SetObjectName(device, *made.value, "ds3_fxaa.frag [preset {}, {}]", preset, vk::to_string(color_format));
++    entry.pipeline = std::move(made.value);
++    return *entry.pipeline;
++}
++
++void Ds3Fxaa::Record(vk::Pipeline pipeline, vk::ImageView input, vk::ImageLayout input_layout, u32 w, u32 h) {
++    const Params params{
++        .rcp_frame = {1.0f / float(w), 1.0f / float(h)},
++        .subpix = subpix,
++        .edge = edge,
++        .edge_min = edge_min,
++    };
++    scheduler.Record([pipeline, pipeline_layout = *layout, input, input_layout, params, w, h](vk::CommandBuffer cmd) {
++        const vk::DescriptorImageInfo input_info{.imageView = input, .imageLayout = input_layout};
++        const vk::WriteDescriptorSet write{
++            .dstBinding = 0,
++            .descriptorCount = 1,
++            .descriptorType = vk::DescriptorType::eCombinedImageSampler,
++            .pImageInfo = &input_info,
++        };
++        cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
++        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, pipeline_layout, 0, write);
++        cmd.pushConstants(pipeline_layout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(Params), &params);
++        cmd.setViewportWithCount(vk::Viewport{0.0f, 0.0f, float(w), float(h), 0.0f, 1.0f});
++        cmd.setScissorWithCount(vk::Rect2D{{0, 0}, {w, h}});
++        cmd.draw(3, 1, 0, 0);
++    });
++    scheduler.GetDynamicState().Invalidate();
++}
++
++void Ds3Fxaa::NoteApplied(u32 w, u32 h, vk::Format format) {
++    if (applied_total++ == 0) {
++        std::printf("FXAA: the first frame drawn by ours (%ux%u %s, preset %u)\n", w, h,
++                    vk::to_string(format).c_str(), preset);
++        std::fflush(stdout);
++    }
++    ++applied;
++    Window();
++}
++
++void Ds3Fxaa::NoteRefused(Reason why) {
++    ++refused[size_t(why)];
++    Window();
++}
++
++void Ds3Fxaa::Window() {
++    const auto now = std::chrono::steady_clock::now();
++    if (now - window_start < WindowLength) {
++        return;
++    }
++    window_start = now;
++    u64 kept = 0;
++    for (const u64 n : refused) {
++        kept += n;
++    }
++    if (kept != 0 || log_always) {
++        char reasons[256];
++        size_t used = 0;
++        reasons[0] = 0;
++        for (size_t r = 0; r < refused.size(); ++r) {
++            if (refused[r] != 0 && used < sizeof(reasons)) {
++                used += size_t(std::snprintf(reasons + used, sizeof(reasons) - used, "%s%s %llu", used ? ", " : "",
++                                             ReasonName(Reason(r)), static_cast<unsigned long long>(refused[r])));
++            }
++        }
++        std::printf("FXAA: in 20 s, %llu of the game's antialiasing draws by ours, %llu by its own shader%s%s%s\n",
++                    static_cast<unsigned long long>(applied), static_cast<unsigned long long>(kept),
++                    kept ? " (" : "", reasons, kept ? ")" : "");
++        std::fflush(stdout);
++    }
++    applied = 0;
++    refused = {};
++}
++
++} // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_fxaa.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_fxaa.h
+new file mode 100644
+index 0000000..1d58665
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_fxaa.h
+@@ -0,0 +1,148 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0262): our FXAA 3.11 in place of Dark Souls III's own antialiasing (DS3_AA_MODE=fxaa; the CTRL menu's
++// Graphics quality row "Anti-aliasing": Game, FXAA (sharp), Off).
++//
++// The game's antialiasing at a level above 0 (DS3_Q_AA, src/probe.c) is two full-screen passes after the colour
++// grading (ps 27eb10a9, ColorGrading.ppo) and before the LDR glare and the HUD, at the scene's size into RGBA8
++// targets without depth (the shaders found in the game's gxposteffect.shaderbnd.dcx by their OrbShdr hashes):
++//   - ps 42f4d1da (PointSampleColor1.ppo, vs 97211003 ScreenSpaceQuadShader.vpo): a plain copy of the graded picture,
++//     one point sample, all four channels, into a second image (the game's AA cannot read the image it writes);
++//   - ps e16d5650 (DLAA.ppo, vs 52c17065 FXAA.vpo): directionally localized antialiasing from that copy back into
++//     the graded picture's image: 17 bilinear taps of RGB around each pixel (their offsets from user data) and 4 more
++//     in a branch for long edges, luma with the weights 0.299, 0.587, 0.114, alpha written as 1. A blur along the
++//     edges it finds, which softens texture detail too.
++// With DS3_AA_MODE=fxaa the draw of ps e16d5650 is replaced in its own render pass: the same pass begins (same target,
++// load and store operations, barriers, the copy before it), and instead of the game's pipeline ours draws a
++// full-screen triangle (fs_tri.vert, host_shaders/ds3_fxaa.frag: NVIDIA's FXAA 3.11 quality path as CesiumJS carries
++// it) that samples the image the game's pass would sample, linearly, at each pixel's centre, and writes the colour
++// with alpha 1. Pixels whose local contrast is under the edge threshold keep their value exactly (FXAA's early exit).
++// The copy pass stays (0.06 ms at 720p on the AYN Thor; it is what our pass reads).
++//
++// Only an exact stand-in is drawn; anything else keeps the game's own draw (counted by reason): its vertex shader is
++// vs 52c17065; one colour target, 8-bit UNORM, single-sampled, no depth, written whole (no blending);
++// its viewport and scissor cover the target; one sampled image the target's size (mip 0) that is not the target;
++// written channels as the game's pipeline writes them (its write mask, at least red, green and blue);
++// GSR 2 (the temporal upscaler) not running: it asks the game's level 0 while it runs (Ds3TemporalAa) and replaces the
++// antialiasing, so with DS3_TEMPORAL_AA=keep the game's own pass draws. The spatial upscalers (FSR 1, Sharpen) come
++// later, at the view stretch: antialiasing at the render resolution first, as the game's own.
++//
++// Settings (read once; the CTRL menu writes DS3_AA_MODE to ctrl-settings.sh and ctrl-live.state, run-bionic.sh turns
++// off into the game's level 0 and makes sure fxaa has the game's pass to replace):
++//   DS3_AA_MODE=game|fxaa|off   unset: game (the default until the owner has compared screenshots); followed while
++//                               the game runs from the CTRL menu's file (DS3_CTRL_LIVE; its content at the start is
++//                               taken as applied, so a test's value stays until a choice is applied in the menu);
++//   DS3_FXAA_SUBPIX=0..1        fxaaQualitySubpix, 0.25 (NVIDIA's "almost off"; their default 0.75 softens texture
++//                               detail): how much single-pixel detail is blended away;
++//   DS3_FXAA_EDGE=0.063..0.333  fxaaQualityEdgeThreshold, 0.166 (NVIDIA's default): the local contrast, relative to
++//                               the brightest neighbour, an edge needs;
++//   DS3_FXAA_EDGE_MIN=0..0.1    fxaaQualityEdgeThresholdMin, 0.0625 (NVIDIA's "high quality"; their default 0.0833
++//                               leaves more of this dark game's edges alone);
++//   DS3_FXAA_PRESET=12|23|29|39 the quality preset (compiled in), 29: the finest of the quality presets with less
++//                               dither (12 search steps along an edge, 1 to 8 pixels apart); its steps past 23's only
++//                               run on long edges. 12 and 23 are cheaper, 39 has no dither and is the costliest;
++//   DS3_FXAA_LOG=1              the count line every 20 s also when every replaceable draw was ours.
++// Log: one start-up line ("FXAA: ..."), one at the first frame drawn by ours, one when the CTRL menu changes the mode,
++// and every 20 s, while the mode is fxaa, a count line only when the game's own pass drew instead of ours.
++// GPU profile label: "fxaa (ours) WxH [format] in place of ps e16d5650" (the game's draw shows as skipped there).
++//
++// Used by vk_rasterizer.cpp (DrawRecord, Ds3FxaaDraw). Never names a person.
++#pragma once
++
++#include <array>
++#include <chrono>
++#include <string>
++
++#include "common/types.h"
++#include "video_core/renderer_vulkan/vk_common.h"
++
++namespace Vulkan {
++
++class Instance;
++class Scheduler;
++struct PipelineRenderingFormats;
++
++class Ds3Fxaa {
++public:
++    static constexpr u64 GamePs = 0xe16d5650ull; ///< the game's antialiasing pass (DLAA.ppo)
++    static constexpr u64 GameVs = 0x52c17065ull; ///< its vertex shader (FXAA.vpo)
++    static constexpr u64 CopyPs = 0x42f4d1daull; ///< the copy before it (PointSampleColor1.ppo), kept
++
++    enum class Mode : u8 { Game, Fxaa, Off };
++    /// Why a draw of ps e16d5650 kept the game's own shader while the mode is fxaa.
++    enum class Reason : u8 {
++        Temporal, ///< GSR 2 runs (it replaces the antialiasing)
++        Shape,    ///< not one 8-bit UNORM colour target written whole by one sampled image (blend, mask, depth, MSAA,
++                  ///< another vertex shader, viewport or scissor short of the target)
++        Size,     ///< the sampled image is not the target's size (or not its mip 0)
++        Feedback, ///< the image sampled is a target of the pass
++        Pipeline, ///< our pipeline could not be made
++        Count,
++    };
++    static const char* ModeName(Mode mode);
++    static const char* ReasonName(Reason reason);
++
++    /// Settings from the environment (DS3_AA_MODE and the tunables), the start-up line; Vulkan objects at the first
++    /// replaced draw.
++    Ds3Fxaa(const Instance& instance, Scheduler& scheduler);
++    ~Ds3Fxaa();
++    Ds3Fxaa(const Ds3Fxaa&) = delete;
++    Ds3Fxaa& operator=(const Ds3Fxaa&) = delete;
++
++    /// Whether any of it is wanted in this process: DS3_AA_MODE or DS3_CTRL_LIVE set (Dark Souls III's starts).
++    static bool Wanted();
++
++    /// The mode for the draw being recorded: the start's, then the CTRL menu's later choices (its file looked at once
++    /// a second).
++    Mode Follow();
++
++    /// Our pipeline for a pass of `formats` (one colour target, 8-bit UNORM, one sample, no depth) writing the
++    /// channels of `mask` (the game's pipeline's), made once per format and mask; null when the pass is not such
++    /// (Shape) or the pipeline cannot be made (Pipeline, said once per format and mask).
++    vk::Pipeline Get(const PipelineRenderingFormats& formats, vk::ColorComponentFlags mask, Reason& why);
++
++    /// Records our FXAA into the render pass just begun (w x h, the whole target) from `input` (w x h, sampled in
++    /// `layout` after the caller's barriers). After it the scheduler's dynamic state is invalidated (our pipeline
++    /// sets its own viewport and scissor).
++    void Record(vk::Pipeline pipeline, vk::ImageView input, vk::ImageLayout layout, u32 w, u32 h);
++
++    /// Counts for the log: a draw replaced (with its target), or kept for `why`.
++    void NoteApplied(u32 w, u32 h, vk::Format format);
++    void NoteRefused(Reason why);
++
++private:
++    bool MakeObjects();
++    void Window();
++
++    const Instance& instance;
++    Scheduler& scheduler;
++    Mode mode = Mode::Game;
++    float subpix = 0.25f, edge = 0.166f, edge_min = 0.0625f;
++    u32 preset = 29;
++    bool log_always = false;
++
++    // The CTRL menu's live file (DS3_CTRL_LIVE): its identity, looked at once a second.
++    std::string live_path;
++    std::array<u64, 4> live_stamp{};
++    std::chrono::steady_clock::time_point live_checked{};
++
++    // Vulkan objects (MakeObjects): the sampler, the layout, one pipeline per colour format.
++    bool objects_tried = false, objects_ok = false, pipeline_failed_said = false;
++    vk::UniqueSampler sampler;
++    vk::UniqueDescriptorSetLayout set_layout;
++    vk::UniquePipelineLayout layout;
++    vk::UniqueShaderModule vertex, fragment;
++    struct Entry {
++        vk::Format format{};
++        vk::ColorComponentFlags mask{};
++        vk::UniquePipeline pipeline;
++    };
++    std::array<Entry, 4> pipelines{};
++    u32 num_pipelines = 0;
++
++    // The 20 s window of the count line.
++    std::chrono::steady_clock::time_point window_start{};
++    u64 applied = 0, applied_total = 0;
++    std::array<u64, size_t(Reason::Count)> refused{};
++};
++
++} // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 8cd09ed..1295439 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -54,6 +54,7 @@
+ #include "video_core/renderer_vulkan/vk_ds3_cluster_cull.h"
+ #include "video_core/renderer_vulkan/vk_ds3_hidden.h"
+ #include "video_core/renderer_vulkan/vk_ds3_lod_gen.h"
++#include "video_core/renderer_vulkan/vk_ds3_fxaa.h"
+ #include "bbport_settings.h"
+ #include "bbport_overlay.h" // 0202: the FPS counter's upscaler label (Ds3UpscaleFollow)
+ #include <sys/stat.h>
+@@ -132,6 +133,11 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
+         }
+         ds3_cull = std::make_unique<Ds3ClusterCull>(instance, scheduler, *ds3_lod, ds3_hidden.get());
+     }
++    // DS3 port (0262): our FXAA in place of the game's antialiasing pass (DS3_AA_MODE=fxaa; vk_ds3_fxaa.h): its
++    // settings and start-up line when Dark Souls III's launch set DS3_AA_MODE or DS3_CTRL_LIVE.
++    if (Ds3Fxaa::Wanted()) {
++        ds3_fxaa = std::make_unique<Ds3Fxaa>(instance, scheduler);
++    }
+     if (DrawPipeWanted()) {
+         constant_ring = std::make_unique<ConstantRing>(instance, scheduler);
+         draw_pipe = std::make_unique<DrawPipe>(&RunDrawPacket, this);
+@@ -3572,6 +3578,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     BB_SECTION(DrawRecord);
+     buffer_cache.NewPacket();
+     const u64 merges = buffer_cache.ArenaMerges(); // DS3 port: see RebaseMergedBindings
++    ds3_fxaa_now = false; // DS3 port (0262): set below (Ds3FxaaDraw)
+     if (DrawPipe::OnStageB()) {
+         FrameCapture::Poll();
+         scheduler.PopPendingOperations();
+@@ -3683,6 +3690,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     bool no_effect = empty_draw || measure_skip || depth1080_skip; // DS3_FRUSTUM_SKIP below may set both
+     bool no_pass = (empty_draw && SkipEmptyPasses()) ||
+                    ((measure_skip || depth1080_skip) && !StateClears(state));
++    // DS3 port (0262, DS3_AA_MODE=fxaa; vk_ds3_fxaa.h): the game's antialiasing draw (ps e16d5650) replaced by our
++    // FXAA: its pass begins as it would (label "fxaa (ours)"), and our pipeline draws in it instead of the game's,
++    // from the image the game's draw samples (its binds and barriers made above). Not an exact stand-in: as before.
++    if (ds3_fxaa && !no_effect && !no_pass) [[unlikely]] {
++        ds3_fxaa_now = Ds3FxaaDraw(pipeline, state, draw_prepared);
++    }
+ 
+     if (!inputs_resolved) {
+         ResolveVertexBuffers(pipeline, draw_prepared);
+@@ -3970,8 +3983,16 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+         // draw then got integers as its viewport transform (single frames shifted by half the
+         // screen or in a corner; upstream bloodborne_pc 0.6).
+         BB_SECTION(PipelineBind);
+-        pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
+-                                {buffer_infos.data(), buffer_infos.size()});
++        if (ds3_fxaa_now) [[unlikely]] {
++            // DS3 port (0262): our pipeline, its descriptor and constants, and its full-screen triangle; the
++            // dynamic state invalidated after it (the next draw sets its own again).
++            ds3_fxaa->Record(ds3_fxaa_pipeline, ds3_fxaa_input.imageView, ds3_fxaa_input.imageLayout, state.width,
++                             state.height);
++            ds3_fxaa->NoteApplied(state.width, state.height, pipeline->GetRenderingFormats().colors[0]);
++        } else {
++            pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
++                                    {buffer_infos.data(), buffer_infos.size()});
++        }
+     }
+ 
+     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
+@@ -3996,7 +4017,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     // vertex buffers, descriptors and constants; the draw's own index buffer bound again after them. Not placed: the
+     // original below.
+     Ds3ClusterCull::Placed cluster_draw{};
+-    const bool cluster_culled = !no_effect && is_indexed && ds3_cull && ds3_cull->Pending() &&
++    const bool game_draw = !no_effect && !ds3_fxaa_now; // DS3 port (0262): not when our FXAA drew in its place
++    const bool cluster_culled = game_draw && is_indexed && ds3_cull && ds3_cull->Pending() &&
+                                 ds3_lod_num_runs == 0 &&
+                                 ds3_cull->Place(s32(first_vertex), first_instance, cluster_draw);
+     if (ds3_cull) {
+@@ -4017,7 +4039,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+             cmdbuf.bindIndexBuffer(own.handle, own.offset, own.type);
+             occ.End(cmdbuf);
+         });
+-    } else if (!no_effect && is_indexed && ds3_lod_num_runs > 1) {
++    } else if (game_draw && is_indexed && ds3_lod_num_runs > 1) {
+         // DS3 port (0220, DS3_LOD_GEN=1): an instanced draw as runs of its instances in their order, each with its
+         // level's index list (a null buffer: the draw's own), the draw's own bound again after them.
+         const OcclusionStatsDraw occ{state, regs}; // DS3 port: BB_OCCLUSION_STATS
+@@ -4040,7 +4062,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+             cmdbuf.bindIndexBuffer(own.handle, own.offset, own.type);
+             occ.End(cmdbuf);
+         });
+-    } else if (!no_effect) {
++    } else if (game_draw) {
+         const OcclusionStatsDraw occ{state, regs}; // DS3 port: BB_OCCLUSION_STATS
+         // DS3 port (0255, DS3_PUSH_COST_TEST=1-4; vk_instance.cpp PushCostTest): after the draw, one
+         // degenerate draw under its state (2: after its set and constants are pushed again; 0259: 3
+@@ -4074,7 +4096,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+             }
+         });
+     }
+-    if (Ds3BindElide::PushCostTest() != 0 && !no_effect &&
++    if (Ds3BindElide::PushCostTest() != 0 && game_draw &&
+         (cluster_culled || (is_indexed && ds3_lod_num_runs > 1))) {
+         Ds3BindElide::NoteCostTestDraw(false, false); // 0255: cluster-culled or LOD runs: none
+     }
+@@ -4086,9 +4108,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     ds3_lod_num_runs = 0;
+     ds3_depth1080_view = false; // 0212: its viewport and scissor are set (UpdateDynamicState above)
+     if (!empty_draw) {
+-        // DS3 port: BB_GPU_PROFILE_ALL (a DS3_FRUSTUM_SKIP draw as a skipped one).
+-        ProfileDraw(pipeline, measure_skip || cull.skip || depth1080_skip);
+-        if (!measure_skip && !cull.skip && !depth1080_skip) {
++        // DS3 port: BB_GPU_PROFILE_ALL (a DS3_FRUSTUM_SKIP draw as a skipped one; 0262: one our FXAA replaced too).
++        ProfileDraw(pipeline, measure_skip || cull.skip || depth1080_skip || ds3_fxaa_now);
++        if (!measure_skip && !cull.skip && !depth1080_skip && !ds3_fxaa_now) {
+             u8 geo_flags = is_indexed ? GpuProfiler::GeoIndexed : 0;
+             if (LiverpoolToVK::IsPrimitiveCulled(regs.primitive_type)) {
+                 geo_flags |= regs.polygon_control.cull_front ? GpuProfiler::GeoCullFront : 0;
+@@ -4219,6 +4241,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+         }
+     }
+     DebugState.IncDrawCall();
++    ds3_fxaa_now = false; // DS3 port (0262)
+ 
+     BB_SECTION(Kick);
+     ResetBindings(false);
+@@ -8852,6 +8875,92 @@ bool Rasterizer::Ds3ViewDraw(const GraphicsPipeline* pipeline) {
+     return view_rect;
+ }
+ 
++bool Rasterizer::Ds3FxaaDraw(const GraphicsPipeline* pipeline, const RenderState& state,
++                             const PreparedDraw* prepared) {
++    // DS3 port (0262, vk_ds3_fxaa.h): the game's antialiasing draw, ours in its place when it is an exact stand-in.
++    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++    if (!ps || ps->pgm_hash != Ds3Fxaa::GamePs) {
++        return false;
++    }
++    if (ds3_fxaa->Follow() != Ds3Fxaa::Mode::Fxaa) {
++        return false;
++    }
++    using Reason = Ds3Fxaa::Reason;
++    const auto refuse = [this](Reason why) {
++        ds3_fxaa->NoteRefused(why);
++        return false;
++    };
++    if (ds3_aa_asked) {
++        return refuse(Reason::Temporal); // GSR 2 runs: it replaces the antialiasing (DS3_TEMPORAL_AA=keep: the game's)
++    }
++    const auto& regs = Regs();
++    const auto& key = pipeline->GetGraphicsKey();
++    // One colour target written whole: the game's vertex shader, no depth, no blending (the pipeline's), at least
++    // red, green and blue written (the pipeline's mask, swizzled; ours writes the same), the viewport (clipping on)
++    // and the scissor over the target, one sampled image.
++    const u32 w = state.width, h = state.height;
++    const vk::ColorComponentFlags rgb =
++        vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG | vk::ColorComponentFlagBits::eB;
++    const vk::ColorComponentFlags mask = key.write_masks[0];
++    bool shape = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash == Ds3Fxaa::GameVs && key.mrt_mask == 1 &&
++                 state.num_color_attachments == 1 && cb_descs[0].first && !db_desc.first &&
++                 !state.depth_stencil_attachment.image_view && state.num_layers <= 1 &&
++                 regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Normal &&
++                 !key.blend_controls[0].enable && (mask & rgb) == rgb && ps->images.size() == 1 && w != 0 && h != 0;
++    if (shape) {
++        const auto s = CombinedScissor(regs);
++        shape = s[0] <= 0 && s[1] <= 0 && s[2] >= s32(w) && s[3] >= s32(h);
++    }
++    if (shape && !regs.IsClipDisabled()) {
++        std::array<float, 4> r{};
++        shape = ViewportRect(regs, r) && r[0] <= 0.5f && r[1] <= 0.5f && r[0] + r[2] >= float(w) - 0.5f &&
++                r[1] + r[3] >= float(h) - 0.5f;
++    }
++    // The image the game's draw samples: its one sampled-image descriptor (BindResources above).
++    const vk::DescriptorImageInfo* input = nullptr;
++    u32 sampled = 0;
++    for (const auto& write : set_writes) {
++        if (write.descriptorType == vk::DescriptorType::eSampledImage) {
++            ++sampled;
++            input = write.descriptorCount == 1 ? write.pImageInfo : nullptr;
++        } else if (write.descriptorType == vk::DescriptorType::eStorageImage ||
++                   write.descriptorType == vk::DescriptorType::eCombinedImageSampler) {
++            shape = false;
++        }
++    }
++    if (!shape || sampled != 1 || !input || !input->imageView) {
++        return refuse(Reason::Shape);
++    }
++    if (attachment_feedback_loop) {
++        return refuse(Reason::Feedback);
++    }
++    // Its T# (the sharps the draw was prepared with, as BindTextures takes them): the target's size, mip 0.
++    const PreparedStage* prepared_ps = nullptr;
++    if (prepared && !BbToggle::Disabled(BbToggle::PreparedResources)) {
++        for (u32 i = 0; i < prepared->num_stages; ++i) {
++            const auto& candidate = prepared->stages[i];
++            if (&candidate.program->info == ps && candidate.num_images == ps->images.size() &&
++                candidate.num_samplers == ps->samplers.size() && candidate.num_buffers == ps->buffers.size()) {
++                prepared_ps = &candidate;
++            }
++        }
++    }
++    const AmdGpu::Image tsharp = prepared_ps ? prepared_ps->image_sharps[0] : ps->images[0].GetSharp(*ps);
++    const auto& target = texture_cache.GetImage(cb_descs[0].first).info;
++    if (u32(tsharp.width) + 1 != w || u32(tsharp.height) + 1 != h || tsharp.base_level != 0 ||
++        target.size.width != w || target.size.height != h) {
++        return refuse(Reason::Size);
++    }
++    Reason why = Reason::Pipeline;
++    const vk::Pipeline ours = ds3_fxaa->Get(pipeline->GetRenderingFormats(), mask, why);
++    if (!ours) {
++        return refuse(why);
++    }
++    ds3_fxaa_pipeline = ours;
++    ds3_fxaa_input = *input;
++    return true;
++}
++
+ void Rasterizer::Ds3NoteDraw(const GraphicsPipeline* pipeline, const RenderState& state,
+                              bool view_draw, bool indirect) {
+     const ViewStretch& view = Ds3ViewStretch();
+@@ -11396,6 +11505,8 @@ u64 Rasterizer::PassLabelKey(const GraphicsPipeline* pipeline, const RenderState
+                             ? u64(texture_cache.GetImage(cb_descs[cb].first).info.pixel_format) + 1
+                             : 0;
+     }
++    // DS3 port (0262): a pass our FXAA draws in has its own label.
++    parts[AmdGpu::NUM_COLOR_BUFFERS + 4] = ds3_fxaa_now ? 0xF7AA0262ull : 0;
+     return XXH3_64bits(parts.data(), sizeof(parts));
+ }
+ 
+@@ -11409,6 +11520,10 @@ std::string Rasterizer::PassLabelText(const GraphicsPipeline* pipeline, const Re
+                        : std::string{"-"};
+         targets += ' ';
+     }
++    if (ds3_fxaa_now) { // DS3 port (0262): the game's antialiasing pass with our FXAA in place of its draw
++        return fmt::format("fxaa (ours) {}x{} [{}] in place of ps {:016x}", state.width, state.height, targets,
++                           ps ? ps->pgm_hash : 0);
++    }
+     return fmt::format("pass {}x{} [{}] depth {} vs {:016x} ps {:016x}", state.width, state.height,
+                        targets,
+                        db_desc.first
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 975d114..3388b42 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -656,6 +656,15 @@ private:
+     std::unique_ptr<class Ds3Upscaler> ds3_upscaler; ///< made at the first spatial stretch
+     /// The start's choice (once) and, every 30 frames, the CTRL menu's live file.
+     void Ds3UpscaleFollow();
++    /// DS3 port (0262, DS3_AA_MODE=fxaa; vk_ds3_fxaa.h): our FXAA in place of the game's antialiasing draw (ps
++    /// e16d5650): made at start when DS3_AA_MODE or DS3_CTRL_LIVE is set; whether this draw is replaced (set by
++    /// Ds3FxaaDraw after the draw's binds and its pass state, used by its pass label and DrawRecord), our pipeline
++    /// and the image the game's draw samples.
++    std::unique_ptr<class Ds3Fxaa> ds3_fxaa;
++    bool ds3_fxaa_now = false;
++    vk::Pipeline ds3_fxaa_pipeline{};
++    vk::DescriptorImageInfo ds3_fxaa_input{};
++    bool Ds3FxaaDraw(const GraphicsPipeline* pipeline, const RenderState& state, const PreparedDraw* prepared);
+     /// DS3 port (0204): the temporal upscaler's camera and motion (vk_ds3_temporal.h), made when first
+     /// wanted; the scene depth (the depth of the G-buffer draw that gave a frame's camera; kept across
+     /// frames); whether this draw is a G-buffer draw that may give the camera (PrepareRenderState).
+diff --git a/tools/android/frontend/THIRD_PARTY_LICENSES.txt b/tools/android/frontend/THIRD_PARTY_LICENSES.txt
+index 76013d6..d4075e9 100644
+--- a/tools/android/frontend/THIRD_PARTY_LICENSES.txt
++++ b/tools/android/frontend/THIRD_PARTY_LICENSES.txt
+@@ -152,6 +152,37 @@ POSSIBILITY OF SUCH DAMAGE.
+ 
+ SPDX-License-Identifier: BSD-3-Clause
+ 
++FXAA 3.11 (NVIDIA): its quality path as CesiumJS carries it
++(https://github.com/CesiumGS/cesium, packages/engine/Source/Shaders/FXAA3_11.glsl;
++CesiumJS itself is Apache-2.0), modified and compiled into libbbgpu.so: the
++Anti-aliasing choice FXAA (sharp).
++
++Copyright (c) 2014-2015, NVIDIA CORPORATION. All rights reserved.
++
++Redistribution and use in source and binary forms, with or without
++modification, are permitted provided that the following conditions
++are met:
++ * Redistributions of source code must retain the above copyright
++   notice, this list of conditions and the following disclaimer.
++ * Redistributions in binary form must reproduce the above copyright
++   notice, this list of conditions and the following disclaimer in the
++   documentation and/or other materials provided with the distribution.
++ * Neither the name of NVIDIA CORPORATION nor the names of its
++   contributors may be used to endorse or promote products derived
++   from this software without specific prior written permission.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY
++EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
++CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
++OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
+ meshoptimizer v1.3 (MIT, https://github.com/zeux/meshoptimizer), its simplifier
+ compiled into libbbgpu.so unchanged (generated levels of detail, DS3_LOD_GEN):
+ 
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlDialog.java b/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlDialog.java
+index e36420c..8dc5192 100644
+--- a/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlDialog.java
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlDialog.java
+@@ -361,6 +361,10 @@ final class CtrlDialog {
+             for (int j = 0; j < item.levels.length; ++j) if (item.levels[j] == start.quality[item.index]) at = j;
+             quality[i] = levels(detail, item.label, at, item.names, item.help);
+         }
++        // DS3 port (0262): Anti-aliasing (bbport.ini ctrl_aa_mode, with ctrl_q_aa to match): the game's own pass, our
++        // FXAA 3.11 in its place, or none; at once.
++        final RadioGroup aa = levels(detail, "Anti-aliasing", indexOf(CtrlSettings.AA_VALUES, start.aaMode),
++            CtrlSettings.AA_NAMES, CtrlSettings.AA_HELP);
+         // DS3 port (0221): generated levels of detail (bbport.ini ctrl_lod_gen*): far static scenery, and optionally
+         // characters, drawn with simplified meshes made on the phone.
+         header(detail, "Mesh simplification");
+@@ -497,6 +501,8 @@ final class CtrlDialog {
+                 CtrlSettings.QualityItem item = CtrlSettings.Q_MENU[i];
+                 if (q >= 0) s.quality[item.index] = item.levels[q];
+             }
++            int a = choice(aa); // 0262
++            if (a >= 0) s.setAaMode(CtrlSettings.AA_VALUES[a]);
+             return s;
+         };
+         refresh[0] = () -> {
+@@ -508,7 +514,7 @@ final class CtrlDialog {
+             if (apply != null) apply.setText(running && s.restartDiffers(start) ? "Apply and restart game" : "Apply");
+         };
+         RadioGroup.OnCheckedChangeListener changed = (group, id) -> refresh[0].run();
+-        for (RadioGroup group : new RadioGroup[] {cap, unlock, scene, lod, upscale, dynmask, gsr2Res, cpu, cull, memory}) // 0239: +4; 0250: +1
++        for (RadioGroup group : new RadioGroup[] {cap, unlock, scene, lod, upscale, dynmask, gsr2Res, cpu, cull, memory, aa}) // 0239: +4; 0250: +1; 0262: +1
+             group.setOnCheckedChangeListener(changed);
+         for (RadioGroup group : quality) group.setOnCheckedChangeListener(changed);
+         // 0221: a level sets the max error to its own; the slider fine-tunes it.
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlSettings.java b/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlSettings.java
+index 2c698b4..2dbe3f2 100644
+--- a/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlSettings.java
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlSettings.java
+@@ -50,10 +50,14 @@ import java.util.Map;
+  *   ctrl_memory_profile auto / low / standard / high (0250): the Advanced section's Memory profile, how much memory
+  *                       loads and streaming may use (run-bionic.sh: BB_LOAD_STAGED_MB, more may join); auto is chosen
+  *                       by the phone's RAM there (MemTotal) and shown from ctrl-defaults.state; next start
++ *   ctrl_aa_mode        game / fxaa / off (0262): the Graphics quality group's Anti-aliasing: the game's own pass (its
++ *                       level ctrl_q_aa, High by default), our FXAA 3.11 in its place (the renderer, DS3_AA_MODE=fxaa;
++ *                       it needs the game's level on), or none (the game's level 0); missing: from ctrl_q_aa (0: off,
++ *                       else game); always written with ctrl_q_aa to match; at once
+  * Before each start the app writes files/bbport/ctrl-settings.sh from them (run-bionic.sh sources it before
+  * bionic-local.sh, so a test's own value there wins) and ctrl-live.state, the detail choices, which the game
+  * process follows while it runs (DS3_CTRL_LIVE in probe.c; the renderer follows DS3_UPSCALER and DS3_SHARPNESS in
+- * it, 0200); Apply rewrites ctrl-live.state too.
++ * it, 0200; 0262: DS3_AA_MODE); Apply rewrites ctrl-live.state too.
+  */
+ final class CtrlSettings {
+     static final String[] FPS_VALUES = {"30", "45", "60"};
+@@ -100,6 +104,13 @@ final class CtrlSettings {
+         "Loads and streaming may use more memory before they are held back, so busy places stutter less: for phones "
+             + "with 12 GB of RAM or more."};
+     static final String[] LOD_NAMES = {"Normal (the game's own)", "Slightly lower", "Lower", "Lowest"};
++    // DS3 port (0262): Anti-aliasing (ctrl_aa_mode; DS3_AA_MODE). Game stays the default until screenshots compare.
++    static final String[] AA_VALUES = {"game", "fxaa", "off"};
++    static final String[] AA_NAMES = {"Game (PS4)", "FXAA (sharp)", "Off"};
++    static final String AA_HELP = "Game (the default): the game's own edge smoothing, as on the PS4; it softens texture "
++        + "detail a little. FXAA (sharp): NVIDIA's FXAA 3.11 drawn in its place, set to leave texture detail sharp. Off: "
++        + "jagged, shimmering edges. With the Temporal upscaler none of them runs (Temporal replaces it); the choice "
++        + "returns when Temporal is turned off.";
+     static final String[] LOD_HELP = {
+         "Every model as the game shows it.",
+         "Models change to their simpler versions 25 m nearer: a small saving where much is in view.",
+@@ -145,9 +156,7 @@ final class CtrlSettings {
+             "Simple: water no longer reacts to you and others moving through it."),
+         new QualityItem(11, "Shader quality", new int[] {1, 2, 3}, new String[] {"Low", "Middle", "High (PS4)"},
+             "Middle: no tessellation. Low: also no subsurface scattering (the light through skin and wax)."),
+-        new QualityItem(1, "Antialiasing", new int[] {0, 3}, new String[] {"Off", "On (PS4)"},
+-            "The game's edge smoothing: Off shows jagged, shimmering edges. It costs little. With the Temporal upscaler "
+-            + "it is off whatever is chosen here (Temporal replaces it); this choice returns when Temporal is turned off."),
++        // DS3 port (0262): antialiasing (index 1) is the Anti-aliasing row (aaMode, CtrlDialog), not a level here.
+     };
+ 
+     String fps;          // one of FPS_VALUES, or what bbport.ini had (another menu's 40, 0)
+@@ -170,6 +179,7 @@ final class CtrlSettings {
+     String gsr2Res = "auto";     // auto / one of GSR2_RES_VALUES
+     String cpuTuning = "auto";   // auto / 1 / 0
+     String memoryProfile = "auto"; // DS3 port (0250): one of MEMORY_VALUES
++    String aaMode = "game";        // DS3 port (0262): one of AA_VALUES; quality[1] (the game's level) follows it
+ 
+     private CtrlSettings() {}
+ 
+@@ -214,9 +224,20 @@ final class CtrlSettings {
+                 if (level >= 0 && level <= 4) s.quality[k] = level;
+             } catch (NumberFormatException ignored) {}
+         }
++        // 0262: Anti-aliasing; without the key (a bbport.ini from before it) the game's level says it.
++        String aa = value(ini, "ctrl_aa_mode");
++        s.setAaMode(aa != null && indexOfValue(AA_VALUES, aa) >= 0 ? aa : s.quality[1] == 0 ? "off" : "game");
+         return s;
+     }
+ 
++    /** DS3 port (0262): the Anti-aliasing choice and the game's level with it: Off is level 0; Game and FXAA keep a
++     *  level above 0 (the PS4's High when it was 0): FXAA replaces the game's pass, so the pass has to run. */
++    void setAaMode(String mode) {
++        aaMode = mode;
++        if ("off".equals(mode)) quality[1] = 0;
++        else if (quality[1] == 0) quality[1] = Q_PS4[1];
++    }
++
+     private static int indexOfValue(String[] values, String v) {
+         for (int i = 0; i < values.length; ++i) if (values[i].equals(v)) return i;
+         return -1;
+@@ -244,6 +265,7 @@ final class CtrlSettings {
+         s.lodGen = lodGen; s.lodGenPx = lodGenPx; s.lodGenChars = lodGenChars; s.lodGenMb = lodGenMb; // 0221
+         s.clusterCull = clusterCull; s.dynmask = dynmask; s.gsr2Res = gsr2Res; s.cpuTuning = cpuTuning; // 0239
+         s.memoryProfile = memoryProfile; // 0250
++        s.aaMode = aaMode; // 0262
+         return s;
+     }
+ 
+@@ -269,6 +291,7 @@ final class CtrlSettings {
+         m.put("ctrl_gsr2_res", gsr2Res);
+         m.put("ctrl_cpu_tuning", cpuTuning);
+         m.put("ctrl_memory_profile", memoryProfile); // 0250
++        m.put("ctrl_aa_mode", aaMode); // 0262
+         return m;
+     }
+ 
+@@ -296,7 +319,8 @@ final class CtrlSettings {
+             || !upscaler.equals(other.upscaler) || sharpness != other.sharpness
+             || !java.util.Arrays.equals(quality, other.quality)
+             || lodGen != other.lodGen || lodGenPx != other.lodGenPx || lodGenChars != other.lodGenChars
+-            || !lodGenMb.equals(other.lodGenMb); // 0221
++            || !lodGenMb.equals(other.lodGenMb) // 0221
++            || !aaMode.equals(other.aaMode); // 0262
+     }
+ 
+     /** The detail choices as variables (none for the game's own values; the full-screen motion blur always, 0199). */
+@@ -324,6 +348,9 @@ final class CtrlSettings {
+         for (int k = 0; k < Q_ENV.length; ++k)
+             if (quality[k] != Q_PS4[k] || k == Q_DOF) // 0202: depth of field always
+                 v.add(new String[] {"DS3_Q_" + Q_ENV[k], String.valueOf(quality[k])});
++        // 0262: Anti-aliasing, always (the renderer reads it at the start and from ctrl-live.state; run-bionic.sh
++        // checks it against DS3_Q_AA, which setAaMode keeps to match).
++        v.add(new String[] {"DS3_AA_MODE", aaMode});
+         return v;
+     }
+ 
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 0a5e194..b6088b6 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -462,7 +462,8 @@ fi
+ # DS3 port (0190): the CTRL menu's choices for Dark Souls III. The app writes ctrl-settings.sh before each start
+ # from bbport.ini's ctrl_* keys: exports of DS3_FPS_UNLOCK, DS3_LOD_* and DS3_MOTION_BLUR_DIST_BIAS (nothing for a
+ # choice left at its default), (0197) DS3_MOTION_BLUR (0199: always, 0 or 1; its default below is 0), (0201) DS3_Q_*
+-# (the game's quality levels that differ from the PS4's: src/probe.c), DS3_CTRL_LIVE
++# (the game's quality levels that differ from the PS4's: src/probe.c), (0262) DS3_AA_MODE (always; matched with
++# DS3_Q_AA below), DS3_CTRL_LIVE
+ # (the file its detail choices reach the running game by, src/probe.c)
+ # and DS3_CTRL_SET (what it set, for the defaults' line below). Sourced before bionic-local.sh, so a test's value
+ # there wins; the DS3 defaults below fill only what neither set.
+@@ -757,6 +758,56 @@ if [ "$game_kind" = ds3 ]; then
+         export DS3_Q_DOF=0
+         ds3_defaults="$ds3_defaults DS3_Q_DOF=0;"
+     fi
++    # 0262: Anti-aliasing, the CTRL menu's Graphics quality row (ctrl-settings.sh always exports DS3_AA_MODE, with
++    # DS3_Q_AA to match): game, the game's own pass at its level (DS3_Q_AA; unset: High); fxaa, our FXAA 3.11 drawn in
++    # place of that pass (libbbgpu, vk_ds3_fxaa.h), which needs the pass to run; off, the game's level 0. The mode
++    # decides the level: off sets DS3_Q_AA=0, game and fxaa drop a DS3_Q_AA of 0 (the game's own level), except a
++    # level set by hand (bionic-local.sh, the environment) when the mode was not: then the level wins (0 is off,
++    # another level the game's own). DS3_AA_MODE unset (a start without the menu's file): the level as it is. The
++    # renderer follows the menu's later changes (DS3_CTRL_LIVE). DS3_FXAA_SUBPIX, DS3_FXAA_EDGE, DS3_FXAA_EDGE_MIN,
++    # DS3_FXAA_PRESET: tests (the renderer's "FXAA:" line).
++    ds3_aa=${DS3_AA_MODE:-game}
++    ds3_aa_note=
++    case $ds3_aa in
++        game|fxaa|off) ;;
++        *) ds3_aa_note="; DS3_AA_MODE=$ds3_aa is not game, fxaa or off: game"; ds3_aa=game ;;
++    esac
++    if [ -z "${DS3_AA_MODE:-}" ]; then
++        ds3_aa_from=default
++    else
++        case " ${DS3_CTRL_SET:-} " in
++            *" DS3_AA_MODE=$DS3_AA_MODE "*) ds3_aa_from="CTRL menu" ;;
++            *) ds3_aa_from="set by hand" ;;
++        esac
++    fi
++    ds3_aa_level=${DS3_Q_AA:-}
++    ds3_aa_level_wins=0
++    if [ -n "$ds3_aa_level" ] && [ "$ds3_aa_from" != "set by hand" ]; then
++        case " ${DS3_CTRL_SET:-} " in
++            *" DS3_Q_AA=$ds3_aa_level "*) ;;
++            *) ds3_aa_level_wins=1 ;;
++        esac
++    fi
++    if [ "$ds3_aa_from" = default ]; then
++        [ "$ds3_aa_level" != 0 ] || ds3_aa=off
++    elif [ "$ds3_aa" = off ]; then
++        if [ "$ds3_aa_level_wins" = 1 ] && [ "$ds3_aa_level" != 0 ]; then
++            ds3_aa=game
++            ds3_aa_note="$ds3_aa_note; DS3_Q_AA=$ds3_aa_level set by hand wins: the game's own at that level"
++        else
++            export DS3_Q_AA=0
++        fi
++    elif [ "$ds3_aa_level" = 0 ]; then
++        if [ "$ds3_aa_level_wins" = 1 ]; then
++            ds3_aa=off
++            ds3_aa_note="$ds3_aa_note; DS3_Q_AA=0 set by hand wins: none"
++        else
++            unset DS3_Q_AA
++            ds3_aa_note="$ds3_aa_note; DS3_Q_AA=0 dropped: the game's pass runs at its own level"
++        fi
++    fi
++    export DS3_AA_MODE=$ds3_aa
++    echo "Antialiasing: $ds3_aa ($ds3_aa_from$ds3_aa_note; the game's level DS3_Q_AA=${DS3_Q_AA:-its own})"
+     # 0216: the 1080p depth-only pass's draws that change nothing left out (DS3_DEPTH1080=exact, 0212; the Thor at
+     # the heavy view, q36: GPU busy 37.63 -> 37.29 ms, 25.75 -> 25.95 fps, the HUD fine on a walk; its log is on with
+     # it, a "Depth1080:" verdict every 600 frames). Not with BB_OCCLUSION_QUERIES=1: the boxes then feed the game's

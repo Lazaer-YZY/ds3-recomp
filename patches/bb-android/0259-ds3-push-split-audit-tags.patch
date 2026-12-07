@@ -1,0 +1,1991 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_pass_audit.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_pass_audit.cpp
+index bf82ca9..fdaf841 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_pass_audit.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_pass_audit.cpp
+@@ -9,6 +9,7 @@
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
++#include <map>
+ #include <memory>
+ #include <mutex>
+ #include <string>
+@@ -237,6 +238,26 @@ struct Work {
+     u64 image_copies = 0, image_copy_texels = 0, blits = 0, image_clears = 0;
+     u64 dispatches = 0, draws = 0, clear_attachments = 0, clear_pixels = 0;
+     u64 marks = 0, timestamps = 0, feedback_on = 0;
++    // 0259: the tags of its image operations (tag id + 1), the first four distinct, and how many of each.
++    std::array<u16, 4> op_tags{};
++    std::array<u32, 4> op_counts{};
++    bool more_op_tags = false;
++
++    void NoteOpTag(u16 id, u32 n = 1) {
++        const u16 key = u16(id + 1);
++        for (u32 i = 0; i < op_tags.size(); ++i) {
++            if (op_tags[i] == key) {
++                op_counts[i] += n;
++                return;
++            }
++            if (op_tags[i] == 0) {
++                op_tags[i] = key;
++                op_counts[i] = n;
++                return;
++            }
++        }
++        more_op_tags = true;
++    }
+ 
+     void NotePair(u16 pair) {
+         for (auto& slot : pairs) {
+@@ -286,6 +307,10 @@ struct Work {
+         marks += o.marks;
+         timestamps += o.timestamps;
+         feedback_on += o.feedback_on;
++        for (u32 i = 0; i < o.op_tags.size() && o.op_tags[i]; ++i) {
++            NoteOpTag(u16(o.op_tags[i] - 1), o.op_counts[i]);
++        }
++        more_op_tags |= o.more_op_tags;
+     }
+ };
+ 
+@@ -318,6 +343,8 @@ struct CmdState {
+     Work gap{};             ///< since the last pass's end (or the command buffer's start)
+     u64 gap_after_mark = 0; ///< commands of `gap` after the last profiler mark
+     PassRecord open{}, ended{};
++    OpTag tag{};          ///< 0259: NextOp's tag for the next image operation
++    bool has_tag = false; ///< 0259: `tag` waits for its operation
+ };
+ 
+ // ---- Global state -----------------------------------------------------------------------------------------------
+@@ -465,6 +492,388 @@ u64 Texels(const VkExtent3D& e, u32 layers) {
+     return u64(e.width) * e.height * std::max(e.depth, 1u) * std::max(layers, 1u);
+ }
+ 
++// ---- 0259: image operations: who issues them, and whether their destination is read ----------------------------
++//
++// Recording order stands for execution order: true within a command buffer; across command buffers recorded by
++// different threads, or a prepass segment recorded after the pass it runs before, an event may be seen early or
++// late. Everything below is under ops_mutex.
++
++enum OpKind : u8 { OpCopy, OpClear, OpBlit, OpResolve, OpThroughBuffer, OpKindCount };
++
++struct DstKey {
++    u64 address = 0;
++    u32 format = 0, width = 0, height = 0;
++    bool operator==(const DstKey&) const = default;
++};
++struct DstCount {
++    DstKey key{};
++    u64 ops = 0, never = 0;
++};
++constexpr size_t MaxDsts = 8;
++struct TagCounts {
++    u64 ops = 0, bytes = 0, read = 0, covered = 0, destroyed = 0;
++    std::array<u64, OpKindCount> kinds{};
++    std::vector<DstCount> dsts; ///< the first MaxDsts destinations seen in the window
++};
++
++/// What a write covers: aspects, levels (bits) and layers [layer_lo, layer_hi), in each the whole level (`whole`) or
++/// a rectangle from the origin of width x height in level 0's texels (`origin`).
++struct Coverage {
++    u32 aspects = 0, levels = 0, layer_lo = 0, layer_hi = 0;
++    bool whole = false, origin = false;
++    u32 width = 0, height = 0;
++};
++/// Whether a write of `n` overwrites all that a write of `o` wrote.
++bool Covers(const Coverage& n, const Coverage& o) {
++    if ((n.aspects & o.aspects) != o.aspects || (n.levels & o.levels) != o.levels || n.layer_lo > o.layer_lo ||
++        n.layer_hi < o.layer_hi) {
++        return false;
++    }
++    if (n.whole) {
++        return true;
++    }
++    if (o.whole || !n.origin || !o.origin) {
++        return false;
++    }
++    return n.width >= o.width && n.height >= o.height;
++}
++
++/// An operation's write: `killer` under-estimates what it overwrites (earlier writes it covers were never read),
++/// `footprint` over-estimates what it wrote (only a later write covering all of it makes it "never read").
++struct OpWrite {
++    Coverage killer{}, footprint{};
++    u64 bytes = 0;
++    bool any = false;
++};
++void Merge(OpWrite& w, const Coverage& c, u64 bytes) {
++    w.bytes += bytes;
++    if (!w.any) {
++        w.killer = w.footprint = c;
++        w.any = true;
++        return;
++    }
++    Coverage& k = w.killer;
++    k.aspects &= c.aspects;
++    k.levels |= c.levels;
++    k.layer_lo = std::max(k.layer_lo, c.layer_lo);
++    k.layer_hi = std::min(k.layer_hi, c.layer_hi);
++    k.whole = k.whole && c.whole;
++    k.origin = k.origin && c.origin;
++    k.width = std::min(k.width, c.width);
++    k.height = std::min(k.height, c.height);
++    Coverage& f = w.footprint;
++    f.aspects |= c.aspects;
++    f.levels |= c.levels;
++    f.layer_lo = std::min(f.layer_lo, c.layer_lo);
++    f.layer_hi = std::max(f.layer_hi, c.layer_hi);
++    f.whole = f.whole || c.whole;
++    f.origin = f.origin && c.origin;
++    f.width = std::max(f.width, c.width);
++    f.height = std::max(f.height, c.height);
++}
++
++struct ImageDesc {
++    u64 address = 0; ///< guest address, learned from tags (0: unknown or a host image)
++    u32 format = 0, width = 0, height = 0, depth = 1, levels = 1, layers = 1;
++};
++struct ViewDesc {
++    VkImage image = VK_NULL_HANDLE;
++    u32 aspects = 0, base_level = 0, base_layer = 0, layers = 1;
++};
++struct Pending {
++    u16 tag = 0;
++    DstKey dst{};
++    Coverage footprint{};
++};
++constexpr size_t MaxPendingPerImage = 8;
++
++std::mutex ops_mutex;
++std::map<std::pair<const char*, const char*>, u16> tag_ids;
++std::vector<std::string> tag_names; ///< by tag id, never shrinks
++std::vector<TagCounts> tag_counts;  ///< this window's, by tag id
++std::unordered_map<VkImage, ImageDesc> image_descs;
++std::unordered_map<VkImageView, ViewDesc> view_descs;
++std::unordered_map<VkImage, std::vector<Pending>> pending; ///< writes not read nor covered yet
++std::atomic<bool> any_pending{false};
++// Images and views destroyed by other objects' destructors at exit, after these are gone: nothing then.
++std::atomic<bool> ops_alive{true};
++struct OpsAlive {
++    ~OpsAlive() {
++        ops_alive.store(false);
++    }
++} ops_alive_guard; ///< after the maps above, so destroyed before them
++
++// The calling path of Runtime's operations on this thread (CallerScope, SiteScope): two pointers of TLS.
++thread_local const char* t_caller = nullptr;
++thread_local const char* t_site = nullptr;
++
++u16 TagIdLocked(const char* site, const char* caller) {
++    const auto [it, fresh] = tag_ids.try_emplace({site, caller}, u16(tag_names.size()));
++    if (fresh) {
++        tag_names.push_back(caller ? fmt::format("{}<-{}", site, caller) : std::string{site});
++    }
++    if (tag_counts.size() < tag_names.size()) {
++        tag_counts.resize(tag_names.size());
++    }
++    return it->second;
++}
++
++/// Bytes of a w x h x depth x layers region of `format`'s `aspects` (blocks for compressed formats; for depth and
++/// stencil formats the aspects copied, Turnip keeping D32S8's stencil apart).
++u64 RegionBytes(u32 format, u32 aspects, u32 w, u32 h, u32 depth, u32 layers) {
++    if (format == 0) {
++        return 0;
++    }
++    const u64 slices = u64(std::max(depth, 1u)) * std::max(layers, 1u);
++    const u64 d = DepthBytes(format), s = StencilBytes(format);
++    if (d || s) {
++        return u64(w) * h * slices *
++               (((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ? d : 0) + ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ? s : 0));
++    }
++    const auto block = vk::blockExtent(static_cast<vk::Format>(format));
++    const u64 bw = std::max<u64>(block[0], 1), bh = std::max<u64>(block[1], 1);
++    return (u64(w) + bw - 1) / bw * ((u64(h) + bh - 1) / bh) * slices * ColourBytes(format);
++}
++
++u32 Shifted(u32 v, u32 level) {
++    return level >= 16 ? v : v << level;
++}
++u32 LevelExtent(u32 v, u32 level) {
++    return std::max(level >= 32 ? 0u : v >> level, 1u);
++}
++u32 LayerEnd(u32 base, u32 count, const ImageDesc* d) {
++    if (count == VK_REMAINING_ARRAY_LAYERS) {
++        return std::max(d ? d->layers : 1u, base + 1);
++    }
++    return base + count;
++}
++
++/// A region of one level written from (off) over (ext).
++void AddRegion(OpWrite& w, const ImageDesc* d, u32 aspects, u32 level, u32 base_layer, u32 layer_count,
++               VkOffset3D off, VkExtent3D ext) {
++    Coverage c{};
++    c.aspects = aspects;
++    c.levels = level < 32 ? 1u << level : 0;
++    c.layer_lo = base_layer;
++    c.layer_hi = LayerEnd(base_layer, layer_count, d);
++    c.origin = off.x == 0 && off.y == 0 && off.z == 0;
++    c.width = Shifted(ext.width, level);
++    c.height = Shifted(ext.height, level);
++    if (c.origin && d && d->width) {
++        c.whole = ext.width >= LevelExtent(d->width, level) && ext.height >= LevelExtent(d->height, level) &&
++                  ext.depth >= LevelExtent(d->depth, level);
++    }
++    Merge(w, c, d ? RegionBytes(d->format, aspects, ext.width, ext.height, ext.depth, c.layer_hi - c.layer_lo) : 0);
++}
++/// A clear of a subresource range: whole levels.
++void AddRange(OpWrite& w, const ImageDesc* d, const VkImageSubresourceRange& r) {
++    const u32 total = d && d->levels ? d->levels : 1;
++    const u32 count =
++        r.levelCount == VK_REMAINING_MIP_LEVELS ? (total > r.baseMipLevel ? total - r.baseMipLevel : 1) : r.levelCount;
++    Coverage c{};
++    c.aspects = r.aspectMask;
++    c.layer_lo = r.baseArrayLayer;
++    c.layer_hi = LayerEnd(r.baseArrayLayer, r.layerCount, d);
++    c.whole = c.origin = true;
++    u64 bytes = 0;
++    for (u32 level = r.baseMipLevel; level < r.baseMipLevel + count && level < 32; ++level) {
++        c.levels |= 1u << level;
++        if (d && d->width) {
++            bytes += RegionBytes(d->format, r.aspectMask, LevelExtent(d->width, level), LevelExtent(d->height, level),
++                                 LevelExtent(d->depth, level), c.layer_hi - c.layer_lo);
++        }
++    }
++    c.width = d ? d->width : 0;
++    c.height = d ? d->height : 0;
++    Merge(w, c, bytes);
++}
++
++void ReadLocked(VkImage image) {
++    const auto it = pending.find(image);
++    if (it == pending.end()) {
++        return;
++    }
++    for (const Pending& p : it->second) {
++        ++tag_counts[p.tag].read;
++    }
++    pending.erase(it);
++}
++void NeverReadLocked(const Pending& p, bool destroyed) {
++    TagCounts& c = tag_counts[p.tag];
++    ++(destroyed ? c.destroyed : c.covered);
++    for (DstCount& dst : c.dsts) {
++        if (dst.key == p.dst) {
++            ++dst.never;
++            break;
++        }
++    }
++}
++/// A write of `image` covering `killer`: the pending writes it covers were never read. `add`: this write's own.
++void WriteLocked(VkImage image, const Coverage& killer, const Pending* add) {
++    if (const auto it = pending.find(image); it != pending.end()) {
++        std::erase_if(it->second, [&](const Pending& p) {
++            if (Covers(killer, p.footprint)) {
++                NeverReadLocked(p, false);
++                return true;
++            }
++            return false;
++        });
++        if (it->second.empty() && !add) {
++            pending.erase(it);
++        }
++    }
++    if (add) {
++        auto& list = pending[image];
++        if (list.size() >= MaxPendingPerImage) {
++            list.erase(list.begin()); // the oldest stays undecided (counted neither way)
++        }
++        list.push_back(*add);
++    }
++}
++void ForgetLocked(VkImage image) {
++    if (const auto it = pending.find(image); it != pending.end()) {
++        for (const Pending& p : it->second) {
++            NeverReadLocked(p, true);
++        }
++        pending.erase(it);
++    }
++    image_descs.erase(image);
++}
++
++const ImageDesc* FindDesc(VkImage image) {
++    const auto it = image_descs.find(image);
++    return it != image_descs.end() ? &it->second : nullptr;
++}
++
++/// An image operation recorded on `cmdbuf`: its tag (NextOp's, or `untagged`), the read of `src`, the write that
++/// `build(desc)` describes; returns the tag's id.
++template <typename Build>
++u16 RecordOp(VkCommandBuffer cmdbuf, const char* untagged, OpKind kind, VkImage src, VkImage dst, Build&& build) {
++    CmdState& s = State(cmdbuf);
++    OpTag tag{};
++    if (s.has_tag) {
++        tag = s.tag;
++        s.has_tag = false;
++    }
++    std::scoped_lock lk{ops_mutex};
++    const u16 id = TagIdLocked(tag.site ? tag.site : untagged, tag.site ? tag.caller : nullptr);
++    if (src != VK_NULL_HANDLE) {
++        if (tag.src_address) {
++            image_descs[src].address = tag.src_address;
++        }
++        ReadLocked(src);
++    }
++    ImageDesc* desc = nullptr;
++    if (const auto it = image_descs.find(dst); it != image_descs.end()) {
++        desc = &it->second;
++        if (tag.dst_address) {
++            desc->address = tag.dst_address;
++        }
++    }
++    ImageDesc from_tag{};
++    from_tag.address = tag.dst_address;
++    from_tag.format = tag.dst_format;
++    from_tag.width = tag.width;
++    from_tag.height = tag.height;
++    const ImageDesc* d = desc && desc->width ? desc : (tag.dst_format || tag.width ? &from_tag : desc);
++    const OpWrite w = build(d);
++    TagCounts& c = tag_counts[id];
++    ++c.ops;
++    ++c.kinds[kind];
++    c.bytes += w.bytes;
++    const DstKey key{d ? d->address : 0, d ? d->format : 0, d ? d->width : 0, d ? d->height : 0};
++    const auto found = std::find_if(c.dsts.begin(), c.dsts.end(), [&](const DstCount& x) { return x.key == key; });
++    if (found != c.dsts.end()) {
++        ++found->ops;
++    } else if (c.dsts.size() < MaxDsts) {
++        c.dsts.push_back(DstCount{key, 1, 0});
++    }
++    if (w.any) {
++        const Pending p{id, key, w.footprint};
++        WriteLocked(dst, w.killer, &p);
++    }
++    any_pending.store(!pending.empty(), std::memory_order_relaxed);
++    return id;
++}
++
++/// A write that is not an operation of its own (an upload, a pass that clears or does not load an attachment): it
++/// only decides earlier writes.
++template <typename Build>
++void RecordOverwrite(VkImage image, Build&& build) {
++    if (!any_pending.load(std::memory_order_relaxed)) {
++        return;
++    }
++    std::scoped_lock lk{ops_mutex};
++    if (!pending.contains(image)) {
++        return;
++    }
++    const OpWrite w = build(FindDesc(image));
++    if (w.any) {
++        WriteLocked(image, w.killer, nullptr);
++    }
++    any_pending.store(!pending.empty(), std::memory_order_relaxed);
++}
++
++void RecordRead(VkImage image) {
++    if (!any_pending.load(std::memory_order_relaxed)) {
++        return;
++    }
++    std::scoped_lock lk{ops_mutex};
++    ReadLocked(image);
++    any_pending.store(!pending.empty(), std::memory_order_relaxed);
++}
++
++/// Image views a descriptor write names (sampled, storage, input attachment): reads of their images.
++void RecordDescriptorReads(u32 count, const VkWriteDescriptorSet* writes) {
++    if (!any_pending.load(std::memory_order_relaxed) || !writes) {
++        return;
++    }
++    std::scoped_lock lk{ops_mutex};
++    for (u32 i = 0; i < count; ++i) {
++        const VkWriteDescriptorSet& w = writes[i];
++        if (!w.pImageInfo) {
++            continue;
++        }
++        switch (w.descriptorType) {
++        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
++        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
++        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
++        case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
++            break;
++        default:
++            continue;
++        }
++        for (u32 d = 0; d < w.descriptorCount; ++d) {
++            if (const auto it = view_descs.find(w.pImageInfo[d].imageView); it != view_descs.end()) {
++                ReadLocked(it->second.image);
++            }
++        }
++    }
++    any_pending.store(!pending.empty(), std::memory_order_relaxed);
++}
++
++/// A pass's attachment: loaded (a read) or cleared / not loaded over `area` (a write of that much).
++void RecordAttachment(VkImageView view, u32 aspects, bool loads, const VkRect2D& area, u32 layers) {
++    if (!any_pending.load(std::memory_order_relaxed) || view == VK_NULL_HANDLE) {
++        return;
++    }
++    std::scoped_lock lk{ops_mutex};
++    const auto it = view_descs.find(view);
++    if (it == view_descs.end()) {
++        return;
++    }
++    const ViewDesc& v = it->second;
++    if (loads) {
++        ReadLocked(v.image);
++    } else if (pending.contains(v.image)) {
++        OpWrite w{};
++        AddRegion(w, FindDesc(v.image), aspects, v.base_level, v.base_layer, std::max(layers, 1u),
++                  VkOffset3D{area.offset.x, area.offset.y, 0}, VkExtent3D{area.extent.width, area.extent.height, 1});
++        WriteLocked(v.image, w.killer, nullptr);
++    }
++    any_pending.store(!pending.empty(), std::memory_order_relaxed);
++}
++
+ // ---- Hooks ------------------------------------------------------------------------------------------------------
+ 
+ PFN_vkBeginCommandBuffer real_begin_cb = nullptr;
+@@ -562,6 +971,35 @@ void OnBeginRendering(VkCommandBuffer cmdbuf, const VkRenderingInfo* info) {
+     s.gap = Work{};
+     s.gap_after_mark = 0;
+     s.in_pass = true;
++    s.has_tag = false; // 0259: a tag never spans a begin (its operation was not recorded)
++    // 0259: an attachment the pass loads is a read of its image; one it clears or does not load is overwritten
++    // over the render area.
++    if (any_pending.load(std::memory_order_relaxed)) {
++        const auto loads = [](VkAttachmentLoadOp op) {
++            return op != VK_ATTACHMENT_LOAD_OP_CLEAR && op != VK_ATTACHMENT_LOAD_OP_DONT_CARE;
++        };
++        for (u32 i = 0; i < info->colorAttachmentCount; ++i) {
++            const auto& a = info->pColorAttachments[i];
++            RecordAttachment(a.imageView, VK_IMAGE_ASPECT_COLOR_BIT, loads(a.loadOp), info->renderArea,
++                             info->layerCount);
++        }
++        const auto* d = info->pDepthAttachment;
++        const auto* st = info->pStencilAttachment;
++        const VkImageView dv = d ? d->imageView : VK_NULL_HANDLE;
++        const VkImageView sv = st ? st->imageView : VK_NULL_HANDLE;
++        if (dv != VK_NULL_HANDLE && dv == sv) {
++            RecordAttachment(dv, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
++                             loads(d->loadOp) || loads(st->loadOp), info->renderArea, info->layerCount);
++        } else {
++            if (dv != VK_NULL_HANDLE) {
++                RecordAttachment(dv, VK_IMAGE_ASPECT_DEPTH_BIT, loads(d->loadOp), info->renderArea, info->layerCount);
++            }
++            if (sv != VK_NULL_HANDLE) {
++                RecordAttachment(sv, VK_IMAGE_ASPECT_STENCIL_BIT, loads(st->loadOp), info->renderArea,
++                                 info->layerCount);
++            }
++        }
++    }
+ }
+ VKAPI_ATTR void VKAPI_CALL BeginRendering(VkCommandBuffer cmdbuf, const VkRenderingInfo* info) {
+     OnBeginRendering(cmdbuf, info);
+@@ -643,18 +1081,42 @@ VKAPI_ATTR void VKAPI_CALL CopyBuffer(VkCommandBuffer cmdbuf, VkBuffer src, VkBu
+     });
+     real_copy_buffer(cmdbuf, src, dst, count, regions);
+ }
++/// 0259: the write of a buffer-to-image copy's regions.
++OpWrite UploadWrite(const ImageDesc* d, u32 count, const VkBufferImageCopy* regions) {
++    OpWrite w{};
++    for (u32 i = 0; i < count; ++i) {
++        const auto& r = regions[i];
++        AddRegion(w, d, r.imageSubresource.aspectMask, r.imageSubresource.mipLevel, r.imageSubresource.baseArrayLayer,
++                  r.imageSubresource.layerCount, r.imageOffset, r.imageExtent);
++    }
++    return w;
++}
++constexpr u16 NoTag = 0xFFFF;
++
+ VKAPI_ATTR void VKAPI_CALL BufferToImage(VkCommandBuffer cmdbuf, VkBuffer src, VkImage dst, VkImageLayout layout,
+                                          u32 count, const VkBufferImageCopy* regions) {
++    // 0259: an upload decides earlier writes it covers; tagged (an image copy through a buffer), it is an operation.
++    u16 id = NoTag;
++    if (State(cmdbuf).has_tag) {
++        id = RecordOp(cmdbuf, "upload", OpThroughBuffer, VK_NULL_HANDLE, dst,
++                      [&](const ImageDesc* d) { return UploadWrite(d, count, regions); });
++    } else {
++        RecordOverwrite(dst, [&](const ImageDesc* d) { return UploadWrite(d, count, regions); });
++    }
+     Note(cmdbuf, [&](Work& w) {
+         ++w.uploads;
+         for (u32 i = 0; i < count; ++i) {
+             w.upload_texels += Texels(regions[i].imageExtent, regions[i].imageSubresource.layerCount);
+         }
++        if (id != NoTag) {
++            w.NoteOpTag(id);
++        }
+     });
+     real_buffer_to_image(cmdbuf, src, dst, layout, count, regions);
+ }
+ VKAPI_ATTR void VKAPI_CALL ImageToBuffer(VkCommandBuffer cmdbuf, VkImage src, VkImageLayout layout, VkBuffer dst,
+                                          u32 count, const VkBufferImageCopy* regions) {
++    RecordRead(src); // 0259
+     Note(cmdbuf, [&](Work& w) {
+         ++w.downloads;
+         for (u32 i = 0; i < count; ++i) {
+@@ -665,26 +1127,61 @@ VKAPI_ATTR void VKAPI_CALL ImageToBuffer(VkCommandBuffer cmdbuf, VkImage src, Vk
+ }
+ VKAPI_ATTR void VKAPI_CALL CopyImage(VkCommandBuffer cmdbuf, VkImage src, VkImageLayout src_layout, VkImage dst,
+                                      VkImageLayout dst_layout, u32 count, const VkImageCopy* regions) {
++    const u16 id = RecordOp(cmdbuf, "vkCmdCopyImage (untagged)", OpCopy, src, dst, [&](const ImageDesc* d) {
++        OpWrite w{};
++        for (u32 i = 0; i < count; ++i) {
++            const auto& r = regions[i];
++            AddRegion(w, d, r.dstSubresource.aspectMask, r.dstSubresource.mipLevel, r.dstSubresource.baseArrayLayer,
++                      r.dstSubresource.layerCount, r.dstOffset, r.extent);
++        }
++        return w;
++    });
+     Note(cmdbuf, [&](Work& w) {
+         ++w.image_copies;
+         for (u32 i = 0; i < count; ++i) {
+             w.image_copy_texels += Texels(regions[i].extent, regions[i].dstSubresource.layerCount);
+         }
++        w.NoteOpTag(id);
+     });
+     real_copy_image(cmdbuf, src, src_layout, dst, dst_layout, count, regions);
+ }
+ VKAPI_ATTR void VKAPI_CALL Blit(VkCommandBuffer cmdbuf, VkImage src, VkImageLayout src_layout, VkImage dst,
+                                 VkImageLayout dst_layout, u32 count, const VkImageBlit* regions, VkFilter filter) {
+-    Note(cmdbuf, [&](Work& w) { ++w.blits; });
++    const u16 id = RecordOp(cmdbuf, "vkCmdBlitImage (untagged)", OpBlit, src, dst, [&](const ImageDesc* d) {
++        OpWrite w{};
++        for (u32 i = 0; i < count; ++i) {
++            const auto& r = regions[i];
++            const VkOffset3D a = r.dstOffsets[0], b = r.dstOffsets[1];
++            const VkOffset3D lo{std::min(a.x, b.x), std::min(a.y, b.y), std::min(a.z, b.z)};
++            const VkExtent3D ext{u32(std::abs(b.x - a.x)), u32(std::abs(b.y - a.y)), u32(std::max(std::abs(b.z - a.z), 1))};
++            AddRegion(w, d, r.dstSubresource.aspectMask, r.dstSubresource.mipLevel, r.dstSubresource.baseArrayLayer,
++                      r.dstSubresource.layerCount, lo, ext);
++        }
++        return w;
++    });
++    Note(cmdbuf, [&](Work& w) {
++        ++w.blits;
++        w.NoteOpTag(id);
++    });
+     real_blit(cmdbuf, src, src_layout, dst, dst_layout, count, regions, filter);
+ }
+ VKAPI_ATTR void VKAPI_CALL Resolve(VkCommandBuffer cmdbuf, VkImage src, VkImageLayout src_layout, VkImage dst,
+                                    VkImageLayout dst_layout, u32 count, const VkImageResolve* regions) {
++    const u16 id = RecordOp(cmdbuf, "vkCmdResolveImage (untagged)", OpResolve, src, dst, [&](const ImageDesc* d) {
++        OpWrite w{};
++        for (u32 i = 0; i < count; ++i) {
++            const auto& r = regions[i];
++            AddRegion(w, d, r.dstSubresource.aspectMask, r.dstSubresource.mipLevel, r.dstSubresource.baseArrayLayer,
++                      r.dstSubresource.layerCount, r.dstOffset, r.extent);
++        }
++        return w;
++    });
+     Note(cmdbuf, [&](Work& w) {
+         ++w.image_copies;
+         for (u32 i = 0; i < count; ++i) {
+             w.image_copy_texels += Texels(regions[i].extent, regions[i].dstSubresource.layerCount);
+         }
++        w.NoteOpTag(id);
+     });
+     real_resolve(cmdbuf, src, src_layout, dst, dst_layout, count, regions);
+ }
+@@ -704,16 +1201,34 @@ VKAPI_ATTR void VKAPI_CALL Update(VkCommandBuffer cmdbuf, VkBuffer dst, VkDevice
+     });
+     real_update(cmdbuf, dst, offset, size, data);
+ }
++/// 0259: the write of an image clear's ranges.
++OpWrite ClearWrite(const ImageDesc* d, u32 count, const VkImageSubresourceRange* ranges) {
++    OpWrite w{};
++    for (u32 i = 0; i < count; ++i) {
++        AddRange(w, d, ranges[i]);
++    }
++    return w;
++}
+ VKAPI_ATTR void VKAPI_CALL ClearColour(VkCommandBuffer cmdbuf, VkImage image, VkImageLayout layout,
+                                        const VkClearColorValue* value, u32 count,
+                                        const VkImageSubresourceRange* ranges) {
+-    Note(cmdbuf, [&](Work& w) { ++w.image_clears; });
++    const u16 id = RecordOp(cmdbuf, "vkCmdClearColorImage (untagged)", OpClear, VK_NULL_HANDLE, image,
++                            [&](const ImageDesc* d) { return ClearWrite(d, count, ranges); });
++    Note(cmdbuf, [&](Work& w) {
++        ++w.image_clears;
++        w.NoteOpTag(id);
++    });
+     real_clear_colour(cmdbuf, image, layout, value, count, ranges);
+ }
+ VKAPI_ATTR void VKAPI_CALL ClearDepth(VkCommandBuffer cmdbuf, VkImage image, VkImageLayout layout,
+                                       const VkClearDepthStencilValue* value, u32 count,
+                                       const VkImageSubresourceRange* ranges) {
+-    Note(cmdbuf, [&](Work& w) { ++w.image_clears; });
++    const u16 id = RecordOp(cmdbuf, "vkCmdClearDepthStencilImage (untagged)", OpClear, VK_NULL_HANDLE, image,
++                            [&](const ImageDesc* d) { return ClearWrite(d, count, ranges); });
++    Note(cmdbuf, [&](Work& w) {
++        ++w.image_clears;
++        w.NoteOpTag(id);
++    });
+     real_clear_depth(cmdbuf, image, layout, value, count, ranges);
+ }
+ VKAPI_ATTR void VKAPI_CALL ClearAttachments(VkCommandBuffer cmdbuf, u32 attachment_count,
+@@ -806,6 +1321,57 @@ VKAPI_ATTR void VKAPI_CALL Feedback(VkCommandBuffer cmdbuf, VkImageAspectFlags a
+     real_feedback(cmdbuf, aspects);
+ }
+ 
++// 0259: the reads through descriptors, and the images and views behind them.
++PFN_vkCmdPushDescriptorSetKHR real_push_descriptors = nullptr;
++PFN_vkUpdateDescriptorSets real_update_sets = nullptr;
++PFN_vkCreateImageView real_create_view = nullptr;
++PFN_vkDestroyImageView real_destroy_view = nullptr;
++PFN_vkCreateImage real_create_image = nullptr;
++PFN_vkDestroyImage real_destroy_image = nullptr;
++
++VKAPI_ATTR void VKAPI_CALL PushDescriptors(VkCommandBuffer cmdbuf, VkPipelineBindPoint point, VkPipelineLayout layout,
++                                           u32 set, u32 count, const VkWriteDescriptorSet* writes) {
++    RecordDescriptorReads(count, writes);
++    real_push_descriptors(cmdbuf, point, layout, set, count, writes);
++}
++/// A set updated with a view: counted as a read now (when it is bound is not followed).
++VKAPI_ATTR void VKAPI_CALL UpdateSets(VkDevice device, u32 write_count, const VkWriteDescriptorSet* writes,
++                                      u32 copy_count, const VkCopyDescriptorSet* copies) {
++    RecordDescriptorReads(write_count, writes);
++    real_update_sets(device, write_count, writes, copy_count, copies);
++}
++VKAPI_ATTR VkResult VKAPI_CALL CreateView(VkDevice device, const VkImageViewCreateInfo* info,
++                                          const VkAllocationCallbacks* allocator, VkImageView* view) {
++    const VkResult result = real_create_view(device, info, allocator, view);
++    if (result == VK_SUCCESS && info && view && ops_alive.load()) {
++        const auto& r = info->subresourceRange;
++        std::scoped_lock lk{ops_mutex};
++        view_descs[*view] = ViewDesc{info->image, r.aspectMask, r.baseMipLevel, r.baseArrayLayer, r.layerCount};
++    }
++    return result;
++}
++VKAPI_ATTR void VKAPI_CALL DestroyView(VkDevice device, VkImageView view, const VkAllocationCallbacks* allocator) {
++    if (ops_alive.load()) {
++        std::scoped_lock lk{ops_mutex};
++        view_descs.erase(view);
++    }
++    real_destroy_view(device, view, allocator);
++}
++/// Images made through the dispatcher (not the texture cache's, which VMA makes: NoteImage).
++VKAPI_ATTR VkResult VKAPI_CALL CreateImage(VkDevice device, const VkImageCreateInfo* info,
++                                           const VkAllocationCallbacks* allocator, VkImage* image) {
++    const VkResult result = real_create_image(device, info, allocator, image);
++    if (result == VK_SUCCESS && info && image) {
++        NoteImage(*image, u32(info->format), info->extent.width, info->extent.height, info->extent.depth,
++                  info->mipLevels, info->arrayLayers);
++    }
++    return result;
++}
++VKAPI_ATTR void VKAPI_CALL DestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks* allocator) {
++    ForgetImage(image);
++    real_destroy_image(device, image, allocator);
++}
++
+ // ---- The report -------------------------------------------------------------------------------------------------
+ 
+ std::string Num(double v) {
+@@ -815,7 +1381,7 @@ std::string Num(double v) {
+     return fmt::format("{:.3g}", v);
+ }
+ 
+-std::string FormatWork(const Work& w, double n) {
++std::string FormatWork(const Work& w, double n, const std::vector<std::string>& names) {
+     std::string s;
+     const auto avg = [&](u64 v) { return Num(double(v) / n); };
+     const auto mb = [&](u64 v) { return fmt::format("{:.2f}", double(v) / n / 1e6); };
+@@ -869,6 +1435,15 @@ std::string FormatWork(const Work& w, double n) {
+     if (w.image_clears) {
+         s += " clrimg " + avg(w.image_clears);
+     }
++    if (w.op_tags[0]) { // 0259: who issued its image operations
++        s += " ops{";
++        for (u32 i = 0; i < w.op_tags.size() && w.op_tags[i]; ++i) {
++            const u32 id = w.op_tags[i] - 1u;
++            s += fmt::format("{}{} {}", i ? ", " : "", id < names.size() ? names[id] : std::string{"?"},
++                             avg(w.op_counts[i]));
++        }
++        s += w.more_op_tags ? ", ..}" : "}";
++    }
+     if (w.dispatches) {
+         s += " disp " + avg(w.dispatches);
+     }
+@@ -941,7 +1516,8 @@ std::string Label(const PassRecord& r) {
+                        r.width, r.height, u32(r.colours));
+ }
+ 
+-void Report(std::unordered_map<u64, Row>& window_rows, double seconds, u64 frames) {
++void Report(std::unordered_map<u64, Row>& window_rows, double seconds, u64 frames,
++            const std::vector<std::string>& names) {
+     const double f = double(std::max<u64>(frames, 1));
+     std::vector<const Row*> list;
+     list.reserve(window_rows.size());
+@@ -1015,11 +1591,11 @@ void Report(std::unordered_map<u64, Row>& window_rows, double seconds, u64 frame
+         if (row->seg_start) {
+             extra += fmt::format(" seg-start {:.0f}%", 100.0 * double(row->seg_start) / n);
+         }
+-        std::string pre = FormatWork(row->pre, n);
++        std::string pre = FormatWork(row->pre, n, names);
+         if (profiled && row->pre_after_mark) {
+             pre += " chg " + Num(double(row->pre_after_mark) / n);
+         }
+-        std::string post = FormatWork(row->post, n);
++        std::string post = FormatWork(row->post, n, names);
+         if (row->post_cut) {
+             post += fmt::format(" cut {:.0f}%", 100.0 * double(row->post_cut) / n);
+         }
+@@ -1027,12 +1603,74 @@ void Report(std::unordered_map<u64, Row>& window_rows, double seconds, u64 frame
+                     r.has_meta && row->min_ordinal != ~0u ? fmt::format("{:03}", row->min_ordinal).c_str() : "---",
+                     Num(double(row->count) / f).c_str(), Label(r).c_str(), KindName(r),
+                     r.has_meta && r.meta.prepass_segment ? "+prepass" : "", Ops(r, true).c_str(),
+-                    Ops(r, false).c_str(), Layouts(r).c_str(), extra.c_str(), FormatWork(row->in, n).c_str(),
++                    Ops(r, false).c_str(), Layouts(r).c_str(), extra.c_str(), FormatWork(row->in, n, names).c_str(),
+                     pre.c_str(), post.c_str());
+     }
+     std::fflush(stdout);
+ }
+ 
++/// 0259: the image operations of the window, per tag ("Pass audit ops:" lines).
++void ReportOps(std::vector<TagCounts>& counts, const std::vector<std::string>& names, size_t open, double seconds,
++               u64 frames) {
++    const double f = double(std::max<u64>(frames, 1));
++    TagCounts all{};
++    std::vector<u32> order;
++    for (u32 id = 0; id < counts.size(); ++id) {
++        const TagCounts& c = counts[id];
++        all.ops += c.ops;
++        all.bytes += c.bytes;
++        all.read += c.read;
++        all.covered += c.covered;
++        all.destroyed += c.destroyed;
++        for (u32 k = 0; k < OpKindCount; ++k) {
++            all.kinds[k] += c.kinds[k];
++        }
++        if (c.ops || c.read || c.covered || c.destroyed) {
++            order.push_back(id);
++        }
++    }
++    std::sort(order.begin(), order.end(), [&](u32 a, u32 b) {
++        return counts[a].ops != counts[b].ops ? counts[a].ops > counts[b].ops : counts[a].bytes > counts[b].bytes;
++    });
++    const auto per = [&](u64 v) { return Num(double(v) / f); };
++    std::printf("Pass audit ops: window %.1f s, %llu frames; per frame: %s image operations writing %.2f MB (copies "
++                "%s, clears %s, blits %s, resolves %s, through a buffer %s); destination read %s, never read %s (a "
++                "later write covered it %s, image destroyed %s); %zu writes neither read nor covered yet\n",
++                seconds, (unsigned long long)frames, per(all.ops).c_str(), double(all.bytes) / f / 1e6,
++                per(all.kinds[OpCopy]).c_str(), per(all.kinds[OpClear]).c_str(), per(all.kinds[OpBlit]).c_str(),
++                per(all.kinds[OpResolve]).c_str(), per(all.kinds[OpThroughBuffer]).c_str(), per(all.read).c_str(),
++                per(all.covered + all.destroyed).c_str(), per(all.covered).c_str(), per(all.destroyed).c_str(), open);
++    std::printf("Pass audit ops: legend: per tag site<-caller, per frame: n operations, MB written; read = the "
++                "destination read (sampled or stored through a descriptor, copied or blitted from, attached to a pass "
++                "that loads it) before a later write covering what it wrote; never = covered first (by a copy, clear, "
++                "blit, upload, or a pass that clears it or does not load it) or destroyed first; read and never are "
++                "counted in the window that decides them; dst = destinations (guest address or host, level 0 size, "
++                "format: n, never), the first %zu of the window\n",
++                MaxDsts);
++    for (const u32 id : order) {
++        const TagCounts& c = counts[id];
++        std::vector<DstCount> dsts = c.dsts;
++        std::sort(dsts.begin(), dsts.end(), [](const DstCount& a, const DstCount& b) { return a.ops > b.ops; });
++        std::string where;
++        for (size_t i = 0; i < dsts.size() && i < 3; ++i) {
++            const DstKey& k = dsts[i].key;
++            where += fmt::format("{}{} {}x{} {}: {} never {}", i ? "; " : "",
++                                 k.address ? fmt::format("{:#x}", k.address) : std::string{"host"}, k.width,
++                                 k.height,
++                                 k.format ? vk::to_string(static_cast<vk::Format>(k.format)) : std::string{"?"},
++                                 per(dsts[i].ops), per(dsts[i].never));
++        }
++        if (dsts.size() > 3) {
++            where += fmt::format("; {} more", dsts.size() - 3);
++        }
++        std::printf("Pass audit ops: %s | n %s %.2fMB | read %s never %s (covered %s, destroyed %s) | dst %s\n",
++                    id < names.size() ? names[id].c_str() : "?", per(c.ops).c_str(), double(c.bytes) / f / 1e6,
++                    per(c.read).c_str(), per(c.covered + c.destroyed).c_str(), per(c.covered).c_str(),
++                    per(c.destroyed).c_str(), where.empty() ? "-" : where.c_str());
++    }
++    std::fflush(stdout);
++}
++
+ } // namespace
+ 
+ int Mode() {
+@@ -1096,6 +1734,13 @@ void Install() {
+     DS3_AUDIT_HOOK(vkCmdWriteTimestamp2, Timestamp2, real_timestamp2)
+     DS3_AUDIT_HOOK(vkCmdWriteTimestamp2KHR, Timestamp2Khr, real_timestamp2_khr)
+     DS3_AUDIT_HOOK(vkCmdSetAttachmentFeedbackLoopEnableEXT, Feedback, real_feedback)
++    // 0259: reads through descriptors (after Ds3BindElide's push hook, which this wraps), views and images.
++    DS3_AUDIT_HOOK(vkCmdPushDescriptorSetKHR, PushDescriptors, real_push_descriptors)
++    DS3_AUDIT_HOOK(vkUpdateDescriptorSets, UpdateSets, real_update_sets)
++    DS3_AUDIT_HOOK(vkCreateImageView, CreateView, real_create_view)
++    DS3_AUDIT_HOOK(vkDestroyImageView, DestroyView, real_destroy_view)
++    DS3_AUDIT_HOOK(vkCreateImage, CreateImage, real_create_image)
++    DS3_AUDIT_HOOK(vkDestroyImage, DestroyImage, real_destroy_image)
+ #undef DS3_AUDIT_HOOK
+ }
+ 
+@@ -1132,7 +1777,22 @@ void FrameStart() {
+         std::scoped_lock lk{rows_mutex};
+         taken.swap(rows);
+     }
+-    Report(taken, std::chrono::duration<double>(now - window).count(), frames_now - window_frames);
++    // 0259: the image operations' window, and the tag names for both reports.
++    std::vector<std::string> names;
++    std::vector<TagCounts> counts;
++    size_t open = 0;
++    {
++        std::scoped_lock lk{ops_mutex};
++        names = tag_names;
++        counts.swap(tag_counts);
++        tag_counts.resize(names.size());
++        for (const auto& [image, list] : pending) {
++            open += list.size();
++        }
++    }
++    const double seconds = std::chrono::duration<double>(now - window).count();
++    Report(taken, seconds, frames_now - window_frames, names);
++    ReportOps(counts, names, open, seconds, frames_now - window_frames);
+     window = now;
+     window_frames = frames_now;
+ }
+@@ -1151,4 +1811,71 @@ void NoteAfterPassMark(VkCommandBuffer cmdbuf) {
+     State(cmdbuf).skip_boundary = true;
+ }
+ 
++// ---- 0259 ------------------------------------------------------------------------------------------------------
++
++CallerScope::CallerScope(const char* name) noexcept {
++    if (On()) [[unlikely]] {
++        previous = t_caller;
++        t_caller = name;
++        active = true;
++    }
++}
++CallerScope::~CallerScope() {
++    if (active) {
++        t_caller = previous;
++    }
++}
++
++SiteScope::SiteScope(const char* name) noexcept {
++    if (On() && !t_site) [[unlikely]] {
++        t_site = name;
++        active = true;
++    }
++}
++SiteScope::~SiteScope() {
++    if (active) {
++        t_site = nullptr;
++    }
++}
++
++OpTag MakeTag(const char* site) noexcept {
++    OpTag tag{};
++    tag.site = t_site ? t_site : site;
++    tag.caller = t_caller;
++    return tag;
++}
++
++void NextOp(VkCommandBuffer cmdbuf, const OpTag& tag) {
++    if (!On()) {
++        return;
++    }
++    CmdState& s = State(cmdbuf);
++    s.tag = tag;
++    s.has_tag = true;
++}
++
++void NoteImage(VkImage image, u32 format, u32 width, u32 height, u32 depth, u32 levels, u32 layers) {
++    if (!On() || image == VK_NULL_HANDLE || !ops_alive.load()) {
++        return;
++    }
++    std::scoped_lock lk{ops_mutex};
++    ImageDesc& d = image_descs[image];
++    d = ImageDesc{};
++    d.format = format;
++    d.width = width;
++    d.height = height;
++    d.depth = std::max(depth, 1u);
++    d.levels = std::max(levels, 1u);
++    d.layers = std::max(layers, 1u);
++}
++
++void ForgetImage(VkImage image) {
++    if (!On() || image == VK_NULL_HANDLE || !ops_alive.load()) {
++        return;
++    }
++    std::scoped_lock lk{ops_mutex};
++    ForgetLocked(image);
++    any_pending.store(!pending.empty(), std::memory_order_relaxed);
++}
++
+ } // namespace Ds3PassAudit
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_pass_audit.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_pass_audit.h
+index 68bcbb9..2331e4f 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_pass_audit.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_pass_audit.h
+@@ -26,6 +26,22 @@
+ //     its own, "(after pass) <the pass's label>", from the first command recorded after the end that is not the
+ //     next label's mark: the pass's own label then holds only the pass. Each such label is one more timestamp
+ //     (Turnip waits for idle at an ALL_COMMANDS timestamp): compare its numbers with a =1 run, not with 0254's.
++//
++// DS3 port (0259, out/analysis/fable_audit_and_push.md 1.2, "audit extension"), with =1 and =2:
++//   - who issues each image copy, image clear (vkCmdClearColorImage/DepthStencilImage), blit and resolve: a static
++//     tag recorded in front of it, "site<-caller": the site is the function that records it (Runtime::CopyImage,
++//     CopyColorAndDepth, CopyDepthStencil, ..., the presenter, the upscalers), the caller the path that asked for
++//     it (CallerScope: Rasterizer::Resolve, DepthStencilCopy, IsComputeImageCopy/Clear, TryDmaImageCopy,
++//     EliminateFastClear, the texture cache's overlap and expand paths). Untagged ones keep a site named after the
++//     command. The pass rows show the tags in their pre/in/post ("ops{...}").
++//   - per operation, the destination's guest address, format and size (from the tag, or the texture cache's
++//     image), the bytes written, and whether the destination is read (sampled through a descriptor, copied or
++//     blitted from, attached to a pass that loads it) before a later write covers what it wrote (a copy, clear,
++//     blit, upload, or a pass that clears it or does not load it), or before the image is destroyed: "never read".
++//   - "Pass audit ops:" lines in the 20-s report: per tag and frame the operations, MB written, read and never read,
++//     and the most frequent destinations.
++//   - the tiling dispatches (TileManager: detile before an upload, tile after a download) get GPU profiler labels
++//     of their own ("detile <format> <w>x<h>", "tile ..."), with BB_GPU_PROFILE(_ALL)=1.
+ 
+ #pragma once
+ 
+@@ -88,4 +104,59 @@ void SetBeginMeta(VkCommandBuffer cmdbuf, const BeginMeta& meta); ///< right bef
+ void SetEndFlags(VkCommandBuffer cmdbuf, std::uint8_t flags);     ///< right before the end (DrawFlags, ORed)
+ void NoteAfterPassMark(VkCommandBuffer cmdbuf); ///< =2: the next profiler timestamp is an "(after pass)" label
+ 
++// ---- DS3 port (0259): who issues image copies, clears and blits ------------------------------------------------
++
++/// The tag of one image operation. Strings are static (their addresses are the tag's identity).
++struct OpTag {
++    const char* site = nullptr;   ///< the function that records it ("CopyImage", "presenter blit", ...)
++    const char* caller = nullptr; ///< the path that asked for it (CallerScope), or null
++    std::uint64_t dst_address = 0, src_address = 0; ///< guest addresses (0: a host image or unknown)
++    std::uint32_t dst_format = 0;                   ///< VkFormat of the destination (0: unknown)
++    std::uint32_t width = 0, height = 0;            ///< the destination's level 0 (0: unknown)
++};
++
++/// While it lives, the Runtime image operations this thread asks for are `name`'s (the innermost scope wins).
++/// Nothing when the audit is off.
++class CallerScope {
++public:
++    explicit CallerScope(const char* name) noexcept;
++    ~CallerScope();
++    CallerScope(const CallerScope&) = delete;
++    CallerScope& operator=(const CallerScope&) = delete;
++
++private:
++    const char* previous = nullptr;
++    bool active = false;
++};
++
++/// A Runtime entry point that delegates (CopyColorAndDepth to CopyImage): while it lives, the outermost one names
++/// the site of the operations recorded on this thread. Nothing when the audit is off.
++class SiteScope {
++public:
++    explicit SiteScope(const char* name) noexcept;
++    ~SiteScope();
++    SiteScope(const SiteScope&) = delete;
++    SiteScope& operator=(const SiteScope&) = delete;
++
++private:
++    bool active = false;
++};
++
++/// A tag for an operation recorded by `site` on this thread: the open SiteScope's name if any, and the caller.
++OpTag MakeTag(const char* site) noexcept;
++/// Recorded right before the operation, in the same command buffer: the next image copy, clear, blit, resolve or
++/// buffer-to-image copy recorded there is `tag`'s (any other command recorded first drops it).
++void NextOp(VkCommandBuffer cmdbuf, const OpTag& tag);
++/// For code that records the operation itself (no caller): the next operation on `cmdbuf` is `site`'s.
++inline void TagNext(vk::CommandBuffer cmdbuf, const char* site) {
++    if (On()) [[unlikely]] {
++        NextOp(static_cast<VkCommandBuffer>(cmdbuf), OpTag{.site = site});
++    }
++}
++/// A texture-cache image (UniqueImage) made: its format and size, for the bytes and coverage of later operations.
++void NoteImage(VkImage image, std::uint32_t format, std::uint32_t width, std::uint32_t height,
++               std::uint32_t depth, std::uint32_t levels, std::uint32_t layers);
++/// An image destroyed: a write to it not read yet was never read.
++void ForgetImage(VkImage image);
++
+ } // namespace Ds3PassAudit
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
+index b343499..7fe1215 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
+@@ -13,6 +13,7 @@
+ #include "video_core/host_shaders/ds3_motion_debug_comp.h"
+ #include "video_core/host_shaders/ds3_motion_dynmask_comp.h"
+ #include "video_core/host_shaders/ds3_reactive_comp.h"
++#include "video_core/renderer_vulkan/vk_ds3_pass_audit.h"
+ #include "video_core/renderer_vulkan/motion_history.h"
+ #include "video_core/renderer_vulkan/vk_ds3_temporal.h"
+ #include "video_core/renderer_vulkan/vk_gsr2.h"
+@@ -617,6 +618,7 @@ bool Ds3Temporal::ReactiveSnapshot(vk::Image target, vk::Format format, u32 w, u
+             .subresourceRange = color,
+         };
+         cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
++        Ds3PassAudit::TagNext(cmd, "Ds3Temporal reactive snapshot"); // DS3 port (0259, DS3_PASS_AUDIT)
+         cmd.copyImage(target, vk::ImageLayout::eTransferSrcOptimal, snapshot,
+                       vk::ImageLayout::eTransferDstOptimal, copy);
+         barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.cpp
+index cf11acf..ff73ea7 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.cpp
+@@ -27,6 +27,7 @@
+ #include "video_core/host_shaders/ds3_rcas_st_h_comp.h"
+ #include "video_core/host_shaders/ds3_rcas_st_h_frag.h"
+ #include "video_core/host_shaders/fs_tri_vert.h"
++#include "video_core/renderer_vulkan/vk_ds3_pass_audit.h"
+ #include "video_core/renderer_vulkan/vk_ds3_upscale.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_platform.h"
+@@ -689,6 +690,7 @@ void Ds3Upscaler::RecordStretchIntermediate(bool fragment, u32 w, u32 h, vk::Ima
+         .dstOffsets = std::array{vk::Offset3D{0, 0, 0}, vk::Offset3D{s32(ow), s32(oh), 1}},
+     };
+     scheduler.Record([mid, target_image, blit](vk::CommandBuffer cmd) {
++        Ds3PassAudit::TagNext(cmd, "Ds3Upscaler stretch blit"); // DS3 port (0259, DS3_PASS_AUDIT)
+         cmd.blitImage(mid, vk::ImageLayout::eTransferSrcOptimal, target_image, vk::ImageLayout::eTransferDstOptimal,
+                       blit, vk::Filter::eLinear);
+     });
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp
+index 14e5f4c..fcc74e3 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
++#include "video_core/renderer_vulkan/vk_ds3_pass_audit.h"
+ #include "video_core/renderer_vulkan/vk_gsr2.h"
+ 
+ #include <algorithm>
+@@ -706,6 +707,7 @@ struct GsrUpscaler::Impl {
+         if (clear) {
+             const vk::ClearColorValue zero{std::array<float, 4>{}};
+             for (const vk::Image history : {p.history_write, p.history_read}) {
++                Ds3PassAudit::TagNext(cmd, "GSR2 history clear"); // DS3 port (0259, DS3_PASS_AUDIT)
+                 cmd.clearColorImage(history, vk::ImageLayout::eTransferDstOptimal, zero, range);
+             }
+             const std::array<vk::ImageMemoryBarrier2, 2> cleared{{
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+index 5818c86..a37900e 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+@@ -191,11 +191,27 @@ void Forget(VkCommandBuffer cmdbuf) {
+     std::scoped_lock lk{mutex};
+     bound.erase(cmdbuf);
+     pushes.erase(cmdbuf);
+-    if (cost_test == 2) {
++    if (cost_test >= 2) {
+         saved.erase(cmdbuf); // 0255: a pass's first draw pushes again (after the pass begins)
+     }
+ }
+ 
++/// DS3 port (0259): what DS3_PUSH_COST_TEST=n does before its degenerate draw (the start-up and 5-s lines).
++const char* CostTestWhat(int mode) {
++    switch (mode) {
++    case 1:
++        return "draw only";
++    case 2:
++        return "set and constants re-pushed";
++    case 3:
++        return "constants re-pushed";
++    case 4:
++        return "set re-pushed";
++    default:
++        return "off";
++    }
++}
++
+ void Report() {
+     const s64 now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+@@ -236,10 +252,10 @@ void Report() {
+         const u64 td = test_draws.exchange(0), tg = test_gbuffer.exchange(0),
+                   ti = test_ineligible.exchange(0), tr = test_repushed.exchange(0),
+                   tm = test_repush_missed.exchange(0);
+-        std::printf("Push cost test (%.1f s, DS3_PUSH_COST_TEST=%d): %llu extra degenerate draws "
++        std::printf("Push cost test (%.1f s, DS3_PUSH_COST_TEST=%d, %s): %llu extra degenerate draws "
+                     "(%llu in the G-buffer), %llu draws not eligible; re-pushed %llu, no push to "
+                     "repeat %llu\n",
+-                    double(now - last) / 1e9, cost_test, (unsigned long long)td,
++                    double(now - last) / 1e9, cost_test, CostTestWhat(cost_test), (unsigned long long)td,
+                     (unsigned long long)tg, (unsigned long long)ti, (unsigned long long)tr,
+                     (unsigned long long)tm);
+     }
+@@ -298,7 +314,7 @@ VKAPI_ATTR void VKAPI_CALL PushDescriptors(VkCommandBuffer cmdbuf, VkPipelineBin
+         memo.desc_layout = layout;
+         memo.desc_hash = h;
+         memo.desc_norm_hash = n;
+-        if (cost_test == 2 && point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
++        if ((cost_test == 2 || cost_test == 4) && point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+             SaveDescriptors(saved[cmdbuf], layout, set, count, writes);
+         }
+     }
+@@ -325,7 +341,7 @@ VKAPI_ATTR void VKAPI_CALL PushConstants(VkCommandBuffer cmdbuf, VkPipelineLayou
+         repeat = memo.const_layout == layout && memo.const_hash == h;
+         memo.const_layout = layout;
+         memo.const_hash = h;
+-        if (cost_test == 2 && (stages & VK_SHADER_STAGE_ALL_GRAPHICS) != 0) { // 0255
++        if ((cost_test == 2 || cost_test == 3) && (stages & VK_SHADER_STAGE_ALL_GRAPHICS) != 0) { // 0255
+             SavedPush& s = saved[cmdbuf];
+             s.const_layout = layout;
+             s.const_stages = stages;
+@@ -426,13 +442,22 @@ int PushCostTest() {
+     // and push constants again unchanged (Turnip builds a new set at a new address and reloads
+     // it). The G-buffer time of off, 1 and 2 over the G-buffer draw count gives the per-draw and
+     // per-push GPU cost (the design's bound: <= ~5 us of the ~10 us a direct draw costs).
++    // DS3 port (0259, out/analysis/fable_audit_and_push.md 2.2 step 1): 3 re-pushes only the push
++    // constants and 4 only the descriptor set before the degenerate draw (a set push does not
++    // dirty Turnip's constants, nor a constant push its descriptors), so 3 and 4 against 1 split
++    // mode 2's cost into the constants' share (the constant write and the preambles it re-runs)
++    // and the set's (the new bindless base, SP_UPDATE_CNTL, the prefetch list on A6XX).
+     static const int mode = [] {
+         const char* env = std::getenv("DS3_PUSH_COST_TEST");
+-        const int value = env && (env[0] == '1' || env[0] == '2') ? env[0] - '0' : 0;
+-        std::printf("Push cost test (DS3_PUSH_COST_TEST=%d): %s\n", value,
++        const int value = env && env[0] >= '1' && env[0] <= '4' ? env[0] - '0' : 0;
++        std::printf("Push cost test (DS3_PUSH_COST_TEST=%d, %s): %s\n", value, CostTestWhat(value),
+                     value == 0   ? "off"
+                     : value == 1 ? "an extra degenerate draw after every eligible graphics draw"
+-                                 : "the draw's descriptor set and push constants pushed again, "
++                    : value == 2 ? "the draw's descriptor set and push constants pushed again, "
++                                   "then an extra degenerate draw"
++                    : value == 3 ? "the draw's push constants pushed again (not its set), then an "
++                                   "extra degenerate draw"
++                                 : "the draw's descriptor set pushed again (not its constants), "
+                                    "then an extra degenerate draw");
+         std::fflush(stdout);
+         return value;
+@@ -453,22 +478,29 @@ void NoteRingBuffer(VkBuffer buffer) {
+ }
+ 
+ bool Repush(VkCommandBuffer cmdbuf, VkPipelineLayout layout) {
+-    if (cost_test != 2 || !real_push_desc || !real_push_const) {
++    if (cost_test < 2 || !real_push_desc || !real_push_const) {
+         return false;
+     }
++    // 2: the set and the constants; 3 (0259): the constants only; 4 (0259): the set only.
++    const bool set = cost_test == 2 || cost_test == 4;
++    const bool constants = cost_test == 2 || cost_test == 3;
+     std::scoped_lock lk{mutex};
+     const auto it = saved.find(cmdbuf);
+-    if (it == saved.end() || !it->second.valid || it->second.layout != layout ||
+-        it->second.const_layout != layout) {
++    if (it == saved.end() || (set && (!it->second.valid || it->second.layout != layout)) ||
++        (constants && it->second.const_layout != layout)) {
+         test_repush_missed.fetch_add(1, std::memory_order_relaxed);
+         return false;
+     }
+     // Straight to the driver: not counted as the game's pushes, and the saved copy stays as is.
+     const SavedPush& s = it->second;
+-    real_push_desc(cmdbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, s.layout, s.set,
+-                   static_cast<uint32_t>(s.writes.size()), s.writes.data());
+-    real_push_const(cmdbuf, s.const_layout, s.const_stages, s.const_offset,
+-                    static_cast<uint32_t>(s.const_bytes.size()), s.const_bytes.data());
++    if (set) {
++        real_push_desc(cmdbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, s.layout, s.set,
++                       static_cast<uint32_t>(s.writes.size()), s.writes.data());
++    }
++    if (constants) {
++        real_push_const(cmdbuf, s.const_layout, s.const_stages, s.const_offset,
++                        static_cast<uint32_t>(s.const_bytes.size()), s.const_bytes.data());
++    }
+     test_repushed.fetch_add(1, std::memory_order_relaxed);
+     return true;
+ }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
+index 120e4fe..6793989 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
+@@ -23,13 +23,14 @@ VK_DEFINE_HANDLE(VmaAllocator)
+ 
+ // DS3 port (0255): what the rasterizer asks of the device dispatcher's hooks (vk_instance.cpp).
+ namespace Ds3BindElide {
+-/// DS3_PUSH_COST_TEST (0: off, the default; 1 or 2), read once with its start-up line.
++/// DS3_PUSH_COST_TEST (0: off, the default; 1 to 4, 3 and 4 since 0259), read once with its start-up line.
+ int PushCostTest();
+ /// A buffer whose binding offset changes with every binding (the constant ring, the stream
+ /// buffer): the push counter also hashes its descriptors without the offset.
+ void NoteRingBuffer(VkBuffer buffer);
+ /// DS3_PUSH_COST_TEST=2: the command buffer's last graphics descriptor push and its push
+ /// constants again, unchanged, when both were made with `layout`; false (nothing pushed) otherwise.
++/// 0259: =3 the push constants only, =4 the descriptor set only.
+ bool Repush(VkCommandBuffer cmdbuf, VkPipelineLayout layout);
+ /// DS3_PUSH_COST_TEST: a graphics draw recorded with (`drawn`) or without its extra degenerate
+ /// draw; `gbuffer`: a G-buffer draw (5+ colour targets and depth).
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+index 68ae648..7d8ed17 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+@@ -11,6 +11,7 @@
+ #include "sdl_window.h"
+ #include "video_core/buffer_cache/buffer.h"
+ #include "video_core/renderdoc.h"
++#include "video_core/renderer_vulkan/vk_ds3_pass_audit.h"
+ #include "video_core/renderer_vulkan/vk_platform.h"
+ #include "bbport_game_menu.h"
+ #include "bbport_overlay.h"
+@@ -929,6 +930,7 @@ bool Presenter::SubmitToSwapchain(const PresentSource& source) {
+                                vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
+                                {}, {}, pre_barriers);
+         const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
++        Ds3PassAudit::TagNext(cmdbuf, "presenter clear"); // DS3 port (0259, DS3_PASS_AUDIT)
+         cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black, color_range);
+         const vk::MemoryBarrier clear_done{
+             .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+@@ -936,6 +938,7 @@ bool Presenter::SubmitToSwapchain(const PresentSource& source) {
+         };
+         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
+                                vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
++        Ds3PassAudit::TagNext(cmdbuf, "presenter blit"); // DS3 port (0259, DS3_PASS_AUDIT)
+         cmdbuf.blitImage(source.image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
+                          vk::ImageLayout::eTransferDstOptimal,
+                          MakeImageBlitFit(source.width, source.height, extent.width, extent.height),
+@@ -1124,6 +1127,7 @@ void Presenter::RecordPrerotated(vk::CommandBuffer cmdbuf, const PresentSource&
+         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer,
+                                vk::DependencyFlagBits::eByRegion, {}, {}, pre_barriers);
+         const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
++        Ds3PassAudit::TagNext(cmdbuf, "presenter clear (prerotated)"); // DS3 port (0259, DS3_PASS_AUDIT)
+         cmdbuf.clearColorImage(target, vk::ImageLayout::eTransferDstOptimal, black, color_range);
+         const vk::MemoryBarrier clear_done{
+             .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+@@ -1131,6 +1135,7 @@ void Presenter::RecordPrerotated(vk::CommandBuffer cmdbuf, const PresentSource&
+         };
+         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
+                                vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
++        Ds3PassAudit::TagNext(cmdbuf, "presenter blit (prerotated)"); // DS3 port (0259, DS3_PASS_AUDIT)
+         cmdbuf.blitImage(source.image, vk::ImageLayout::eTransferSrcOptimal, target,
+                          vk::ImageLayout::eTransferDstOptimal,
+                          MakeImageBlitFit(s32(source.width), s32(source.height), s32(extent.width),
+@@ -1689,6 +1694,7 @@ void Presenter::DirectRepair(DirectHolder& holder, Ds3DisplayDirect::Copy why) {
+             .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+             .extent = {width, height, 1},
+         };
++        Ds3PassAudit::TagNext(cmdbuf, "presenter display direct repair"); // DS3 port (0259, DS3_PASS_AUDIT)
+         cmdbuf.copyImage(src, vk::ImageLayout::eGeneral, dst, vk::ImageLayout::eTransferDstOptimal, region);
+         // Whatever writes the frame next (the next display pass, the post process) waits for this read.
+         const vk::MemoryBarrier2 read_done{
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index e3cebe0..8553dfd 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -10,6 +10,7 @@
+ #include <map>
+ #include <unordered_set>
+ #include <xxhash.h>
++#include "video_core/renderer_vulkan/vk_ds3_pass_audit.h"
+ #include "video_core/renderer_vulkan/ui_composition.h"
+ #include "bbport_timeline.h"
+ #include "bbport_sections.h"
+@@ -1720,6 +1721,7 @@ void Rasterizer::EliminateFastClear() {
+ 
+     ScopeMarkerBegin(fmt::format("EliminateFastClear:MRT={:#x}:M={:#x}", col_buf.Address(),
+                                  col_buf.CmaskAddress()));
++    const Ds3PassAudit::CallerScope audit_caller{"EliminateFastClear"}; // DS3 port (0259)
+     runtime.ClearImage(&image, desc.view_info.range, clear_value);
+     ScopeMarkerEnd();
+ }
+@@ -3765,10 +3767,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+         });
+     } else if (!no_effect) {
+         const OcclusionStatsDraw occ{state, regs}; // DS3 port: BB_OCCLUSION_STATS
+-        // DS3 port (0255, DS3_PUSH_COST_TEST=1|2; vk_instance.cpp PushCostTest): after the draw, one
+-        // degenerate draw under its state (2: after its set and constants are pushed again), inside
+-        // the same breadcrumb, outside its occlusion query. Indices 0,0,0 from a zero buffer with
+-        // the draw's vertex offset: three equal vertices, zero area, no fragment.
++        // DS3 port (0255, DS3_PUSH_COST_TEST=1-4; vk_instance.cpp PushCostTest): after the draw, one
++        // degenerate draw under its state (2: after its set and constants are pushed again; 0259: 3
++        // the constants only, 4 the set only), inside the same breadcrumb, outside its occlusion
++        // query. Indices 0,0,0 from a zero buffer with the draw's vertex offset: three equal
++        // vertices, zero area, no fragment.
+         const PushCostDraw cost =
+             Ds3BindElide::PushCostTest() != 0
+                 ? PushCostTestDraw(pipeline, is_indexed,
+@@ -3786,7 +3789,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+             }
+             occ.End(cmdbuf);
+             if (cost.mode != 0) {
+-                if (cost.mode == 2) {
++                if (cost.mode >= 2) {
+                     Ds3BindElide::Repush(static_cast<VkCommandBuffer>(cmdbuf),
+                                          static_cast<VkPipelineLayout>(cost.layout));
+                 }
+@@ -5734,7 +5737,7 @@ void Rasterizer::EmitIndexBuffer() {
+     });
+ }
+ 
+-// DS3 port (0255, DS3_PUSH_COST_TEST=1|2): whether this draw gets the extra degenerate draw, and
++// DS3 port (0255, DS3_PUSH_COST_TEST=1-4): whether this draw gets the extra degenerate draw, and
+ // what it needs. It must not change the picture, so only where three equal vertices draw nothing
+ // and run nothing with an effect: an indexed draw on the plain path (its own index buffer is bound
+ // again after), triangle list, strip or fan filled (points, lines, rect and quad lists, polygon
+@@ -6040,6 +6043,7 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline, bool dry_run) {
+     if (dry_run) {
+         return false;
+     }
++    const Ds3PassAudit::CallerScope audit_caller{"IsComputeImageCopy"}; // DS3 port (0259)
+     runtime.CopyColorAndDepth(&src_image, &dst_image);
+     if (const u64 tail = buf0.GetSize() - image_size) {
+         const VAddr src_tail = src_image.info.guest_address + image_size;
+@@ -6118,6 +6122,7 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
+                                                 .extent = {.levels = 1, .layers = 1}}
+                   : VideoCore::SubresourceRange{.base = {.level = 0, .layer = 0},
+                                                 .extent = image1.info.resources};
++    const Ds3PassAudit::CallerScope audit_caller{"IsComputeImageClear"}; // DS3 port (0259)
+     runtime.ClearImage(&image1, range, clear);
+     return true;
+ }
+@@ -7647,6 +7652,7 @@ void Rasterizer::Resolve() {
+     ScopeMarkerBegin(fmt::format("Resolve:MRT0={:#x}:MRT1={:#x}",
+                                  Regs().color_buffers[0].Address(),
+                                  Regs().color_buffers[1].Address()));
++    const Ds3PassAudit::CallerScope audit_caller{"Resolve"}; // DS3 port (0259)
+     runtime.ResolveImage(&mrt0_image, &mrt1_image, mrt0_desc.view_info.range,
+                          mrt1_desc.view_info.range);
+     ScopeMarkerEnd();
+@@ -7674,6 +7680,7 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
+         regs.depth_buffer.StencilAddress(), regs.depth_buffer.DepthWriteAddress(),
+         regs.depth_buffer.StencilWriteAddress()));
+ 
++    const Ds3PassAudit::CallerScope audit_caller{"DepthStencilCopy"}; // DS3 port (0259)
+     runtime.CopyDepthStencil(&read_image, &write_image, sub_range);
+ 
+     ScopeMarkerEnd();
+@@ -7816,6 +7823,7 @@ bool TryDmaImageCopy(VideoCore::TextureCache& texture_cache, Runtime& runtime,
+         dma_image_copy_refused.fetch_add(1, std::memory_order_relaxed);
+         return false;
+     }
++    const Ds3PassAudit::CallerScope audit_caller{"TryDmaImageCopy"}; // DS3 port (0259)
+     runtime.CopyColorAndDepth(&src_image, &dst_image); // GPU-modified, nothing dirty
+     if (const u64 tail = num_bytes - s.guest_size) {
+         const VAddr src_tail = src + s.guest_size;
+@@ -9222,6 +9230,7 @@ void Rasterizer::Ds3StretchView(const char* why) {
+             .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+         };
+         cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
++        Ds3PassAudit::TagNext(cmd, "Ds3StretchView copy"); // DS3 port (0259, DS3_PASS_AUDIT)
+         cmd.copyImage(target, vk::ImageLayout::eTransferSrcOptimal, copy_image,
+                       vk::ImageLayout::eTransferDstOptimal, copy);
+         barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
+@@ -9385,6 +9394,7 @@ void Rasterizer::Ds3StretchView(const char* why) {
+         };
+         const vk::Filter filter = linear ? vk::Filter::eLinear : vk::Filter::eNearest;
+         scheduler.Record([target, copy_image, blit, filter](vk::CommandBuffer cmd) {
++            Ds3PassAudit::TagNext(cmd, "Ds3StretchView blit"); // DS3 port (0259, DS3_PASS_AUDIT)
+             cmd.blitImage(copy_image, vk::ImageLayout::eTransferSrcOptimal, target,
+                           vk::ImageLayout::eTransferDstOptimal, blit, filter);
+         });
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 18a7c14..3afe21e 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -926,12 +926,12 @@ private:
+         u64 offset;
+         vk::IndexType type;
+     } index_bind{};
+-    /// DS3 port (0255, DS3_PUSH_COST_TEST=1|2): what a draw's extra degenerate draw needs (mode 0:
++    /// DS3 port (0255, DS3_PUSH_COST_TEST=1-4): what a draw's extra degenerate draw needs (mode 0:
+     /// none). PushCostTestDraw decides it and counts the draw.
+     struct PushCostDraw {
+         int mode = 0;
+         vk::Buffer zeros{};         ///< three zero indices of any type
+-        vk::PipelineLayout layout{}; ///< the draw's (mode 2 re-pushes its set and constants)
++        vk::PipelineLayout layout{}; ///< the draw's (modes 2-4 re-push its set and/or constants)
+         IndexBind own{};            ///< the draw's index buffer, bound again after
+     };
+     PushCostDraw PushCostTestDraw(const GraphicsPipeline* pipeline, bool plain_indexed, bool gbuffer);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+index 93b5ac8..b7a87bb 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+@@ -13,6 +13,7 @@
+ #include "video_core/renderer_vulkan/vk_runtime.h"
+ #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+ #include "video_core/renderer_vulkan/vk_ds3_depth1080.h"
++#include "video_core/renderer_vulkan/vk_ds3_pass_audit.h"
+ #include "video_core/renderer_vulkan/vk_scene_resolution.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+ #include "video_core/texture_cache/blit_helper.h"
+@@ -49,6 +50,23 @@ void ForEachRegionBatch(const char* what, std::span<const T> regions, Func&& fun
+         func(regions.subspan(at, std::min(batch, regions.size() - at)));
+     }
+ }
++
++/// DS3 port (0259, DS3_PASS_AUDIT=1|2; vk_ds3_pass_audit.h): recorded right before an image operation, who issues
++/// it (`site`, or the open SiteScope's, and the caller's CallerScope) and on what. Nothing when the audit is off.
++void AuditOp(Scheduler& scheduler, const char* site, const VideoCore::Image* src, const VideoCore::Image& dst) {
++    if (!Ds3PassAudit::On()) [[likely]] {
++        return;
++    }
++    Ds3PassAudit::OpTag tag = Ds3PassAudit::MakeTag(site);
++    tag.dst_address = dst.info.guest_address;
++    tag.src_address = src ? src->info.guest_address : 0;
++    tag.dst_format = static_cast<u32>(dst.info.pixel_format);
++    tag.width = dst.info.size.width;
++    tag.height = dst.info.size.height;
++    scheduler.Record([tag](vk::CommandBuffer cmdbuf) {
++        Ds3PassAudit::NextOp(static_cast<VkCommandBuffer>(cmdbuf), tag);
++    });
++}
+ } // namespace
+ 
+ static vk::ImageType ConvertImageType(AmdGpu::ImageType type) noexcept {
+@@ -320,14 +338,17 @@ bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
+ }
+ 
+ Runtime::TransferMark::TransferMark(Runtime& runtime, const char* what,
+-                                    const VideoCore::Image& image) {
++                                    const VideoCore::Image& image)
++    : TransferMark(runtime, what, image.info) {}
++
++Runtime::TransferMark::TransferMark(Runtime& runtime, const char* what,
++                                    const VideoCore::ImageInfo& info) {
+     profiler = GpuProfiler::Get();
+     if (!profiler || !profiler->Records(&runtime.scheduler)) {
+         profiler = nullptr;
+         return;
+     }
+     resume = profiler->Current();
+-    const auto& info = image.info;
+     const u64 key = (u64(reinterpret_cast<uintptr_t>(what)) << 20) ^
+                     (u64(info.pixel_format) << 40) ^ (u64(info.size.width) << 16) ^
+                     info.size.height ^ 0x7A5Full;
+@@ -529,6 +550,7 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
+         FlushBarriers();
+     }
+ 
++    AuditOp(scheduler, "CopyImage", src, *dst); // DS3 port (0259)
+     scheduler.Record([src_image = src->GetImage(), dst_image = dst->GetImage(),
+                       regions](vk::CommandBuffer cmdbuf) {
+         cmdbuf.copyImage(src_image, vk::ImageLayout::eTransferSrcOptimal, dst_image,
+@@ -581,6 +603,7 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
+ 
+     const auto download_copy = buffer_copy;
+     buffer_copy.imageSubresource.aspectMask = dst->aspect_mask & ~vk::ImageAspectFlagBits::eStencil;
++    AuditOp(scheduler, "CopyImageWithBuffer", src, *dst); // DS3 port (0259): the upload is the operation
+     scheduler.Record([src_image = src->GetImage(), dst_image = dst->GetImage(),
+                       handle = buffer->Handle(), download_copy,
+                       upload_copy = buffer_copy](vk::CommandBuffer cmdbuf) {
+@@ -652,6 +675,7 @@ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32
+         FlushBarriers();
+     }
+ 
++    AuditOp(scheduler, "CopyMip", src, *dst); // DS3 port (0259)
+     scheduler.Record([src_image = src->GetImage(), dst_image = dst->GetImage(),
+                       image_copy](vk::CommandBuffer cmdbuf) {
+         cmdbuf.copyImage(src_image, vk::ImageLayout::eTransferSrcOptimal, dst_image,
+@@ -666,6 +690,7 @@ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32
+ }
+ 
+ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
++    const Ds3PassAudit::SiteScope audit_site{"CopyColorAndDepth"}; // DS3 port (0259): names the copy it delegates
+     Ds3Depth1080Transfer("colour and depth copy", src, dst);
+     if (src->info.num_samples == 1 && dst->info.num_samples == 1) {
+         if (instance.IsMaintenance8Supported() ||
+@@ -734,6 +759,7 @@ void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst,
+         .extent = {dst->info.size.width, dst->info.size.height, 1},
+     };
+ 
++    AuditOp(scheduler, "CopyDepthStencil", src, *dst); // DS3 port (0259)
+     scheduler.Record([src_image = src->GetImage(), dst_image = dst->GetImage(),
+                       region](vk::CommandBuffer cmdbuf) {
+         cmdbuf.copyImage(src_image, vk::ImageLayout::eTransferSrcOptimal, dst_image,
+@@ -783,6 +809,7 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
+             .dstOffset = {0, 0, 0},
+             .extent = {src->info.size.width, src->info.size.height, 1},
+         };
++        AuditOp(scheduler, "ResolveImage", src, *dst); // DS3 port (0259): one sample, a copy
+         scheduler.Record([src_image = src->GetImage(), dst_image = dst->GetImage(),
+                           region](vk::CommandBuffer cmdbuf) {
+             cmdbuf.copyImage(src_image, vk::ImageLayout::eTransferSrcOptimal, dst_image,
+@@ -806,6 +833,7 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
+             .dstOffset = {0, 0, 0},
+             .extent = {src->info.size.width, src->info.size.height, 1},
+         };
++        AuditOp(scheduler, "ResolveImage", src, *dst); // DS3 port (0259)
+         scheduler.Record([src_image = src->GetImage(), dst_image = dst->GetImage(),
+                           region](vk::CommandBuffer cmdbuf) {
+             cmdbuf.resolveImage(src_image, vk::ImageLayout::eTransferSrcOptimal, dst_image,
+@@ -845,6 +873,7 @@ void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRang
+         .baseArrayLayer = range.base.layer,
+         .layerCount = range.extent.layers,
+     };
++    AuditOp(scheduler, "ClearImage", nullptr, *dst); // DS3 port (0259)
+     scheduler.Record([image = dst->GetImage(), color = clear_value.color,
+                       vk_range](vk::CommandBuffer cmdbuf) {
+         cmdbuf.clearColorImage(image, vk::ImageLayout::eTransferDstOptimal, color, vk_range);
+@@ -873,6 +902,7 @@ void Runtime::ClearImageAsUpload(VideoCore::Image* dst, const vk::ClearColorValu
+         .baseArrayLayer = 0,
+         .layerCount = 1,
+     };
++    AuditOp(scheduler, "ClearImageAsUpload", nullptr, *dst); // DS3 port (0259)
+     scheduler.Record([image = dst->GetImage(), color, range](vk::CommandBuffer cmdbuf) {
+         cmdbuf.clearColorImage(image, vk::ImageLayout::eTransferDstOptimal, color, range);
+     });
+@@ -940,6 +970,7 @@ void Runtime::WidenBacking(VideoCore::Image* image, vk::Format view_format) {
+                            std::max(image_ci.extent.height >> mip, 1u),
+                            std::max(image_ci.extent.depth >> mip, 1u)},
+             };
++            AuditOp(scheduler, "WidenBacking", image, *image); // DS3 port (0259)
+             scheduler.Record([src, dst, region](vk::CommandBuffer cmdbuf) {
+                 cmdbuf.copyImage(src, vk::ImageLayout::eTransferSrcOptimal, dst,
+                                  vk::ImageLayout::eTransferDstOptimal, region);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h
+index 37478c3..c8ed7a4 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h
+@@ -64,6 +64,8 @@ public:
+     class TransferMark {
+     public:
+         TransferMark(Runtime& runtime, const char* what, const VideoCore::Image& image);
++        /// DS3 port (0259): the same for an image known by its info only (the tile manager's dispatches).
++        TransferMark(Runtime& runtime, const char* what, const VideoCore::ImageInfo& info);
+         ~TransferMark();
+         TransferMark(const TransferMark&) = delete;
+         TransferMark& operator=(const TransferMark&) = delete;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp
+index cabdb0f..ff1b7dd 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
++#include "video_core/renderer_vulkan/vk_ds3_pass_audit.h"
+ #include "video_core/renderer_vulkan/vk_scene_resolution.h"
+ #include <memory>
+ #include <unordered_set>
+@@ -274,6 +275,7 @@ void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native) {
+         // Nearest preserves depth/stencil and avoids assuming linear blit support for
+         // integer G-buffer formats. FSR reconstructs color at the HDR scene boundary.
+         scheduler.Record([src,dst,region](vk::CommandBuffer cmd) {
++            Ds3PassAudit::TagNext(cmd, "SceneTargets::Copy blit"); // DS3 port (0259, DS3_PASS_AUDIT)
+             cmd.blitImage(src, vk::ImageLayout::eTransferSrcOptimal, dst,
+                           vk::ImageLayout::eTransferDstOptimal, region, vk::Filter::eNearest);
+         });
+@@ -533,6 +535,7 @@ void SceneTargets::WidenFor(Entry& e, const VideoCore::Image& original, vk::Form
+                 .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                 .extent = extent,
+             };
++            Ds3PassAudit::TagNext(cmd, "SceneTargets::WidenFor copy"); // DS3 port (0259, DS3_PASS_AUDIT)
+             cmd.copyImage(src, vk::ImageLayout::eTransferSrcOptimal, dst,
+                           vk::ImageLayout::eTransferDstOptimal, region);
+         }
+diff --git a/gpu/shadps4/video_core/texture_cache/image.cpp b/gpu/shadps4/video_core/texture_cache/image.cpp
+index ec47d2e..02897f9 100644
+--- a/gpu/shadps4/video_core/texture_cache/image.cpp
++++ b/gpu/shadps4/video_core/texture_cache/image.cpp
+@@ -10,6 +10,7 @@
+ #include <vector>
+ #include "common/assert.h"
+ #include "video_core/renderer_vulkan/liverpool_to_vk.h"
++#include "video_core/renderer_vulkan/vk_ds3_pass_audit.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_runtime.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+@@ -94,6 +95,7 @@ static vk::FormatFeatureFlags2 FormatFeatureFlags(const vk::ImageUsageFlags usag
+ UniqueImage::~UniqueImage() {
+     if (image) {
+         BbStats::vk_image_bytes.fetch_sub(size_bytes, std::memory_order_relaxed);
++        Ds3PassAudit::ForgetImage(static_cast<VkImage>(image)); // DS3 port (0259): nothing when the audit is off
+         vmaDestroyImage(allocator, image, allocation);
+     }
+ }
+@@ -101,6 +103,7 @@ UniqueImage::~UniqueImage() {
+ void UniqueImage::Destroy() {
+     if (image) {
+         BbStats::vk_image_bytes.fetch_sub(size_bytes, std::memory_order_relaxed);
++        Ds3PassAudit::ForgetImage(static_cast<VkImage>(image)); // DS3 port (0259)
+         vmaDestroyImage(allocator, image, allocation);
+         image = vk::Image{};
+         allocation = {};
+@@ -155,6 +158,12 @@ void UniqueImage::Create(const vk::ImageCreateInfo& create_ci, std::span<const v
+     image = vk::Image{unsafe_image};
+     size_bytes = alloc_info.size;
+     BbStats::vk_image_bytes.fetch_add(size_bytes, std::memory_order_relaxed);
++    // DS3 port (0259, DS3_PASS_AUDIT): its format and size for the image operations' bytes and coverage.
++    if (Ds3PassAudit::On()) [[unlikely]] {
++        Ds3PassAudit::NoteImage(unsafe_image, u32(image_ci_unsafe.format), image_ci_unsafe.extent.width,
++                                image_ci_unsafe.extent.height, image_ci_unsafe.extent.depth,
++                                image_ci_unsafe.mipLevels, image_ci_unsafe.arrayLayers);
++    }
+ }
+ 
+ // bbport BB_IMAGE_FORMAT_LIST. Every image is created with MUTABLE_FORMAT, because a guest texture
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index 96dcf98..387ddaf 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -26,6 +26,7 @@
+ #include "core/memory.h"
+ #include "video_core/buffer_cache/buffer_cache.h"
+ #include "video_core/page_manager.h"
++#include "video_core/renderer_vulkan/vk_ds3_pass_audit.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_runtime.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+@@ -520,6 +521,7 @@ TextureCache::FillClear TextureCache::ClearFilledOne(ImageId image_id, u64 size,
+     image.tex_home_stamp = u32(std::chrono::duration_cast<std::chrono::seconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch())
+                                    .count()) | 1u;
++    const Ds3PassAudit::CallerScope audit_caller{"ClearFilledOne"}; // DS3 port (0259)
+     runtime.ClearImageAsUpload(&image, color);
+     return FillClear::Cleared;
+ }
+@@ -599,6 +601,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
+         new_image.flags &= ~ImageFlagBits::Dirty;
+         // When creating a depth buffer through overlap resolution don't clear it on first use.
+         new_image.info.meta_info.htile_clear_mask = 0;
++        const Ds3PassAudit::CallerScope audit_caller{"ResolveDepthOverlap"}; // DS3 port (0259)
+         runtime.CopyColorAndDepth(&cache_image, &new_image);
+ 
+         // Free the cache image.
+@@ -830,6 +833,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
+                 // We need to have a larger, already allocated image to copy this one into
+                 if (merged_image_id) {
+                     auto& merged_image = slot_images[merged_image_id];
++                    const Ds3PassAudit::CallerScope audit_caller{"ResolveOverlap"}; // DS3 port (0259)
+                     runtime.CopyMip(&cache_image, &merged_image, mip, slice);
+                     FreeImage(cache_image_id);
+                 }
+@@ -848,6 +852,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
+     auto& new_image = slot_images[new_image_id];
+ 
+     RefreshImage(new_image);
++    const Ds3PassAudit::CallerScope audit_caller{"ExpandImage"}; // DS3 port (0259)
+     runtime.CopyImage(&src_image, &new_image);
+ 
+     if (src_image.binding.is_bound || src_image.binding.is_target) {
+diff --git a/gpu/shadps4/video_core/texture_cache/tile_manager.cpp b/gpu/shadps4/video_core/texture_cache/tile_manager.cpp
+index 79c88ec..7fb055d 100644
+--- a/gpu/shadps4/video_core/texture_cache/tile_manager.cpp
++++ b/gpu/shadps4/video_core/texture_cache/tile_manager.cpp
+@@ -1,6 +1,9 @@
+ // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <optional>
++
++#include "video_core/renderer_vulkan/vk_ds3_pass_audit.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_runtime.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+@@ -258,6 +261,13 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer*
+     const auto staging = runtime.GetStagingPool().Request(bytes, MemoryType::DeviceLocal);
+ 
+     scheduler.EndRendering();
++    // DS3 port (0259, DS3_PASS_AUDIT=1|2 with BB_GPU_PROFILE): the detile dispatch gets a profiler label of its own,
++    // "detile <format> <w>x<h>" (before, whatever label came before it held it: the 0.345 ms "post disp 1" of
++    // out/analysis/fable_audit_and_push.md 1.1). One more timestamp each, so only under the audit.
++    std::optional<Vulkan::Runtime::TransferMark> audit_mark;
++    if (Ds3PassAudit::On()) [[unlikely]] {
++        audit_mark.emplace(runtime, "detile", info);
++    }
+     runtime.FlushBarriers();
+ 
+     const vk::DescriptorBufferInfo tiled_buffer_info{
+@@ -331,6 +341,11 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
+ 
+     runtime.DownloadImage(&in_image, staging.buffer, buffer_copies);
+     runtime.FlushBarriers();
++    // DS3 port (0259, DS3_PASS_AUDIT=1|2 with BB_GPU_PROFILE): the tile dispatch gets a label of its own, "tile ...".
++    std::optional<Vulkan::Runtime::TransferMark> audit_mark;
++    if (Ds3PassAudit::On()) [[unlikely]] {
++        audit_mark.emplace(runtime, "tile", info);
++    }
+ 
+     const vk::DescriptorBufferInfo tiled_buffer_info{
+         .buffer = out_buffer->Handle(),
+diff --git a/tools/android/build_turnip_android.sh b/tools/android/build_turnip_android.sh
+old mode 100755
+new mode 100644
+index c5addf3..a836be0
+--- a/tools/android/build_turnip_android.sh
++++ b/tools/android/build_turnip_android.sh
+@@ -8,6 +8,8 @@
+ # (in-process opaque-fd timelines for lsfg-vk). 0005 and 0007 (X11 software WSI) are Linux-only
+ # and are not applied. Patches that do not apply as they are live in mesa-patches/android/ and
+ # replace their namesake.
++# DS3 port (0259): main also takes android/0012, the measurement switches TU_DS3_NO_PUSH_PREFETCH and
++# TU_DS3_BASE_MASK (both off by default; one "Turnip DS3 switches" line on stderr names the build).
+ # Output: out/bionic/turnip-<variant>/{libvulkan_freedreno.so,BUILD-INFO.json}
+ # Packaging: release_turnip_android.py.
+ set -euo pipefail
+@@ -24,7 +26,8 @@ case $variant in
+                0008-vulkan-in-process-opaque-fd-for-emulated-timelines.patch
+                0009-tu-kgsl-wake-pending-syncobj-waits-on-any-device-submit.patch
+                0010-android-stub-lazy-hw_get_module-without-libhardware-needed.patch
+-               0011-vulkan-android-export-the-icd-entry-points.patch)
++               0011-vulkan-android-export-the-icd-entry-points.patch
++               0012-tu-ds3-measurement-switches.patch)
+         pre=() ;;
+     gen8)
+         repo=https://github.com/whitebelyash/mesa-unified.git
+diff --git a/tools/android/mesa-patches/android/0012-tu-ds3-measurement-switches.patch b/tools/android/mesa-patches/android/0012-tu-ds3-measurement-switches.patch
+new file mode 100644
+index 0000000..9c45df4
+--- /dev/null
++++ b/tools/android/mesa-patches/android/0012-tu-ds3-measurement-switches.patch
+@@ -0,0 +1,267 @@
++From: DS3 port
++Subject: [PATCH] tu: DS3 measurement switches TU_DS3_NO_PUSH_PREFETCH and TU_DS3_BASE_MASK
++
++Two switches for measuring the GPU cost of a descriptor push (DS3 port 0259), both off by
++default and read once at device creation; one line on stderr and in logcat names the build and
++both values ("Turnip DS3 switches (0259 build, ...)").
++
++TU_DS3_NO_PUSH_PREFETCH=1: a graphics pipeline's descriptor prefetch list (CP_LOAD_STATE6 with
++SS6_BINDLESS, the DESC_SETS_LOAD draw state) leaves out push descriptor sets. Only A6XX builds
++the list (A7XX pipelines have none, as the blob), so on A7XX nothing changes.
++
++TU_DS3_BASE_MASK=1 (A6XX, A7XX): the graphics DESC_SETS state's SP_UPDATE_CNTL invalidates only
++the bindless bases changed since the last full mask in sysmem rendering; GMEM and binning keep
++the full mask (CP_COND_REG_EXEC on the render mode), and the first state of a command buffer or
++one emitted with all draw states is full.
++
++Local patch, not upstream.
++---
++diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
++index 4eacd2f..4e658cb 100644
++--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
+++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
++@@ -4772,6 +4772,39 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
++    uint32_t sp_bindless_base_reg, hlsq_bindless_base_reg;
++    struct tu_cs *cs, state_cs;
++ 
+++   /* DS3 port (TU_DS3_BASE_MASK=1, a measurement switch, off by default; tu_device.h): graphics
+++    * invalidates only the bindless bases changed since the last full mask, not all of them. The
+++    * mask is the union of the changes since that full mask, so it stays right when the firmware
+++    * never runs a DESC_SETS state that a later one replaces. Full masks: the first state of a
+++    * command buffer, a state emitted with all draw states (a pass's first draw, after a clear's 3D
+++    * path or a secondary), and always in GMEM and binning, whose per-tile replays do not follow the
+++    * recording order (CP_COND_REG_EXEC on the render mode, as the rasterizer state does for
+++    * binning in tu_pipeline.cc). The SP_UPDATE_CNTL write becomes two conditional ones: 8 dwords
+++    * more.
+++    */
+++   const bool ds3_mask = CHIP <= A7XX && bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS &&
+++                         cmd->device->ds3_base_mask;
+++   const uint32_t ds3_gfx_all = CHIP == A6XX ? 0x1f : 0xff;
+++   uint32_t ds3_gfx = ds3_gfx_all;
+++   if (ds3_mask) {
+++      struct tu_cmd_state *st = &cmd->state;
+++      uint32_t changed = 0;
+++      for (unsigned i = 0; i < MAX_SETS; i++) {
+++         if (descriptors_state->set_iova[i] != st->ds3_gfx_base_iova[i])
+++            changed |= 1u << i;
+++      }
+++      memcpy(st->ds3_gfx_base_iova, descriptors_state->set_iova, sizeof(st->ds3_gfx_base_iova));
+++      if (!st->ds3_gfx_base_valid || (st->dirty & TU_CMD_DIRTY_DRAW_STATE)) {
+++         st->ds3_gfx_base_valid = true;
+++         st->ds3_gfx_base_changed = 0;
+++         st->ds3_desc_sets_partial = false;
+++      } else {
+++         st->ds3_gfx_base_changed |= changed;
+++         ds3_gfx = st->ds3_gfx_base_changed & ds3_gfx_all;
+++         st->ds3_desc_sets_partial = true;
+++      }
+++   }
+++
++    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
++       sp_bindless_base_reg = __SP_GFX_BINDLESS_BASE_DESCRIPTOR<CHIP>(0, {}).reg;
++       hlsq_bindless_base_reg = REG_A6XX_HLSQ_BINDLESS_BASE(0);
++@@ -4784,12 +4817,14 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
++          cmd->state.desc_sets =
++             tu_cs_draw_state(&cmd->sub_cs, &state_cs,
++                              2 + 2 * bindless_pkt_size +
++-                             (descriptors_state->max_dynamic_offset_size ? 6 : 0));
+++                             (descriptors_state->max_dynamic_offset_size ? 6 : 0) +
+++                             (ds3_mask ? 8 : 0));
++       } else {
++          cmd->state.desc_sets =
++             tu_cs_draw_state(&cmd->sub_cs, &state_cs,
++                              2 + bindless_pkt_size +
++-                             (descriptors_state->max_dynamic_offset_size ? 3 : 0));
+++                             (descriptors_state->max_dynamic_offset_size ? 3 : 0) +
+++                             (ds3_mask ? 8 : 0));
++       }
++       cs = &state_cs;
++    } else {
++@@ -4823,10 +4858,21 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
++       }
++    }
++ 
++-   tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
++-      .cs_bindless = bind_point == VK_PIPELINE_BIND_POINT_COMPUTE ? CHIP == A6XX ? 0x1f : 0xff : 0,
++-      .gfx_bindless = bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS ? CHIP == A6XX ? 0x1f : 0xff : 0,
++-   ));
+++   if (ds3_mask) {
+++      /* DS3 port (TU_DS3_BASE_MASK): the partial mask in sysmem, the full one in GMEM and binning. */
+++      tu_cond_exec_start(cs, CP_COND_EXEC_0_RENDER_MODE_SYSMEM);
+++      tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP, .gfx_bindless = ds3_gfx));
+++      tu_cond_exec_end(cs);
+++      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
+++                             CP_COND_REG_EXEC_0_GMEM | CP_COND_REG_EXEC_0_BINNING);
+++      tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP, .gfx_bindless = ds3_gfx_all));
+++      tu_cond_exec_end(cs);
+++   } else {
+++      tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
+++         .cs_bindless = bind_point == VK_PIPELINE_BIND_POINT_COMPUTE ? CHIP == A6XX ? 0x1f : 0xff : 0,
+++         .gfx_bindless = bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS ? CHIP == A6XX ? 0x1f : 0xff : 0,
+++      ));
+++   }
++ 
++    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
++       assert(cs->cur == cs->end); /* validate draw state size */
++@@ -8799,6 +8845,12 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
++    if (dirty & TU_CMD_DIRTY_SHADER_CONSTS)
++       cmd->state.shader_const = tu_emit_consts<CHIP>(cmd, false);
++ 
+++   /* DS3 port (TU_DS3_BASE_MASK): a DESC_SETS state with a partial mask is not re-emitted as it is
+++    * with all draw states (what ran before it may differ): it is rebuilt, with the full mask.
+++    */
+++   if ((dirty & TU_CMD_DIRTY_DRAW_STATE) && cmd->state.ds3_desc_sets_partial)
+++      dirty |= TU_CMD_DIRTY_DESC_SETS;
+++
++    if (dirty & TU_CMD_DIRTY_DESC_SETS)
++       tu6_emit_descriptor_sets<CHIP>(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
++ 
++diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
++index 14c38d7..6be2908 100644
++--- a/src/freedreno/vulkan/tu_cmd_buffer.h
+++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
++@@ -544,6 +544,16 @@ struct tu_cmd_state
++    struct tu_draw_state desc_sets;
++    struct tu_draw_state load_state;
++    struct tu_draw_state compute_load_state;
+++
+++   /* DS3 port (TU_DS3_BASE_MASK=1, a measurement switch; tu_device.h): the graphics bindless
+++    * bases of the last DESC_SETS state, the bases changed since its last full SP_UPDATE_CNTL
+++    * mask, and whether desc_sets carries a partial mask (rebuilt before it is re-emitted with
+++    * all draw states).
+++    */
+++   uint64_t ds3_gfx_base_iova[MAX_SETS];
+++   uint32_t ds3_gfx_base_changed;
+++   bool ds3_gfx_base_valid;
+++   bool ds3_desc_sets_partial;
++    struct tu_draw_state prim_order_gmem;
++ 
++    struct tu_draw_state vs_params;
++diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
++index efbf83b..475e0ae 100644
++--- a/src/freedreno/vulkan/tu_device.cc
+++++ b/src/freedreno/vulkan/tu_device.cc
++@@ -2900,6 +2900,32 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
++    device->physical_device = physical_device;
++    device->device_idx = device->physical_device->device_count++;
++ 
+++   /* DS3 port: the measurement switches (tu_device.h), with one line on stderr (the game's log)
+++    * and in logcat at every device creation, also when they are off: it names this build.
+++    */
+++   {
+++      const char *prefetch = getenv("TU_DS3_NO_PUSH_PREFETCH");
+++      const char *mask = getenv("TU_DS3_BASE_MASK");
+++      const bool a6xx = physical_device->info->chip == 6;
+++      device->ds3_no_push_prefetch = prefetch && prefetch[0] == '1';
+++      device->ds3_base_mask = mask && mask[0] == '1' && physical_device->info->chip <= 7;
+++      char line[512];
+++      snprintf(line, sizeof(line),
+++               "Turnip DS3 switches (0259 build, Mesa 35b085c, a%dxx): TU_DS3_NO_PUSH_PREFETCH=%d (%s), "
+++               "TU_DS3_BASE_MASK=%d (%s)",
+++               physical_device->info->chip, device->ds3_no_push_prefetch ? 1 : 0,
+++               !device->ds3_no_push_prefetch ? "off"
+++               : a6xx ? "graphics pipelines prefetch no push-set descriptors"
+++                      : "on, but a7xx pipelines have no prefetch list: nothing changes",
+++               device->ds3_base_mask ? 1 : 0,
+++               device->ds3_base_mask ? "SP_UPDATE_CNTL invalidates only the graphics bindless bases "
+++                                       "changed since the last full mask, in sysmem rendering"
+++                                     : "off");
+++      fprintf(stderr, "%s\n", line);
+++      fflush(stderr);
+++      mesa_logi("%s", line);
+++   }
+++
++    result = tu_drm_device_init(device);
++    if (result != VK_SUCCESS) {
++       vk_free(&device->vk.alloc, device);
++diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
++index 5ef943a..59f3eb7 100644
++--- a/src/freedreno/vulkan/tu_device.h
+++++ b/src/freedreno/vulkan/tu_device.h
++@@ -320,6 +320,15 @@ struct tu_device
++    uint32_t device_idx;
++    int fd;
++ 
+++   /* DS3 port: measurement switches, off by default (environment, read once in tu_CreateDevice).
+++    * TU_DS3_NO_PUSH_PREFETCH=1: graphics pipelines get no descriptor prefetch for push descriptor
+++    * sets (tu_pipeline.cc, tu6_ds3_skip_prefetch). TU_DS3_BASE_MASK=1: SP_UPDATE_CNTL invalidates
+++    * only the graphics bindless bases that changed, in sysmem rendering (tu_cmd_buffer.cc,
+++    * tu6_emit_descriptor_sets).
+++    */
+++   bool ds3_no_push_prefetch;
+++   bool ds3_base_mask;
+++
++    struct ir3_compiler *compiler;
++ 
++    /* Backup in-memory cache to be used if the app doesn't provide one */
++diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
++index c05ffc4..efc2713 100644
++--- a/src/freedreno/vulkan/tu_pipeline.cc
+++++ b/src/freedreno/vulkan/tu_pipeline.cc
++@@ -53,8 +53,25 @@ emit_load_state(struct tu_cs *cs, unsigned opcode, enum a6xx_state_type st,
++    tu_cs_emit_qw(cs, offset | (base << 28));
++ }
++ 
+++/* DS3 port (TU_DS3_NO_PUSH_PREFETCH=1, a measurement switch, off by default; tu_device.h): a
+++ * graphics pipeline's prefetch list leaves out the push descriptor sets, so a push no longer runs
+++ * it at the next draw. Correctness does not depend on the list: it only fills the descriptor
+++ * cache ahead, and a shader's bindless access fetches the descriptor itself when it is not there
+++ * (the binning pass never runs the list, see tu_cs_emit_draw_state; variable-count bindings and
+++ * descriptors past 1023 are never in it; A7XX pipelines have no list at all). Compute pipelines
+++ * keep theirs.
+++ */
+++static bool
+++tu6_ds3_skip_prefetch(const struct tu_device *device, const struct tu_pipeline *pipeline,
+++                      const struct tu_descriptor_set_layout *set_layout)
+++{
+++   return device->ds3_no_push_prefetch && pipeline->type != TU_PIPELINE_COMPUTE &&
+++          (set_layout->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR);
+++}
+++
++ static unsigned
++-tu6_load_state_size(struct tu_pipeline *pipeline,
+++tu6_load_state_size(struct tu_device *device,
+++                    struct tu_pipeline *pipeline,
++                     struct tu_pipeline_layout *layout)
++ {
++    const unsigned load_state_size = 4;
++@@ -64,6 +81,8 @@ tu6_load_state_size(struct tu_pipeline *pipeline,
++          continue;
++ 
++       struct tu_descriptor_set_layout *set_layout = layout->set[i].layout;
+++      if (tu6_ds3_skip_prefetch(device, pipeline, set_layout))
+++         continue;
++       for (unsigned j = 0; j < set_layout->binding_count; j++) {
++          struct tu_descriptor_set_binding_layout *binding = &set_layout->binding[j];
++          unsigned count = 0;
++@@ -118,7 +137,7 @@ tu6_emit_load_state(struct tu_device *device,
++                     struct tu_pipeline *pipeline,
++                     struct tu_pipeline_layout *layout)
++ {
++-   unsigned size = tu6_load_state_size(pipeline, layout);
+++   unsigned size = tu6_load_state_size(device, pipeline, layout);
++    if (size == 0)
++       return;
++ 
++@@ -146,6 +165,8 @@ tu6_emit_load_state(struct tu_device *device,
++          continue;
++ 
++       struct tu_descriptor_set_layout *set_layout = layout->set[i].layout;
+++      if (tu6_ds3_skip_prefetch(device, pipeline, set_layout))
+++         continue;
++       for (unsigned j = 0; j < set_layout->binding_count; j++) {
++          struct tu_descriptor_set_binding_layout *binding = &set_layout->binding[j];
++          unsigned base = i;
++@@ -1476,10 +1497,10 @@ tu_pipeline_allocate_cs(struct tu_device *dev,
++       if (set_combined_state(builder, pipeline,
++                              VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT |
++                              VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT)) {
++-         size += tu6_load_state_size(pipeline, layout);
+++         size += tu6_load_state_size(dev, pipeline, layout);
++       }
++    } else {
++-      size += tu6_load_state_size(pipeline, layout);
+++      size += tu6_load_state_size(dev, pipeline, layout);
++    }
++ 
++    /* Allocate the space for the pipeline out of the device's RO suballocator.

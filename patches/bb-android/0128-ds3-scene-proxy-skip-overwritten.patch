@@ -1,0 +1,232 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 05ebf6b..799f4ab 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1728,6 +1728,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+         static const char* scene_debug = std::getenv("BB_SCENE_DEBUG");
+         scene_debug_frame = scene_debug && std::remove(scene_debug) == 0;
+         scene_targets->debug = scene_debug_frame;
++        scene_targets->Report(); // DS3 port: resolves and fills, about every 300 frames
+     }
+     bind_prepared = used_prepared;
+     motion_draw = pipeline->GetGraphicsKey().motion_vectors;
+@@ -4268,7 +4269,9 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
+         attachment.is_clear = is_clear;
+ 
+         if (reduced) {
+-            const auto target = scene_targets->Attachment(image_id, desc.view_info);
++            // DS3 port: a fast-cleared target is cleared whole by the pass (the render area is
++            // the proxy's size): its proxy needs no fill first.
++            const auto target = scene_targets->Attachment(image_id, desc.view_info, is_clear);
+             attachment.image_view = target.view;
+             attachment.image_layout = target.layout;
+         }
+@@ -4343,7 +4346,12 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
+         }
+ 
+         if (reduced) {
+-            const auto target = scene_targets->Attachment(image_id, desc.view_info);
++            // DS3 port: every aspect of the image cleared as the pass begins: no fill first.
++            const bool depth_aspect = bool(image.aspect_mask & vk::ImageAspectFlagBits::eDepth);
++            const bool stencil_aspect = bool(image.aspect_mask & vk::ImageAspectFlagBits::eStencil);
++            const bool cleared = (!depth_aspect || (attachment.has_depth && attachment.depth_clear)) &&
++                                 (!stencil_aspect || (attachment.has_stencil && attachment.stencil_clear));
++            const auto target = scene_targets->Attachment(image_id, desc.view_info, cleared);
+             attachment.image_view = target.view;
+             attachment.image_layout = target.layout;
+         }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+index f8cb698..a8ff904 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+@@ -340,6 +340,20 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
+     scheduler.EndRendering();
+     const TransferMark mark{*this, "image upload", *dst};
+ 
++    // DS3 port: a level uploaded whole (every aspect and layer) replaces any newer content of its
++    // scene proxy: no resolve to the native size before the upload overwrites it.
++    if (scene_targets && dst->scene_proxy) {
++        for (const auto& copy : upload_copies) {
++            const auto& sub = copy.imageSubresource;
++            const u32 width = std::max(1u, dst->info.size.width >> sub.mipLevel);
++            const u32 height = std::max(1u, dst->info.size.height >> sub.mipLevel);
++            if (copy.imageOffset == vk::Offset3D{} && copy.imageExtent.width >= width &&
++                copy.imageExtent.height >= height && sub.baseArrayLayer == 0 &&
++                sub.layerCount >= dst->info.resources.layers && sub.aspectMask == dst->aspect_mask) {
++                scene_targets->NativeOverwrite(*dst, sub.mipLevel);
++            }
++        }
++    }
+     bool needs_flush =
+         Transit(dst, vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eCopy,
+                 vk::AccessFlagBits2::eTransferWrite);
+@@ -780,6 +794,14 @@ void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRang
+                          const vk::ClearValue& clear_value) {
+     scheduler.EndRendering();
+ 
++    // DS3 port: levels cleared whole (color: every layer) replace any newer proxy content.
++    if (scene_targets && dst->scene_proxy && range.base.layer == 0 &&
++        range.extent.layers >= dst->info.resources.layers &&
++        dst->aspect_mask == vk::ImageAspectFlagBits::eColor) {
++        for (u32 level = range.base.level; level < range.base.level + range.extent.levels; ++level) {
++            scene_targets->NativeOverwrite(*dst, level);
++        }
++    }
+     const bool needs_flush =
+         Transit(dst, vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eClear,
+                 vk::AccessFlagBits2::eTransferWrite, range);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp
+index f1e604a..a71e4b9 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp
+@@ -26,6 +26,8 @@ SceneTargets::SceneTargets(const Instance& i, Scheduler& s, Runtime& r, Lookup g
+     runtime.scene_targets = this;
+     const char* force = std::getenv("BB_SCENE_STENCIL_BITS");
+     force_stencil_bits = force && force[0] == '1';
++    const char* skip = std::getenv("BB_SCENE_SKIP_OVERWRITTEN");
++    skip_overwritten = !(skip && skip[0] == '0');
+     CreateResampleResources();
+ }
+ SceneTargets::~SceneTargets() {
+@@ -165,6 +167,34 @@ void SceneTargets::NativeAccess(VideoCore::Image& image, vk::AccessFlags2 access
+         if (access & writes) entry.state.NativeWrite();
+     }
+ }
++void SceneTargets::NativeOverwrite(VideoCore::Image& image, u32 level) {
++    if (copying || !image.scene_proxy || !skip_overwritten) return;
++    const auto it = entries.find(Key(image.image_uid, level));
++    if (it == entries.end()) return;
++    auto& state = it->second->state;
++    // The resolve NativeAccess would record next is overwritten whole by the write that follows:
++    // the native image would hold the write's content either way. The proxy is filled again from
++    // it when a pass draws into it next.
++    if (state.dirty) ++counts.resolves_skipped;
++    state.NativeWrite();
++}
++void SceneTargets::Report() {
++    if (++report_frames < 300) return;
++    const auto c = counts;
++    counts = {};
++    report_frames = 0;
++    if (!Reduced() || (!c.resolves && !c.fills && !c.resolves_skipped && !c.fills_skipped &&
++                       !c.fetches)) {
++        return;
++    }
++    static u32 told = 0;
++    if (told++ >= 64) return;
++    std::printf("Scene proxies (300 frames, %ux%u): %.1f resolves and %.1f fills per frame; left "
++                "out: %.1f resolves (native overwritten), %.1f fills (pass cleared); %.1f compute "
++                "texel-load bindings per frame read a proxy\n",
++                size.width, size.height, c.resolves / 300.0, c.fills / 300.0,
++                c.resolves_skipped / 300.0, c.fills_skipped / 300.0, c.fetches / 300.0);
++}
+ void SceneTargets::Transition(Entry& e, vk::ImageAspectFlags aspect, vk::ImageLayout layout,
+                                vk::PipelineStageFlags2 stages, vk::AccessFlags2 access) {
+     scheduler.EndRendering();
+@@ -183,6 +213,7 @@ void SceneTargets::Transition(Entry& e, vk::ImageAspectFlags aspect, vk::ImageLa
+ void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native) {
+     copying = true;
+     scheduler.EndRendering();
++    ++(to_native ? counts.resolves : counts.fills);
+     const Runtime::TransferMark mark{runtime, to_native ? "scene proxy resolve" : "scene proxy fill",
+                                      original};
+     if (debug) {
+@@ -419,13 +450,23 @@ vk::Pipeline SceneTargets::ResamplePipeline(vk::Format format, bool stencil) {
+     resample_pipelines.emplace_back(key, std::move(pipeline));
+     return result;
+ }
+-SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level) {
++void SceneTargets::Fill(Entry& e, VideoCore::Image& original, bool cleared) {
++    if (cleared && skip_overwritten) {
++        // DS3 port: the pass about to begin clears the whole proxy (every aspect): a fill would
++        // be overwritten before anything reads it.
++        ++counts.fills_skipped;
++        e.state.CopiedToProxy();
++        return;
++    }
++    Copy(e, original, false);
++}
++SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level, bool cleared) {
+     auto& original = *lookup(id, 0);
+     const u64 key = Key(original.image_uid, level);
+     // A draw has up to six targets, mostly the same as the previous draw's.
+     for (const auto& [recent_key, recent_entry] : recent) {
+         if (recent_entry && recent_key == key) {
+-            if (!recent_entry->state.valid) Copy(*recent_entry, original, false);
++            if (!recent_entry->state.valid) Fill(*recent_entry, original, cleared);
+             return *recent_entry;
+         }
+     }
+@@ -446,7 +487,7 @@ SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level) {
+         tracked.insert(original.image_uid);
+     }
+     recent[recent_next++ % recent.size()] = {key, entry.get()};
+-    if (!entry->state.valid) Copy(*entry, original, false);
++    if (!entry->state.valid) Fill(*entry, original, cleared);
+     return *entry;
+ }
+ vk::ImageView SceneTargets::View(Entry& e, const VideoCore::Image& original,
+@@ -465,9 +506,9 @@ vk::ImageView SceneTargets::View(Entry& e, const VideoCore::Image& original,
+     return result;
+ }
+ SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
+-                                               const VideoCore::ImageViewInfo& info) {
++                                               const VideoCore::ImageViewInfo& info, bool cleared) {
+     auto& original = *lookup(id, 0);
+-    auto& e = Get(id, info.range.base.level);
++    auto& e = Get(id, info.range.base.level, cleared);
+     const bool depth = original.info.props.is_depth;
+     const auto layout = depth ? vk::ImageLayout::eDepthStencilAttachmentOptimal
+                               : vk::ImageLayout::eColorAttachmentOptimal;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.h b/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.h
+index c295099..2264709 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.h
+@@ -39,11 +39,19 @@ public:
+         vk::ImageLayout layout;
+         vk::ImageUsageFlags usage;
+     };
+-    Target Attachment(VideoCore::ImageId, const VideoCore::ImageViewInfo&);
++    /// `cleared`: the pass clears the whole attachment (every aspect) as it begins, so a proxy
++    /// that is not current takes no fill from the native image first (DS3 port).
++    Target Attachment(VideoCore::ImageId, const VideoCore::ImageViewInfo&, bool cleared = false);
+     Target Read(VideoCore::ImageId, const VideoCore::ImageViewInfo&,
+                 vk::PipelineStageFlags2 = vk::PipelineStageFlagBits2::eComputeShader,
+                 vk::AccessFlags2 = vk::AccessFlagBits2::eShaderRead);
+     void NativeAccess(VideoCore::Image&, vk::AccessFlags2);
++    /// DS3 port: the native image's `level` is about to be overwritten whole (every aspect and
++    /// layer: an upload of the guest's bytes, a clear): newer proxy content is dropped unresolved
++    /// and the native image is current after the write. Called before the write's Transit.
++    void NativeOverwrite(VideoCore::Image&, u32 level);
++    /// DS3 port: resolves and fills, and those left out, printed about every 300 frames.
++    void Report();
+     /// The proxy of `image` for sampling when it holds the current content (else nullopt: the
+     /// native image is current). Transitions only after other use (attachment, copy).
+     /// Mipmapped targets have one proxy per level: views of one level only.
+@@ -82,7 +90,9 @@ private:
+     static constexpr u64 Key(u64 uid, u32 level) {
+         return uid << 4 | level;
+     }
+-    Entry& Get(VideoCore::ImageId, u32 level = 0);
++    Entry& Get(VideoCore::ImageId, u32 level = 0, bool cleared = false);
++    /// A proxy that is not current takes the native content, unless `cleared` (DS3 port).
++    void Fill(Entry&, VideoCore::Image&, bool cleared);
+     vk::ImageView View(Entry&, const VideoCore::Image&, const VideoCore::ImageViewInfo&);
+     void Copy(Entry&, VideoCore::Image&, bool to_native);
+     // Depth/stencil formats without blit support (D32S8 on RADV) are resampled by a
+@@ -105,6 +115,15 @@ private:
+     std::unordered_set<u64> tracked; ///< uids with proxies
+     bool copying = false;
+     bool force_stencil_bits = false; ///< test the portable resampler on any driver
++    /// DS3 port: BB_SCENE_SKIP_OVERWRITTEN=0 resolves and fills before whole overwrites, as before.
++    bool skip_overwritten = true;
++    struct Counts {
++        u64 resolves = 0, fills = 0;
++        u64 resolves_skipped = 0; ///< newer proxy content dropped: the native level overwritten
++        u64 fills_skipped = 0;    ///< the pass cleared the whole proxy
++        u64 fetches = 0;          ///< compute texel-load bindings that read a proxy
++    } counts;
++    u64 report_frames = 0;
+     u64 generation = 0;
+     mutable std::unordered_map<vk::Format, vk::FormatFeatureFlags> format_features;
+     mutable std::array<vk::FormatFeatureFlags, 256> format_table{};

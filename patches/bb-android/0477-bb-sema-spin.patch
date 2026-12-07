@@ -1,0 +1,116 @@
+bb-android 0477: BB_SEMA_SPIN_US, a short spin before a fast-path semaphore waiter sleeps (test switch, default off; Thor
+GPU lane, 2026-12-07).
+
+Why: the game's job joins (0x2132c20) end in a busy-spin (0x2133070) until every worker has checked in, and the workers
+sleep in sceKernelWaitSema between tasks. In q365t the main thread waited ~1.4 ms a frame in join #2 (0x2388131) and
+~0.4 ms in join #3 (0x23881da) while the GX workers were idle (no worker running in 27% / 77% of those samples): wake
+latency, not work. The main thread's futex wakes cost ~8-9 us of kernel time each (q345t, ~1.3 ms a frame).
+- BB_SEMA_SPIN_US=<us> (1-1000; unset or 0: off, nothing changes): in the fast path (BB_SEMA_FAST=1, the 7xx default),
+  a waiter that must block first spins on its own futex word (yield between loads, the clock read every 64 loads) for up
+  to that long, capped at its timeout. A signal within the spin finds it FW_WAITING: fast_finish hands it the tokens and
+  sees no sleeper, so no futex wake is made, and the waiter returns at once. After the spin it sleeps as before.
+- The contract is unchanged (tokens, FIFO, timeouts, cancel, delete): the spin only delays the FW_WAITING -> FW_SLEEPING
+  step that the existing loop already handles.
+- A wait with a timeout under 4x the spin does not spin (Fable review, docs/analysis/fable_review_sema_spin.md: GO WITH
+  CHANGES). Every 30 s: caught / slept / timed out / not spun, total spin time, and a log2 histogram (<8 us .. >=16 ms)
+  of the blocked time of caught and slept waits ("Runtime: semaphore spin (30 s): ...").
+- Cost: CPU while spinning (watts at a cap; cores taken from other threads while spinning).
+
+diff --git a/src/runtime_sema.c b/src/runtime_sema.c
+index b44ab9f..b29d25d 100644
+--- a/src/runtime_sema.c
++++ b/src/runtime_sema.c
+@@ -101,6 +101,57 @@ static int fast_mode(void) {
+     pthread_mutex_unlock(&lock);
+     return m;
+ }
++/* DS3 port (0477): BB_SEMA_SPIN_US=<us> (default off; 1-1000): a blocked fast-path waiter first spins up to that
++ * long on its own futex word before it sleeps. A signal that comes within the spin finds the waiter still
++ * FW_WAITING, so the signaller makes no futex wake (the main thread's ~8-9 us of kernel time a wake, q345t) and the
++ * waiter runs at once (no wake latency: the game's job joins wait until every worker has checked in, q365t). The
++ * contract is unchanged: the spin only delays the FW_WAITING -> FW_SLEEPING step. It costs CPU while it spins.
++ * A wait with a timeout under 4x the spin does not spin (a short polling wait would become a busy wait; Fable's
++ * review, docs/analysis/fable_review_sema_spin.md). Every 30 s a line counts the blocked waits caught in the spin,
++ * those that slept and those that timed out, the total spin time, and a log2 histogram of the blocked time of
++ * caught and slept waits (from the start of the block to the return). */
++static int64_t sema_spin_ns_v=-1;
++static size_t sema_spin_caught, sema_spin_slept, sema_spin_timedout, sema_spin_skipped;
++static uint64_t sema_spin_total_ns, sema_spin_report_at;
++enum { SPIN_HIST=12 }; /* <8 us, <16, ..., <8 ms, <16 ms, >=16 ms */
++static size_t sema_spin_hist[2][SPIN_HIST];
++static int64_t sema_spin_ns(void) {
++    int64_t v=__atomic_load_n(&sema_spin_ns_v,__ATOMIC_RELAXED);
++    if (v>=0) return v;
++    const char *e=getenv("BB_SEMA_SPIN_US");
++    long us=e ? strtol(e,NULL,10) : 0;
++    if (us<0) us=0;
++    if (us>1000) us=1000;
++    v=(int64_t)us*1000;
++    int64_t expected=-1;
++    if (__atomic_compare_exchange_n(&sema_spin_ns_v,&expected,v,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED) && v)
++        printf("Runtime: semaphores: spin before sleep %ld us (BB_SEMA_SPIN_US)\n",us);
++    return v;
++}
++/* kind: 0 caught in the spin, 1 slept (then signalled), 2 timed out; blocked: ns from the block to the return */
++static void sema_spin_note(int kind,uint64_t blocked,uint64_t spun) {
++    __atomic_add_fetch(kind==0 ? &sema_spin_caught : kind==1 ? &sema_spin_slept : &sema_spin_timedout,1,__ATOMIC_RELAXED);
++    __atomic_add_fetch(&sema_spin_total_ns,spun,__ATOMIC_RELAXED);
++    if (kind<2) {
++        unsigned b=0;
++        for (uint64_t t=blocked/8000; t && b<SPIN_HIST-1; t>>=1) ++b;
++        __atomic_add_fetch(&sema_spin_hist[kind][b],1,__ATOMIC_RELAXED);
++    }
++    const uint64_t now=now_ns();
++    uint64_t at=__atomic_load_n(&sema_spin_report_at,__ATOMIC_RELAXED);
++    if (!at) { __atomic_compare_exchange_n(&sema_spin_report_at,&at,now+30000000000ull,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED); return; }
++    if (now<at || !__atomic_compare_exchange_n(&sema_spin_report_at,&at,now+30000000000ull,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) return;
++    const size_t c=__atomic_exchange_n(&sema_spin_caught,0,__ATOMIC_RELAXED), sl=__atomic_exchange_n(&sema_spin_slept,0,__ATOMIC_RELAXED);
++    const size_t to=__atomic_exchange_n(&sema_spin_timedout,0,__ATOMIC_RELAXED), sk=__atomic_exchange_n(&sema_spin_skipped,0,__ATOMIC_RELAXED);
++    const uint64_t ns=__atomic_exchange_n(&sema_spin_total_ns,0,__ATOMIC_RELAXED);
++    char h[2][160];
++    for (int k=0;k<2;++k) {
++        int o=0;
++        for (int i=0;i<SPIN_HIST;++i) o+=snprintf(h[k]+o,sizeof(h[k])-(size_t)o,"%s%zu",i?" ":"",__atomic_exchange_n(&sema_spin_hist[k][i],0,__ATOMIC_RELAXED));
++    }
++    printf("Runtime: semaphore spin (30 s): %zu blocked waits caught in the spin, %zu slept, %zu timed out, %zu short timed waits not spun; "
++           "spin time %.1f ms; blocked time log2 from <8 us to >=16 ms: caught [%s] slept [%s]\n",c,sl,to,sk,ns/1e6,h[0],h[1]);
++}
+ static FastSema *fast_find(uint32_t id) {
+     if ((id>>FAST_PAGE_BITS)>=FAST_PAGES) return NULL;
+     FastSema **page=__atomic_load_n(&fast_pages[id>>FAST_PAGE_BITS],__ATOMIC_ACQUIRE);
+@@ -185,6 +236,27 @@ static int32_t fast_wait(uint32_t id,int32_t need,uint32_t *timeout,int block) {
+         const int profile=runtime_wait_profiling();
+         const uint64_t wait_start=profile ? runtime_wait_clock() : 0;
+         const struct timespec end={.tv_sec=(time_t)(deadline/1000000000),.tv_nsec=(long)(deadline%1000000000)};
++        const int64_t spin=sema_spin_ns();
++        const int spinning=spin && (!timeout || (uint64_t)*timeout*1000>=4*(uint64_t)spin);
++        uint64_t block_start=0, spun=0;
++        int caught=0;
++        if (spin && !spinning) __atomic_add_fetch(&sema_spin_skipped,1,__ATOMIC_RELAXED);
++        if (spinning) {
++            block_start=now_ns();
++            const uint64_t until=block_start+(uint64_t)spin;
++            unsigned i=0;
++            uint64_t t=block_start;
++            while (__atomic_load_n(&w.state,__ATOMIC_ACQUIRE)==FW_WAITING) {
++#if defined(__aarch64__)
++                __asm__ volatile("yield");
++#elif defined(__x86_64__)
++                __builtin_ia32_pause();
++#endif
++                if ((++i&63)==0 && (t=now_ns())>=until) break;
++            }
++            caught=__atomic_load_n(&w.state,__ATOMIC_ACQUIRE)==FW_DONE;
++            spun=(caught ? now_ns() : t)-block_start;
++        }
+         for (;;) {
+             uint32_t state=__atomic_load_n(&w.state,__ATOMIC_ACQUIRE);
+             if (state==FW_DONE) break;
+@@ -210,6 +282,7 @@ static int32_t fast_wait(uint32_t id,int32_t need,uint32_t *timeout,int block) {
+         }
+         if (profile) runtime_wait_note(2,runtime_wait_clock()-wait_start);
+         result=w.result;
++        if (spinning) sema_spin_note(caught ? 0 : result==ERR(60) ? 2 : 1,now_ns()-block_start,spun);
+         if (timeout) {
+             const uint64_t now=now_ns();
+             *timeout=result ? 0 : (uint32_t)(now>=deadline ? 0 : (deadline-now)/1000);

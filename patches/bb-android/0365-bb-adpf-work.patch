@@ -1,0 +1,281 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Tue, 01 Dec 2026 09:06:08 +0800
+Subject: [PATCH] DS3 port (0365): BB_ADPF_WORK=pacer|sched (off by default): the existing ADPF session (on by default) reports the main thread's frame work up to the pacer's first poll instead of its run time (pacer), or keeps it (sched); a line a minute with the reported durations
+
+---
+diff --git a/src/runtime_pacer.c b/src/runtime_pacer.c
+index 5e77001..980565c 100755
+--- a/src/runtime_pacer.c
++++ b/src/runtime_pacer.c
+@@ -15,7 +15,13 @@
+  *
+  * BB_PACER_NAP=1: margin 150 us; BB_PACER_NAP=N with N in 20..5000: margin N us. Unset or 0: off, and the hot path
+  * is one load of runtime_pacer_nap_on per gettimeofday call. Applied only when the pacer's code (+0x17fea50..
+- * +0x17fef1e) is the expected one. Other gettimeofday callers pay a return-address read while it is on. */
++ * +0x17fef1e) is the expected one. Other gettimeofday callers pay a return-address read while it is on.
++ *
++ * DS3 port (0365): BB_ADPF_WORK=pacer (gpu/shim/bbport_adpf.cpp) uses the same polls without napping: the first poll
++ * of a frame (a new start time at flipper+0x20) is where the main thread's frame work ends and its pacing starts,
++ * so poll time - start time is the main thread's work in that frame (runtime_pacer_frame_work). With
++ * BB_PACER_NAP too, it is measured before the nap. runtime_pacer_nap_on is then set for either switch; the nap
++ * itself and its stats line need BB_PACER_NAP. */
+ #define _GNU_SOURCE
+ #include "runtime.h"
+ #include "guest_cpu.h"
+@@ -29,6 +35,8 @@
+ #include <sys/time.h>
+ 
+ int runtime_pacer_nap_on;
++static int pacer_nap_enabled, pacer_watch; /* 0365: BB_PACER_NAP, BB_ADPF_WORK=pacer */
++static uint64_t watch_last_start, watch_seq, watch_work_us; /* main thread writes; seq/work read by the ADPF */
+ 
+ #define PACER_CODE_LO   0x17fea50u            /* movq [+0x4bee8e8],r14 ... */
+ #define PACER_CODE_HI   0x17fef1eu            /* ... the loops' common exit */
+@@ -52,7 +60,11 @@ static uint64_t fnv1a(const unsigned char *p, size_t n) {
+ 
+ void runtime_pacer_nap_setup(unsigned char *image, uint64_t image_size) {
+     const char *env = getenv("BB_PACER_NAP");
+-    if (!env || !*env || !strcmp(env, "0")) return;
++    const char *adpf_work = getenv("BB_ADPF_WORK"); /* 0365 */
++    pacer_watch = adpf_work && !strcmp(adpf_work, "pacer");
++    pacer_nap_enabled = env && *env && strcmp(env, "0");
++    if (!pacer_nap_enabled && !pacer_watch) return;
++    if (!pacer_nap_enabled) env = "unset; BB_ADPF_WORK=pacer";
+     char *end = NULL;
+     const long v = strtol(env, &end, 10);
+     if (end && !*end && v >= 20 && v <= 5000) pacer_margin_us = v;
+@@ -70,6 +82,12 @@ void runtime_pacer_nap_setup(unsigned char *image, uint64_t image_size) {
+     pacer_ret[0] = (uintptr_t)image + PACER_RET_SPIN;
+     pacer_ret[1] = (uintptr_t)image + PACER_RET_SLEEP;
+     __atomic_store_n(&runtime_pacer_nap_on, 1, __ATOMIC_RELEASE);
++    if (!pacer_nap_enabled) {
++        printf("Pacer watch: on (BB_ADPF_WORK=pacer): the frame pacer's first gettimeofday poll of a frame (returns +%#x, "
++               "+%#x) gives the main thread's work in that frame to the ADPF session; no nap (BB_PACER_NAP unset)\n",
++               PACER_RET_SPIN, PACER_RET_SLEEP);
++        return;
++    }
+     printf("Pacer nap: on (BB_PACER_NAP=%s): the frame pacer's gettimeofday polls (returns +%#x, +%#x) sleep to "
+            "%" PRId64 " us before its target, then it spins as compiled\n", env, PACER_RET_SPIN, PACER_RET_SLEEP,
+            pacer_margin_us);
+@@ -95,6 +113,18 @@ void runtime_pacer_nap(const void *tv, uintptr_t native_return) {
+     memcpy(&flipper, pacer_image + PACER_FLIPPER, 8);
+     float target_s;
+     memcpy(&target_s, (const unsigned char *)tv - 8, 4);
++    if (pacer_watch && flipper) { /* 0365: the main thread's frame work, before any nap */
++        const uint64_t start = __atomic_load_n((const uint64_t *)(uintptr_t)(flipper + 0x20), __ATOMIC_RELAXED);
++        if (start != watch_last_start) {
++            watch_last_start = start;
++            const int64_t work = tv_now_us() - (int64_t)start;
++            if (work > 0 && work < 1000000) {
++                __atomic_store_n(&watch_work_us, (uint64_t)work, __ATOMIC_RELAXED);
++                __atomic_fetch_add(&watch_seq, 1, __ATOMIC_RELEASE);
++            }
++        }
++    }
++    if (!pacer_nap_enabled) return;
+     if (!flipper || !(target_s > 0.0f && target_s <= 0.1f)) {
+         __atomic_fetch_add(&st_rejected, 1, __ATOMIC_RELAXED);
+         return;
+@@ -137,9 +167,18 @@ void runtime_pacer_nap(const void *tv, uintptr_t native_return) {
+     }
+ }
+ 
++/* 0365: the main thread's last measured frame work (us) and a count of measurements; 0 unless BB_ADPF_WORK=pacer
++ * is on and the pacer's code matched. */
++int runtime_pacer_frame_work(uint64_t *seq, uint64_t *work_us) {
++    if (!pacer_watch || !__atomic_load_n(&runtime_pacer_nap_on, __ATOMIC_ACQUIRE)) return 0;
++    *seq = __atomic_load_n(&watch_seq, __ATOMIC_ACQUIRE);
++    *work_us = __atomic_load_n(&watch_work_us, __ATOMIC_RELAXED);
++    return 1;
++}
++
+ /* For the frame stats line (videoout driver): counters since the last call. Returns 0 while the switch is off. */
+ int runtime_pacer_nap_stats(uint64_t out[8]) {
+-    if (!__atomic_load_n(&runtime_pacer_nap_on, __ATOMIC_ACQUIRE)) return 0;
++    if (!pacer_nap_enabled || !__atomic_load_n(&runtime_pacer_nap_on, __ATOMIC_ACQUIRE)) return 0;
+     out[0] = __atomic_exchange_n(&st_polls[0], 0, __ATOMIC_RELAXED);
+     out[1] = __atomic_exchange_n(&st_polls[1], 0, __ATOMIC_RELAXED);
+     out[2] = __atomic_exchange_n(&st_naps, 0, __ATOMIC_RELAXED);
+@@ -155,4 +194,5 @@ int runtime_pacer_nap_on;
+ void runtime_pacer_nap_setup(unsigned char *image, uint64_t image_size) { (void)image; (void)image_size; }
+ void runtime_pacer_nap(const void *tv, uintptr_t native_return) { (void)tv; (void)native_return; }
+ int runtime_pacer_nap_stats(uint64_t out[8]) { (void)out; return 0; }
++int runtime_pacer_frame_work(uint64_t *seq, uint64_t *work_us) { (void)seq; (void)work_us; return 0; }
+ #endif
+diff --git a/src/runtime.h b/src/runtime.h
+index 998b1a0..e5132ce 100644
+--- a/src/runtime.h
++++ b/src/runtime.h
+@@ -193,6 +193,7 @@ extern int runtime_pacer_nap_on;
+ void runtime_pacer_nap_setup(unsigned char *image, uint64_t image_size);
+ void runtime_pacer_nap(const void *tv, uintptr_t native_return);
+ int runtime_pacer_nap_stats(uint64_t out[8]);
++int runtime_pacer_frame_work(uint64_t *seq, uint64_t *work_us); /* 0365: BB_ADPF_WORK=pacer */
+ /* DS3 port (0364): BB_YIELD_CENSUS / BB_YIELD_NAP (runtime_yield.c): the guest yield HLEs call runtime_yield_call while set. */
+ extern int runtime_yield_watch;
+ void runtime_yield_setup(void);
+diff --git a/gpu/shim/bbport_adpf.cpp b/gpu/shim/bbport_adpf.cpp
+index a794109..1f81569 100644
+--- a/gpu/shim/bbport_adpf.cpp
++++ b/gpu/shim/bbport_adpf.cpp
+@@ -8,6 +8,14 @@
+ // clock. The longer of the two is reported: they work in parallel. The recorder threads spin while
+ // they wait for work, so their CPU time says nothing about the frame and is not measured (they are
+ // in the session, which is what the hint's boost applies to).
++//
++// DS3 port (0365): BB_ADPF_WORK (unset: the above, unchanged, no extra log).
++//   sched: the same measure, plus a line a minute with the reported durations (count, median, 90th, max, over
++//          the target), to see what the default tells the governor.
++//   pacer: the main thread's share is its wall time from the frame's start to the frame pacer's first poll
++//          (src/runtime_pacer.c; the work before any pacing sleep or spin, so the pacer's spin through a capped
++//          frame's slack no longer counts as work), against GpuComm's run + wait as before; a frame with no new
++//          pacer measurement had no slack and reports its flip interval. The same minute line.
+ #include "bbport_adpf.h"
+ #include "core/emulator_settings.h"
+ 
+@@ -29,6 +37,9 @@
+ #include <thread>
+ #include <vector>
+ 
++// DS3 port (0365): in bb-probe (src/runtime_pacer.c); weak so a program without it still loads this library.
++extern "C" __attribute__((weak)) int runtime_pacer_frame_work(std::uint64_t* seq, std::uint64_t* work_us);
++
+ namespace BbAdpf {
+ namespace {
+ using u64 = std::uint64_t;
+@@ -86,6 +97,12 @@ struct State {
+     u64 next_attempt_ns = 0;
+     bool measure_logged = false;
+     std::once_flag once;
++    // DS3 port (0365): BB_ADPF_WORK.
++    int work_mode = 0; ///< 0 unset, 1 sched, 2 pacer
++    u64 pacer_seq = 0;
++    std::vector<std::uint32_t> reported_us; ///< since the last minute line
++    u64 next_log_ns = 0, log_start_ns = 0;
++    u64 over_target = 0, no_pacer = 0, skipped = 0;
+ };
+ State& S() {
+     static State state;
+@@ -106,6 +123,9 @@ void LoadApi() {
+     if (!s.enabled) {
+         return;
+     }
++    if (const char* w = std::getenv("BB_ADPF_WORK")) { // DS3 port (0365)
++        s.work_mode = !std::strcmp(w, "sched") ? 1 : !std::strcmp(w, "pacer") ? 2 : 0;
++    }
+     void* lib = dlopen("libandroid.so", RTLD_NOW);
+     if (!lib) {
+         s.enabled = false;
+@@ -317,6 +337,89 @@ void StartThermal() {
+         std::thread(ThermalLoop).detach();
+     });
+ }
++// DS3 port (0365): BB_ADPF_WORK's minute line (State::lock held).
++void NoteReported(u64 now, u64 work) {
++    State& s = S();
++    if (!s.log_start_ns) {
++        s.log_start_ns = now;
++        s.next_log_ns = now + 60000000000ull;
++        std::printf("ADPF: BB_ADPF_WORK=%s: %s; a line a minute\n", s.work_mode == 2 ? "pacer" : "sched",
++                    s.work_mode == 2 ? "the main thread's work is its time from the frame's start to the frame "
++                                       "pacer's first poll, GpuComm's is run + run-queue wait"
++                                     : "the default measure (main and GpuComm run + run-queue wait)");
++    }
++    s.reported_us.push_back(std::uint32_t(std::min<u64>(work / 1000, 0xffffffffu)));
++    if (i64(work) > s.target_ns) {
++        ++s.over_target;
++    }
++    if (now < s.next_log_ns) {
++        return;
++    }
++    std::vector<std::uint32_t>& v = s.reported_us;
++    std::sort(v.begin(), v.end());
++    const double secs = double(now - s.log_start_ns) / 1e9;
++    std::printf("ADPF (BB_ADPF_WORK=%s): %zu frames reported in %.0f s, median %.2f ms, 90th %.2f ms, max %.2f ms; "
++                "%llu over the %.2f ms target; %llu without a pacer measurement (flip interval reported), %llu not "
++                "reported; session %zu threads\n",
++                s.work_mode == 2 ? "pacer" : "sched", v.size(), secs, v[v.size() / 2] / 1e3,
++                v[v.size() * 9 / 10] / 1e3, v.back() / 1e3, (unsigned long long)s.over_target,
++                double(s.target_ns) / 1e6, (unsigned long long)s.no_pacer, (unsigned long long)s.skipped,
++                s.session_threads);
++    std::fflush(stdout);
++    v.clear();
++    s.over_target = s.no_pacer = s.skipped = 0;
++    s.log_start_ns = now;
++    s.next_log_ns = now + 60000000000ull;
++}
++
++// DS3 port (0365): FrameSubmitted's measure for BB_ADPF_WORK=pacer (State::lock held, session made).
++void FramePacerWork(u64 now) {
++    State& s = S();
++    u64 gpu = 0;
++    bool gpu_measured = false;
++    {
++        Probe& p = s.gpu_probe;
++        u64 total;
++        if (Sample(p, total)) {
++            if (p.valid && total >= p.last) {
++                gpu = total - p.last;
++                gpu_measured = true;
++            }
++            p.last = total;
++            p.valid = true;
++        }
++    }
++    const u64 interval = s.last_frame_ns ? now - s.last_frame_ns : 0;
++    s.last_frame_ns = now;
++    const i64 target = TargetNs();
++    if (target != s.target_ns) {
++        s.target_ns = target;
++        s.api.update_target(s.session, target);
++    }
++    std::uint64_t seq = 0, main_us = 0;
++    const bool have = runtime_pacer_frame_work && runtime_pacer_frame_work(&seq, &main_us);
++    u64 main = 0;
++    if (have && seq != s.pacer_seq) {
++        s.pacer_seq = seq;
++        main = main_us * 1000;
++    } else {
++        main = interval; // no slack this frame (or no pacer): the whole interval was work
++        ++s.no_pacer;
++    }
++    // Not a frame of play: the first, a pause or a load (over a second), a doubled flip.
++    if (interval < 500000ull || interval > 1000000000ull) {
++        ++s.skipped;
++        return;
++    }
++    u64 work = std::max(main, gpu_measured ? gpu : 0);
++    work = std::min(work, interval);
++    if (!work) {
++        ++s.skipped;
++        return;
++    }
++    s.api.report_actual(s.session, i64(work));
++    NoteReported(now, work);
++}
+ } // namespace
+ 
+ void RegisterMainThread() {
+@@ -392,6 +495,9 @@ void FrameSubmitted() {
+     // The thread times at this frame, whether or not it is reported (the next frame's baseline).
+     u64 work = 0;
+     bool measured = false;
++    if (s.work_mode == 2) { // DS3 port (0365): BB_ADPF_WORK=pacer, the main thread's share from the pacer
++        return FramePacerWork(now);
++    }
+     for (Probe* p : {&s.main_probe, &s.gpu_probe}) {
+         u64 total;
+         if (!Sample(*p, total)) {
+@@ -418,6 +524,9 @@ void FrameSubmitted() {
+     }
+     work = std::min(work, interval);
+     s.api.report_actual(s.session, i64(work));
++    if (s.work_mode) {
++        NoteReported(now, work);
++    }
+ }
+ } // namespace BbAdpf
+ 
+-- 
+2.43.0

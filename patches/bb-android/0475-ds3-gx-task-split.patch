@@ -1,0 +1,590 @@
+bb-android 0475: DS3_GX_SPLIT (off by default) and DS3_GX_CENSUS (measurement), src/probe.c only. The game's draw-recording
+parallel-for (0x238b6a0) runs one task per range of its draw list; its partition table (image +0x4a2b3a0) gives 21 of 37
+descriptors one range, so a big pass is one atomic task and the main thread waits ~3.5 ms a frame for the last ones at the
+owner's hard spot (the DS3 repo's DECISIONS 2026-12-07, q357t; design docs/design/gx_task_split.md; Fable's design review
+docs/analysis/fable_review_gx_task_split.md; static read docs/analysis/gx_parfor_static.md).
+- DS3_GX_SPLIT=<entries a range>[:<max ranges, default 4>] sets +0x10/+0xc of the selected one-range descriptors
+  (DS3_GX_SPLIT_ENTRIES=a-b,c; default 9-20,24,26,27,31-35) once at load, after checking the table is the shipped one.
+  Ranges keep their order (the flush sorts the bucket by pass key and first entry) and each starts from a fresh context.
+- DS3_GX_RANGES=<desc>:<max>[,...] raises the range cap (+0xc) of a descriptor the game already splits by entry count
+  (21, 22, 23, 30). q360t: descriptor 22 (pass 69 sub 5, 12 ranges of ~22 entries) holds the job's last range 88% of
+  the time at owner_1204b (76% at the vista).
+- DS3_GX_PRIO=<desc>:<priority>[,...] sets a descriptor's deal priority (+0x1c: the job sorts its ranges ascending by it
+  before dealing them; above 5 they all go to the main thread's queue). Deal order only; the flush sorts by draw key.
+- A guard thread reads each just-flushed bucket's final count (2 ms) and writes the shipped table back for the session if
+  one comes within 64 of the 216-record capacity (overflow writes to address 0).
+- DS3_GX_CENSUS=1: records a flush; with BB_JOIN_AUDIT=1 (its hook) the GX job's ranges by descriptor, items a job,
+  62-item collapses, once a second the ranges' packets (draws, callbacks, state packets in non-pre-draw entries: the
+  types a split would cut), other producers' records inside a GX range's key span, and each range's finish time (its
+  record appearing in the bucket, polled every 0.1 ms) after the main thread ran out of tasks; a line every 30 s.
+- Game memory is read with process_vm_readv (the first build faulted at 0x38 reading a bucket before the game made it).
+- Both off: no write, no thread, no hook change.
+
+diff --git a/src/probe.c b/src/probe.c
+index f06058b..3f83e90 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -1858,6 +1858,540 @@ static uint64_t ds3_ja_off(uint64_t a) { /* an address in the image as an image
+     return a >= (uintptr_t)image && a < (uintptr_t)image + ds3_ja_image_size ? a - (uintptr_t)image : a;
+ }
+ static uint64_t ds3_ja_read(uint64_t a) { return (a && !(a & 7) && a < (1ull << 40)) ? *(const uint64_t *)(uintptr_t)a : 0; }
++/* DS3 port (0475): DS3_GX_SPLIT and DS3_GX_CENSUS (docs/design/gx_task_split.md in the DS3 repo, with Fable's review
++ * docs/analysis/fable_review_gx_task_split.md; q357t). The game records draw commands in a parallel-for (0x238b6a0) over
++ * ranges of its draw list. Its partition (0x229e0c0) splits each descriptor's segment by a 37-entry table at image
++ * +0x4a2b3a0 (36-byte entries: pass, subpass, fixed ranges +8, max ranges +0xc, entries a range +0x10, minimum +0x14, ...,
++ * priority +0x1c); 21 descriptors give one range, so a big pass is one atomic task. Every range records into a fresh
++ * child context; its command buffer goes into the flush bucket, sorted by (pass key, first entry) before submission.
++ * DS3_GX_SPLIT=<entries a range>[:<max ranges, default 4>] (default off) writes +0x10/+0xc of the selected one-range
++ * descriptors (DS3_GX_SPLIT_ENTRIES=a-b,c; default 9-20,24,26,27,31-35: never 0, which ties with key-0 records, nor 36,
++ * the scan's terminator) once at load, after checking the table is the shipped one. The pool and bucket hold 216 records a
++ * flush (one flush after each parallel-for; overflow writes to address 0): a guard thread reads the count of each bucket
++ * just flushed (it keeps its final count until the next flush) and writes the shipped table back for the session if one
++ * comes within 64 of the capacity. DS3_GX_CENSUS=1 (measurement; the GX job part needs BB_JOIN_AUDIT=1, whose hook it
++ * shares): records a flush; at each GX job join its ranges by descriptor, items a job and 62-item collapses; once a second
++ * the packets of every range (draws, callbacks, and state packets 1/2/6/7/0xf8 in non-pre-draw entries, which a split
++ * would cut: expected 0) and, at the join's end, records of other producers whose keys fall inside a GX range's key span
++ * (a split could order them differently: expected 0). Game memory is read with process_vm_readv (no fault on a freed or
++ * unmapped address). Both off: no write, no thread, no hook change. */
++#define DS3_GX_TABLE 0x4a2b3a0u
++#define DS3_GX_ENTRIES 37
++#define DS3_GX_JS 0x4c97b10u              /* the GX job system object (pointer) */
++#define DS3_GX_JOIN_RET 0x238b89eu        /* the return address of the GX job's post-deal join */
++#define DS3_GX_FINAL_RET 0x238b3a8u       /* 0x238b6a0's return for the final run (end = [job+0x10]) */
++static const int32_t ds3_gx_shipped[DS3_GX_ENTRIES][9] = {
++    {0,-1,1,0,0,5,20,5,0}, {1,-1,2,0,0,5,4,6,0}, {2,-1,2,0,0,5,4,6,0}, {3,-1,2,0,0,5,4,6,0}, {4,-1,2,0,0,5,4,6,0},
++    {5,-1,2,0,0,5,3,6,0}, {6,-1,2,0,0,5,3,6,0}, {7,-1,2,0,0,5,3,6,0}, {8,-1,2,0,0,5,3,6,0}, {9,-1,1,0,0,5,5,8,0},
++    {15,-1,1,0,0,5,5,8,0}, {21,-1,1,0,0,5,5,8,0}, {27,-1,1,0,0,5,5,8,0}, {33,-1,1,0,0,5,5,8,0}, {39,-1,1,0,0,5,5,8,0},
++    {45,-1,1,0,0,5,5,8,0}, {51,-1,1,0,0,5,5,8,0}, {57,-1,1,0,0,5,6,1,0}, {58,-1,1,0,0,5,7,7,0}, {59,-1,1,0,0,5,6,5,0},
++    {66,-1,1,0,0,5,9,5,0}, {69,0,1,5,10,5,9,3,0}, {69,5,4,12,10,5,10,2,0}, {69,6,1,3,10,5,10,3,0}, {69,14,1,0,0,5,11,6,0},
++    {69,21,3,0,0,1,11,1,0}, {69,22,1,0,0,5,11,6,0}, {69,26,1,0,0,5,12,2,0}, {69,29,10,0,0,5,13,0,0}, {69,49,2,0,0,5,15,4,0},
++    {69,51,2,6,15,5,16,4,0}, {69,56,1,0,0,5,17,9,1}, {69,57,1,0,0,5,17,9,0}, {69,58,1,0,0,5,19,9,0}, {70,-1,1,0,0,5,17,10,0},
++    {71,-1,1,0,0,5,20,10,0}, {128,59,1,0,0,5,20,10,0}};
++static const char ds3_gx_default_sel[] = "9-20,24,26,27,31-35";
++static volatile int32_t *ds3_gx_table;    /* the live table in the image, when the split is on */
++static uint8_t ds3_gx_selected[DS3_GX_ENTRIES], ds3_gx_capped[DS3_GX_ENTRIES], ds3_gx_prio[DS3_GX_ENTRIES];
++static int ds3_gx_split_on, ds3_gx_census_on, ds3_gx_tripped;
++/* Reads of game memory from our code go through process_vm_readv: an address that is not mapped fails the read. */
++static int ds3_gx_read(uint64_t a, void *to, size_t n) {
++    if (a < 0x10000u || a >= (1ull << 47) || (n <= 8 && (a & (n - 1)))) return 0;
++    struct iovec local = {to, n}, remote = {(void *)(uintptr_t)a, n};
++    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)n;
++}
++static uint64_t ds3_gx_rd8(uint64_t a) { uint64_t v = 0; return ds3_gx_read(a, &v, 8) ? v : 0; }
++static uint32_t ds3_gx_rd4(uint64_t a, int *ok) {
++    uint32_t v = 0;
++    if (!ds3_gx_read(a, &v, 4)) { *ok = 0; return 0; }
++    return v;
++}
++/* The descriptor of a draw key, as the partition's scan finds it: the last entry whose (pass, subpass) start is at or
++ * below the key's (entries 0..35; 36 bounds 35). */
++static int ds3_gx_desc_of(uint32_t key) {
++    const int pass = (int)((key >> 22) & 0x7f), sub = (int)((key >> 16) & 0x3f);
++    const int v = pass * 64 + sub;
++    int d = 0;
++    for (int i = 0; i < DS3_GX_ENTRIES - 1; ++i) {
++        const int s = ds3_gx_shipped[i][0] * 64 + (ds3_gx_shipped[i][1] < 0 ? 0 : ds3_gx_shipped[i][1]);
++        if (v >= s) d = i;
++    }
++    return d;
++}
++/* Census state */
++typedef struct {
++    uint64_t items, entries, max_entries, pre_entries;
++    uint64_t walked, packets, max_packets, st[5]; /* st: types 1, 2, 6, 7, 0xf8 in non-pre-draw entries */
++    uint64_t fns[8]; unsigned nfns;
++    uint64_t foreign_inside;
++} Ds3GxDesc;
++static Ds3GxDesc ds3_gx_desc[DS3_GX_ENTRIES];
++static uint64_t ds3_gx_joins, ds3_gx_join_items, ds3_gx_join_items_max, ds3_gx_collapses, ds3_gx_bad, ds3_gx_walks;
++static uint64_t ds3_gx_flushes, ds3_gx_flush_sum, ds3_gx_flush_max, ds3_gx_gxflushes, ds3_gx_gxflush_sum, ds3_gx_gxflush_max;
++static uint64_t ds3_gx_checks, ds3_gx_foreign, ds3_gx_foreign_inside, ds3_gx_gx_records;
++static int32_t ds3_gx_cap_seen;
++static double ds3_gx_last_walk;
++static pthread_mutex_t ds3_gx_lock = PTHREAD_MUTEX_INITIALIZER;
++/* The current GX job, from the join's first pass to its last (main thread only). */
++static __thread uint32_t ds3_gx_ni, ds3_gx_ib[64], ds3_gx_ie[64], ds3_gx_lo[64], ds3_gx_hi[64];
++static __thread uint8_t ds3_gx_id[64];
++static __thread int ds3_gx_cur;
++/* Range finish times (census): the job's range keys, shared with the census thread, which polls the current bucket every
++ * 0.1 ms and stamps each GX range's record as it appears (a range appends its record when its task ends). Times are
++ * relative to the main thread's first pass in the join (it has run out of tasks to take). */
++static uint64_t ds3_gx_tgen;              /* bumped at each GX join's first pass */
++static double ds3_gx_t0;                  /* the first pass's time */
++static uint32_t ds3_gx_tn, ds3_gx_tlo[64];
++static uint8_t ds3_gx_tid[64];
++static uint64_t ds3_gx_fin_n[DS3_GX_ENTRIES], ds3_gx_fin_late[DS3_GX_ENTRIES], ds3_gx_last_by[DS3_GX_ENTRIES], ds3_gx_ranges_seen;
++static double ds3_gx_fin_late_ms[DS3_GX_ENTRIES], ds3_gx_last_ms, ds3_gx_trail_ms;
++static uint64_t ds3_gx_timed_jobs, ds3_gx_late_hist[6]; /* finishes after t0: <0.25, <0.5, <1, <2, <4, >=4 ms */
++static void ds3_gx_restore_table(const char *why) {
++    if (!ds3_gx_table || ds3_gx_tripped) return;
++    ds3_gx_tripped = 1;
++    for (int i = 0; i < DS3_GX_ENTRIES; ++i) {
++        if (ds3_gx_selected[i] || ds3_gx_capped[i]) { ds3_gx_table[i * 9 + 4] = ds3_gx_shipped[i][4]; ds3_gx_table[i * 9 + 3] = ds3_gx_shipped[i][3]; }
++        if (ds3_gx_prio[i]) ds3_gx_table[i * 9 + 7] = ds3_gx_shipped[i][7];
++    }
++    printf("GX task split: the game's own table written back for the rest of the session (%s)\n", why);
++    fflush(stdout);
++}
++static double ds3_gx_now(void) {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return ts.tv_sec + ts.tv_nsec / 1e9;
++}
++/* A packet stream reader with a small window (packets are contiguous within a stream block). */
++typedef struct { uint64_t base; uint32_t len; uint8_t buf[1024]; } Ds3GxWin;
++static int ds3_gx_win(Ds3GxWin *w, uint64_t a, uint32_t n, void *to) {
++    if (!(w->len && a >= w->base && a + n <= w->base + w->len)) {
++        uint32_t len = sizeof w->buf;
++        const uint64_t page_end = (a | 0xfffu) + 1; /* stay in the page first: the next page may not be mapped */
++        if (a + len > page_end && a + n <= page_end) len = (uint32_t)(page_end - a);
++        if (!ds3_gx_read(a, w->buf, len)) { if (!ds3_gx_read(a, w->buf, n)) { w->len = 0; return 0; } len = n; }
++        w->base = a; w->len = len;
++    }
++    memcpy(to, w->buf + (a - w->base), n);
++    return 1;
++}
++/* Walk the packets of entries [b, e) of the list: draws and callbacks, state packets in non-pre-draw entries. */
++static void ds3_gx_walk(uint64_t list, uint32_t b, uint32_t e, Ds3GxDesc *d) {
++    static Ds3GxWin w;
++    uint64_t packets = 0;
++    for (uint32_t i = b; i < e; ++i) {
++        uint8_t ent[24];
++        if (!ds3_gx_read(list + 24u * i, ent, sizeof ent)) return;
++        uint64_t p;
++        memcpy(&p, ent + 8, 8);
++        const int pre = ent[0x11] != 0;
++        if (pre) d->pre_entries++;
++        for (int guard = 0; p && guard < 4096; ++guard) {
++            uint8_t h[4];
++            if (!ds3_gx_win(&w, p, 4, h)) return;
++            const uint8_t type = h[0], pad = h[1];
++            const uint16_t size = (uint16_t)(h[2] | (h[3] << 8));
++            if (type == 0xff) break;
++            if (type == 0xfe) { uint64_t t = 0; if (!ds3_gx_win(&w, p + 4, 8, &t)) return; p = t; continue; }
++            if (size < 4) return;
++            if (type == 3 || type == 4) ++packets;
++            if (!pre) {
++                const int k = type == 1 ? 0 : type == 2 ? 1 : type == 6 ? 2 : type == 7 ? 3 : type == 0xf8 ? 4 : -1;
++                if (k >= 0) d->st[k]++;
++                if (type == 4) {
++                    uint64_t fn = 0;
++                    if (ds3_gx_win(&w, p + 4 + pad, 8, &fn)) {
++                        const uint64_t off = fn - (uintptr_t)image;
++                        unsigned j = 0;
++                        while (j < d->nfns && d->fns[j] != off) ++j;
++                        if (j == d->nfns && d->nfns < 8) d->fns[d->nfns++] = off;
++                    }
++                }
++            }
++            p += size;
++        }
++    }
++    d->walked++;
++    d->packets += packets;
++    if (packets > d->max_packets) d->max_packets = packets;
++}
++/* The first pass of a GX job join (BB_JOIN_AUDIT's hook; f1 = the 0x2132c20 frame, c2 = 0x238b6a0's return). */
++static void ds3_gx_census_join(uint64_t f1, uint64_t c2) {
++    ds3_gx_cur = 0;
++    const uint64_t rbp3 = ds3_gx_rd8(f1); /* 0x238b6a0's frame */
++    const uint64_t job = rbp3 ? ds3_gx_rd8(rbp3 - 0x78) : 0, job2 = rbp3 ? ds3_gx_rd8(rbp3 - 0x40) : 0, rbp4 = rbp3 ? ds3_gx_rd8(rbp3) : 0;
++    int ok = job && rbp4 && job == job2;
++    const uint32_t first = ok ? ds3_gx_rd4(rbp4 - 0x74, &ok) : 0;
++    const uint32_t end = !ok ? 0 : c2 == DS3_GX_FINAL_RET ? ds3_gx_rd4(job + 0x10, &ok) : ds3_gx_rd4(rbp4 - 0x6c, &ok);
++    const uint32_t count = ok ? ds3_gx_rd4(job + 0x630, &ok) : 0;
++    const uint64_t list = ok ? ds3_gx_rd8(job + 8) : 0;
++    static __thread uint32_t items[64 * 6]; /* 24-byte items: begin, end, chunk, +0xc, key, flag */
++    if (!ok || count > 64 || !list || end < first || (count && !ds3_gx_read(job + 0x30, items, 24u * count))) {
++        pthread_mutex_lock(&ds3_gx_lock); ds3_gx_bad++; pthread_mutex_unlock(&ds3_gx_lock);
++        return;
++    }
++    unsigned n = 0;
++    for (uint32_t i = 0; i < count; ++i) {
++        const uint32_t ib = items[i * 6], ie = items[i * 6 + 1];
++        if (ib < first || ib >= end || ie <= ib || ie > end) continue;
++        uint32_t k0 = 0, k1 = 0;
++        if (!ds3_gx_read(list + 24u * ib, &k0, 4) || !ds3_gx_read(list + 24u * (ie - 1), &k1, 4)) continue;
++        ds3_gx_ib[n] = ib; ds3_gx_ie[n] = ie;
++        ds3_gx_lo[n] = (k0 & 0xffff0000u) | (ib & 0xffffu); /* the range's bucket key */
++        ds3_gx_hi[n] = (k1 & 0xffff0000u) | 0xffffu;
++        ds3_gx_id[n] = (uint8_t)ds3_gx_desc_of(k0);
++        ++n;
++    }
++    ds3_gx_ni = n;
++    ds3_gx_cur = 1;
++    pthread_mutex_lock(&ds3_gx_lock);
++    ds3_gx_tn = n;
++    memcpy(ds3_gx_tlo, ds3_gx_lo, 4u * n);
++    memcpy(ds3_gx_tid, ds3_gx_id, n);
++    ds3_gx_t0 = ds3_gx_now();
++    __atomic_store_n(&ds3_gx_tgen, ds3_gx_tgen + 1, __ATOMIC_RELEASE);
++    pthread_mutex_unlock(&ds3_gx_lock);
++    /* a collapse (the partition's 62-item cap): the last range spans more than one descriptor */
++    int collapse = 0;
++    if (n) {
++        uint32_t kl = 0;
++        if (ds3_gx_read(list + 24u * (ds3_gx_ie[n - 1] - 1), &kl, 4) && ds3_gx_desc_of(kl) != ds3_gx_id[n - 1]) collapse = 1;
++    }
++    const double now = ds3_gx_now();
++    const int walk = now - ds3_gx_last_walk >= 1.0;
++    if (walk) ds3_gx_last_walk = now;
++    pthread_mutex_lock(&ds3_gx_lock);
++    ds3_gx_joins++;
++    ds3_gx_join_items += n;
++    if (n > ds3_gx_join_items_max) ds3_gx_join_items_max = n;
++    ds3_gx_collapses += (uint64_t)collapse;
++    for (unsigned i = 0; i < n; ++i) {
++        Ds3GxDesc *d = &ds3_gx_desc[ds3_gx_id[i]];
++        const uint64_t ent = ds3_gx_ie[i] - ds3_gx_ib[i];
++        d->items++; d->entries += ent; if (ent > d->max_entries) d->max_entries = ent;
++    }
++    if (walk) { /* while the main thread waits for the workers anyway */
++        ds3_gx_walks++;
++        for (unsigned i = 0; i < n; ++i) ds3_gx_walk(list, ds3_gx_ib[i], ds3_gx_ie[i], &ds3_gx_desc[ds3_gx_id[i]]);
++    }
++    pthread_mutex_unlock(&ds3_gx_lock);
++}
++static int ds3_gx_cmp_u32(const void *a, const void *b) {
++    const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
++    return x < y ? -1 : x > y;
++}
++/* The last pass of the GX job join (every task done; the flush follows on this thread): the bucket's records. */
++static void ds3_gx_census_join_end(void) {
++    if (!ds3_gx_cur) return;
++    ds3_gx_cur = 0;
++    const uint64_t js = ds3_gx_rd8((uintptr_t)image + DS3_GX_JS);
++    int ok = js != 0;
++    const uint32_t f = ok ? ds3_gx_rd4(js + 0x410, &ok) : 0;
++    const uint64_t b = ok && f < 2 ? ds3_gx_rd8(js + 0x3f0 + 8u * f) : 0;
++    const uint32_t count = b ? ds3_gx_rd4(b + 0x38, &ok) : 0;
++    if (!b || !ok || count > 4096) return;
++    pthread_mutex_lock(&ds3_gx_lock);
++    ds3_gx_gxflushes++; ds3_gx_gxflush_sum += count; if (count > ds3_gx_gxflush_max) ds3_gx_gxflush_max = count;
++    pthread_mutex_unlock(&ds3_gx_lock);
++    static double last_check;
++    const double now = ds3_gx_now();
++    if (now - last_check < 1.0) return;
++    last_check = now;
++    /* once a second: records of other producers inside a GX range's key span (lo, hi] */
++    static uint64_t ents[2 * 512];
++    static uint32_t foreign[512];
++    const uint64_t arr = ds3_gx_rd8(b + 0x30);
++    const uint32_t m = count > 512 ? 512 : count;
++    if (!arr || !m || !ds3_gx_read(arr, ents, 16u * m)) return;
++    unsigned nf = 0, ngx = 0;
++    for (uint32_t i = 0; i < m; ++i) {
++        const uint32_t key = (uint32_t)ents[i * 2 + 1];
++        int gx = 0;
++        for (unsigned j = 0; j < ds3_gx_ni && !gx; ++j) gx = key == ds3_gx_lo[j];
++        if (gx) { ++ngx; continue; } /* a GX range's key (q359t: the record's +0xf8 test missed about half of them) */
++        foreign[nf++] = key;
++    }
++    qsort(foreign, nf, sizeof(uint32_t), ds3_gx_cmp_u32);
++    pthread_mutex_lock(&ds3_gx_lock);
++    ds3_gx_checks++; ds3_gx_foreign += nf; ds3_gx_gx_records += ngx;
++    for (unsigned j = 0; j < ds3_gx_ni; ++j)
++        for (unsigned i = 0; i < nf; ++i)
++            if (foreign[i] > ds3_gx_lo[j] && foreign[i] <= ds3_gx_hi[j]) { ds3_gx_foreign_inside++; ds3_gx_desc[ds3_gx_id[j]].foreign_inside++; }
++    pthread_mutex_unlock(&ds3_gx_lock);
++}
++static void *ds3_gx_guard(void *unused) {
++    (void)unused;
++    pthread_setname_np(pthread_self(), ds3_gx_census_on ? "bb:GxCensus" : "bb:GxGuard");
++    const long period_ns = ds3_gx_census_on ? 100000L : 2000000L;
++    int32_t last_f = -1;
++    uint64_t seen_gen = 0;
++    uint32_t tn = 0, tlo[64], seen_cnt = 0;
++    uint8_t tid[64], done[64];
++    double t0 = 0, tlast = 0, tprev = 0;
++    int tlast_id = -1, timing = 0;
++    struct timespec next;
++    clock_gettime(CLOCK_MONOTONIC, &next);
++    double last_line = ds3_gx_now();
++    for (;;) {
++        next.tv_nsec += period_ns;
++        while (next.tv_nsec >= 1000000000L) { next.tv_nsec -= 1000000000L; ++next.tv_sec; }
++        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
++        const uint64_t js = ds3_gx_rd8((uintptr_t)image + DS3_GX_JS);
++        int ok = js != 0;
++        const int32_t f = ok ? (int32_t)ds3_gx_rd4(js + 0x410, &ok) : -1;
++        if (ok && (f == 0 || f == 1) && f != last_f) { /* a flush: the bucket just flushed keeps its final count */
++            if (last_f >= 0) {
++                const uint64_t b = ds3_gx_rd8(js + 0x3f0 + 8u * (uint32_t)(f ^ 1));
++                int bok = b != 0;
++                const int32_t count = bok ? (int32_t)ds3_gx_rd4(b + 0x38, &bok) : 0, cap = bok ? (int32_t)ds3_gx_rd4(b + 0x3c, &bok) : 0;
++                if (bok && cap > 0 && cap <= 4096 && count >= 0 && count <= cap) {
++                    if (ds3_gx_split_on && count >= cap - 64) {
++                        char why[96];
++                        snprintf(why, sizeof why, "a flush held %d of its %d records", count, cap);
++                        ds3_gx_restore_table(why);
++                    }
++                    if (ds3_gx_census_on) {
++                        pthread_mutex_lock(&ds3_gx_lock);
++                        ds3_gx_flushes++; ds3_gx_flush_sum += (uint64_t)count;
++                        if ((uint64_t)count > ds3_gx_flush_max) ds3_gx_flush_max = (uint64_t)count;
++                        ds3_gx_cap_seen = cap;
++                        pthread_mutex_unlock(&ds3_gx_lock);
++                    }
++                }
++            }
++            last_f = f;
++        }
++        if (!ds3_gx_census_on) continue;
++        const double now = ds3_gx_now();
++        /* range finish times: new GX job? */
++        const uint64_t gen = __atomic_load_n(&ds3_gx_tgen, __ATOMIC_ACQUIRE);
++        if (gen != seen_gen) {
++            if (timing && tlast_id >= 0) { /* file the previous job */
++                pthread_mutex_lock(&ds3_gx_lock);
++                ds3_gx_timed_jobs++; ds3_gx_last_by[tlast_id]++; ds3_gx_last_ms += (tlast - t0) * 1e3;
++                if (tprev > 0) ds3_gx_trail_ms += (tlast - tprev) * 1e3;
++                pthread_mutex_unlock(&ds3_gx_lock);
++            }
++            pthread_mutex_lock(&ds3_gx_lock);
++            tn = ds3_gx_tn; memcpy(tlo, ds3_gx_tlo, 4u * tn); memcpy(tid, ds3_gx_tid, tn); t0 = ds3_gx_t0;
++            pthread_mutex_unlock(&ds3_gx_lock);
++            memset(done, 0, sizeof done);
++            seen_gen = gen; seen_cnt = 0; tlast = tprev = 0; tlast_id = -1; timing = 1;
++        }
++        if (timing && ok && (f == 0 || f == 1)) {
++            const uint64_t b = ds3_gx_rd8(js + 0x3f0 + 8u * (uint32_t)f);
++            int bok = b != 0;
++            const uint32_t count = bok ? ds3_gx_rd4(b + 0x38, &bok) : 0;
++            const uint64_t arr = bok ? ds3_gx_rd8(b + 0x30) : 0;
++            if (bok && arr && count > seen_cnt && count <= 512) {
++                static uint64_t ne[2 * 512];
++                const uint32_t k = count - seen_cnt;
++                if (ds3_gx_read(arr + 16u * seen_cnt, ne, 16u * k)) {
++                    for (uint32_t i = 0; i < k; ++i) {
++                        const uint32_t key = (uint32_t)ne[i * 2 + 1];
++                        for (uint32_t j = 0; j < tn; ++j) {
++                            if (done[j] || key != tlo[j]) continue;
++                            done[j] = 1;
++                            const double late = (now - t0) * 1e3;
++                            pthread_mutex_lock(&ds3_gx_lock);
++                            ds3_gx_ranges_seen++; ds3_gx_fin_n[tid[j]]++;
++                            if (late > 0) {
++                                ds3_gx_fin_late[tid[j]]++; ds3_gx_fin_late_ms[tid[j]] += late;
++                                ds3_gx_late_hist[late < 0.25 ? 0 : late < 0.5 ? 1 : late < 1 ? 2 : late < 2 ? 3 : late < 4 ? 4 : 5]++;
++                            }
++                            pthread_mutex_unlock(&ds3_gx_lock);
++                            if (now >= tlast) { tprev = tlast; tlast = now; tlast_id = tid[j]; }
++                            break;
++                        }
++                    }
++                    seen_cnt = count;
++                }
++            } else if (bok && count < seen_cnt) {
++                timing = 0; /* flushed: this job is done */
++                if (tlast_id >= 0) {
++                    pthread_mutex_lock(&ds3_gx_lock);
++                    ds3_gx_timed_jobs++; ds3_gx_last_by[tlast_id]++; ds3_gx_last_ms += (tlast - t0) * 1e3;
++                    if (tprev > 0) ds3_gx_trail_ms += (tlast - tprev) * 1e3;
++                    pthread_mutex_unlock(&ds3_gx_lock);
++                }
++            }
++        }
++        if (now - last_line < 30.0) continue;
++        const double s = now - last_line;
++        last_line = now;
++        static Ds3GxDesc snap[DS3_GX_ENTRIES];
++        pthread_mutex_lock(&ds3_gx_lock);
++        memcpy(snap, ds3_gx_desc, sizeof snap);
++        memset(ds3_gx_desc, 0, sizeof ds3_gx_desc);
++        const uint64_t joins = ds3_gx_joins, items = ds3_gx_join_items, imax = ds3_gx_join_items_max, coll = ds3_gx_collapses,
++                       bad = ds3_gx_bad, walks = ds3_gx_walks, fl = ds3_gx_flushes, fsum = ds3_gx_flush_sum, fmax = ds3_gx_flush_max,
++                       gfl = ds3_gx_gxflushes, gsum = ds3_gx_gxflush_sum, gmax = ds3_gx_gxflush_max, checks = ds3_gx_checks,
++                       foreign = ds3_gx_foreign, inside = ds3_gx_foreign_inside, gxrec = ds3_gx_gx_records;
++        ds3_gx_joins = ds3_gx_join_items = ds3_gx_join_items_max = ds3_gx_collapses = ds3_gx_bad = ds3_gx_walks = 0;
++        ds3_gx_flushes = ds3_gx_flush_sum = ds3_gx_flush_max = ds3_gx_gxflushes = ds3_gx_gxflush_sum = ds3_gx_gxflush_max = 0;
++        ds3_gx_checks = ds3_gx_foreign = ds3_gx_foreign_inside = ds3_gx_gx_records = 0;
++        uint64_t fin_n[DS3_GX_ENTRIES], fin_late[DS3_GX_ENTRIES], last_by[DS3_GX_ENTRIES], lhist[6];
++        double fin_ms[DS3_GX_ENTRIES];
++        memcpy(fin_n, ds3_gx_fin_n, sizeof fin_n); memcpy(fin_late, ds3_gx_fin_late, sizeof fin_late);
++        memcpy(last_by, ds3_gx_last_by, sizeof last_by); memcpy(fin_ms, ds3_gx_fin_late_ms, sizeof fin_ms);
++        memcpy(lhist, ds3_gx_late_hist, sizeof lhist);
++        const uint64_t tjobs = ds3_gx_timed_jobs, rseen = ds3_gx_ranges_seen;
++        const double last_ms = ds3_gx_last_ms, trail_ms = ds3_gx_trail_ms;
++        memset(ds3_gx_fin_n, 0, sizeof ds3_gx_fin_n); memset(ds3_gx_fin_late, 0, sizeof ds3_gx_fin_late);
++        memset(ds3_gx_last_by, 0, sizeof ds3_gx_last_by); memset(ds3_gx_fin_late_ms, 0, sizeof ds3_gx_fin_late_ms);
++        memset(ds3_gx_late_hist, 0, sizeof ds3_gx_late_hist);
++        ds3_gx_timed_jobs = ds3_gx_ranges_seen = 0; ds3_gx_last_ms = ds3_gx_trail_ms = 0;
++        pthread_mutex_unlock(&ds3_gx_lock);
++        printf("GX census: timing: %" PRIu64 " jobs, %" PRIu64 " ranges seen finishing; after the main thread ran out of tasks: <0.25 ms %" PRIu64
++               ", <0.5 %" PRIu64 ", <1 %" PRIu64 ", <2 %" PRIu64 ", <4 %" PRIu64 ", >=4 %" PRIu64 "; last range done %.2f ms after it, %.2f ms after the one before\n",
++               tjobs, rseen, lhist[0], lhist[1], lhist[2], lhist[3], lhist[4], lhist[5], tjobs ? last_ms / tjobs : 0.0, tjobs ? trail_ms / tjobs : 0.0);
++        for (int i = 0; i < DS3_GX_ENTRIES && tjobs; ++i)
++            if (fin_n[i])
++                printf("GX census: timing desc %d: ranges done %" PRIu64 ", of them after the main thread ran out %" PRIu64 " (mean %.2f ms after), "
++                       "the job's last range %" PRIu64 " times (%.0f%%)\n", i, fin_n[i], fin_late[i], fin_late[i] ? fin_ms[i] / fin_late[i] : 0.0,
++                       last_by[i], 100.0 * last_by[i] / tjobs);
++        printf("GX census: %.0f s; flushes %" PRIu64 " (%.1f/s), records a flush mean %.1f, max %" PRIu64 " of %d; GX job flushes %" PRIu64
++               " mean %.1f max %" PRIu64 "; split %s\n", s, fl, fl / s, fl ? (double)fsum / fl : 0.0, fmax, ds3_gx_cap_seen, gfl,
++               gfl ? (double)gsum / gfl : 0.0, gmax, !ds3_gx_split_on ? "off" : ds3_gx_tripped ? "written back" : "on");
++        printf("GX census: GX joins %" PRIu64 " (%.1f/s), ranges a join %.1f (max %" PRIu64 "), collapses %" PRIu64 ", unreadable %" PRIu64
++               "; packet walks %" PRIu64 "; bucket checks %" PRIu64 ": GX records %" PRIu64 ", other records %" PRIu64 ", inside a GX span %" PRIu64 "\n",
++               joins, joins / s, joins ? (double)items / joins : 0.0, imax, coll, bad, walks, checks, gxrec, foreign, inside);
++        for (int i = 0; i < DS3_GX_ENTRIES && joins; ++i) {
++            const Ds3GxDesc *d = &snap[i];
++            if (!d->items) continue;
++            char fns[8 * 18 + 1] = "";
++            for (unsigned j = 0; j < d->nfns; ++j) snprintf(fns + strlen(fns), sizeof fns - strlen(fns), " %" PRIx64, d->fns[j]);
++            printf("GX census: desc %d (pass %d sub %d, %s): ranges a join %.2f, entries a join %.1f, largest range %" PRIu64
++                   " entries; packets (draws + callbacks) a walked range %.1f, largest %" PRIu64 "; pre-draw entries %" PRIu64
++                   "; state packets in other entries: t1 %" PRIu64 " t2 %" PRIu64 " t6 %" PRIu64 " t7 %" PRIu64 " f8 %" PRIu64
++                   "; other records inside %" PRIu64 "; callbacks:%s\n",
++                   i, ds3_gx_shipped[i][0], ds3_gx_shipped[i][1], ds3_gx_selected[i] ? "split" : "as shipped",
++                   (double)d->items / joins, (double)d->entries / joins, d->max_entries, d->walked ? (double)d->packets / d->walked : 0.0,
++                   d->max_packets, d->pre_entries, d->st[0], d->st[1], d->st[2], d->st[3], d->st[4], d->foreign_inside, fns);
++        }
++        fflush(stdout);
++    }
++    return NULL;
++}
++static void ds3_gx_split(uint64_t image_size) {
++    const char *census = getenv("DS3_GX_CENSUS");
++    ds3_gx_census_on = census && !strcmp(census, "1");
++    const char *env = getenv("DS3_GX_SPLIT");
++    if (env && *env && strcmp(env, "0")) {
++        char *rest = NULL;
++        const long per = strtol(env, &rest, 10);
++        long max = 4;
++        if (rest && *rest == ':') max = strtol(rest + 1, &rest, 10);
++        if (!rest || *rest || per < 5 || per > 100000 || max < 2 || max > 16) {
++            printf("GX task split: DS3_GX_SPLIT=%s ignored (<entries a range 5..100000>[:<max ranges 2..16>])\n", env);
++        } else if (image_size < (uint64_t)DS3_GX_TABLE + sizeof ds3_gx_shipped ||
++                   memcmp(image + DS3_GX_TABLE, ds3_gx_shipped, sizeof ds3_gx_shipped)) {
++            printf("GX task split: the partition table at +%#x is not the expected one (another build of the game?): not applied\n", DS3_GX_TABLE);
++        } else {
++            const char *sel = getenv("DS3_GX_SPLIT_ENTRIES");
++            if (!sel || !*sel) sel = ds3_gx_default_sel;
++            const char *p = sel;
++            while (*p) { /* a-b,c */
++                char *q = NULL;
++                const long a = strtol(p, &q, 10);
++                long z = a;
++                if (q == p) break;
++                if (*q == '-') { const char *r = q + 1; z = strtol(r, &q, 10); if (q == r) break; }
++                for (long i = a; i <= z; ++i) if (i >= 1 && i < DS3_GX_ENTRIES - 1) ds3_gx_selected[i] = 1; /* never 0 or 36 */
++                p = q;
++                if (*p == ',') ++p; else break;
++            }
++            int n = 0;
++            ds3_gx_table = (volatile int32_t *)(image + DS3_GX_TABLE);
++            for (int i = 0; i < DS3_GX_ENTRIES; ++i) {
++                /* only one-range descriptors: fixed 1, no max, no entries a range */
++                if (!ds3_gx_selected[i] || ds3_gx_shipped[i][2] != 1 || ds3_gx_shipped[i][3] || ds3_gx_shipped[i][4]) { ds3_gx_selected[i] = 0; continue; }
++                ds3_gx_table[i * 9 + 3] = (int32_t)max;
++                ds3_gx_table[i * 9 + 4] = (int32_t)per;
++                ++n;
++            }
++            ds3_gx_split_on = n > 0;
++            printf("GX task split: %d descriptors (%s), %ld entries a range, at most %ld ranges (DS3_GX_SPLIT=%s); a guard writes the "
++                   "table back if a flush comes within 64 records of its capacity\n", n, sel, per, max, env);
++        }
++    }
++    /* DS3_GX_RANGES=<desc>:<max>[,...]: a higher range cap (+0xc) for a descriptor the game already splits by entry count
++     * (+0x10 set: 21, 22, 23, 30). q360t: descriptor 22 (pass 69 sub 5, 12 ranges of ~22 entries at owner_1204b) holds
++     * the job's last range 88% of the time. */
++    const char *caps = getenv("DS3_GX_RANGES");
++    if (caps && *caps) {
++        /* checked: either DS3_GX_SPLIT checked and wrote it above, or it is the shipped table */
++        const int table_ok = ds3_gx_table != NULL || (image_size >= (uint64_t)DS3_GX_TABLE + sizeof ds3_gx_shipped &&
++                                                      !memcmp(image + DS3_GX_TABLE, ds3_gx_shipped, sizeof ds3_gx_shipped));
++        if (!table_ok) {
++            printf("GX task split: the partition table at +%#x is not the expected one: DS3_GX_RANGES not applied\n", DS3_GX_TABLE);
++        } else {
++            ds3_gx_table = (volatile int32_t *)(image + DS3_GX_TABLE);
++            const char *p = caps;
++            int n = 0;
++            while (*p) {
++                char *q = NULL;
++                const long d = strtol(p, &q, 10);
++                if (q == p || *q != ':') break;
++                const char *r = q + 1;
++                const long m = strtol(r, &q, 10);
++                if (q == r) break;
++                if (d >= 1 && d < DS3_GX_ENTRIES - 1 && ds3_gx_shipped[d][4] > 0 && m >= 2 && m <= 62 && m > ds3_gx_shipped[d][3]) {
++                    ds3_gx_table[d * 9 + 3] = (int32_t)m;
++                    ds3_gx_capped[d] = 1;
++                    ++n;
++                    printf("GX task split: descriptor %ld (pass %d sub %d): at most %ld ranges of %d entries or more (shipped %d)\n", d,
++                           ds3_gx_shipped[d][0], ds3_gx_shipped[d][1], m, ds3_gx_shipped[d][4], ds3_gx_shipped[d][3]);
++                } else {
++                    printf("GX task split: DS3_GX_RANGES entry %ld:%ld ignored (descriptors 21, 22, 23, 30; above the shipped cap, at most 62)\n", d, m);
++                }
++                p = q;
++                if (*p == ',') ++p; else break;
++            }
++            if (n) ds3_gx_split_on = 1;
++        }
++    }
++    /* DS3_GX_PRIO=<desc>:<priority>[,...]: the descriptor's +0x1c, the job's sort key for the deal (ascending: lower goes to the
++     * queues first) and its route (above 5: the main thread's queue only). Deal order only: the submission order is the
++     * flush's sort by draw key. q360t: descriptor 22's ranges finish last; 0 deals them first, round-robin. */
++    const char *prios = getenv("DS3_GX_PRIO");
++    if (prios && *prios) {
++        const int table_ok = ds3_gx_table != NULL || (image_size >= (uint64_t)DS3_GX_TABLE + sizeof ds3_gx_shipped &&
++                                                      !memcmp(image + DS3_GX_TABLE, ds3_gx_shipped, sizeof ds3_gx_shipped));
++        if (!table_ok) {
++            printf("GX task split: the partition table at +%#x is not the expected one: DS3_GX_PRIO not applied\n", DS3_GX_TABLE);
++        } else {
++            ds3_gx_table = (volatile int32_t *)(image + DS3_GX_TABLE);
++            const char *p = prios;
++            int n = 0;
++            while (*p) {
++                char *q = NULL;
++                const long d = strtol(p, &q, 10);
++                if (q == p || *q != ':') break;
++                const char *r = q + 1;
++                const long v = strtol(r, &q, 10);
++                if (q == r) break;
++                if (d >= 1 && d < DS3_GX_ENTRIES - 1 && v >= 0 && v <= 10) {
++                    ds3_gx_table[d * 9 + 7] = (int32_t)v;
++                    ds3_gx_prio[d] = 1;
++                    ++n;
++                    printf("GX task split: descriptor %ld (pass %d sub %d): deal priority %ld (shipped %d; lower is dealt first, above 5 the main "
++                           "thread's queue)\n", d, ds3_gx_shipped[d][0], ds3_gx_shipped[d][1], v, ds3_gx_shipped[d][7]);
++                } else {
++                    printf("GX task split: DS3_GX_PRIO entry %ld:%ld ignored (descriptors 1-35, priority 0-10)\n", d, v);
++                }
++                p = q;
++                if (*p == ',') ++p; else break;
++            }
++            if (n) ds3_gx_split_on = 1;
++        }
++    }
++    if (ds3_gx_census_on) printf("GX census on (DS3_GX_CENSUS=1, measurement): records a flush; the GX job's ranges, packets and bucket "
++                                 "keys %s; a line every 30 s\n", getenv("BB_JOIN_AUDIT") && !strcmp(getenv("BB_JOIN_AUDIT"), "1")
++                                 ? "(with the join audit)" : "need BB_JOIN_AUDIT=1: not counted");
++    if (ds3_gx_split_on || ds3_gx_census_on) {
++        pthread_t thread;
++        if (!pthread_create(&thread, NULL, ds3_gx_guard, NULL)) pthread_detach(thread);
++    }
++}
+ static void ds3_ja_hook(GuestRegs *regs) {
+     struct timespec ts;
+     clock_gettime(CLOCK_MONOTONIC, &ts);
+@@ -1874,12 +2408,14 @@ static void ds3_ja_hook(GuestRegs *regs) {
+         const uint64_t f1 = ds3_ja_read(regs->gpr[GUEST_RBP]); /* 0x2132c20's frame */
+         ds3_ja_c1 = ds3_ja_off(ds3_ja_read(f1 + 8));
+         ds3_ja_c2 = ds3_ja_off(ds3_ja_read(ds3_ja_read(f1) + 8));
++        if (ds3_gx_census_on && ds3_ja_c1 == DS3_GX_JOIN_RET) ds3_gx_census_join(f1, ds3_ja_c2); /* DS3 port (0475) */
+     } else if (count != ds3_ja_seen) { /* a check-in seen */
+         ds3_ja_seen = count;
+         ds3_ja_prev_t = ds3_ja_last_t;
+         ds3_ja_last_t = now;
+     }
+     if (count < target) return; /* the loop goes on */
++    if (ds3_gx_census_on) ds3_gx_census_join_end(); /* DS3 port (0475): every task done, the flush follows */
+     ds3_ja_in = 0;
+     const uint64_t ns = now - ds3_ja_t0;
+     const int h = ns < 50000u ? 0 : ns < 250000u ? 1 : ns < 1000000u ? 2 : ns < 4000000u ? 3 : 4;
+@@ -2365,6 +2901,7 @@ int main(int argc, char **argv) {
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_quality(size); /* DS3 port (0201): DS3_Q_* and DS3_DOF_BYTE */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_ctrl_live(size); /* DS3 port (0190): the CTRL menu's detail choices, live */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_spin_yield(size); /* DS3 port (0242): BB_SPIN_YIELD */
++    if (runtime_game() == RUNTIME_GAME_DS3) ds3_gx_split(size); /* DS3 port (0475): DS3_GX_SPLIT, DS3_GX_CENSUS */
+ #endif
+     if (!cpu_only) {
+         bbgpu_patch_image(image, size); /* Bloodborne's hooks and patches only (bbgpu.cpp) */

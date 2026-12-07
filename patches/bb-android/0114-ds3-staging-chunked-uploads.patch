@@ -1,0 +1,317 @@
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index 4bca559..8bd2590 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -5099,6 +5099,7 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
+     boost::container::small_vector<vk::BufferCopy, 4> copies;
+     size_t total_size_bytes{};
+     const Buffer* src_buffer{};
++    bool chunked = false;
+     memory_tracker->ForEachUploadRange(
+         device_addr, size, is_written,
+         [&](u64 addr, u64 size) {
+@@ -5164,10 +5165,20 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
+                 copies.assign(staged.begin(), staged.end());
+                 total_size_bytes = staged_bytes;
+             }
++            // DS3 port: over one ring block, in pieces (UploadChunked), once the tracker's locks
++            // are released (below): a piece may wait for the GPU. The data is copied from the
++            // game's memory later anyway (copy threads); a write since is tracked again.
++            if (staging_pool.ChunkBytes() != 0 &&
++                total_size_bytes > Vulkan::StagingBufferPool::RingBlockBytes()) {
++                chunked = true;
++                return;
++            }
+             src_buffer = UploadCopies(arena, copies, total_size_bytes);
+         });
+ 
+-    if (src_buffer) {
++    if (chunked) {
++        UploadChunked(arena, copies);
++    } else if (src_buffer) {
+         runtime.CopyBuffer(src_buffer, arena, copies);
+     }
+     for (const auto& [chunk_buffer, copy] : chunk_copies) {
+@@ -5195,6 +5206,48 @@ const Buffer* BufferCache::UploadCopies(const Buffer* arena, std::span<vk::Buffe
+     if (copies.empty()) {
+         return nullptr;
+     }
++    const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);
++    StageCopies(staging, arena, copies, total_size_bytes);
++    return staging.buffer;
++}
++
++void BufferCache::UploadChunked(const Buffer* arena, std::span<const vk::BufferCopy> copies) {
++    // Each piece: its staging, the guest memory into it (copy threads), and its copy into the
++    // arena, recorded before the next piece asks for staging (RequestChunk may then wait for
++    // the GPU to finish an earlier piece and reuse its buffer). The pieces' arena ranges are
++    // disjoint and the copies keep stream order: CopyBuffer tracks each range's barriers.
++    const u64 limit = staging_pool.ChunkBytes();
++    boost::container::small_vector<vk::BufferCopy, 16> piece;
++    u64 piece_bytes = 0, pieces = 0, total = 0;
++    const auto upload = [&] {
++        if (piece.empty()) {
++            return;
++        }
++        const auto staging = staging_pool.RequestChunk(piece_bytes, MemoryType::HostUncached);
++        StageCopies(staging, arena, piece, piece_bytes);
++        runtime.CopyBuffer(staging.buffer, arena, piece);
++        ++pieces;
++        total += piece_bytes;
++        piece.clear();
++        piece_bytes = 0;
++    };
++    for (const auto& copy : copies) {
++        for (u64 done = 0; done < copy.size;) {
++            const u64 take = std::min<u64>(copy.size - done, limit - piece_bytes);
++            piece.push_back({piece_bytes, copy.dstOffset + done, take});
++            piece_bytes += take;
++            done += take;
++            if (piece_bytes == limit) {
++                upload();
++            }
++        }
++    }
++    upload();
++    staging_pool.NoteChunkedUpload(pieces, total);
++}
++
++void BufferCache::StageCopies(const Vulkan::StagingBufferRef& staging, const Buffer* arena,
++                              std::span<vk::BufferCopy> copies, size_t total_size_bytes) {
+     BbStats::buffer_upload_bytes.fetch_add(total_size_bytes, std::memory_order_relaxed);
+     // bbport BB_TEX_HOME: the sources (dstOffset: guest addresses here) are read on the copy threads.
+     if (BbTexHome::Active()) {
+@@ -5202,7 +5255,6 @@ const Buffer* BufferCache::UploadCopies(const Buffer* arena, std::span<vk::Buffe
+             BbTexHome::BeforeAccess(copy.dstOffset, copy.size);
+         }
+     }
+-    const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);
+     // bbport: the guest memory is copied into staging on the copy threads, started now in
+     // groups of about 1 MiB; submission and guest-visible fences wait for them
+     // (Scheduler::WaitHostCopies).
+@@ -5220,7 +5272,7 @@ const Buffer* BufferCache::UploadCopies(const Buffer* arena, std::span<vk::Buffe
+             copy.srcOffset += staging.offset;
+             copy.dstOffset -= arena->cpu_addr;
+         }
+-        return staging.buffer;
++        return;
+     }
+     if (!BbToggle::Disabled(BbToggle::DeferredUploads)) {
+         struct HostCopy {
+@@ -5256,7 +5308,7 @@ const Buffer* BufferCache::UploadCopies(const Buffer* arena, std::span<vk::Buffe
+         if (!group->empty()) {
+             launch();
+         }
+-        return staging.buffer;
++        return;
+     }
+     const auto copy = [&](std::size_t i) {
+         memory->CopySparseMemory(copies[i].dstOffset, staging.mapped + copies[i].srcOffset,
+@@ -5274,7 +5326,6 @@ const Buffer* BufferCache::UploadCopies(const Buffer* arena, std::span<vk::Buffe
+         copy.dstOffset -= arena->cpu_addr;
+     }
+     staging.Flush();
+-    return staging.buffer;
+ }
+ 
+ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, u64 arena_offset,
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.h b/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
+index 45af616..d79b4d9 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
+@@ -46,6 +46,7 @@ class GraphicsPipeline;
+ struct SubmitInfo;
+ class Runtime;
+ class StagingBufferPool;
++struct StagingBufferRef;
+ } // namespace Vulkan
+ 
+ namespace VideoCore {
+@@ -552,6 +553,13 @@ private:
+ 
+     const Buffer* UploadCopies(const Buffer* arena, std::span<vk::BufferCopy> copies,
+                                size_t total_size_bytes);
++    /// UploadCopies into staging the caller has (copies: guest address as dstOffset, offset in
++    /// `staging` as srcOffset; both rebased for the copy into `arena`).
++    void StageCopies(const Vulkan::StagingBufferRef& staging, const Buffer* arena,
++                     std::span<vk::BufferCopy> copies, size_t total_size_bytes);
++    /// DS3 port: an upload over one staging ring block, staged and copied into `arena` in pieces
++    /// of StagingBufferPool::ChunkBytes() (copies: guest address as dstOffset, srcOffset unused).
++    void UploadChunked(const Buffer* arena, std::span<const vk::BufferCopy> copies);
+ 
+     /// The image at device_addr, if any, tiled into `buffer` at `offset` (where the range is).
+     bool SynchronizeMemoryFromImage(const Buffer* buffer, u64 offset, VAddr device_addr, u32 size);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+index 109dc22..c88d87a 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+@@ -30,6 +30,8 @@ constexpr u64 LARGE_IDLE_FRAMES = 3000;
+ constexpr u64 PREWARM_BLOCKS = 8;
+ constexpr u64 LARGE_MIN_GRANULARITY = 64_KB;
+ constexpr u64 BLOCK_SIZE = 16_MB;
++// DS3 port: chunk buffers of one memory type, at most (at least one): 8 of the default 32 MiB.
++constexpr u64 CHUNK_POOL_BYTES = 256_MB;
+ 
+ u64 RoundAllocationSize(u64 size) {
+     const u64 step = std::max(std::bit_floor(size) / 4, LARGE_MIN_GRANULARITY);
+@@ -38,12 +40,22 @@ u64 RoundAllocationSize(u64 size) {
+ 
+ } // Anonymous namespace
+ 
++u64 StagingBufferPool::RingBlockBytes() noexcept {
++    return BLOCK_SIZE;
++}
++
+ StagingBufferPool::StagingBufferPool(const Instance& instance_, Scheduler& scheduler_)
+     : instance{instance_}, scheduler{scheduler_} {
+     const char* env = std::getenv("BB_STAGING_KEEP_MB");
+     // bbport BB_UMA: as copy mode (512 MiB per ring): the buffers that are not shared still go
+     // through staging (BB_STAGING_KEEP_MB to change it).
+     keep_blocks = (env ? std::strtoull(env, nullptr, 10) : 512) * 1_MB / BLOCK_SIZE;
++    // DS3 port: an upload over one ring block went whole into one dedicated buffer (a level
++    // load's arena upload: ~170 MB each, seven kept at once on the Thor, which then ran out of
++    // memory). It now goes in pieces of BB_STAGING_CHUNK_MB (32; 0: whole, as before).
++    const char* chunk_env = std::getenv("BB_STAGING_CHUNK_MB");
++    const u64 chunk_mb = chunk_env && *chunk_env ? std::strtoull(chunk_env, nullptr, 10) : 32;
++    chunk_bytes = std::min<u64>(chunk_mb, 1024) * 1_MB;
+     Ring& ring = rings[u32(MemoryType::HostUncached)];
+     for (u64 i = 0; i < PREWARM_BLOCKS; ++i) {
+         auto& block = ring.blocks.emplace_back(Block{
+@@ -127,7 +139,7 @@ StagingBufferRef StagingBufferPool::RequestLarge(u64 size, MemoryType type, bool
+     LargeBuffer* best{};
+     for (LargeBuffer& entry : cache) {
+         const u64 entry_size = entry.buffer->SizeBytes();
+-        if (entry.held || entry_size < size || entry_size > max_size ||
++        if (entry.chunk || entry.held || entry_size < size || entry_size > max_size ||
+             !scheduler.IsFree(entry.tick)) {
+             continue;
+         }
+@@ -163,6 +175,63 @@ StagingBufferRef StagingBufferPool::RequestLarge(u64 size, MemoryType type, bool
+     return ref;
+ }
+ 
++bool StagingBufferPool::ChunkRoom(MemoryType type) const {
++    u64 count = 0;
++    for (const LargeBuffer& entry : large_caches[u32(type)]) {
++        count += entry.chunk;
++    }
++    return count == 0 || (count + 1) * chunk_bytes <= CHUNK_POOL_BYTES;
++}
++
++StagingBufferRef StagingBufferPool::RequestChunk(u64 size, MemoryType type) {
++    ASSERT_MSG(chunk_bytes != 0 && size <= chunk_bytes, "chunk request of {} bytes, chunks {}",
++               size, chunk_bytes);
++    auto& cache = large_caches[u32(type)];
++    // The chunk buffer the GPU used the longest ago: when it is not free, none is.
++    LargeBuffer* oldest{};
++    for (LargeBuffer& entry : cache) {
++        if (entry.chunk && (!oldest || entry.tick < oldest->tick)) {
++            oldest = &entry;
++        }
++    }
++    LargeBuffer* pick{};
++    if (oldest && scheduler.IsFree(oldest->tick)) {
++        pick = oldest;
++    } else if (oldest && !ChunkRoom(type)) {
++        // No more may be made: wait for the oldest. Its copies are recorded (each piece's are,
++        // before the next piece asks), so it can be submitted now if it is in the current
++        // command buffer.
++        ++chunk_waits;
++        chunk_submits += oldest->tick >= scheduler.CurrentTick();
++        scheduler.Wait(oldest->tick);
++        pick = oldest;
++    } else {
++        ++chunk_allocs;
++        pick = &cache.emplace_back(LargeBuffer{
++            .buffer = std::make_unique<VideoCore::Buffer>(instance, 0, chunk_bytes, type,
++                                                          "StagingBufferPool:Chunk"),
++            .tick = 0,
++            .last_used_frame = frame,
++            .held = false,
++            .chunk = true,
++        });
++    }
++    pick->tick = scheduler.CurrentTick();
++    pick->last_used_frame = frame;
++
++    VideoCore::Buffer& buffer = *pick->buffer;
++    StagingBufferRef ref{
++        .buffer = &buffer,
++        .offset = 0,
++        .size = size,
++        .type = type,
++    };
++    if (!buffer.mapped_data.empty()) {
++        ref.mapped = buffer.mapped_data.data();
++    }
++    return ref;
++}
++
+ void StagingBufferPool::FreeDeferred(const StagingBufferRef& ref) {
+     auto& cache = large_caches[u32(ref.type)];
+     const auto it = std::ranges::find_if(
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+index 1ca0873..259a4f6 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+@@ -46,6 +46,29 @@ public:
+     /// Releases a deferred allocation. It becomes reusable once the current tick completes.
+     void FreeDeferred(const StagingBufferRef& ref);
+ 
++    /// DS3 port: staging for one piece of a chunked upload (BufferCache::UploadChunked), size at
++    /// most ChunkBytes(), from the chunk buffers: dedicated buffers of ChunkBytes() that only
++    /// chunked uploads use, so every use of one is recorded before the next piece is asked for.
++    /// The one the GPU is done with is reused; when none is and no more may be made, this waits
++    /// for the oldest (submitting the current command buffer when it is in there).
++    [[nodiscard]] StagingBufferRef RequestChunk(u64 size, VideoCore::MemoryType type);
++
++    /// DS3 port: bytes of a chunked upload's piece (BB_STAGING_CHUNK_MB, default 32; 0: uploads
++    /// are not chunked).
++    [[nodiscard]] u64 ChunkBytes() const noexcept {
++        return chunk_bytes;
++    }
++
++    /// DS3 port: an upload over this many bytes would take a dedicated buffer (the ring's block).
++    [[nodiscard]] static u64 RingBlockBytes() noexcept;
++
++    /// DS3 port: chunked uploads, their pieces and bytes (BufferCache::UploadChunked counts them).
++    void NoteChunkedUpload(u64 pieces, u64 bytes) noexcept {
++        ++chunked_uploads;
++        chunk_pieces += pieces;
++        chunked_bytes += bytes;
++    }
++
+     /// Releases idle memory.
+     void TickFrame();
+ 
+@@ -65,6 +88,7 @@ private:
+         u64 tick;
+         u64 last_used_frame;
+         bool held;
++        bool chunk = false; ///< DS3 port: a chunk buffer (RequestChunk only)
+     };
+ 
+     static constexpr size_t NUM_TYPES = 3;
+@@ -72,6 +96,8 @@ private:
+     StagingBufferRef RequestFromRing(Ring& ring, u64 size, u64 alignment,
+                                      VideoCore::MemoryType type);
+     StagingBufferRef RequestLarge(u64 size, VideoCore::MemoryType type, bool deferred);
++    /// DS3 port: whether another chunk buffer of `type` may be made now.
++    bool ChunkRoom(VideoCore::MemoryType type) const;
+ 
+     void TrimRing(Ring& ring);
+     void TrimLarge(std::vector<LargeBuffer>& cache);
+@@ -85,6 +111,13 @@ private:
+     u64 keep_blocks = 0; ///< bbport: ring blocks never trimmed
+     std::array<std::vector<LargeBuffer>, NUM_TYPES> large_caches;
+     u64 frame = 0;
++
++    // DS3 port: chunked uploads (RequestChunk). Counters are cumulative.
++    u64 chunk_bytes = 0;
++    u64 chunked_uploads = 0, chunk_pieces = 0, chunked_bytes = 0;
++    u64 chunk_allocs = 0;  ///< chunk buffers made
++    u64 chunk_waits = 0;   ///< pieces that waited for a chunk buffer the GPU was still reading
++    u64 chunk_submits = 0; ///< of them, waits that submitted the current command buffer first
+ };
+ 
+ } // namespace Vulkan

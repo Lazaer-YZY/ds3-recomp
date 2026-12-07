@@ -1,0 +1,130 @@
+bb-android 0478: BB_MEMCPY_CENSUS=1, a census of the runtime's guest copies (memcpy, memset, memmove): which write hooks
+fire and what they cost (diagnostic, default off; Thor GPU lane, 2026-12-07).
+
+Why: the GX pass 69/5 (68% of the GX recording job, q365t) makes many small copies into the command buffer (descriptor
+tables, constant buffers: docs/analysis/gx_perdraw_static.md), ~16% of the pass, ~300 ns a call against 110 ns measured
+in q321t. Each copy asks runtime_memory_prepare_cpu_write (homed pages, the page manager's protected pages, write traps)
+and runtime_memory_note_cpu_write (write watch); a hook that fires calls into the GPU side.
+- BB_MEMCPY_CENSUS=1 (read by a load-time constructor): each copy is timed (two clock reads around the hooks and the
+  copy) and counted by size bucket (<=16, <=64, <=256, <=1K, <=4K, <=64K, more): calls, mean bytes, ns in the hooks, ns
+  in the copy; runtime_memory.c counts the hooks that fired (home rehydrate, protected pages, write traps, write watch).
+  Every 30 s: "Runtime: memcpy census (30 s, ...)". The timing and atomics make copies slower while it is on.
+- Unset: one predicted-false branch a copy and a never-taken branch at each hook; nothing else changes.
+
+diff --git a/src/runtime.c b/src/runtime.c
+index a683e01..172e1e6 100644
+--- a/src/runtime.c
++++ b/src/runtime.c
+@@ -194,18 +194,62 @@ static ABI __attribute__((noreturn)) void stack_fail(void) {
+ }
+ /* bb-android 0444: guest_memset, guest_memcpy, guest_memmove, guest_memcmp and guest_strlen are bound integer-only
+  * (runtime_int_only, below): keep them at most six integer or pointer arguments and an integer, pointer or no result. */
++/* DS3 port (0478): BB_MEMCPY_CENSUS=1 (a diagnostic; it adds two clock reads and atomics to every runtime copy): per
++ * size bucket, the copies, bytes and ns in the write hooks (prepare + note) and in the copy itself, and which hooks fired
++ * (runtime_memory.c); a line every 30 s. Unset: one predicted-false branch a call. Pass 69/5's memcpy into the command
++ * buffer was ~300 ns a call in q365t (docs/analysis/gx_perdraw_static.md) against 110 ns measured in q321t. */
++extern int runtime_memcpy_census;
++extern _Atomic uint64_t runtime_memcpy_census_hits[4];
++enum { MC_BUCKETS=7 }; /* <=16, <=64, <=256, <=1K, <=4K, <=64K, more */
++static _Atomic uint64_t mc_calls[MC_BUCKETS], mc_bytes[MC_BUCKETS], mc_hook_ns[MC_BUCKETS], mc_copy_ns[MC_BUCKETS];
++static _Atomic uint64_t mc_report_at;
++__attribute__((constructor)) static void memcpy_census_init(void) {
++    const char *v=getenv("BB_MEMCPY_CENSUS");
++    runtime_memcpy_census=v && v[0]=='1' && !v[1];
++    if (runtime_memcpy_census) printf("Runtime: memcpy census on (BB_MEMCPY_CENSUS=1)\n");
++}
++static uint64_t mc_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (uint64_t)t.tv_sec*1000000000ull+(uint64_t)t.tv_nsec; }
++static void mc_note(size_t size, uint64_t hook_ns, uint64_t copy_ns, uint64_t now) {
++    unsigned b=size<=16 ? 0 : size<=64 ? 1 : size<=256 ? 2 : size<=1024 ? 3 : size<=4096 ? 4 : size<=65536 ? 5 : 6;
++    atomic_fetch_add_explicit(&mc_calls[b],1,memory_order_relaxed);
++    atomic_fetch_add_explicit(&mc_bytes[b],size,memory_order_relaxed);
++    atomic_fetch_add_explicit(&mc_hook_ns[b],hook_ns,memory_order_relaxed);
++    atomic_fetch_add_explicit(&mc_copy_ns[b],copy_ns,memory_order_relaxed);
++    uint64_t at=atomic_load_explicit(&mc_report_at,memory_order_relaxed);
++    if (!at) { atomic_compare_exchange_strong(&mc_report_at,&at,now+30000000000ull); return; }
++    if (now<at || !atomic_compare_exchange_strong(&mc_report_at,&at,now+30000000000ull)) return;
++    static const char *const names[MC_BUCKETS]={"<=16","<=64","<=256","<=1K","<=4K","<=64K",">64K"};
++    char line[1024]; int o=0;
++    for (unsigned i=0;i<MC_BUCKETS;++i) {
++        const uint64_t c=atomic_exchange(&mc_calls[i],0), by=atomic_exchange(&mc_bytes[i],0);
++        const uint64_t h=atomic_exchange(&mc_hook_ns[i],0), cp=atomic_exchange(&mc_copy_ns[i],0);
++        if (c && o<(int)sizeof(line)-128) o+=snprintf(line+o,sizeof(line)-(size_t)o,"; %s B: %llu calls, %.0f B mean, hooks %.0f ns, copy %.0f ns a call",
++                          names[i],(unsigned long long)c,(double)by/c,(double)h/c,(double)cp/c);
++    }
++    printf("Runtime: memcpy census (30 s, memcpy/memset/memmove; hook hits: home %llu, protected %llu, traps %llu, watch %llu)%s\n",
++           (unsigned long long)atomic_exchange(&runtime_memcpy_census_hits[0],0),(unsigned long long)atomic_exchange(&runtime_memcpy_census_hits[1],0),
++           (unsigned long long)atomic_exchange(&runtime_memcpy_census_hits[2],0),(unsigned long long)atomic_exchange(&runtime_memcpy_census_hits[3],0),line);
++}
++#define CENSUS_COPY(op) do { \
++    if (__builtin_expect(runtime_memcpy_census,0)) { \
++        const uint64_t t0=mc_now(); runtime_memory_prepare_cpu_write((uintptr_t)dst, size); const uint64_t t1=mc_now(); \
++        op; const uint64_t t2=mc_now(); runtime_memory_note_cpu_write((uintptr_t)dst, size); const uint64_t t3=mc_now(); \
++        mc_note(size,(t1-t0)+(t3-t2),t2-t1,t3); return dst; } } while (0)
+ static ABI void *guest_memset(void *dst, int value, size_t size) {
+     COUNT_MEMORY_CALL();
++    CENSUS_COPY(memset(dst, value, size));
+     runtime_memory_prepare_cpu_write((uintptr_t)dst, size);
+     memset(dst, value, size); runtime_memory_note_cpu_write((uintptr_t)dst, size); return dst;
+ }
+ static ABI void *guest_memcpy(void *dst, const void *src, size_t size) {
+     COUNT_MEMORY_CALL();
++    CENSUS_COPY(memcpy(dst, src, size));
+     runtime_memory_prepare_cpu_write((uintptr_t)dst, size);
+     memcpy(dst, src, size); runtime_memory_note_cpu_write((uintptr_t)dst, size); return dst;
+ }
+ static ABI void *guest_memmove(void *dst, const void *src, size_t size) {
+     COUNT_MEMORY_CALL();
++    CENSUS_COPY(memmove(dst, src, size));
+     runtime_memory_prepare_cpu_write((uintptr_t)dst, size);
+     memmove(dst, src, size); runtime_memory_note_cpu_write((uintptr_t)dst, size); return dst;
+ }
+diff --git a/src/runtime_memory.c b/src/runtime_memory.c
+index d480e69..82c0a6a 100644
+--- a/src/runtime_memory.c
++++ b/src/runtime_memory.c
+@@ -1008,6 +1008,9 @@ static int any_page_protected(uintptr_t address, uint64_t size) {
+     }
+     return 0;
+ }
++/* DS3 port (0478): BB_MEMCPY_CENSUS=1 counts which write hooks a runtime copy fires (runtime.c prints). */
++int runtime_memcpy_census;
++_Atomic uint64_t runtime_memcpy_census_hits[4]; /* home rehydrate, protected pages, write traps, write watch */
+ void runtime_memory_note_cpu_write(uintptr_t address, uint64_t size) {
+     if (!write_watch || !size || address>=WATCH_LIMIT || address+size>WATCH_LIMIT) return;
+     const uint64_t first=address>>12, last=(address+size-1)>>12;
+@@ -1015,6 +1018,7 @@ void runtime_memory_note_cpu_write(uintptr_t address, uint64_t size) {
+         const uint64_t lo=word==first>>6 ? first&63 : 0, hi=word==last>>6 ? last&63 : 63;
+         const uint64_t mask=(hi==63 ? ~0ull : (2ull<<hi)-1) & ~((1ull<<lo)-1);
+         if (atomic_load_explicit(&write_watch[word],memory_order_acquire) & mask) {
++            if (__builtin_expect(runtime_memcpy_census,0)) atomic_fetch_add_explicit(&runtime_memcpy_census_hits[3],1,memory_order_relaxed);
+             hook_cpu_write(address,size);
+             return;
+         }
+@@ -1106,16 +1110,24 @@ void runtime_memory_trap(uintptr_t address, uint64_t size, unsigned reason, int
+ int runtime_memory_home_touches(uintptr_t address, uint64_t size);
+ void runtime_memory_prepare_cpu_write(uintptr_t address, uint64_t size) {
+     /* bbport BB_TEX_HOME: homed pages rebuilt first (the write would fault on them otherwise) */
+-    if (atomic_load_explicit(&home_pages,memory_order_relaxed) && runtime_memory_home_touches(address,size))
++    if (atomic_load_explicit(&home_pages,memory_order_relaxed) && runtime_memory_home_touches(address,size)) {
++        if (__builtin_expect(runtime_memcpy_census,0)) atomic_fetch_add_explicit(&runtime_memcpy_census_hits[0],1,memory_order_relaxed);
+         home_rehydrate_va(address,size);
++    }
+     /* The page manager's protected pages first (BB_FAULT_PREPARE): the range's write faults in one call. */
+-    if (hook_prepare_write && any_page_protected(address,size)) hook_prepare_write(address,size);
++    if (hook_prepare_write && any_page_protected(address,size)) {
++        if (__builtin_expect(runtime_memcpy_census,0)) atomic_fetch_add_explicit(&runtime_memcpy_census_hits[1],1,memory_order_relaxed);
++        hook_prepare_write(address,size);
++    }
+     const uint8_t *table=__atomic_load_n(&trap_reasons,__ATOMIC_ACQUIRE);
+     if (!table || !size || address>=TRAP_LIMIT || !hook_cpu_write) return;
+     uint64_t last=(address+size-1)>>12;
+     if (last>=(TRAP_LIMIT>>12)) last=(TRAP_LIMIT>>12)-1;
+     for (uint64_t p=address>>12; p<=last; ++p)
+-        if (__atomic_load_n(&table[p],__ATOMIC_RELAXED)) { hook_cpu_write(address,size); return; }
++        if (__atomic_load_n(&table[p],__ATOMIC_RELAXED)) {
++            if (__builtin_expect(runtime_memcpy_census,0)) atomic_fetch_add_explicit(&runtime_memcpy_census_hits[2],1,memory_order_relaxed);
++            hook_cpu_write(address,size); return;
++        }
+ }
+ unsigned runtime_memory_trap_reasons(uintptr_t address) {
+     const uint8_t *table=__atomic_load_n(&trap_reasons,__ATOMIC_ACQUIRE);

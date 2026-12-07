@@ -1,0 +1,206 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 56a7a4e..05ebf6b 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -4667,6 +4667,24 @@ bool Rasterizer::InvalidateMemoryUndrained(VAddr addr, u64 size, bool assume_loc
+     return true;
+ }
+ 
++void Rasterizer::InvalidateForAnnouncedWrite(VAddr buffer_addr, u64 buffer_size,
++                                             VAddr write_begin, VAddr write_end,
++                                             bool assume_locks) {
++    if (!IsMapped(buffer_addr, buffer_size)) {
++        return;
++    }
++    buffer_cache.InvalidateMemory(buffer_addr, buffer_size, assume_locks);
++    // The written bytes on these pages (the run is whole pages; the write may start or end
++    // inside its first or last one, where a render target or a texture can begin or end).
++    const VAddr page_begin = Common::AlignDown(buffer_addr, 4_KB);
++    const VAddr page_end = Common::AlignUp(buffer_addr + buffer_size, 4_KB);
++    const VAddr from = std::max(write_begin, page_begin);
++    const VAddr to = std::min(write_end, page_end);
++    if (to > from) {
++        texture_cache.InvalidateMemory(from, to - from);
++    }
++}
++
+ void Rasterizer::NoteAssetWrite(VAddr addr, u64 size) {
+     // bbport BB_UMA: file reads and loaders (before the data lands too): blocks bound in place
+     // there are dynamic from now on, their write traps lifted before the kernel's copy.
+@@ -4759,9 +4777,12 @@ void Rasterizer::OnCpuWritePrepare(VAddr addr, u64 size) {
+     VAddr run_begin = 0, run_end = 0;
+     VAddr window_base = ~VAddr{0};
+     bool window_touched = false;
++    // DS3 port: images over these pages see only the bytes written (addr, size), as a fault does.
++    const VAddr write_end = addr + size;
+     const auto flush_run = [&] {
+         if (run_end > run_begin) {
+-            InvalidateMemoryUndrained(run_begin, run_end - run_begin, assume_locks);
++            InvalidateForAnnouncedWrite(run_begin, run_end - run_begin, addr, write_end,
++                                        assume_locks);
+         }
+         run_begin = run_end = 0;
+     };
+@@ -4788,8 +4809,11 @@ void Rasterizer::OnCpuWritePrepare(VAddr addr, u64 size) {
+         if (buffer_cache.IsRegionGpuModified(page, Page)) {
+             // The GPU's data on it is read back (or twinned) as the fault of the first write to
+             // the page would: only that page, not the run before and after it.
++            // DS3 port: images on the page see the bytes written there (the page's first 8 bytes
++            // missed an image the write covers elsewhere on the page and dirtied one it does not).
+             flush_run();
+-            InvalidateMemoryUndrained(page, 8, assume_locks);
++            InvalidateForAnnouncedWrite(page, 8, std::max(addr, page),
++                                        std::min(write_end, page + Page), assume_locks);
+         } else if (run_end == page) {
+             run_end += Page;
+         } else {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 046ee01..8e4f965 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -696,6 +696,12 @@ private:
+     void DrainForCpuWrite(VAddr addr, u64 size);
+     /// InvalidateMemory for a caller that drained (or decided not to) already.
+     bool InvalidateMemoryUndrained(VAddr addr, u64 size, bool assume_locks);
++    /// DS3 port (OnCpuWritePrepare): the buffer cache over [buffer_addr, + buffer_size) (whole
++    /// pages, or 8 bytes to read a GPU-modified page back), the texture cache over the bytes the
++    /// announced write covers there, [write_begin, write_end), only: an image that merely shares a
++    /// page with the write is not marked CPU-dirty (a re-upload, or a hash of all of it).
++    void InvalidateForAnnouncedWrite(VAddr buffer_addr, u64 buffer_size, VAddr write_begin,
++                                     VAddr write_end, bool assume_locks);
+     /// Stage A, once a write fault made it track what queued packets read (fault_tracking): the guest
+     /// memory the packet being built (NextPacket) reads on the recording thread, a conservative
+     /// upper bound; `fault_unknown_packet` for what is not listed.
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index 765124c..253cde3 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -1037,6 +1037,69 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
+     return image.FindView(desc.view_info, false);
+ }
+ 
++// DS3 port: "Image refreshes:" every ~5 s with frame stats (BB_FRAME_STATS) or BB_IMAGE_SYNC_LOG:
++// all refreshes and their bytes, the bytes actually copied, and the images refreshed most, with
++// why (cpu: CPU-dirty, gpu: written by the GPU as a buffer, maybe: a write on its page, rt: a
++// GPU-modified image, whose unchanged levels are hashed and not copied). It names what the Stall
++// lines' "MB image uploads" are (each refresh counts the image's size there, copied or not).
++static void NoteImageRefresh(const Image& image, u32 entry_flags, u64 copied_bytes, bool sync_log) {
++    if (!sync_log && !BbStats::enabled) {
++        return;
++    }
++    struct Refreshes {
++        u64 count = 0, bytes = 0, copied = 0;
++        u32 width = 0, height = 0, format = 0, tiling = 0, flags = 0;
++    };
++    static std::mutex refresh_mutex;
++    static std::unordered_map<VAddr, Refreshes> refreshes;
++    static u64 window_count = 0, window_bytes = 0, window_copied = 0;
++    static auto window_start = std::chrono::steady_clock::now();
++    std::scoped_lock lk{refresh_mutex};
++    auto& r = refreshes[image.info.guest_address];
++    r = {r.count + 1,
++         r.bytes + image.info.guest_size,
++         r.copied + copied_bytes,
++         image.info.size.width,
++         image.info.size.height,
++         u32(image.info.pixel_format),
++         u32(image.info.tile_mode),
++         r.flags | entry_flags};
++    ++window_count;
++    window_bytes += image.info.guest_size;
++    window_copied += copied_bytes;
++    const auto now = std::chrono::steady_clock::now();
++    if (now - window_start < std::chrono::seconds(5)) {
++        return;
++    }
++    std::vector<std::pair<VAddr, Refreshes>> top(refreshes.begin(), refreshes.end());
++    std::ranges::sort(top, std::greater{}, [](const auto& e) { return e.second.bytes; });
++    std::string text;
++    for (size_t i = 0; i < std::min<size_t>(top.size(), 6); ++i) {
++        const auto& [address, e] = top[i];
++        std::string why;
++        const auto add = [&why](bool on, const char* name) {
++            if (on) {
++                why += why.empty() ? name : std::string{"+"} + name;
++            }
++        };
++        add(e.flags & u32(ImageFlagBits::CpuDirty), "cpu");
++        add(e.flags & u32(ImageFlagBits::GpuDirty), "gpu");
++        add(e.flags & u32(ImageFlagBits::MaybeCpuDirty), "maybe");
++        add(e.flags & u32(ImageFlagBits::GpuModified), "rt");
++        text += fmt::format("{} {:#x} {}x{} fmt {} tile {}: {}x {:.1f} MB, {:.1f} MB copied ({})",
++                            i ? ";" : ":", address, e.width, e.height, e.format, e.tiling, e.count,
++                            e.bytes / 1e6, e.copied / 1e6, why.empty() ? "-" : why);
++    }
++    const double seconds = std::chrono::duration<double>(now - window_start).count();
++    std::printf("Image refreshes: %.0f/s, %.1f MB/s refreshed, %.1f MB/s copied (the rest hashed as "
++                "unchanged), %zu images%s\n",
++                window_count / seconds, window_bytes / (seconds * 1e6), window_copied / (seconds * 1e6),
++                refreshes.size(), text.c_str());
++    refreshes.clear();
++    window_count = window_bytes = window_copied = 0;
++    window_start = now;
++}
++
+ void TextureCache::RefreshImage(Image& image) {
+     WatchImage(image, "refresh entered");
+     if (False(image.flags & ImageFlagBits::Dirty) || image.info.num_samples > 1) {
+@@ -1085,40 +1148,13 @@ void TextureCache::RefreshImage(Image& image) {
+         }
+     }
+ 
+-    if (sync_log) {
+-        // BB_IMAGE_SYNC_LOG: the images refreshed most per 5 s (any reason), with their flags.
+-        struct Refreshes {
+-            u64 count = 0, bytes = 0;
+-            u32 width = 0, height = 0, format = 0, tiling = 0, flags = 0;
+-        };
+-        static std::mutex refresh_mutex;
+-        static std::unordered_map<VAddr, Refreshes> refreshes;
+-        static auto window_start = std::chrono::steady_clock::now();
+-        std::scoped_lock lk{refresh_mutex};
+-        auto& r = refreshes[image.info.guest_address];
+-        r = {r.count + 1,
+-             r.bytes + image.info.guest_size,
+-             image.info.size.width,
+-             image.info.size.height,
+-             u32(image.info.pixel_format),
+-             u32(image.info.tile_mode),
+-             r.flags | u32(image.flags)};
+-        if (const auto now = std::chrono::steady_clock::now();
+-            now - window_start >= std::chrono::seconds(5)) {
+-            std::vector<std::pair<VAddr, Refreshes>> top(refreshes.begin(), refreshes.end());
+-            std::ranges::sort(top, std::greater{}, [](const auto& e) { return e.second.bytes; });
+-            std::string text;
+-            for (size_t i = 0; i < std::min<size_t>(top.size(), 5); ++i) {
+-                const auto& [address, e] = top[i];
+-                text += fmt::format(" {:#x} {}x{} fmt {} tile {}: {}x {:.0f} MB flags {:#x};",
+-                                    address, e.width, e.height, e.format, e.tiling, e.count,
+-                                    e.bytes / 1e6, e.flags);
+-            }
+-            std::printf("Image refreshes (5 s, %zu images):%s\n", refreshes.size(), text.c_str());
+-            refreshes.clear();
+-            window_start = now;
+-        }
+-    }
++    // DS3 port: the flags that brought it here (CpuDirty 0x2, GpuDirty 0x4, MaybeCpuDirty 0x1),
++    // for the refresh report below; and the bytes of the levels actually copied.
++    const u32 entry_flags = u32(image.flags);
++    u64 copied_bytes = 0;
++    // Counted as before (the "MB image uploads" of the Stall lines): every refresh, also one whose
++    // levels all hash as unchanged and copy nothing (a GPU-modified image: the guest's bytes are
++    // hashed instead). The report below tells the two apart.
+     BbStats::image_upload_bytes.fetch_add(image.info.guest_size, std::memory_order_relaxed);
+     boost::container::small_vector<vk::BufferImageCopy, 14> image_copies;
+     for (u32 m = 0; m < num_mips; m++) {
+@@ -1158,8 +1194,10 @@ void TextureCache::RefreshImage(Image& image) {
+             .imageOffset = {0, 0, 0},
+             .imageExtent = {extent_width, extent_height, depth},
+         });
++        copied_bytes += mip_size;
+     }
+ 
++    NoteImageRefresh(image, entry_flags, copied_bytes, sync_log);
+     WatchImage(image, image_copies.empty() ? "refresh: nothing to copy" : "refresh: uploading");
+     if (image_copies.empty()) {
+         image.flags &= ~ImageFlagBits::Dirty;

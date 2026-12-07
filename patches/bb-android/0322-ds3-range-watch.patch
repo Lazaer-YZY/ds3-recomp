@@ -1,0 +1,219 @@
+From 14216fb8c9fa879d479dbe3578b2678e951cf3b9 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Mon, 30 Nov 2026 11:18:45 +0800
+Subject: [PATCH] DS3 port (0322): DS3_RANGE_WATCH=addr[:size],...
+ (diagnostics, nothing when unset): names everything that touches those guest
+ ranges on the GPU side - shader buffer bindings (read or written, by shader),
+ the texture cache's image lookups (textures, storage, render targets, depth;
+ by the shader binding them) and readbacks of GPU data for the CPU - first 48
+ events per range with the frame, then a 5 s table. For the cs 12b159b3 copy
+ destinations with no image (lever plan item 7, step 0)
+
+---
+ .../video_core/buffer_cache/buffer_cache.cpp  |   3 +
+ .../renderer_vulkan/vk_rasterizer.cpp         |  12 ++
+ .../texture_cache/texture_cache.cpp           |   4 +
+ gpu/shim/ds3_range_watch.h                    | 111 ++++++++++++++++++
+ 4 files changed, 130 insertions(+)
+ create mode 100644 gpu/shim/ds3_range_watch.h
+
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index 2cef3ff..2d05877 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -25,6 +25,7 @@
+ #include "video_core/amdgpu/liverpool.h"
+ #include "video_core/buffer_cache/buffer.h"
+ #include "video_core/buffer_cache/buffer_cache.h"
++#include "ds3_range_watch.h" // DS3 port (0322)
+ #include "video_core/buffer_cache/memory_tracker.h"
+ #include "video_core/buffer_cache/page_generation.h"
+ #include "video_core/fault_sites.h"
+@@ -1369,6 +1370,8 @@ void BufferCache::ExtendWriteFault(VAddr device_addr, u64 guest_rip) {
+ }
+ 
+ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool assume_locks) {
++    // DS3 port (0322, DS3_RANGE_WATCH): GPU data brought back for a CPU access (detail 1: a write).
++    Ds3RangeWatch::Note("readback for the CPU", 0, device_addr, size, is_write ? 1u : 0u);
+     // DS3 port (0246, DS3_TWIN_ON_FAULT): a readback running (it may take GPU bytes before it
+     // writes them back) keeps the faulting-thread twin decision off (TryTwinLocally).
+     const OpenCount readback_open{TwinOnFault() ? &readbacks_in_flight : nullptr};
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 19ec464..e2be7d6 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -43,6 +43,7 @@
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+ #include "video_core/renderer_vulkan/vk_rasterizer.h"
++#include "ds3_range_watch.h" // DS3 port (0322)
+ #include "video_core/renderer_vulkan/vk_ds3_shader_tests.h"
+ #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+ #include "video_core/renderer_vulkan/vk_measure_skip.h"
+@@ -7650,6 +7651,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
+                     vsharp.base_address, size, desc.is_written, desc.is_formatted);
+                 VideoCore::gpu_write_watch_shader = 0;
+                 TraceShaderBinding(stage, vsharp.base_address, size, desc.is_written, buffer_cache);
++                Ds3RangeWatch::Note(desc.is_written ? "buffer written" : "buffer read", stage.pgm_hash,
++                                    vsharp.base_address, size); // DS3 port (0322)
+                 const u64 offset_aligned = Common::AlignDown(offset, alignment);
+                 const u64 adjust = offset - offset_aligned;
+                 if (adjust % 4 != 0) {
+@@ -7784,6 +7787,15 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
+                                stage.sw_stage == Shader::SwStage::Compute &&
+                                pipeline_cache.GetProfile().scene_proxy_fetch;
+ 
++    // DS3 port (0322, DS3_RANGE_WATCH): the texture cache's lookups below are this shader's.
++    struct RangeWatchShader {
++        explicit RangeWatchShader(u64 hash) {
++            Ds3RangeWatch::current_shader = hash;
++        }
++        ~RangeWatchShader() {
++            Ds3RangeWatch::current_shader = 0;
++        }
++    } range_watch_shader{stage.pgm_hash};
+     for (u32 image_index = 0; image_index < stage.images.size(); ++image_index) {
+         const auto& image_desc = stage.images[image_index];
+         const auto tsharp =
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index 6740cea..a4738f8 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -33,6 +33,7 @@
+ #include "video_core/texture_cache/gpu_write_source.h"
+ #include "video_core/texture_cache/host_compatibility.h"
+ #include "video_core/texture_cache/texture_cache.h"
++#include "ds3_range_watch.h" // DS3 port (0322)
+ #include "video_core/texture_cache/tile_manager.h"
+ 
+ namespace VideoCore {
+@@ -1333,6 +1334,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
+ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt, bool may_pace) {
+     const auto& info = desc.info;
+     ASSERT(info.guest_address != 0);
++    // DS3 port (0322, DS3_RANGE_WATCH): detail = binding type * 1000 + pixel format.
++    Ds3RangeWatch::Note("image lookup", Ds3RangeWatch::current_shader, info.guest_address,
++                        info.guest_size, u32(desc.type) * 1000 + u32(info.pixel_format));
+ 
+     std::unique_lock lock{mutex}; // DS3 port (0136): released for the load pacer (below)
+ 
+diff --git a/gpu/shim/ds3_range_watch.h b/gpu/shim/ds3_range_watch.h
+new file mode 100644
+index 0000000..fa89cce
+--- /dev/null
++++ b/gpu/shim/ds3_range_watch.h
+@@ -0,0 +1,111 @@
++// DS3 port (0322, diagnostics): DS3_RANGE_WATCH=addr[:size][,addr[:size]...] (hex; size default 1 MiB)
++// names everything that touches those guest ranges on the GPU side: shader buffer bindings (read or
++// written, by shader hash), image lookups (textures, storage images, render targets, depth: the
++// texture cache's FindImage) and readbacks of GPU data into guest memory (BufferCache::ReadMemory, a CPU
++// access). For the copy destinations with no image (lever plan item 7, step 0): who reads them, if anyone.
++// The first 48 events of each range are printed with the frame number; every 5 s a table of the distinct
++// (range, what, shader, address, size) seen and how often. Nothing is done when the variable is unset.
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <map>
++#include <mutex>
++#include <tuple>
++#include <vector>
++
++#include "bbport_toggles.h"
++
++namespace Ds3RangeWatch {
++
++struct Range {
++    std::uint64_t begin = 0, end = 0;
++};
++
++inline const std::vector<Range>& Ranges() {
++    static const std::vector<Range> ranges = [] {
++        std::vector<Range> out;
++        const char* env = std::getenv("DS3_RANGE_WATCH");
++        for (const char* at = env; at && *at;) {
++            char* end = nullptr;
++            const std::uint64_t addr = std::strtoull(at, &end, 16);
++            std::uint64_t size = 1ull << 20;
++            if (end && *end == ':') {
++                size = std::strtoull(end + 1, &end, 16);
++            }
++            if (addr != 0 && size != 0) {
++                out.push_back({addr, addr + size});
++            }
++            at = end && *end == ',' ? end + 1 : nullptr;
++        }
++        if (!out.empty()) {
++            std::printf("Range watch (0322, DS3_RANGE_WATCH): %zu ranges:", out.size());
++            for (const auto& r : out) {
++                std::printf(" %#llx+%#llx", (unsigned long long)r.begin,
++                            (unsigned long long)(r.end - r.begin));
++            }
++            std::printf("\n");
++        }
++        return out;
++    }();
++    return ranges;
++}
++
++inline bool On() {
++    static const bool on = !Ranges().empty();
++    return on;
++}
++
++/// The shader whose resources are being bound on this thread (0: none, e.g. a render target).
++inline thread_local std::uint64_t current_shader = 0;
++
++/// `what`: a short constant string ("buffer read", "texture", ...).
++inline void Note(const char* what, std::uint64_t shader, std::uint64_t addr, std::uint64_t size,
++                 unsigned detail = 0) {
++    if (!On()) [[likely]] {
++        return;
++    }
++    const auto& ranges = Ranges();
++    int hit = -1;
++    for (std::size_t i = 0; i < ranges.size(); ++i) {
++        if (addr < ranges[i].end && addr + (size ? size : 1) > ranges[i].begin) {
++            hit = int(i);
++            break;
++        }
++    }
++    if (hit < 0) {
++        return;
++    }
++    using Key = std::tuple<int, const char*, std::uint64_t, std::uint64_t, std::uint64_t, unsigned>;
++    static std::mutex mutex;
++    static std::map<Key, std::uint64_t> seen;
++    static std::vector<unsigned> printed(ranges.size(), 0);
++    static auto report = std::chrono::steady_clock::now();
++    std::scoped_lock lk{mutex};
++    const auto frame = (unsigned long long)BbStats::frame_number.load(std::memory_order_relaxed);
++    if (printed[hit] < 48) {
++        ++printed[hit];
++        std::printf("Range watch %#llx: frame %llu, %s by %016llx: %#llx+%#llx (detail %u)\n",
++                    (unsigned long long)ranges[hit].begin, frame, what, (unsigned long long)shader,
++                    (unsigned long long)addr, (unsigned long long)size, detail);
++    }
++    ++seen[{hit, what, shader, addr, size, detail}];
++    const auto now = std::chrono::steady_clock::now();
++    if (now - report < std::chrono::seconds(5)) {
++        return;
++    }
++    report = now;
++    std::printf("Range watch, 5 s to frame %llu:\n", frame);
++    for (const auto& [key, count] : seen) {
++        const auto& [r, w, s, a, z, d] = key;
++        std::printf("  range %#llx: %s by %016llx: %#llx+%#llx (detail %u) x%llu\n",
++                    (unsigned long long)ranges[r].begin, w, (unsigned long long)s,
++                    (unsigned long long)a, (unsigned long long)z, d, (unsigned long long)count);
++    }
++    seen.clear();
++}
++
++} // namespace Ds3RangeWatch
+-- 
+2.43.0
+

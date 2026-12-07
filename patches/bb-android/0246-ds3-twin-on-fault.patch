@@ -1,0 +1,611 @@
+diff --git a/gpu/shadps4/core/libraries/videoout/driver.cpp b/gpu/shadps4/core/libraries/videoout/driver.cpp
+index ed2adbf..5d1f80e 100644
+--- a/gpu/shadps4/core/libraries/videoout/driver.cpp
++++ b/gpu/shadps4/core/libraries/videoout/driver.cpp
+@@ -39,6 +39,7 @@ extern "C" void runtime_sleep_stats(uint64_t* calls, uint64_t* ns);
+ extern "C" void runtime_wait_report(double frames);
+ extern "C" void runtime_stub_report(int final); // DS3 port: stub call counters (src/runtime_stubs.c)
+ #include "video_core/page_manager.h"
++#include "video_core/fault_sites.h" // DS3 port (0246): FaultSites::ReportTwins
+ #include "bbport_gaps.h"
+ #include "core/libraries/videoout/videoout_error.h"
+ #include "imgui/renderer/imgui_core.h"
+@@ -995,6 +996,8 @@ void VideoOutDriver::Flip(const Request& req) {
+                                 updates / window, late / window, copied_back / window,
+                                 readbacks / window);
+                 }
++                // DS3 port (0246): DS3_TWIN_ON_FAULT and DS3_GPU_WRITE_WATCH (nothing when off).
++                VideoCore::FaultSites::ReportTwins(window);
+             }
+             Libraries::Kernel::ReportEqueueWaits(frames);
+             if (static int heap_reports = 0; ++heap_reports % 6 == 1) {
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index b2c191c..1fce3c7 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -40,6 +40,7 @@
+ #include <pthread.h>
+ #include "bbport_cpu.h"
+ #include <cstring>
++#include <cxxabi.h> // DS3 port (0246): DS3_GPU_WRITE_WATCH names its callers
+ #include <dlfcn.h>
+ #include <string>
+ #include <fmt/format.h>
+@@ -441,6 +442,212 @@ void EraseTwins(VAddr begin, VAddr end) {
+     }
+ }
+ 
++// DS3 port (0246): DS3_TWIN_ON_FAULT=1 - the twin decision for a guest write fault (BB_GPU_WRITE_TWINS,
++// which run-bionic.sh turns on for DS3 with BB_GPU_WRITE_TWINS_MAX=65536) is taken on the faulting
++// thread, under the page's region lock, instead of being handed to the GPU command thread. In the
++// Thor's first-area walk (q90, APK 0244) GXRenderThread wrote the page at 0x106b9000x0 ~55 times a
++// second while the GPU's bytes there were in flight: 550-580 ms per 5 s, ~2.1 ms per fault, and
++// DownloadMemory was reached only 1-12 times per 300 frames, so nearly all of it ended in
++// ReadMemory's twin branch. That branch costs microseconds; the time was SendCommand<true> waiting
++// for the GPU command thread to reach a packet boundary and drain the draw pipe. The decision is
++// the same one (gpu_modified_ranges, WriteTicks, IsFree, twins). What the hand-off gave besides -
++// no binding half done and no readback running while it decides - is checked here instead: a
++// written binding between its pages' GPU mark and its bytes (written_bindings_open) or a readback
++// that may have taken the page's bytes (readbacks_in_flight) sends the fault the old way.
++// Default off.
++bool TwinOnFault() {
++    static const bool enabled = [] {
++        const char* env = std::getenv("DS3_TWIN_ON_FAULT");
++        const bool on = env && env[0] == '1';
++        std::printf("Twins on the faulting thread: %s (DS3_TWIN_ON_FAULT=1: a guest write over GPU "
++                    "bytes still in flight is twinned on the faulting thread, without the hand-off "
++                    "to the GPU command thread)\n",
++                    on ? "on" : "off");
++        return on;
++    }();
++    return enabled;
++}
++/// Written bindings between SynchronizeMemory (their pages' GPU mark) and their bytes and tick in
++/// gpu_modified_ranges / WriteTicks; readbacks (ReadMemory) running. Counted only with
++/// DS3_TWIN_ON_FAULT=1 (a static flag test is cheaper than the atomics), sequentially consistent.
++std::atomic<u32> written_bindings_open{0}, readbacks_in_flight{0};
++std::atomic<u64> fault_twins_local{0}, fault_twins_binding{0}, fault_twins_readback{0},
++    fault_twins_done{0}, fault_twins_no_bytes{0}, fault_twins_other{0};
++
++/// DS3 port (0246): `*count` raised for a scope (null: nothing). The fence keeps the loads after it
++/// (a binding's lock-free "settled" check, ForEachUploadRange) behind the increment.
++struct OpenCount {
++    explicit OpenCount(std::atomic<u32>* count_) : count{count_} {
++        if (count) {
++            count->fetch_add(1, std::memory_order_seq_cst);
++            std::atomic_thread_fence(std::memory_order_seq_cst);
++        }
++    }
++    ~OpenCount() {
++        if (count) {
++            count->fetch_sub(1, std::memory_order_seq_cst);
++        }
++    }
++    OpenCount(const OpenCount&) = delete;
++    OpenCount& operator=(const OpenCount&) = delete;
++    std::atomic<u32>* count;
++};
++
++// DS3 port (0246): DS3_GPU_WRITE_WATCH=<hex address>[,<hex length>] (length 0x1000 by default) -
++// which GPU work writes a guest range: every written binding over it (ObtainBuffer with is_written:
++// shader buffers, the copy-shader HLE, DMA_DATA fills and copies, image tails) is counted by its
++// caller, the caller's caller and the shader, with its address, size and tick. At each twin
++// decision on a page of the range, the age of the newest such write over that page itself is
++// compared with the 64 KiB WriteTicks() granule the decision uses: q90's page at 0x106b900000
++// twinned ~55 times a second, and a write anywhere in its 64 KiB counts as in flight. The answer
++// tells whether a per-page tick would let its bytes be read back once. 5-s report (ReportTwins).
++// Default off.
++struct GpuWriteWatchRange {
++    VAddr begin = 0, end = 0;
++};
++const GpuWriteWatchRange& GpuWriteWatch() {
++    static const GpuWriteWatchRange range = [] {
++        GpuWriteWatchRange r{};
++        if (const char* env = std::getenv("DS3_GPU_WRITE_WATCH"); env && *env) {
++            char* end = nullptr;
++            const u64 begin = std::strtoull(env, &end, 16);
++            u64 length = 0x1000;
++            if (end && *end == ',') {
++                length = std::strtoull(end + 1, nullptr, 16);
++            }
++            if (begin != 0 && length != 0) {
++                r = {begin, begin + length};
++            }
++        }
++        if (r.end != 0) {
++            std::printf("GPU write watch: on (DS3_GPU_WRITE_WATCH): %#llx+%#llx, written bindings over "
++                        "it by caller and shader, and the age of its pages' own GPU writes at their "
++                        "faults, every 5 s\n",
++                        (unsigned long long)r.begin, (unsigned long long)(r.end - r.begin));
++        } else {
++            std::printf("GPU write watch: off (DS3_GPU_WRITE_WATCH=<hex address>[,<hex length>])\n");
++        }
++        return r;
++    }();
++    return range;
++}
++struct GpuWriteWatchState {
++    std::mutex mutex;
++    struct Site {
++        const void* caller;
++        const void* caller2;
++        u64 shader;
++        u64 count;
++        VAddr last_address;
++        u64 last_size;
++        u64 last_tick;
++    };
++    std::array<Site, 32> sites{};
++    u32 num_sites = 0;
++    u64 unlisted = 0; ///< writes of sites the table had no room for
++    u64 writes = 0;
++    struct Write {
++        VAddr address;
++        u64 size;
++        u64 tick;
++    };
++    std::array<Write, 256> recent{}; ///< the newest writes over the range (kept across reports)
++    u64 recent_count = 0;
++    /// Ages in submissions: 0, 1, 2, 3, 4-7, 8-15, 16+, none.
++    std::array<u64, 8> own_age{}, granule_age{};
++    u64 own_done = 0, own_flight = 0, granule_done = 0, granule_flight = 0;
++    u64 granule_flight_own_done = 0; ///< in flight by the 64 KiB tick, done by the page's own
++    u64 twin_local = 0, twin_handed = 0, download = 0;
++};
++GpuWriteWatchState& WatchState() {
++    static GpuWriteWatchState state;
++    return state;
++}
++bool WatchOverlaps(VAddr begin, VAddr end) {
++    const auto& range = GpuWriteWatch();
++    return range.end != 0 && begin < range.end && range.begin < end;
++}
++void NoteWatchedWrite(VAddr address, u64 size, u64 tick, const void* caller, const void* caller2) {
++    auto& w = WatchState();
++    const u64 shader = gpu_write_watch_shader;
++    std::scoped_lock lk{w.mutex};
++    ++w.writes;
++    w.recent[w.recent_count++ % w.recent.size()] = {address, size, tick};
++    for (u32 i = 0; i < w.num_sites; ++i) {
++        auto& site = w.sites[i];
++        if (site.caller == caller && site.caller2 == caller2 && site.shader == shader) {
++            ++site.count;
++            site.last_address = address;
++            site.last_size = size;
++            site.last_tick = tick;
++            return;
++        }
++    }
++    if (w.num_sites == w.sites.size()) {
++        ++w.unlisted;
++        return;
++    }
++    w.sites[w.num_sites++] = {caller, caller2, shader, 1, address, size, tick};
++}
++u32 AgeBucket(u64 age) {
++    return age < 4 ? u32(age) : age < 8 ? 4u : age < 16 ? 5u : 6u;
++}
++enum class WatchOutcome { TwinLocal, TwinHanded, Download };
++/// A twin decision on [page_begin, page_end) (`granule_tick`: the WriteTicks() value it used).
++void WatchFaultDecision(VAddr page_begin, VAddr page_end, u64 granule_tick, WatchOutcome outcome,
++                        Vulkan::Scheduler& scheduler) {
++    if (!WatchOverlaps(page_begin, page_end)) {
++        return;
++    }
++    const u64 now = scheduler.CurrentTick();
++    auto& w = WatchState();
++    std::scoped_lock lk{w.mutex};
++    u64 own = 0;
++    const u64 kept = std::min<u64>(w.recent_count, w.recent.size());
++    for (u64 i = 0; i < kept; ++i) {
++        const auto& write = w.recent[i];
++        if (write.address < page_end && page_begin < write.address + write.size) {
++            own = std::max(own, write.tick);
++        }
++    }
++    const bool own_done = own != 0 && scheduler.IsFree(own);
++    const bool granule_done = granule_tick != 0 && scheduler.IsFree(granule_tick);
++    ++w.own_age[own != 0 ? AgeBucket(now - std::min(now, own)) : 7];
++    ++w.granule_age[granule_tick != 0 ? AgeBucket(now - std::min(now, granule_tick)) : 7];
++    ++(own_done ? w.own_done : w.own_flight);
++    ++(granule_done ? w.granule_done : w.granule_flight);
++    if (!granule_done && granule_tick != 0 && own_done) {
++        ++w.granule_flight_own_done;
++    }
++    ++(outcome == WatchOutcome::TwinLocal    ? w.twin_local
++       : outcome == WatchOutcome::TwinHanded ? w.twin_handed
++                                             : w.download);
++}
++/// A host code address as `symbol+offset` (exported symbols of its library), as the "pass begun
++/// again, ended by" lines print them (Rasterizer::ReportPassStats).
++std::string HostCodeName(const void* address) {
++    Dl_info info{};
++    if (!address || !dladdr(address, &info) || !info.dli_fname) {
++        return fmt::format("{}", address);
++    }
++    const char* file = std::strrchr(info.dli_fname, '/');
++    const auto offset =
++        reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(info.dli_fbase);
++    if (!info.dli_sname) {
++        return fmt::format("{}+{:#x}", file ? file + 1 : info.dli_fname, offset);
++    }
++    int status = -1;
++    char* demangled = abi::__cxa_demangle(info.dli_sname, nullptr, nullptr, &status);
++    std::string symbol = status == 0 && demangled ? demangled : info.dli_sname;
++    std::free(demangled);
++    if (const auto paren = symbol.find('('); paren != std::string::npos) {
++        symbol.resize(paren);
++    }
++    return fmt::format("{}+{:#x}", symbol,
++                       reinterpret_cast<uintptr_t>(address) -
++                           reinterpret_cast<uintptr_t>(info.dli_saddr));
++}
++
+ /// bbport: BB_PREUPLOAD — background upload of the game's GPU memory into the arena ahead of use.
+ /// 1 (run.sh default): only memory already resident in the arena that the game rewrote, and
+ /// textures from the arena only where it is resident: no new VRAM. 2: all of the game's GPU
+@@ -995,10 +1202,109 @@ BufferCache::~BufferCache() {
+     }
+ }
+ 
++// DS3 port (0246, DS3_TWIN_ON_FAULT): ReadMemory's twin branch, taken on the faulting thread.
++// Locks, in this order: the range's region lock (held by the caller), gpu_modified_ranges' own
++// mutex (inside ForEachInRange, released before the next step), twins_mutex. SynchronizeMemory's
++// upload already nests twins_mutex inside the region lock; ReadMemory's twin branch releases
++// twins_mutex before it takes the region lock; WriteTicks and the scheduler's GPU tick are atomics.
++// What the GPU thread's hand-off gave besides the order:
++//  - no binding half done: a written binding marks its pages GPU-modified in SynchronizeMemory
++//    (under the region lock), or finds them marked and not CPU-modified without taking it (the
++//    "settled" check of ForEachUploadRange), and adds its bytes and tick only afterwards. One
++//    counted in written_bindings_open (raised before SynchronizeMemory) refuses here, and the count
++//    is read again after the range became CPU-modified (a fence on both sides): a binding that
++//    starts in between either sees the range CPU-modified (uploads it under the region lock and
++//    protects it again) or is seen here (the range goes back to protected, the fault is handed
++//    over);
++//  - no readback running: DownloadMemory takes the bytes (TakeInRange) before it writes them back
++//    and clears the GPU mark; readbacks_in_flight refuses while any readback runs.
++// A twin made before a refusal stays: ReadMemory's twin branch keeps an existing twin, and it holds
++// the guest's bytes from before this write, as the twin the branch would make.
++template <typename SetCpu>
++bool BufferCache::TryTwinLocally(VAddr addr, u64 size, bool assume_locks, SetCpu&& set_cpu) {
++    // Only the guest's own threads, only copy mode (every GPU byte noted in ObtainBuffer, behind
++    // written_bindings_open) and only with twins: the rest as before.
++    if (assume_locks || !TwinsEnabled() || LayerMode() || GuestInPlace() ||
++        (liverpool && std::this_thread::get_id() == liverpool->GetGpuCommandProcessorThread()) ||
++        Vulkan::DrawPipe::OnStageB()) {
++        fault_twins_other.fetch_add(1, std::memory_order_relaxed);
++        return false;
++    }
++    if (written_bindings_open.load(std::memory_order_seq_cst) != 0) {
++        fault_twins_binding.fetch_add(1, std::memory_order_relaxed);
++        return false;
++    }
++    if (readbacks_in_flight.load(std::memory_order_seq_cst) != 0) {
++        fault_twins_readback.fetch_add(1, std::memory_order_relaxed);
++        return false;
++    }
++    // As ReadMemory's twin branch: the GPU bytes on the faulting page(s) and their newest tick.
++    const VAddr page_begin = Common::AlignDown(addr, TRACKER_BYTES_PER_PAGE);
++    const VAddr page_end = Common::AlignUp(addr + size, TRACKER_BYTES_PER_PAGE);
++    u64 tick = 0, gpu_bytes = 0;
++    gpu_modified_ranges.ForEachInRange(page_begin, page_end - page_begin,
++                                       [&](VAddr start, VAddr end) {
++                                           gpu_bytes += end - start;
++                                           tick = std::max(tick,
++                                                           WriteTicks().Newest(start, end - start));
++                                       });
++    if (gpu_bytes == 0) {
++        fault_twins_no_bytes.fetch_add(1, std::memory_order_relaxed);
++        return false;
++    }
++    if (gpu_bytes > TwinsMaxBytes()) {
++        fault_twins_other.fetch_add(1, std::memory_order_relaxed);
++        return false;
++    }
++    if (tick == 0 || scheduler.IsFree(tick)) {
++        fault_twins_done.fetch_add(1, std::memory_order_relaxed); // a download: the GPU thread's
++        return false;
++    }
++    {
++        std::scoped_lock lk{twins_mutex};
++        gpu_modified_ranges.ForEachInRange(
++            page_begin, page_end - page_begin, [&](VAddr start, VAddr end) {
++                ForEachTwinRun(start, end, [&](VAddr from, VAddr to, TwinRun run) {
++                    if (run == TwinRun::None) {
++                        std::vector<u8> bytes(to - from);
++                        Core::Memory::Instance()->ReadBacking(from, bytes.data(), to - from);
++                        twins[from] = std::move(bytes);
++                    }
++                });
++            });
++    }
++    set_cpu(true);
++    std::atomic_thread_fence(std::memory_order_seq_cst);
++    if (written_bindings_open.load(std::memory_order_seq_cst) != 0 ||
++        readbacks_in_flight.load(std::memory_order_seq_cst) != 0) {
++        set_cpu(false); // protected again: the fault goes to the GPU thread
++        fault_twins_binding.fetch_add(1, std::memory_order_relaxed);
++        return false;
++    }
++    twin_faults.fetch_add(1, std::memory_order_relaxed);
++    fault_twins_local.fetch_add(1, std::memory_order_relaxed);
++    if (GpuWriteWatch().end != 0) {
++        WatchFaultDecision(page_begin, page_end, tick, WatchOutcome::TwinLocal, scheduler);
++    }
++    return true;
++}
++
+ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks) {
+     if (LayerMode()) {
+         LayerNoteCpuWrite(device_addr, size);
+     }
++    // DS3 port (0246): DS3_TWIN_ON_FAULT=1: a GPU-modified page is offered to TryTwinLocally first.
++    if (TwinOnFault()) {
++        memory_tracker->InvalidateRegion(
++            device_addr, size,
++            [this, device_addr, size, assume_locks] {
++                ReadMemory(device_addr, size, true, assume_locks);
++            },
++            [this, assume_locks](VAddr addr, u64 bytes, auto&& set_cpu) {
++                return TryTwinLocally(addr, bytes, assume_locks, set_cpu);
++            });
++        return;
++    }
+     memory_tracker->InvalidateRegion(device_addr, size, [this, device_addr, size, assume_locks] {
+         ReadMemory(device_addr, size, true, assume_locks);
+     });
+@@ -1056,6 +1362,9 @@ void BufferCache::ExtendWriteFault(VAddr device_addr, u64 guest_rip) {
+ }
+ 
+ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool assume_locks) {
++    // DS3 port (0246, DS3_TWIN_ON_FAULT): a readback running (it may take GPU bytes before it
++    // writes them back) keeps the faulting-thread twin decision off (TryTwinLocally).
++    const OpenCount readback_open{TwinOnFault() ? &readbacks_in_flight : nullptr};
+     BbStats::readbacks.fetch_add(1, std::memory_order_relaxed);
+     std::array<char, 16> requester{};
+     if (Readbacks()) {
+@@ -1109,8 +1418,15 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
+                 }
+                 memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+                 twin_faults.fetch_add(1, std::memory_order_relaxed);
++                if (GpuWriteWatch().end != 0) { // DS3 port (0246): DS3_GPU_WRITE_WATCH
++                    WatchFaultDecision(page_begin, page_end, tick, WatchOutcome::TwinHanded,
++                                       scheduler);
++                }
+                 return;
+             }
++            if (GpuWriteWatch().end != 0) { // DS3 port (0246): DS3_GPU_WRITE_WATCH
++                WatchFaultDecision(page_begin, page_end, tick, WatchOutcome::Download, scheduler);
++            }
+         }
+         // bbport (BB_GPU_WRITE_TWINS): the window around the fault is downloaded only when the GPU has
+         // done its writes there; else just the faulting page (the other pages stay GPU-modified
+@@ -1584,6 +1900,12 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
+     BB_SECTION(ObtainBuffer);
+     if (is_written) {
+         GpuWriteGeneration::Bump(device_addr, size); // DS3 port: DS3_COPY_HLE2=2
++        // DS3 port (0246): DS3_GPU_WRITE_WATCH: who writes the watched range (every written
++        // binding passes here: shader buffers, the copy-shader HLE, DMA_DATA, image tails).
++        if (WatchOverlaps(device_addr, device_addr + size)) [[unlikely]] {
++            NoteWatchedWrite(device_addr, size, scheduler.CurrentTick(),
++                             __builtin_return_address(0), __builtin_return_address(1));
++        }
+     }
+     // DS3 port (device-lost diagnosis): every request of 64 MiB or more (the rasterizer's
+     // "Big binding" lines name the vertex ranges and shader buffers among them).
+@@ -1745,6 +2067,10 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
+     if (is_written && UmaActive() && BbUma::Dynamic::AnyArmed(device_addr, size)) {
+         BbUma::NoteVerdictChange();
+     }
++    // DS3 port (0246, DS3_TWIN_ON_FAULT): open from before SynchronizeMemory marks the pages
++    // GPU-modified until the bytes and tick are noted below (the end of this function): a guest
++    // fault meanwhile could see the mark without the bytes; TryTwinLocally then refuses.
++    const OpenCount binding_open{is_written && TwinOnFault() ? &written_bindings_open : nullptr};
+     SynchronizeMemory(arena, device_addr, size, is_written, is_texel_buffer);
+     if (stats) {
+         auto& region = Stats().regions[RegionKey(device_addr)];
+@@ -6124,4 +6450,85 @@ bool BufferCache::VramPromotionsPaused() {
+     }
+     return full;
+ }
++
++// DS3 port (0246): the 5-s lines of DS3_TWIN_ON_FAULT and DS3_GPU_WRITE_WATCH (driver.cpp's frame
++// statistics, after "GPU data in VRAM").
++void FaultSites::ReportTwins(double window_s) noexcept {
++    if (TwinOnFault()) {
++        const u64 local = fault_twins_local.exchange(0), binding = fault_twins_binding.exchange(0),
++                  readback = fault_twins_readback.exchange(0), done = fault_twins_done.exchange(0),
++                  none = fault_twins_no_bytes.exchange(0), other = fault_twins_other.exchange(0);
++        const u64 handed = binding + readback + done + none + other;
++        if (local + handed != 0) {
++            std::printf("Twins on the faulting thread: %llu local, %llu handed over (binding open "
++                        "%llu / readback in flight %llu / write done %llu / no GPU bytes %llu / "
++                        "other %llu) in %.1f s\n",
++                        (unsigned long long)local, (unsigned long long)handed,
++                        (unsigned long long)binding, (unsigned long long)readback,
++                        (unsigned long long)done, (unsigned long long)none,
++                        (unsigned long long)other, window_s);
++        }
++    }
++    const auto& range = GpuWriteWatch();
++    if (range.end == 0) {
++        return;
++    }
++    auto& w = WatchState();
++    std::vector<GpuWriteWatchState::Site> sites;
++    u64 writes = 0, unlisted = 0, twin_local = 0, twin_handed = 0, download = 0;
++    u64 own_done = 0, own_flight = 0, granule_done = 0, granule_flight = 0, granule_only = 0;
++    std::array<u64, 8> own_age{}, granule_age{};
++    {
++        std::scoped_lock lk{w.mutex};
++        sites.assign(w.sites.begin(), w.sites.begin() + w.num_sites);
++        writes = std::exchange(w.writes, 0);
++        unlisted = std::exchange(w.unlisted, 0);
++        w.num_sites = 0;
++        own_age = std::exchange(w.own_age, {});
++        granule_age = std::exchange(w.granule_age, {});
++        own_done = std::exchange(w.own_done, 0);
++        own_flight = std::exchange(w.own_flight, 0);
++        granule_done = std::exchange(w.granule_done, 0);
++        granule_flight = std::exchange(w.granule_flight, 0);
++        granule_only = std::exchange(w.granule_flight_own_done, 0);
++        twin_local = std::exchange(w.twin_local, 0);
++        twin_handed = std::exchange(w.twin_handed, 0);
++        download = std::exchange(w.download, 0);
++    }
++    std::ranges::sort(sites, [](const auto& a, const auto& b) { return a.count > b.count; });
++    std::string top;
++    for (size_t i = 0; i < sites.size() && i < 8; ++i) {
++        const auto& site = sites[i];
++        top += fmt::format("{}{} <- {}", i ? "; " : "", HostCodeName(site.caller),
++                           HostCodeName(site.caller2));
++        if (site.shader != 0) {
++            top += fmt::format(" shader {:016x}", site.shader);
++        }
++        top += fmt::format(" {}x (last {:#x}+{:#x} at tick {})", site.count, site.last_address,
++                           site.last_size, site.last_tick);
++    }
++    std::printf("GPU write watch %#llx+%#llx (%.1f s): %llu written bindings over it; top callers "
++                "(caller <- its caller): %s; %llu more from callers the table had no room for\n",
++                (unsigned long long)range.begin, (unsigned long long)(range.end - range.begin),
++                window_s, (unsigned long long)writes, top.empty() ? "none" : top.c_str(),
++                (unsigned long long)unlisted);
++    const auto ages = [](const std::array<u64, 8>& age) {
++        return fmt::format("0:{} 1:{} 2:{} 3:{} 4-7:{} 8-15:{} 16+:{} none:{}", age[0], age[1],
++                           age[2], age[3], age[4], age[5], age[6], age[7]);
++    };
++    const u64 decisions = twin_local + twin_handed + download;
++    if (decisions != 0) {
++        std::printf("GPU write watch faults (%.1f s): %llu twin decisions on its pages (twinned "
++                    "here %llu, twinned on the GPU thread %llu, downloaded %llu); the page's own "
++                    "newest GPU write, submissions behind: %s (done %llu, in flight %llu); the 64 "
++                    "KiB WriteTicks value: %s (done %llu, in flight %llu); in flight by 64 KiB but "
++                    "done by the page's own: %llu\n",
++                    window_s, (unsigned long long)decisions, (unsigned long long)twin_local,
++                    (unsigned long long)twin_handed, (unsigned long long)download,
++                    ages(own_age).c_str(), (unsigned long long)own_done,
++                    (unsigned long long)own_flight, ages(granule_age).c_str(),
++                    (unsigned long long)granule_done, (unsigned long long)granule_flight,
++                    (unsigned long long)granule_only);
++    }
++}
+ } // namespace VideoCore
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.h b/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
+index 563eb9e..4d521ad 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
+@@ -55,6 +55,11 @@ class TextureCache;
+ class MemoryTracker;
+ class PageManager;
+ 
++/// DS3 port (0246, DS3_GPU_WRITE_WATCH): the shader whose buffer binding is being obtained on this
++/// thread (set by the rasterizer around a shader's written bindings and the copy-shader HLE, 0
++/// elsewhere), so the watch can name the GPU work behind a write into the watched range.
++inline thread_local u64 gpu_write_watch_shader = 0;
++
+ /// bbport: an IntervalList whose every change advances `generation`: lookups of the buffer
+ /// cache's residency remember their answers for as long as nothing changed (ResidencyMemo).
+ template <class IV = Interval>
+@@ -560,6 +565,14 @@ private:
+     u64 repack_value = 0;             ///< the last batch's value
+     [[nodiscard]] static u32 VramIdleSeconds();
+     void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size);
++    /// DS3 port (0246, DS3_TWIN_ON_FAULT): the twin decision of ReadMemory for a guest write fault
++    /// on [addr, +size), on the faulting thread, with the region lock of that range held (called
++    /// from MemoryTracker::InvalidateRegion). True: twinned, and `set_cpu(true)` made the range
++    /// CPU-modified. False: the range's state is as before (a twin it made stays: harmless, see
++    /// the definition) and the fault takes ReadMemory's hand-off. Defined and used in
++    /// buffer_cache.cpp only.
++    template <typename SetCpu>
++    bool TryTwinLocally(VAddr addr, u64 size, bool assume_locks, SetCpu&& set_cpu);
+ 
+     bool SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size, bool is_written,
+                            bool is_texel_buffer);
+diff --git a/gpu/shadps4/video_core/buffer_cache/memory_tracker.h b/gpu/shadps4/video_core/buffer_cache/memory_tracker.h
+index d72d81d..3e3d865 100644
+--- a/gpu/shadps4/video_core/buffer_cache/memory_tracker.h
++++ b/gpu/shadps4/video_core/buffer_cache/memory_tracker.h
+@@ -122,6 +122,38 @@ public:
+             });
+     }
+ 
++    /// DS3 port (0246, DS3_TWIN_ON_FAULT): InvalidateRegion, but a GPU-modified part is first
++    /// offered to `try_local(addr, size, set_cpu)` with its region lock held. True: handled there
++    /// (no `on_flush`); `set_cpu(true)` made the part CPU-modified (writable) as the plain path
++    /// does, under the same lock, and `set_cpu(false)` takes that back (protected again) when the
++    /// handler finds afterwards that it must not decide here. False: `on_flush` as before. The
++    /// region lock is what orders the decision against the GPU-modified marks of bindings
++    /// (ForEachUploadRange takes it around them) and against downloads (ForEachDownloadRange).
++    void InvalidateRegion(VAddr cpu_addr, u64 size, auto&& on_flush, auto&& try_local) noexcept {
++        IteratePages<false>(cpu_addr, size,
++                            [&on_flush, &try_local](RegionManager* manager, u64 offset, size_t size) {
++            const VAddr addr = manager->GetCpuAddr() + offset;
++            const bool should_flush = [&] {
++                std::scoped_lock lk{manager->lock};
++                if (EmulatorSettings.GetReadbacksMode() != GpuReadbacksMode::Disabled &&
++                    manager->template IsRegionModified<Type::GPU>(offset, size)) {
++                    return !try_local(addr, u64(size), [manager, addr, size](bool cpu_modified) {
++                        if (cpu_modified) {
++                            manager->template ChangeRegionState<Type::CPU, true>(addr, size);
++                        } else {
++                            manager->template ChangeRegionState<Type::CPU, false>(addr, size);
++                        }
++                    });
++                }
++                manager->template ChangeRegionState<Type::CPU, true>(addr, size);
++                return false;
++            }();
++            if (should_flush) {
++                on_flush();
++            }
++        });
++    }
++
+     /// Call 'func' for each CPU modified range and unmark those pages as CPU modified
+     void ForEachUploadRange(VAddr query_cpu_range, u64 query_size, bool is_written, auto&& func,
+                             auto&& on_upload) {
+diff --git a/gpu/shadps4/video_core/fault_sites.h b/gpu/shadps4/video_core/fault_sites.h
+index e923450..91f8c4d 100644
+--- a/gpu/shadps4/video_core/fault_sites.h
++++ b/gpu/shadps4/video_core/fault_sites.h
+@@ -15,4 +15,10 @@ namespace VideoCore::FaultSites {
+ /// this thread is handling, else as a readback outside faults (announced writes, the GPU thread).
+ void NoteReadback(u64 ns) noexcept;
+ 
++/// DS3 port (0246): the 5-s lines of DS3_TWIN_ON_FAULT (twin decisions taken on the faulting
++/// thread, and why others were handed to the GPU command thread) and DS3_GPU_WRITE_WATCH (the GPU
++/// work writing the watched range, and the age of that range's own GPU writes at its faults);
++/// `window_s`: the report's window. Prints nothing with both off (buffer_cache.cpp).
++void ReportTwins(double window_s) noexcept;
++
+ } // namespace VideoCore::FaultSites
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index e242e0a..128a270 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -6451,8 +6451,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
+                                             .maxStorageBufferRange >> 20);
+                     }
+                 }
++                // DS3 port (0246): DS3_GPU_WRITE_WATCH names the shader behind a written binding.
++                VideoCore::gpu_write_watch_shader = desc.is_written ? stage.pgm_hash : 0;
+                 const auto [buffer, offset] = buffer_cache.ObtainBuffer(
+                     vsharp.base_address, size, desc.is_written, desc.is_formatted);
++                VideoCore::gpu_write_watch_shader = 0;
+                 TraceShaderBinding(stage, vsharp.base_address, size, desc.is_written, buffer_cache);
+                 const u64 offset_aligned = Common::AlignDown(offset, alignment);
+                 const u64 adjust = offset - offset_aligned;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_shader_hle.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_shader_hle.cpp
+index 4c5aa1d..cf487ff 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_shader_hle.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_shader_hle.cpp
+@@ -339,7 +339,9 @@ bool ExecuteShaderHLE(const Shader::Info& info, const AmdGpu::Regs& regs,
+         // Rasterizer::DispatchRecord): our translator reads what it copies there on the CPU.
+         auto& buffer_cache = rasterizer.GetBufferCache();
+         buffer_cache.force_writes_in_place = true;
++        VideoCore::gpu_write_watch_shader = info.pgm_hash; // DS3 port (0246): DS3_GPU_WRITE_WATCH
+         const bool done = ExecuteCopyShaderHLE(info, cs_program, rasterizer, copy_control);
++        VideoCore::gpu_write_watch_shader = 0;
+         buffer_cache.force_writes_in_place = false;
+         return done;
+     }

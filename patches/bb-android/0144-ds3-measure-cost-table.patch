@@ -1,0 +1,847 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
+index c9e8542..e42b243 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
+@@ -2,6 +2,8 @@
+ 
+ #include <algorithm>
+ #include <cstdlib>
++#include <unordered_set>
++#include <fmt/format.h>
+ 
+ #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+@@ -11,7 +13,9 @@ namespace Vulkan {
+ 
+ void GpuProfiler::Init(const Instance& instance, Scheduler& scheduler) {
+     const char* env = std::getenv("BB_GPU_PROFILE");
+-    if (!env || env[0] != '1' || instance_ptr) {
++    const char* all_env = std::getenv("BB_GPU_PROFILE_ALL");
++    const bool all = all_env && all_env[0] == '1';
++    if (((!env || env[0] != '1') && !all) || instance_ptr) {
+         return;
+     }
+     instance_ptr = new GpuProfiler(instance, scheduler);
+@@ -29,7 +33,18 @@ GpuProfiler::GpuProfiler(const Instance& instance, Scheduler& scheduler_)
+     for (auto& k : keys) {
+         k.reserve(SliceQueries);
+     }
+-    std::printf("GPU profile: on (timestamp period %.2f ns)\n", period_ns);
++    const char* all_env = std::getenv("BB_GPU_PROFILE_ALL");
++    all = all_env && all_env[0] == '1';
++    if (const char* n = std::getenv("BB_GPU_PROFILE_FRAMES")) {
++        window_frames = u32(std::clamp(std::atol(n), 0l, 100000l));
++    }
++    if (const char* f = std::getenv("BB_GPU_PROFILE_FILE"); f && f[0]) {
++        file = f;
++    }
++    std::printf("GPU profile: on (timestamp period %.2f ns)%s%s, windows of %s\n", period_ns,
++                all ? "; every label (BB_GPU_PROFILE_ALL=1) to " : "",
++                all ? (file.empty() ? "the log" : file.c_str()) : "",
++                window_frames ? fmt::format("{} frames", window_frames).c_str() : "5 s");
+ }
+ 
+ void GpuProfiler::WriteTimestamp(u64 key) {
+@@ -67,6 +82,7 @@ void GpuProfiler::BeginFrame() {
+     }
+     used[slice] = 0;
+     keys[slice].clear();
++    notes[slice].clear();
+     pending[slice] = false;
+     Print();
+ }
+@@ -81,18 +97,42 @@ void GpuProfiler::Collect(u32 which) {
+     if (result != vk::Result::eSuccess) {
+         return;
+     }
++    // DS3 port: timestamps out of order (a segment ran before the one recorded ahead of it) made a
++    // negative time, read as ~1e14 ms of "GPU idle" in early windows: such a frame is left out.
++    for (u32 i = 0; i + 1 < count; ++i) {
++        if (stamps[i + 1] < stamps[i] || double(stamps[i + 1] - stamps[i]) * period_ns > 1e9) {
++            ++dropped_frames;
++            return;
++        }
++    }
++    std::unordered_set<u64> seen;
+     for (u32 i = 0; i + 1 < count; ++i) {
+         const double ms = double(stamps[i + 1] - stamps[i]) * period_ns / 1e6;
+-        auto& total = totals[keys[which][i]];
++        const u64 key = keys[which][i];
++        auto& total = totals[key];
+         total.ms += ms;
+         ++total.segments;
++        if (all && seen.insert(key).second) {
++            auto& label = label_all[key];
++            label.first_ms += double(stamps[i] - stamps[0]) * period_ns / 1e6;
++            ++label.frames_seen;
++        }
++    }
++    if (all) {
++        for (const auto& note : notes[which]) {
++            if (note.segment + 1 < count) {
++                ++label_all[keys[which][note.segment]].work[{u8(note.kind), note.a, note.b}];
++            }
++        }
+     }
+     ++frames;
+ }
+ 
+ void GpuProfiler::Print() {
+     const auto now = std::chrono::steady_clock::now();
+-    if (now - window < std::chrono::seconds(5) || frames == 0) {
++    const bool due = window_frames ? frames >= window_frames
++                                   : now - window >= std::chrono::seconds(5);
++    if (!due || frames == 0) {
+         return;
+     }
+     window = now;
+@@ -102,15 +142,141 @@ void GpuProfiler::Print() {
+     for (const auto& [key, total] : sorted) {
+         sum += total.ms;
+     }
+-    std::printf("GPU profile: %.2f ms/frame over %llu frames, %zu labels\n", sum / frames,
++    std::printf("GPU profile: %.2f ms/frame over %llu frames, %zu labels", sum / frames,
+                 static_cast<unsigned long long>(frames), sorted.size());
++    if (dropped_frames) {
++        std::printf(" (%llu frames with timestamps out of order left out)",
++                    static_cast<unsigned long long>(dropped_frames));
++    }
++    std::printf("\n");
+     for (size_t i = 0; i < std::min<size_t>(sorted.size(), 30); ++i) {
+         const auto& [key, total] = sorted[i];
+         std::printf("  %6.3f ms/frame %5.1f/frame  %s\n", total.ms / frames,
+                     double(total.segments) / frames, described[key].c_str());
+     }
++    if (all) {
++        PrintAll(sum);
++    }
+     totals.clear();
++    label_all.clear();
+     frames = 0;
++    dropped_frames = 0;
++}
++
++void GpuProfiler::PrintAll(double sum) {
++    ++window_index;
++    const double n = double(frames);
++    FILE* out = file.empty() ? stdout : std::fopen(file.c_str(), "a");
++    if (!out) {
++        std::printf("GPU profile: cannot open %s: every label goes to the log\n", file.c_str());
++        file.clear();
++        out = stdout;
++    }
++    const auto short_hash = [](u64 hash) { return fmt::format("{:x}", hash); };
++    const double idle = totals.contains(IdleKey) ? totals[IdleKey].ms / n : 0.0;
++    std::fprintf(out,
++                 "== GPU profile window %llu: %llu frames (%llu left out), %zu labels; %.3f ms/frame "
++                 "labelled, %.3f GPU idle between submissions, %.3f busy\n",
++                 static_cast<unsigned long long>(window_index), static_cast<unsigned long long>(frames),
++                 static_cast<unsigned long long>(dropped_frames), totals.size(), sum / n, idle,
++                 sum / n - idle);
++    std::fprintf(out, "# at_ms\tin%%\tms\tsegs\tdraws\tlabel\twork (per frame: vs/ps draws, cs dispatches; "
++                      "* = skipped, ^ = hoisted in front of the pass)\n");
++    struct Row {
++        u64 key;
++        double at_ms;
++        double in;
++    };
++    std::vector<Row> rows;
++    rows.reserve(totals.size());
++    for (const auto& [key, total] : totals) {
++        const auto it = label_all.find(key);
++        const bool known = it != label_all.end() && it->second.frames_seen;
++        rows.push_back({key, known ? it->second.first_ms / double(it->second.frames_seen) : 1e9,
++                        known ? 100.0 * double(it->second.frames_seen) / n : 0.0});
++    }
++    std::ranges::sort(rows, [](const Row& a, const Row& b) { return a.at_ms < b.at_ms; });
++    // Totals by kind, by pass targets (the label up to " vs ") and by compute shader.
++    std::map<std::string, std::pair<double, double>> by_kind, by_targets, by_cs;
++    for (const Row& row : rows) {
++        const Total& total = totals[row.key];
++        const std::string& label = described[row.key];
++        const LabelAll* info = label_all.contains(row.key) ? &label_all[row.key] : nullptr;
++        double draws = 0;
++        std::vector<std::pair<u64, std::string>> work;
++        if (info) {
++            for (const auto& [what, count] : info->work) {
++                const auto [kind, a, b] = what;
++                std::string name;
++                switch (Work(kind)) {
++                case Work::Draw:
++                    draws += double(count);
++                    name = short_hash(a) + "/" + short_hash(b);
++                    break;
++                case Work::SkippedDraw:
++                    name = "*" + short_hash(a) + "/" + short_hash(b);
++                    break;
++                case Work::HoistedDispatch:
++                    name = "^cs " + short_hash(a);
++                    break;
++                case Work::SkippedDispatch:
++                    name = "*cs " + short_hash(a);
++                    break;
++                }
++                work.emplace_back(count, std::move(name));
++            }
++        }
++        std::ranges::sort(work, [](const auto& a, const auto& b) { return a.first > b.first; });
++        std::string list;
++        for (size_t i = 0; i < work.size(); ++i) {
++            if (i == 40) {
++                list += fmt::format(" +{} more", work.size() - i);
++                break;
++            }
++            list += fmt::format("{}{} x{:.1f}", i ? ", " : "", work[i].second,
++                                double(work[i].first) / n);
++        }
++        std::fprintf(out, "%8.3f\t%3.0f\t%6.3f\t%5.1f\t%6.1f\t%s\t%s\n",
++                     row.at_ms < 1e8 ? row.at_ms : -1.0, row.in, total.ms / n,
++                     double(total.segments) / n, draws / n, label.c_str(), list.c_str());
++        const std::string kind = row.key == IdleKey                 ? "idle between submissions"
++                                 : label.starts_with("pass ")       ? "render passes"
++                                 : label.starts_with("dispatch ")   ? "dispatches"
++                                 : label.starts_with("copy shader") ? "copy shader (HLE)"
++                                                                    : "other (transfers, view, upscaler)";
++        by_kind[kind].first += total.ms / n;
++        by_kind[kind].second += double(total.segments) / n;
++        if (label.starts_with("pass ")) {
++            const size_t end = label.find(" vs ");
++            auto& entry = by_targets[label.substr(5, end == std::string::npos ? end : end - 5)];
++            entry.first += total.ms / n;
++            entry.second += double(total.segments) / n;
++        } else if (label.starts_with("dispatch ")) {
++            const size_t cs = label.find("cs ");
++            const size_t end = cs == std::string::npos ? cs : label.find(' ', cs + 3);
++            auto& entry = by_cs[cs == std::string::npos ? label : label.substr(cs, end - cs)];
++            entry.first += total.ms / n;
++            entry.second += double(total.segments) / n;
++        }
++    }
++    const auto print_group = [&](const char* title,
++                                 const std::map<std::string, std::pair<double, double>>& group) {
++        std::vector<std::pair<std::string, std::pair<double, double>>> list(group.begin(), group.end());
++        std::ranges::sort(list, [](const auto& a, const auto& b) { return a.second.first > b.second.first; });
++        std::fprintf(out, "# %s: ms/frame, segments/frame\n", title);
++        for (const auto& [name, value] : list) {
++            std::fprintf(out, "  %7.3f\t%6.1f\t%s\n", value.first, value.second, name.c_str());
++        }
++    };
++    print_group("by kind", by_kind);
++    print_group("by pass targets (size [colour targets] depth)", by_targets);
++    print_group("by compute shader", by_cs);
++    std::fprintf(out, "== end of window %llu\n", static_cast<unsigned long long>(window_index));
++    if (out != stdout) {
++        std::fclose(out);
++        std::printf("GPU profile: window %llu, every label: %s\n",
++                    static_cast<unsigned long long>(window_index), file.c_str());
++    }
+ }
+ 
+ } // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
+index 9656a14..5f3837b 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
+@@ -3,13 +3,23 @@
+ // written where each of them starts (and at the frame end); the time to the next timestamp is
+ // charged to its label, barriers and copies recorded in between included. Results are read four
+ // frames later and printed every 5 s: GPU ms per frame by label.
++//
++// DS3 port (measurement only): BB_GPU_PROFILE_ALL=1 (implies BB_GPU_PROFILE=1) adds, per window,
++// every label (not only the 30 largest) in frame order, each with the draws (vs/ps), hoisted
++// dispatches and measurement skips recorded in its segments, then totals by kind, by pass targets
++// and by compute shader: enough to group the passes of a frame into effects. It goes to
++// BB_GPU_PROFILE_FILE (run-bionic.sh: logs/gpu_profile.txt), else to the log.
++// BB_GPU_PROFILE_FRAMES=N: a window is N frames instead of 5 s. A frame whose timestamps are out of
++// order (other command buffers ran in between) is left out and counted.
+ 
+ #pragma once
+ 
+ #include <array>
+ #include <chrono>
+ #include <cstdio>
++#include <map>
+ #include <string>
++#include <tuple>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -23,7 +33,7 @@ class Scheduler;
+ 
+ class GpuProfiler {
+ public:
+-    /// The profiler when BB_GPU_PROFILE=1, else null.
++    /// The profiler when BB_GPU_PROFILE=1 (or BB_GPU_PROFILE_ALL=1), else null.
+     static GpuProfiler* Get() noexcept {
+         return instance_ptr;
+     }
+@@ -55,14 +65,35 @@ public:
+     /// At the display pass: closes the frame's last segment, reads an old frame's results.
+     void BeginFrame();
+ 
++    /// DS3 port: what a segment holds, for BB_GPU_PROFILE_ALL.
++    enum class Work : u8 {
++        Draw,            ///< a = vs hash, b = ps hash
++        SkippedDraw,     ///< not recorded (DS3_SKIP_SHADERS / DS3_SKIP_PASS)
++        HoistedDispatch, ///< a = cs hash; recorded in front of the open pass (no mark of its own)
++        SkippedDispatch, ///< a = cs hash; not recorded (DS3_SKIP_SHADERS)
++    };
++    /// BB_GPU_PROFILE_ALL=1.
++    [[nodiscard]] bool All() const noexcept {
++        return all;
++    }
++    /// Notes work recorded (or skipped) in the open segment (BB_GPU_PROFILE_ALL only).
++    void NoteWork(Work kind, u64 a, u64 b = 0) {
++        if (!all || used[slice] == 0) {
++            return;
++        }
++        notes[slice].push_back({used[slice] - 1, kind, a, b});
++    }
++
+ private:
+     GpuProfiler(const Instance& instance, Scheduler& scheduler);
+     void WriteTimestamp(u64 key);
+     void Collect(u32 slice);
+     void Print();
++    void PrintAll(double sum);
+ 
+     static constexpr u32 NumSlices = 4;
+     static constexpr u32 SliceQueries = 4096;
++    static constexpr u64 IdleKey = 0x5B317ull; ///< "(between submissions: GPU idle)"
+     static inline GpuProfiler* instance_ptr = nullptr;
+ 
+     vk::Device device;
+@@ -80,8 +111,28 @@ private:
+     };
+     std::unordered_map<u64, Total> totals;
+     u64 frames = 0;
++    u64 dropped_frames = 0; ///< left out: timestamps out of order
+     u64 current = 0;
+     std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
++
++    // DS3 port: BB_GPU_PROFILE_ALL.
++    struct WorkNote {
++        u32 segment; ///< timestamp index in its slice
++        Work kind;
++        u64 a;
++        u64 b;
++    };
++    struct LabelAll {
++        double first_ms = 0;  ///< sum over frames of the label's first segment start (ms into the frame)
++        u64 frames_seen = 0;  ///< frames with the label
++        std::map<std::tuple<u8, u64, u64>, u64> work; ///< (kind, a, b) -> count in the window
++    };
++    bool all = false;
++    u32 window_frames = 0; ///< BB_GPU_PROFILE_FRAMES; 0: 5 s windows
++    std::string file;      ///< BB_GPU_PROFILE_FILE; empty: the log
++    u64 window_index = 0;
++    std::array<std::vector<WorkNote>, NumSlices> notes;
++    std::unordered_map<u64, LabelAll> label_all;
+ };
+ 
+ } // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_measure_skip.h b/gpu/shadps4/video_core/renderer_vulkan/vk_measure_skip.h
+new file mode 100644
+index 0000000..89f958f
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_measure_skip.h
+@@ -0,0 +1,239 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port, measurement only (docs/analysis/ds3_path_to_40fps.md, "Detail levers"; tools/device/ds3_cost_table.sh):
++// switches that leave GPU work out, so that the cost of an effect and the picture without it can be measured. Off
++// unless set; no setting of the app sets them, and the picture with them is not the game's.
++//   DS3_SKIP_SHADERS=<hash>[,<hash>...]: draws whose vertex or pixel shader, and dispatches whose compute shader, has
++//     one of these hashes (hex as the GPU profile prints them, leading zeros optional; a vs:, ps: or cs: prefix limits
++//     the stage) are not recorded. The game's buffer copy shader is never left out.
++//   DS3_SKIP_PASS=<pattern>[,<pattern>...]: draws whose targets match a glob (fnmatch: * and ?) over
++//     "WxH:colour/colour/...:depth" are not recorded: the pass's size, its colour formats ("-" for an empty slot, "-"
++//     alone for none) and its depth format or "-", Vulkan format names as in the GPU profile. Examples:
++//     "*:-:D16Unorm" (depth-only D16 targets: the shadow maps), "640x360:*:*", "1280x720:A2B10G10R10UnormPack32/*:*".
++// A draw left out begins no render pass, unless the pass clears a target: then it begins as before (the clear is
++// kept) and only the draw is missing. A dispatch left out is not recorded at all (nothing bound, no barrier).
++// Each shader and target set is logged once when first left out; every 300 frames a line counts what was left out.
++// Only vk_rasterizer.cpp includes this header.
++#pragma once
++
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fnmatch.h>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include "common/types.h"
++
++namespace Vulkan::MeasureSkip {
++
++enum class Stage : u8 { Any, Vs, Ps, Cs };
++
++struct ShaderEntry {
++    u64 hash = 0;
++    Stage stage = Stage::Any;
++    std::atomic<u64> draws{0};
++    std::atomic<u64> dispatches{0};
++    std::atomic<bool> logged{false};
++};
++
++struct PassEntry {
++    std::string pattern;
++    std::atomic<u64> draws{0};
++};
++
++class Switches {
++public:
++    static Switches& Get() {
++        static Switches switches;
++        return switches;
++    }
++
++    bool on = false;
++    std::vector<std::unique_ptr<ShaderEntry>> shaders;
++    std::vector<std::unique_ptr<PassEntry>> passes;
++    std::mutex memo_mutex;
++    std::unordered_map<u64, int> pass_memo; ///< target set key -> index of the matching pattern, or -1
++    std::atomic<bool> copy_refusal_logged{false};
++    u64 frames = 0;
++
++private:
++    static std::vector<std::string> Split(const char* text) {
++        std::vector<std::string> items;
++        std::string item;
++        for (const char* p = text;; ++p) {
++            if (*p == ',' || *p == ' ' || *p == '\0') {
++                if (!item.empty()) {
++                    items.push_back(item);
++                    item.clear();
++                }
++                if (*p == '\0') {
++                    break;
++                }
++            } else {
++                item += *p;
++            }
++        }
++        return items;
++    }
++
++    Switches() {
++        if (const char* env = std::getenv("DS3_SKIP_SHADERS"); env && env[0]) {
++            for (std::string item : Split(env)) {
++                auto entry = std::make_unique<ShaderEntry>();
++                if (item.size() > 3 && item[2] == ':') {
++                    const std::string prefix = item.substr(0, 2);
++                    entry->stage = prefix == "vs"   ? Stage::Vs
++                                   : prefix == "ps" ? Stage::Ps
++                                   : prefix == "cs" ? Stage::Cs
++                                                    : Stage::Any;
++                    item = item.substr(3);
++                }
++                char* end = nullptr;
++                entry->hash = std::strtoull(item.c_str(), &end, 16);
++                if (!end || *end != '\0' || entry->hash == 0) {
++                    std::printf("Measurement skip: DS3_SKIP_SHADERS item \"%s\" is not a hex hash: ignored\n",
++                                item.c_str());
++                    continue;
++                }
++                shaders.push_back(std::move(entry));
++            }
++        }
++        if (const char* env = std::getenv("DS3_SKIP_PASS"); env && env[0]) {
++            for (const std::string& item : Split(env)) {
++                auto entry = std::make_unique<PassEntry>();
++                entry->pattern = item;
++                passes.push_back(std::move(entry));
++            }
++        }
++        on = !shaders.empty() || !passes.empty();
++        if (on) {
++            std::printf("Measurement skip: ON (the picture is not the game's): %zu shader hashes "
++                        "(DS3_SKIP_SHADERS), %zu target patterns (DS3_SKIP_PASS)\n",
++                        shaders.size(), passes.size());
++        }
++    }
++};
++
++/// Whether any switch is set (checked first by every caller).
++inline bool On() {
++    return Switches::Get().on;
++}
++
++inline ShaderEntry* FindShader(u64 hash, Stage stage) {
++    if (hash == 0) {
++        return nullptr;
++    }
++    for (auto& entry : Switches::Get().shaders) {
++        if (entry->hash == hash && (entry->stage == Stage::Any || entry->stage == stage)) {
++            return entry.get();
++        }
++    }
++    return nullptr;
++}
++
++/// A draw with shaders `vs` and `ps` (0: none) into the targets whose key `targets_key()` gives
++/// (needed only with DS3_SKIP_PASS) and whose text `targets()` gives: whether to leave it out.
++template <typename Key, typename Text>
++bool Draw(u64 vs, u64 ps, Key&& targets_key, Text&& targets) {
++    auto& s = Switches::Get();
++    ShaderEntry* entry = FindShader(vs, Stage::Vs);
++    if (!entry) {
++        entry = FindShader(ps, Stage::Ps);
++    }
++    if (entry) {
++        entry->draws.fetch_add(1, std::memory_order_relaxed);
++        if (!entry->logged.exchange(true)) {
++            std::printf("Measurement skip: draws with shader %016llx left out (DS3_SKIP_SHADERS); first: "
++                        "vs %016llx ps %016llx into %s\n",
++                        static_cast<unsigned long long>(entry->hash), static_cast<unsigned long long>(vs),
++                        static_cast<unsigned long long>(ps), targets().c_str());
++        }
++        return true;
++    }
++    if (s.passes.empty()) {
++        return false;
++    }
++    const u64 key = targets_key();
++    int index = -1;
++    {
++        std::scoped_lock lock{s.memo_mutex};
++        const auto it = s.pass_memo.find(key);
++        if (it != s.pass_memo.end()) {
++            index = it->second;
++        } else {
++            const std::string text = targets();
++            for (size_t i = 0; i < s.passes.size(); ++i) {
++                if (fnmatch(s.passes[i]->pattern.c_str(), text.c_str(), 0) == 0) {
++                    index = int(i);
++                    break;
++                }
++            }
++            s.pass_memo.emplace(key, index);
++            if (index >= 0) {
++                std::printf("Measurement skip: draws into %s left out (DS3_SKIP_PASS \"%s\"); first: vs "
++                            "%016llx ps %016llx\n",
++                            text.c_str(), s.passes[index]->pattern.c_str(),
++                            static_cast<unsigned long long>(vs), static_cast<unsigned long long>(ps));
++            }
++        }
++    }
++    if (index < 0) {
++        return false;
++    }
++    s.passes[index]->draws.fetch_add(1, std::memory_order_relaxed);
++    return true;
++}
++
++/// A dispatch of compute shader `cs`: whether to leave it out. `copy_shader`: the game's buffer copy
++/// shader, never left out.
++inline bool Dispatch(u64 cs, u32 x, u32 y, u32 z, bool copy_shader) {
++    ShaderEntry* entry = FindShader(cs, Stage::Cs);
++    if (!entry) {
++        return false;
++    }
++    if (copy_shader) {
++        if (!Switches::Get().copy_refusal_logged.exchange(true)) {
++            std::printf("Measurement skip: cs %016llx is the game's buffer copy shader: never left out\n",
++                        static_cast<unsigned long long>(cs));
++        }
++        return false;
++    }
++    entry->dispatches.fetch_add(1, std::memory_order_relaxed);
++    if (!entry->logged.exchange(true)) {
++        std::printf("Measurement skip: dispatches of cs %016llx left out (DS3_SKIP_SHADERS); first: %ux%ux%u "
++                    "groups%s\n",
++                    static_cast<unsigned long long>(cs), x, y, z, (x | y | z) != 0 ? "" : " (indirect)");
++    }
++    return true;
++}
++
++/// Once a frame (the GPU thread's frame start): every 300 frames, what was left out since.
++inline void Report() {
++    auto& s = Switches::Get();
++    if (++s.frames % 300 != 0) {
++        return;
++    }
++    std::string line;
++    char item[160];
++    for (auto& entry : s.shaders) {
++        const u64 draws = entry->draws.exchange(0, std::memory_order_relaxed);
++        const u64 dispatches = entry->dispatches.exchange(0, std::memory_order_relaxed);
++        std::snprintf(item, sizeof(item), "%s%llx %.1f draws, %.1f dispatches", line.empty() ? "" : "; ",
++                      static_cast<unsigned long long>(entry->hash), double(draws) / 300.0,
++                      double(dispatches) / 300.0);
++        line += item;
++    }
++    for (auto& entry : s.passes) {
++        const u64 draws = entry->draws.exchange(0, std::memory_order_relaxed);
++        std::snprintf(item, sizeof(item), "%s\"%s\" %.1f draws", line.empty() ? "" : "; ",
++                      entry->pattern.c_str(), double(draws) / 300.0);
++        line += item;
++    }
++    std::printf("Measurement skip (per frame, last 300 frames): %s\n", line.c_str());
++}
++
++} // namespace Vulkan::MeasureSkip
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index dbbfd54..7a00e52 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -36,6 +36,7 @@
+ #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+ #include "video_core/renderer_vulkan/vk_rasterizer.h"
+ #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
++#include "video_core/renderer_vulkan/vk_measure_skip.h"
+ #include "bbport_threads.h"
+ #include "video_core/renderer_vulkan/vk_runtime.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+@@ -147,6 +148,73 @@ bool DispatchHoistOn() {
+     }();
+     return on;
+ }
++
++/// DS3 port (measurement only, DS3_SKIP_PASS, vk_measure_skip.h): a key of a draw's target set (the
++/// pass's size, its colour formats and its depth format).
++u64 MeasureTargetsKey(VideoCore::TextureCache& cache, const auto& cb_descs, const auto& db_desc,
++                      const RenderState& state) {
++    std::array<u64, AmdGpu::NUM_COLOR_BUFFERS + 2> parts{};
++    parts[0] = state.width | u64(state.height) << 32 | u64(state.num_color_attachments) << 48;
++    parts[1] = db_desc.first ? u64(cache.GetImage(db_desc.first).info.pixel_format) + 1 : 0;
++    for (u32 cb = 0; cb < state.num_color_attachments && cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
++        parts[2 + cb] =
++            cb_descs[cb].first ? u64(cache.GetImage(cb_descs[cb].first).info.pixel_format) + 1 : 0;
++    }
++    return XXH3_64bits(parts.data(), sizeof(parts));
++}
++
++/// The text DS3_SKIP_PASS patterns match: "WxH:colour/colour/...:depth" ("-" for an empty slot,
++/// for no colour target and for no depth).
++std::string MeasureTargetsText(VideoCore::TextureCache& cache, const auto& cb_descs,
++                               const auto& db_desc, const RenderState& state) {
++    std::string text = fmt::format("{}x{}:", state.width, state.height);
++    for (u32 cb = 0; cb < state.num_color_attachments && cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
++        text += cb ? "/" : "";
++        text += cb_descs[cb].first
++                    ? vk::to_string(cache.GetImage(cb_descs[cb].first).info.pixel_format)
++                    : std::string{"-"};
++    }
++    text += state.num_color_attachments ? ":" : "-:";
++    text += db_desc.first ? vk::to_string(cache.GetImage(db_desc.first).info.pixel_format)
++                          : std::string{"-"};
++    return text;
++}
++
++/// DS3 port (measurement only): whether DS3_SKIP_SHADERS or DS3_SKIP_PASS leaves this draw out.
++bool MeasureSkipDraw(const GraphicsPipeline* pipeline, const RenderState& state,
++                     VideoCore::TextureCache& cache, const auto& cb_descs, const auto& db_desc) {
++    if (!MeasureSkip::On()) {
++        return false;
++    }
++    const u64 vs = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash;
++    const auto* ps_info = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++    return MeasureSkip::Draw(
++        vs, ps_info ? ps_info->pgm_hash : 0,
++        [&] { return MeasureTargetsKey(cache, cb_descs, db_desc, state); },
++        [&] { return MeasureTargetsText(cache, cb_descs, db_desc, state); });
++}
++
++/// Whether beginning this render state clears a target (a draw left out still begins its pass then).
++bool StateClears(const RenderState& state) {
++    bool clears = state.depth_stencil_attachment.depth_clear ||
++                  state.depth_stencil_attachment.stencil_clear;
++    for (u32 i = 0; i < state.num_color_attachments; ++i) {
++        clears |= state.color_attachments[i].is_clear != 0;
++    }
++    return clears;
++}
++
++/// BB_GPU_PROFILE_ALL: notes a draw (or a draw left out) in the profiler's open segment.
++void ProfileDraw(const GraphicsPipeline* pipeline, bool skipped) {
++    auto* profiler = GpuProfiler::Get();
++    if (!profiler || !profiler->All()) {
++        return;
++    }
++    const auto* ps_info = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++    profiler->NoteWork(skipped ? GpuProfiler::Work::SkippedDraw : GpuProfiler::Work::Draw,
++                       pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
++                       ps_info ? ps_info->pgm_hash : 0);
++}
+ } // namespace
+ 
+ bool Rasterizer::HonestLabels() {
+@@ -1802,8 +1870,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     // DS3 port (DS3_SKIP_EMPTY_PASS): a draw without effect is not recorded (below), and it begins
+     // no render pass either: an open one stays open. The rest of it is kept (its bindings and
+     // their barriers, binding flags, statistics).
+-    const bool no_effect = DrawHasNoEffect(pipeline, state);
+-    const bool no_pass = no_effect && SkipEmptyPasses();
++    const bool empty_draw = DrawHasNoEffect(pipeline, state);
++    // DS3 port (measurement only, DS3_SKIP_SHADERS / DS3_SKIP_PASS, vk_measure_skip.h): a draw they
++    // name is not recorded either; it begins no render pass unless the pass clears a target.
++    const bool measure_skip =
++        !empty_draw && MeasureSkipDraw(pipeline, state, texture_cache, cb_descs, db_desc);
++    const bool no_effect = empty_draw || measure_skip;
++    const bool no_pass =
++        (empty_draw && SkipEmptyPasses()) || (measure_skip && !StateClears(state));
+ 
+     if (!inputs_resolved) {
+         ResolveVertexBuffers(pipeline, draw_prepared);
+@@ -1966,8 +2040,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     }
+     UpdateDynamicState(pipeline, is_indexed);
+     if (no_pass) {
+-        ++pass_counts.empty_skipped;
+-        pass_counts.empty_kept_open += scheduler.IsRendering() ? 1 : 0;
++        if (!measure_skip) {
++            ++pass_counts.empty_skipped;
++            pass_counts.empty_kept_open += scheduler.IsRendering() ? 1 : 0;
++        }
+     } else {
+         NotePassBegin(state);
+         MarkPass(pipeline, state);
+@@ -2021,6 +2097,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+             }
+         });
+     }
++    if (!empty_draw) {
++        ProfileDraw(pipeline, measure_skip); // DS3 port: BB_GPU_PROFILE_ALL
++    }
+     if (FrameCapture::Active()) {
+         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+         FrameCapture::Draw(vs_info.pgm_hash, ps ? ps->pgm_hash : 0, num_indices, num_instances);
+@@ -2102,9 +2181,14 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
+     }
+     const auto state = BeginRendering(pipeline);
+     Ds3NoteDraw(pipeline, state, ds3_view_draw, true); // DS3 port: the view stretch
+-    // DS3 port (DS3_SKIP_EMPTY_PASS): as in DrawRecord.
+-    const bool no_effect = DrawHasNoEffect(pipeline, state);
+-    const bool no_pass = no_effect && SkipEmptyPasses();
++    // DS3 port (DS3_SKIP_EMPTY_PASS; measurement only: DS3_SKIP_SHADERS / DS3_SKIP_PASS): as in
++    // DrawRecord.
++    const bool empty_draw = DrawHasNoEffect(pipeline, state);
++    const bool measure_skip =
++        !empty_draw && MeasureSkipDraw(pipeline, state, texture_cache, cb_descs, db_desc);
++    const bool no_effect = empty_draw || measure_skip;
++    const bool no_pass =
++        (empty_draw && SkipEmptyPasses()) || (measure_skip && !StateClears(state));
+ 
+     // DS3 port: the vertex and index buffers, the arguments and the count are all resolved before
+     // any of their binds is recorded (below): resolving one may merge arenas or submit (a
+@@ -2163,8 +2247,10 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
+     }
+     UpdateDynamicState(pipeline, is_indexed);
+     if (no_pass) {
+-        ++pass_counts.empty_skipped;
+-        pass_counts.empty_kept_open += scheduler.IsRendering() ? 1 : 0;
++        if (!measure_skip) {
++            ++pass_counts.empty_skipped;
++            pass_counts.empty_kept_open += scheduler.IsRendering() ? 1 : 0;
++        }
+     } else {
+         NotePassBegin(state);
+         MarkPass(pipeline, state);
+@@ -2216,6 +2302,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
+             }
+         });
+     }
++    if (!empty_draw) {
++        ProfileDraw(pipeline, measure_skip); // DS3 port: BB_GPU_PROFILE_ALL
++    }
+     DebugState.IncDrawCall();
+ 
+     ResetBindings(false);
+@@ -2279,6 +2368,17 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+     if (upscaler->Enabled()) {
+         upscaler->OnDispatch(cs.pgm_hash);
+     }
++    // DS3 port (measurement only, DS3_SKIP_SHADERS, vk_measure_skip.h): a dispatch it names is not
++    // recorded: nothing bound, no barrier, no mark.
++    if (MeasureSkip::On() &&
++        MeasureSkip::Dispatch(cs.pgm_hash, cs_program.dim_x, cs_program.dim_y, cs_program.dim_z,
++                              Game::BufferCopyShader() != 0 &&
++                                  cs.pgm_hash == Game::BufferCopyShader())) {
++        if (auto* profiler = GpuProfiler::Get(); profiler && profiler->All()) {
++            profiler->NoteWork(GpuProfiler::Work::SkippedDispatch, cs.pgm_hash);
++        }
++        return;
++    }
+     // BB_COPY_SKIP_SAME: the game's copy shader runs the copies that change something (checked by
+     // bb:CopyFilter, vk_copy_filter.h); a call with none is left out, before anything is bound or
+     // the render pass ended. Never waits for the check: an unchecked call runs whole.
+@@ -2379,6 +2479,10 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+                 FrameCapture::Dispatch(cs.pgm_hash, cs_program.dim_x, cs_program.dim_y,
+                                        cs_program.dim_z);
+             }
++            // DS3 port (BB_GPU_PROFILE_ALL): its time is in the pass's segment; it is listed there.
++            if (auto* profiler = GpuProfiler::Get(); profiler && profiler->All()) {
++                profiler->NoteWork(GpuProfiler::Work::HoistedDispatch, cs.pgm_hash);
++            }
+             DebugState.IncDispatch();
+             ResetBindings(true, true);
+             scheduler.KickRecording();
+@@ -2905,6 +3009,16 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
+     const u32 offset = 0;
+     // DS3 port: the view stretch (DS3_VIEW_STRETCH): a pending view rectangle it reads first.
+     Ds3BeforeDispatch(pipeline->GetStage(Shader::SwStage::Compute), nullptr, 0, 0, 0);
++    const u64 cs_hash = pipeline->GetStage(Shader::SwStage::Compute).pgm_hash;
++    // DS3 port (measurement only, DS3_SKIP_SHADERS, vk_measure_skip.h): as in DispatchRecord.
++    if (MeasureSkip::On() &&
++        MeasureSkip::Dispatch(cs_hash, 0, 0, 0,
++                              Game::BufferCopyShader() != 0 && cs_hash == Game::BufferCopyShader())) {
++        if (auto* profiler = GpuProfiler::Get(); profiler && profiler->All()) {
++            profiler->NoteWork(GpuProfiler::Work::SkippedDispatch, cs_hash);
++        }
++        return;
++    }
+ 
+     if (!BindResources(pipeline)) {
+         return;
+@@ -2932,6 +3046,13 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
+     }
+ 
+     scheduler.EndRendering();
++    // DS3 port: a profiler mark of its own (BB_GPU_PROFILE; before, its time went to the label
++    // before it), the GPU check of its group counts included.
++    if (auto* profiler = GpuProfiler::Get()) {
++        profiler->Mark(cs_hash ^ 0xD15Bull, [&] {
++            return fmt::format("dispatch cs {:016x} (indirect)", cs_hash);
++        });
++    }
+     // Group counts checked on the GPU first (vk_indirect_guard.h); recorded before the
+     // pipeline's bindings, which the check's own pipeline would disturb.
+     vk::Buffer args = buffer->Handle();
+@@ -6815,6 +6936,9 @@ void Rasterizer::NoteFrameStart() {
+     if (auto* profiler = GpuProfiler::Get()) {
+         profiler->BeginFrame();
+     }
++    if (MeasureSkip::On()) {
++        MeasureSkip::Report(); // DS3 port (measurement only): every 300 frames
++    }
+     const u64 frame = BbStats::gpu_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+     // BB_BUFFER_STATS=1: how many earlier frames the GPU has not finished when the GPU thread
+     // starts a frame — the lag that decides whether guest memory can be read in place.
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 3b05603..cdb5cb2 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -641,6 +641,18 @@ if [ "$game_kind" = ds3 ]; then
+     export BB_HOT_PAGES_MB="${BB_HOT_PAGES_MB:-32}"
+     echo "Hot pages: cap $BB_HOT_PAGES_MB MiB (BB_HOT_PAGES_MB)"
+ fi
++# DS3 port, measurement only (bionic-local.sh or the environment; no setting of the app sets these;
++# tools/device/ds3_cost_table.sh): BB_GPU_PROFILE_ALL=1 profiles every pass and dispatch (vk_gpu_profiler.h)
++# into logs/gpu_profile.txt, started empty, unless BB_GPU_PROFILE_FILE names another file. DS3_SKIP_SHADERS and
++# DS3_SKIP_PASS leave draws and dispatches out (vk_measure_skip.h): the picture is then not the game's.
++if [ "${BB_GPU_PROFILE_ALL:-0}" = 1 ]; then
++    export BB_GPU_PROFILE=1 BB_GPU_PROFILE_FILE="${BB_GPU_PROFILE_FILE:-$base/logs/gpu_profile.txt}"
++    rm -f "$BB_GPU_PROFILE_FILE"
++    echo "GPU profile: every pass and dispatch to $BB_GPU_PROFILE_FILE (BB_GPU_PROFILE_ALL=1)"
++fi
++if [ -n "${DS3_SKIP_SHADERS:-}${DS3_SKIP_PASS:-}" ]; then
++    echo "Measurement skips: DS3_SKIP_SHADERS=${DS3_SKIP_SHADERS:-} DS3_SKIP_PASS=${DS3_SKIP_PASS:-}"
++fi
+ 
+ # The Bionic libraries only: the app's own environment has no library path.
+ LD_LIBRARY_PATH="$bionic/lib"; export LD_LIBRARY_PATH

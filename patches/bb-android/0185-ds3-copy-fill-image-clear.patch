@@ -1,0 +1,430 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 8d20d49..0f9b44e 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -255,6 +255,13 @@ struct Ds3CopyPlan {
+     u32 chain_steps = 0;
+     std::array<u8, 6> chain_counts{};
+     std::array<vk::BufferCopy, 6 * 15> chain;
++    // (0185, DS3_COPY_HLE2_CLEAR) A fill of dbb5dd3e: its guest range and the 8 bytes it repeats
++    // (fill_bytes 0: not a fill, or the clear is off; fill_unread: the pattern is not 8 bytes or
++    // its bytes are not known on the CPU).
++    VAddr fill_dst = 0;
++    u64 fill_bytes = 0;
++    u64 fill_pattern = 0;
++    bool fill_unread = false;
+ };
+ thread_local Ds3CopyPlan ds3_copy_plan;
+ 
+@@ -287,6 +294,66 @@ int Ds3CopyHle2Level() {
+     return level;
+ }
+ 
++/// DS3 port (DS3_COPY_HLE2_CLEAR, 0185, off by default; needs DS3_COPY_HLE2): a fill of
++/// dbb5dd3e over exactly the memory of an image whose texel is its 8-byte pattern also clears
++/// that image, at the same point, and the image counts as up to date with the memory
++/// (TextureCache::ClearFilledImage): no re-upload and detile of it at its next use. The buffer
++/// fill stays (anything reading the bytes sees the same values). 1: where the fill is recorded
++/// in the stream (a fill hoisted in front of a render pass re-uploads, as before); 2: also a fill
++/// that would clear an image is not hoisted (the pass ends there, as without DS3_HOIST_DISPATCH).
++int Ds3FillClearMode() {
++    static const int mode = [] {
++        const char* env = std::getenv("DS3_COPY_HLE2_CLEAR");
++        const int want = env && (env[0] == '1' || env[0] == '2') ? env[0] - '0' : 0;
++        if (want != 0 && Ds3CopyHle2Level() == 0) {
++            std::printf("Copy HLE 2 clear: DS3_COPY_HLE2_CLEAR=%d needs DS3_COPY_HLE2: off\n", want);
++            return 0;
++        }
++        if (want != 0) {
++            std::printf("Copy HLE 2 clear: on (DS3_COPY_HLE2_CLEAR=%d): a fill of cs dbb5dd3e over "
++                        "exactly one image's memory also clears the image, which is then not "
++                        "re-uploaded%s\n",
++                        want, want == 2 ? "; such a fill is not hoisted in front of a pass" : "");
++        }
++        return want;
++    }();
++    return mode;
++}
++
++/// (0185) Fills of dbb5dd3e and what became of the image over their memory, every 5 s.
++void Ds3NoteFillClear(VideoCore::TextureCache::FillClear outcome, u32 left, const Ds3CopyPlan& plan) {
++    using F = VideoCore::TextureCache::FillClear;
++    static std::array<u64, u32(F::Count)> counts{};
++    static u64 fills = 0, cleared_bytes = 0, others_left = 0;
++    static u32 printed = 0;
++    ++fills;
++    ++counts[u32(outcome)];
++    if (outcome == F::Cleared) {
++        cleared_bytes += plan.fill_bytes;
++        others_left += left;
++    }
++    const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
++    if (now - printed < 5) {
++        return;
++    }
++    printed = now;
++    const auto n = [&](F f) { return (unsigned long long)counts[u32(f)]; };
++    std::printf("Copy HLE 2 clear in 5 s: %llu fills of dbb5dd3e, %llu cleared as images (%.2f MiB "
++                "not re-uploaded; %llu other images at the address left to refresh); re-uploaded "
++                "as before: no image %llu, size %llu, levels/layers/samples %llu, format %llu, "
++                "value %llu, tiling %llu, CPU write %llu, CPU write in the buffer cache %llu, "
++                "state %llu, no hash yet %llu, proxy/home %llu, pattern not 8 bytes or unread %llu, "
++                "hoisted %llu; last %#llx+%#llx pattern %016llx\n",
++                (unsigned long long)fills, n(F::Cleared), double(cleared_bytes) / (1024.0 * 1024.0),
++                (unsigned long long)others_left, n(F::NoImage), n(F::Size), n(F::Layout),
++                n(F::Format), n(F::Value), n(F::Tiling), n(F::CpuWrite), n(F::CpuBuffer),
++                n(F::State), n(F::Hash), n(F::Other), n(F::Pattern), n(F::Hoisted),
++                (unsigned long long)plan.fill_dst, (unsigned long long)plan.fill_bytes,
++                (unsigned long long)plan.fill_pattern);
++    counts = {};
++    fills = cleared_bytes = others_left = 0;
++}
++
+ // (0183, DS3_COPY_HLE2=2) Copies of 12b159b3 left out, and why the others ran (per 5 s).
+ struct Ds3SkipStats {
+     u64 seen = 0, skipped = 0, skipped_bytes = 0;
+@@ -470,6 +537,31 @@ Ds3CopyPlan Ds3PlanCopy(const Shader::Info& cs, const AmdGpu::ComputeProgram& pr
+         dst_offset < src_offset + src_words * 4) {
+         return leave(Overlap);
+     }
++    // (0185, DS3_COPY_HLE2_CLEAR) The fill's guest range, and the 8 bytes it repeats as the copy
++    // reads them: the constant ring's copy, or the game's memory when the GPU has not written it
++    // (the binding just uploaded what the CPU wrote).
++    if (masked && Ds3FillClearMode() != 0 && words >= 2) {
++        plan.fill_dst = cs.buffers[dst_index].GetSharp(cs).base_address;
++        plan.fill_bytes = words * 4;
++        const u64 pattern_bytes = pattern * 4;
++        const VAddr src_address = cs.buffers[src_index].GetSharp(cs).base_address;
++        u32 pattern_words[2]{};
++        if (pattern_bytes != 4 && pattern_bytes != 8) {
++            plan.fill_unread = true;
++        } else if (ring && infos[src_index].buffer == ring->Handle()) {
++            std::memcpy(pattern_words, const_cast<ConstantRing*>(ring)->Data(src_offset),
++                        pattern_bytes);
++        } else if (!buffer_cache.IsRegionGpuModified(src_address, pattern_bytes) &&
++                   readable(src_address, pattern_bytes)) {
++            std::memcpy(pattern_words, reinterpret_cast<const void*>(src_address), pattern_bytes);
++        } else {
++            plan.fill_unread = true;
++        }
++        if (pattern_bytes == 4) {
++            pattern_words[1] = pattern_words[0]; // one word: the 8 bytes are it twice
++        }
++        std::memcpy(&plan.fill_pattern, pattern_words, 8);
++    }
+     const u64 num_regions = words == 0 ? 0 : (words + src_words - 1) / src_words;
+     if (num_regions > plan.regions.size()) {
+         // (0183) A short pattern repeated: the pattern once, then the destination's own start
+@@ -3048,7 +3140,19 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+     // when it cannot conflict with it; the pass stays open (HoistDispatch). No profiler mark (it
+     // would land inside the pass) and no breadcrumb: the prepass has neither.
+     if (scheduler.IsRendering()) {
+-        if (HoistDispatch(pipeline, cs, cs_program)) {
++        // DS3 port (DS3_COPY_HLE2_CLEAR=2): a fill that would clear its image is not hoisted (the
++        // clear goes where the fill is, in the stream; the pass ends here).
++        using FillClear = VideoCore::TextureCache::FillClear;
++        const bool fill_in_stream =
++            ds3_copy_plan.active && ds3_copy_plan.fill_bytes != 0 && !ds3_copy_plan.fill_unread &&
++            Ds3FillClearMode() == 2 &&
++            texture_cache.ClearFilledImage(ds3_copy_plan.fill_dst, ds3_copy_plan.fill_bytes,
++                                           ds3_copy_plan.fill_pattern, true,
++                                           nullptr) == FillClear::Cleared;
++        if (!fill_in_stream && HoistDispatch(pipeline, cs, cs_program)) {
++            if (ds3_copy_plan.active && ds3_copy_plan.fill_bytes != 0) {
++                Ds3NoteFillClear(FillClear::Hoisted, 0, ds3_copy_plan); // re-uploaded, as before
++            }
+             if (FrameCapture::Active()) {
+                 FrameCapture::Dispatch(cs.pgm_hash, cs_program.dim_x, cs_program.dim_y,
+                                        cs_program.dim_z);
+@@ -3080,6 +3184,19 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+                 Ds3RecordPlan(cmdbuf, plan);
+             });
+         }
++        // DS3 port (DS3_COPY_HLE2_CLEAR): the image over the filled memory, cleared right after
++        // the fill (its barrier from its last use first), then up to date with that memory.
++        if (ds3_copy_plan.fill_bytes != 0) {
++            using FillClear = VideoCore::TextureCache::FillClear;
++            u32 left = 0;
++            const FillClear outcome =
++                ds3_copy_plan.fill_unread
++                    ? FillClear::Pattern
++                    : texture_cache.ClearFilledImage(ds3_copy_plan.fill_dst,
++                                                     ds3_copy_plan.fill_bytes,
++                                                     ds3_copy_plan.fill_pattern, false, &left);
++            Ds3NoteFillClear(outcome, left, ds3_copy_plan);
++        }
+         DebugState.IncDispatch();
+         ResetBindings(true);
+         scheduler.KickRecording();
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+index 27334a3..f7c840c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+@@ -830,6 +830,30 @@ void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRang
+     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+ }
+ 
++void Runtime::ClearImageAsUpload(VideoCore::Image* dst, const vk::ClearColorValue& color) {
++    // UploadImage's steps with a clear for its copy: every texel is written (the backing's
++    // content is not carried over), the layout and its barrier from the image's last use.
++    // TextureCache::ClearFilledImage takes no image with a scene proxy.
++    SetBackingSamples(dst, dst->info.num_samples, false);
++    scheduler.EndRendering();
++    const TransferMark mark{*this, "image fill clear", *dst};
++    if (Transit(dst, vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eClear,
++                vk::AccessFlagBits2::eTransferWrite)) {
++        FlushBarriers();
++    }
++    const vk::ImageSubresourceRange range = {
++        .aspectMask = vk::ImageAspectFlagBits::eColor,
++        .baseMipLevel = 0,
++        .levelCount = 1,
++        .baseArrayLayer = 0,
++        .layerCount = 1,
++    };
++    scheduler.Record([image = dst->GetImage(), color, range](vk::CommandBuffer cmdbuf) {
++        cmdbuf.clearColorImage(image, vk::ImageLayout::eTransferDstOptimal, color, range);
++    });
++    dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
++}
++
+ void Runtime::WidenBacking(VideoCore::Image* image, vk::Format view_format) {
+     BeforeImageAccess();
+     auto* const old = image->backing;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h
+index 70fb723..e0ebe1c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h
+@@ -92,6 +92,10 @@ public:
+                       const VideoCore::SubresourceRange& dst_range);
+     void ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRange& range,
+                     const vk::ClearValue& clear_value);
++    /// DS3 port (DS3_COPY_HLE2_CLEAR, 0185): the image's one level and layer cleared in place of
++    /// an upload of memory that holds one texel repeated (TextureCache::ClearFilledImage). As
++    /// UploadImage: not GPU-modified afterwards, no longer dirty.
++    void ClearImageAsUpload(VideoCore::Image* dst, const vk::ClearColorValue& color);
+ 
+     void SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool copy_backing = true);
+ 
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index e5ca9b4..25b84d8 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -1,6 +1,8 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <bit>
++#include <cmath>
+ #include <string_view>
+ #include <thread>
+ #ifdef __ANDROID__
+@@ -352,6 +354,174 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size, bool
+     });
+ }
+ 
++namespace {
++/// DS3 port (0185): the clear value that writes the 8 bytes `pattern` as one texel of `format`
++/// (bytes 0-1 or 0-3 are its first component, as an upload copies them). A clear converts its
++/// value to the format: only values whose conversion keeps every bit are taken (no infinity,
++/// NaN or denormal; for UNORM only 0 and 1).
++TextureCache::FillClear FillClearColor(vk::Format format, u64 pattern, vk::ClearColorValue& color) {
++    using R = TextureCache::FillClear;
++    std::array<u16, 4> h;
++    std::array<u32, 2> w;
++    std::memcpy(h.data(), &pattern, sizeof(h));
++    std::memcpy(w.data(), &pattern, sizeof(w));
++    color = vk::ClearColorValue{};
++    switch (format) {
++    case vk::Format::eR16G16B16A16Sfloat:
++        for (u32 i = 0; i < 4; ++i) {
++            const u32 exponent = (h[i] >> 10) & 0x1f;
++            const u32 mantissa = h[i] & 0x3ff;
++            if (exponent == 0x1f || (exponent == 0 && mantissa != 0)) {
++                return R::Value;
++            }
++            const float magnitude =
++                exponent == 0 ? 0.0f : std::ldexp(float(mantissa | 0x400u), int(exponent) - 25);
++            color.float32[i] = (h[i] & 0x8000) ? -magnitude : magnitude;
++        }
++        return R::Cleared;
++    case vk::Format::eR32G32Sfloat:
++        for (u32 i = 0; i < 2; ++i) {
++            const u32 exponent = (w[i] >> 23) & 0xff;
++            if (exponent == 0xff || (exponent == 0 && (w[i] & 0x7fffff) != 0)) {
++                return R::Value;
++            }
++            color.float32[i] = std::bit_cast<float>(w[i]);
++        }
++        return R::Cleared;
++    case vk::Format::eR16G16B16A16Uint:
++        for (u32 i = 0; i < 4; ++i) {
++            color.uint32[i] = h[i];
++        }
++        return R::Cleared;
++    case vk::Format::eR16G16B16A16Sint:
++        for (u32 i = 0; i < 4; ++i) {
++            color.int32[i] = static_cast<s16>(h[i]);
++        }
++        return R::Cleared;
++    case vk::Format::eR32G32Uint:
++        color.uint32[0] = w[0];
++        color.uint32[1] = w[1];
++        return R::Cleared;
++    case vk::Format::eR32G32Sint:
++        color.int32[0] = static_cast<s32>(w[0]);
++        color.int32[1] = static_cast<s32>(w[1]);
++        return R::Cleared;
++    case vk::Format::eR16G16B16A16Unorm:
++        for (u32 i = 0; i < 4; ++i) {
++            if (h[i] != 0 && h[i] != 0xffff) {
++                return R::Value;
++            }
++            color.float32[i] = h[i] ? 1.0f : 0.0f;
++        }
++        return R::Cleared;
++    default:
++        return R::Format;
++    }
++}
++} // namespace
++
++TextureCache::FillClear TextureCache::ClearFilledImage(VAddr address, u64 size, u64 pattern,
++                                                      bool dry_run, u32* left) {
++    std::scoped_lock lock{mutex};
++    // The images InvalidateMemoryFromGPU marked for this write: those starting at `address`.
++    ImageIds at_address;
++    ForEachImageInRegion(address, 1, [&](ImageId image_id, Image& image) {
++        if (image.info.guest_address == address) {
++            at_address.push_back(image_id);
++        }
++    });
++    FillClear outcome = FillClear::NoImage;
++    u32 cleared = 0;
++    for (const ImageId image_id : at_address) {
++        const FillClear one = ClearFilledOne(image_id, size, pattern, dry_run);
++        if (one == FillClear::Cleared) {
++            ++cleared;
++            outcome = one;
++        } else if (cleared == 0 && outcome == FillClear::NoImage) {
++            outcome = one; // the first image's reason, while none is cleared
++        }
++    }
++    if (left) {
++        *left = static_cast<u32>(at_address.size()) - cleared;
++    }
++    return outcome;
++}
++
++TextureCache::FillClear TextureCache::ClearFilledOne(ImageId image_id, u64 size, u64 pattern,
++                                                    bool dry_run) {
++    Image& image = slot_images[image_id];
++    const ImageInfo& info = image.info;
++    // Its memory is the filled range: no more (texels the fill did not write), no less.
++    if (info.guest_size != size) {
++        return FillClear::Size;
++    }
++    // One level, layer and sample, all of the guest's levels, 8-byte aligned: each texel is one
++    // aligned 8-byte unit of the range.
++    if (info.resources.levels != 1 || info.resources.layers != 1 || info.props.is_volume ||
++        info.num_samples != 1 || info.skip_levels != 0 || (info.guest_address & 7) != 0) {
++        return FillClear::Layout;
++    }
++    if (info.props.is_depth || info.props.is_block || info.num_bits != 64 ||
++        image.aspect_mask != vk::ImageAspectFlagBits::eColor) {
++        return FillClear::Format;
++    }
++    // Linear and the thin 1D/2D tilings move whole elements (here 8 bytes): memory that is the
++    // pattern everywhere detiles to the pattern in every texel. Other tilings: the detiler.
++    switch (info.tile_mode) {
++    case AmdGpu::TileMode::DisplayLinearAligned:
++    case AmdGpu::TileMode::Display1DThin:
++    case AmdGpu::TileMode::Display2DThin:
++    case AmdGpu::TileMode::Thin1DThin:
++    case AmdGpu::TileMode::Thin2DThin:
++        break;
++    default:
++        return FillClear::Tiling;
++    }
++    vk::ClearColorValue color{};
++    if (const FillClear why = FillClearColor(info.pixel_format, pattern, color);
++        why != FillClear::Cleared) {
++        return why;
++    }
++    // The state RefreshImage would start from: registered, marked by this GPU write only.
++    if (False(image.flags & ImageFlagBits::Registered) ||
++        False(image.flags & ImageFlagBits::GpuDirty)) {
++        return FillClear::State;
++    }
++    if (True(image.flags & (ImageFlagBits::CpuDirty | ImageFlagBits::MaybeCpuDirty))) {
++        return FillClear::CpuWrite;
++    }
++    // A GPU-modified image without a hash yet (or BB_GPU_DIRTY_REHASH=1): its refresh hashes the
++    // guest's bytes; that refresh runs as before.
++    static const bool rehash_gpu_dirty = [] {
++        const char* env = std::getenv("BB_GPU_DIRTY_REHASH");
++        return env && env[0] == '1';
++    }();
++    if (True(image.flags & ImageFlagBits::GpuModified) &&
++        (rehash_gpu_dirty || image.mip_hashes.empty() || image.mip_hashes[0] == 0)) {
++        return FillClear::Hash;
++    }
++    // A scene proxy or a home (BB_TEX_HOME) has its own rules for its content.
++    if (image.scene_proxy ||
++        (homes_count.load(std::memory_order_relaxed) != 0 && TexHomeTicketOf(image_id) != 0)) {
++        return FillClear::Other;
++    }
++    if (dry_run) {
++        return FillClear::Cleared;
++    }
++    // As UpdateImage before a refresh: tracked again, so a CPU write from here on marks it dirty.
++    // A CPU write the buffer cache saw since the fill was bound: the refresh, as before.
++    TrackImage(image_id);
++    if (buffer_cache.IsRegionCpuModified(info.guest_address, info.guest_size)) {
++        return FillClear::CpuBuffer;
++    }
++    WatchImage(image, "cleared as filled by the GPU (DS3_COPY_HLE2_CLEAR)");
++    image.tex_home_stamp = u32(std::chrono::duration_cast<std::chrono::seconds>(
++                                   std::chrono::steady_clock::now().time_since_epoch())
++                                   .count()) | 1u;
++    runtime.ClearImageAsUpload(&image, color);
++    return FillClear::Cleared;
++}
++
+ void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
+     // bbport BB_TEX_HOME: homes in the range back first, without the lock (from a guest thread the GPU
+     // command thread does it, and it may need the lock meanwhile). The memory may stay allocated and
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.h b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+index 276ad5b..11b7160 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.h
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+@@ -123,6 +123,19 @@ public:
+     /// image's other GPU-only texels; upstream bloodborne_pc 0.6 makes that the rule).
+     void InvalidateMemoryFromGPU(VAddr address, size_t max_size, bool whole_only = false);
+ 
++    /// DS3 port (DS3_COPY_HLE2_CLEAR, 0185): the GPU fill just recorded wrote one 8-byte pattern
++    /// over [address, address + size), after InvalidateMemoryFromGPU marked the images at
++    /// `address` for refresh. An image whose memory that range is exactly, whose texel is those 8
++    /// bytes and which nothing else made out of date is cleared to the pattern at the same point
++    /// and left as RefreshImage's upload leaves it (tracked, not dirty): its next use uploads
++    /// nothing. Any other image stays marked for refresh, as before. `dry_run`: only whether one
++    /// would be cleared (nothing changes). `left`: the images at `address` not cleared.
++    enum class FillClear : u8 {
++        Cleared, NoImage, Size, Layout, Format, Value, Tiling, CpuWrite, CpuBuffer, State, Hash,
++        Other, Pattern, Hoisted, Count
++    };
++    FillClear ClearFilledImage(VAddr address, u64 size, u64 pattern, bool dry_run, u32* left);
++
+     /// Evicts any images that overlap the unmapped range.
+     void UnmapMemory(VAddr cpu_addr, size_t size);
+ 
+@@ -415,6 +428,9 @@ private:
+ 
+     void MarkAsMaybeDirty(ImageId image_id, Image& image);
+ 
++    /// DS3 port (0185): ClearFilledImage for one image at the address (the lock held).
++    FillClear ClearFilledOne(ImageId image_id, u64 size, u64 pattern, bool dry_run);
++
+     /// Removes the image and any views/surface metas that reference it.
+     void DeleteImage(ImageId image_id);
+ 

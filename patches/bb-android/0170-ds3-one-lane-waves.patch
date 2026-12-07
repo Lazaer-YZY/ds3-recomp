@@ -1,0 +1,316 @@
+diff --git a/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv.cpp b/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv.cpp
+index 1f77dc9..497739a 100644
+--- a/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv.cpp
++++ b/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <cstdio>
+ #include <span>
+ #include <type_traits>
+ #include <utility>
+@@ -294,7 +295,9 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
+         ctx.AddExtension("SPV_EXT_shader_atomic_float_min_max");
+         ctx.AddCapability(spv::Capability::AtomicFloat32MinMaxEXT);
+     }
+-    if (info.uses_lane_id) {
++    // DS3 port: a one-lane wave (EmitContext::OneLaneWave) has no ballot or lane id operation.
++    const bool one_lane = ctx.OneLaneWave();
++    if (info.uses_lane_id && !one_lane) {
+         ctx.AddCapability(spv::Capability::GroupNonUniform);
+     }
+     if (info.uses_group_quad) {
+@@ -303,7 +306,7 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
+     if (info.uses_group_shuffle) {
+         ctx.AddCapability(spv::Capability::GroupNonUniformShuffle);
+     }
+-    if (info.uses_group_ballot || info.loads.Get(IR::Attribute::SubgroupLtMask)) {
++    if ((info.uses_group_ballot && !one_lane) || info.loads.Get(IR::Attribute::SubgroupLtMask)) {
+         ctx.AddCapability(spv::Capability::GroupNonUniformBallot);
+     }
+     if (info.uses_shader_clock) {
+@@ -654,9 +657,87 @@ void PatchPhiNodes(const IR::Program& program, EmitContext& ctx) {
+ }
+ } // Anonymous namespace
+ 
++namespace {
++// DS3 port: whether `value` comes, through any operations, from a Ballot of this shader.
++bool FromBallot(const IR::Value& value, u32 depth, u32& budget) {
++    if (value.IsImmediate() || depth > 24 || budget == 0) {
++        return false;
++    }
++    --budget;
++    const IR::Inst* inst = value.Inst();
++    if (inst->GetOpcode() == IR::Opcode::Ballot) {
++        return true;
++    }
++    for (size_t i = 0; i < inst->NumArgs(); ++i) {
++        if (FromBallot(inst->Arg(i), depth + 1, budget)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++// DS3 port: a shader whose stage gets one-lane waves: what of it that is not exact. "Set a mask
++// by a ballot, test my own bit" is exact per lane. A mask from other data tested by an inverse
++// ballot, a lane id, or reading another lane is not; quad and shuffle operations are emitted as
++// they are (the device does not have them in this stage).
++void ReportOneLaneWave(const EmitContext& ctx, const IR::Program& program) {
++    u32 ballots = 0, inverse = 0, inverse_other = 0, find_lsb = 0, lane_ids = 0, lane_reads = 0,
++        any = 0, quad_shuffle = 0;
++    for (IR::Block* const block : program.blocks) {
++        for (IR::Inst& inst : block->Instructions()) {
++            switch (inst.GetOpcode()) {
++            case IR::Opcode::Ballot:
++                ++ballots;
++                break;
++            case IR::Opcode::InverseBallot: {
++                ++inverse;
++                u32 budget = 4096;
++                inverse_other += !FromBallot(inst.Arg(0), 0, budget);
++                break;
++            }
++            case IR::Opcode::BallotFindLsb:
++                ++find_lsb;
++                break;
++            case IR::Opcode::LaneId:
++                ++lane_ids;
++                break;
++            case IR::Opcode::ReadLane:
++            case IR::Opcode::ReadFirstLane:
++                ++lane_reads;
++                break;
++            case IR::Opcode::GroupAny:
++                ++any;
++                break;
++            case IR::Opcode::QuadBroadcast:
++            case IR::Opcode::Shuffle:
++            case IR::Opcode::ShuffleXor:
++                ++quad_shuffle;
++                break;
++            default:
++                break;
++            }
++        }
++    }
++    if (ballots + inverse + find_lsb + lane_ids + lane_reads + any + quad_shuffle == 0) {
++        return;
++    }
++    const bool inexact = inverse_other != 0 || lane_ids != 0 || lane_reads != 0 ||
++                         find_lsb != 0 || quad_shuffle != 0;
++    std::printf("Shader subgroups: shader %016llx stage %u gets one-lane waves: %u ballots, %u "
++                "inverse ballots (%u of a mask not from a ballot), %u find-lsb, %u lane ids, %u "
++                "lane reads, %u any, %u quad/shuffle (kept as they are)%s\n",
++                (unsigned long long)program.info.pgm_hash, u32(program.info.sw_stage), ballots,
++                inverse, inverse_other, find_lsb, lane_ids, lane_reads, any, quad_shuffle,
++                inexact ? ": NOT EXACT" : ": exact");
++}
++} // namespace
++
+ std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info,
+                            const IR::Program& program, Bindings& binding) {
+     EmitContext ctx{profile, runtime_info, program.info, binding};
++    if (ctx.OneLaneWave()) {
++        ReportOneLaneWave(ctx, program);
++    }
+     const Id main{DefineMain(ctx, program)};
+     DefineEntryPoint(program.info, ctx, main);
+     SetupCapabilities(program.info, profile, runtime_info, ctx);
+diff --git a/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_warp.cpp b/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_warp.cpp
+index 1e45fe7..077fc81 100644
+--- a/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_warp.cpp
++++ b/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_warp.cpp
+@@ -14,7 +14,13 @@ Id EmitWarpId(EmitContext& ctx) {
+     UNREACHABLE();
+ }
+ 
++// DS3 port: in a stage without subgroup operations on the device (EmitContext::OneLaneWave) the
++// wave is one lane, lane 0: a ballot is the lane's own bit, an inverse ballot tests bit 0, any
++// is the bit itself and reading a lane gives the lane's own value.
+ Id EmitLaneId(EmitContext& ctx) {
++    if (ctx.OneLaneWave()) {
++        return ctx.u32_zero_value;
++    }
+     return ctx.OpLoad(ctx.U32[1], ctx.subgroup_local_invocation_id);
+ }
+ 
+@@ -23,6 +29,9 @@ Id EmitQuadBroadcast(EmitContext& ctx, Id value, Id index) {
+ }
+ 
+ Id EmitReadFirstLane(EmitContext& ctx, Id value) {
++    if (ctx.OneLaneWave()) {
++        return value;
++    }
+     return ctx.OpGroupNonUniformBroadcastFirst(ctx.U32[1], SubgroupScope(ctx), value);
+ }
+ 
+@@ -35,6 +44,9 @@ Id EmitShuffleXor(EmitContext& ctx, Id value, Id mask) {
+ }
+ 
+ Id EmitReadLane(EmitContext& ctx, Id value, Id lane) {
++    if (ctx.OneLaneWave()) {
++        return value;
++    }
+     return ctx.OpGroupNonUniformBroadcast(ctx.U32[1], SubgroupScope(ctx), value, lane);
+ }
+ 
+@@ -43,23 +55,39 @@ Id EmitWriteLane(EmitContext& ctx, Id value, Id write_value, u32 lane) {
+ }
+ 
+ Id EmitBallot(EmitContext& ctx, Id bit) {
++    if (ctx.OneLaneWave()) {
++        return ctx.OpSelect(ctx.U64, bit, ctx.Constant(ctx.U64, u64(1)), ctx.Constant(ctx.U64, u64(0)));
++    }
+     const Id ballot{ctx.OpGroupNonUniformBallot(ctx.U32[4], SubgroupScope(ctx), bit)};
+     return ctx.OpBitcast(ctx.U64, ctx.OpVectorShuffle(ctx.U32[2], ballot, ballot, 0, 1));
+ }
+ 
+ Id EmitBallotFindLsb(EmitContext& ctx, Id mask) {
++    if (ctx.OneLaneWave()) {
++        // Lane 0 when its bit is set; no lane otherwise (as a find-lsb of zero: all ones).
++        const Id bit{ctx.OpBitwiseAnd(ctx.U64, mask, ctx.Constant(ctx.U64, u64(1)))};
++        return ctx.OpSelect(ctx.U32[1], ctx.OpINotEqual(ctx.U1[1], bit, ctx.Constant(ctx.U64, u64(0))),
++                            ctx.u32_zero_value, ctx.ConstU32(0xffffffffu));
++    }
+     const Id value{ctx.OpCompositeConstruct(ctx.U32[4], ctx.OpBitcast(ctx.U32[2], mask),
+                                             ctx.u32_zero_value, ctx.u32_zero_value)};
+     return ctx.OpGroupNonUniformBallotFindLSB(ctx.U32[1], SubgroupScope(ctx), value);
+ }
+ 
+ Id EmitInverseBallot(EmitContext& ctx, Id mask) {
++    if (ctx.OneLaneWave()) {
++        const Id bit{ctx.OpBitwiseAnd(ctx.U64, mask, ctx.Constant(ctx.U64, u64(1)))};
++        return ctx.OpINotEqual(ctx.U1[1], bit, ctx.Constant(ctx.U64, u64(0)));
++    }
+     const Id value{ctx.OpCompositeConstruct(ctx.U32[4], ctx.OpBitcast(ctx.U32[2], mask),
+                                             ctx.u32_zero_value, ctx.u32_zero_value)};
+     return ctx.OpGroupNonUniformInverseBallot(ctx.U1[1], SubgroupScope(ctx), value);
+ }
+ 
+ Id EmitGroupAny(EmitContext& ctx, Id bit) {
++    if (ctx.OneLaneWave()) {
++        return bit;
++    }
+     return ctx.OpGroupNonUniformAny(ctx.U1[1], SubgroupScope(ctx), bit);
+ }
+ 
+diff --git a/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+index d842410..7f791e3 100644
+--- a/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp
++++ b/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+@@ -309,7 +309,7 @@ void EmitContext::DefineWorkgroupIndex() {
+ }
+ 
+ void EmitContext::DefineInputs() {
+-    if (info.uses_lane_id) {
++    if (info.uses_lane_id && !OneLaneWave()) {
+         subgroup_local_invocation_id = DefineVariable(
+             U32[1], spv::BuiltIn::SubgroupLocalInvocationId, spv::StorageClass::Input);
+         Decorate(subgroup_local_invocation_id, spv::Decoration::Flat);
+diff --git a/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.h b/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.h
+index 5e97da5..3adf067 100644
+--- a/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.h
++++ b/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.h
+@@ -95,6 +95,23 @@ public:
+         return id;
+     }
+ 
++    /// DS3 port: this shader's stage has no subgroup operations on the device: the wave
++    /// operations are emitted for a wave of one lane.
++    [[nodiscard]] bool OneLaneWave() const {
++        u32 bit = 0x1; // the vertex bit stands for the other geometry stages
++        switch (info.sw_stage) {
++        case SwStage::Fragment:
++            bit = 0x10;
++            break;
++        case SwStage::Compute:
++            bit = 0x20;
++            break;
++        default:
++            break;
++        }
++        return (profile.subgroup_stages & bit) == 0;
++    }
++
+     [[nodiscard]] Id ConstU32(u32 value) {
+         return Constant(U32[1], value);
+     }
+diff --git a/gpu/shadps4/shader_recompiler/profile.h b/gpu/shadps4/shader_recompiler/profile.h
+index bce7e31..047168e 100644
+--- a/gpu/shadps4/shader_recompiler/profile.h
++++ b/gpu/shadps4/shader_recompiler/profile.h
+@@ -13,6 +13,9 @@ struct Profile {
+     u32 max_shared_memory_size{};
+     u32 supported_spirv{0x00010000};
+     u32 subgroup_size{};
++    /// DS3 port: VkShaderStageFlags of the stages the device runs subgroup operations in. In any
++    /// other stage the wave operations are emitted for a wave of one lane (emit_spirv_warp.cpp).
++    u32 subgroup_stages{0xffffffffu};
+     u32 sparse_page_shift{};
+     bool support_int8{};
+     bool support_int16{};
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+index e9478cd..60b8886 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+@@ -252,6 +252,15 @@ bool Instance::CreateDevice() {
+     vk11_props = properties_chain.get<vk::PhysicalDeviceVulkan11Properties>();
+     vk12_props = properties_chain.get<vk::PhysicalDeviceVulkan12Properties>();
+     vk13_props = properties_chain.get<vk::PhysicalDeviceVulkan13Properties>();
++    std::printf("GPU subgroups: supported stages %#x (fragment %s, compute %s), operations %#x, "
++                "quad operations in all stages %u\n",
++                static_cast<u32>(vk11_props.subgroupSupportedStages),
++                (vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eFragment) ? "yes"
++                                                                                          : "NO",
++                (vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eCompute) ? "yes"
++                                                                                         : "NO",
++                static_cast<u32>(vk11_props.subgroupSupportedOperations),
++                static_cast<u32>(vk11_props.subgroupQuadOperationsInAllStages));
+     std::printf("GPU subgroup sizes %u..%u, required-size stages %#x\n",
+                 vk13_props.minSubgroupSize, vk13_props.maxSubgroupSize,
+                 static_cast<u32>(vk13_props.requiredSubgroupSizeStages));
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
+index 9321c9e..8028771 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
+@@ -427,6 +427,11 @@ public:
+         return vk11_props.subgroupSize;
+     }
+ 
++    /// DS3 port: the shader stages subgroup operations work in (VkShaderStageFlags).
++    u32 SubgroupSupportedStages() const {
++        return static_cast<u32>(vk11_props.subgroupSupportedStages);
++    }
++
+     /// Returns the maximum size of compute shared memory.
+     u32 MaxComputeSharedMemorySize() const {
+         return properties.limits.maxComputeSharedMemorySize;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 2994014..109db4b 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -363,6 +363,22 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+         .max_shared_memory_size = instance.MaxComputeSharedMemorySize(),
+         .supported_spirv = SpirvVersion1_6,
+         .subgroup_size = instance.SubgroupSize(),
++        // DS3 port: Turnip on Adreno 6xx has subgroups in compute shaders only; a pixel shader
++        // with a ballot lost the device there. DS3_SUBGROUP_LOWER=1: one-lane waves in every
++        // stage but compute, on any device; 0: never (the operations as they are).
++        .subgroup_stages = [&] {
++            const u32 device = instance.SubgroupSupportedStages();
++            const char* env = std::getenv("DS3_SUBGROUP_LOWER");
++            const u32 stages = env && env[0] == '1'   ? 0x20u
++                               : env && env[0] == '0' ? 0xffffffffu
++                                                      : device;
++            std::printf("Shader subgroups: device stages %#x; wave operations %s "
++                        "(DS3_SUBGROUP_LOWER=1 one-lane outside compute, 0 never)\n",
++                        device,
++                        (stages & 0x10u) ? "as they are in pixel shaders"
++                                         : "for a one-lane wave in pixel shaders");
++            return stages;
++        }(),
+         .sparse_page_shift = sparse_page_shift,
+         .support_int8 = instance.IsShaderInt8Supported(),
+         .support_int16 = instance.IsShaderInt16Supported(),

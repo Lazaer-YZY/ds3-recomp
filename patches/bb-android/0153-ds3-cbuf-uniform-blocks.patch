@@ -1,0 +1,535 @@
+diff --git a/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+index da8a685..f19eee6 100644
+--- a/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp
++++ b/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+@@ -240,8 +240,8 @@ void EmitContext::DefineBufferProperties() {
+         auto& buffer = buffers[i];
+         const auto& desc = info.buffers[i];
+         const u32 binding = buffer.binding;
+-        if (buffer.buffer_type != BufferType::Guest) {
+-            continue;
++        if (buffer.buffer_type != BufferType::Guest || desc.IsUniform()) {
++            continue; // (a uniform block is bound at its first word)
+         }
+ 
+         const u32 half = PushData::BufOffsetIndex + (binding >> 4);
+@@ -838,9 +838,13 @@ void EmitContext::DefinePushDataBlock() {
+ }
+ 
+ EmitContext::BufferSpv EmitContext::DefineBuffer(bool is_written, bool is_coherent, u32 elem_shift,
+-                                                 BufferType buffer_type, Id data_type) {
+-    // Define array type.
+-    const Id record_array_type{TypeRuntimeArray(data_type)};
++                                                 BufferType buffer_type, Id data_type,
++                                                 u32 ubo_elems) {
++    // Define array type. DS3 port: a uniform block has a fixed size (its elements keep the
++    // storage buffer's stride: uniformBufferStandardLayout).
++    const bool is_ubo = ubo_elems != 0;
++    const Id record_array_type{is_ubo ? TypeArray(data_type, ConstU32(ubo_elems))
++                                      : TypeRuntimeArray(data_type)};
+     // Define block struct type. Don't perform decorations twice on the same Id.
+     const Id struct_type{TypeStruct(record_array_type)};
+     if (std::ranges::find(buf_type_ids, record_array_type.value, &Id::value) ==
+@@ -852,13 +856,16 @@ EmitContext::BufferSpv EmitContext::DefineBuffer(bool is_written, bool is_cohere
+         buf_type_ids.push_back(record_array_type);
+     }
+     // Define buffer binding interface.
+-    constexpr auto storage_class = spv::StorageClass::StorageBuffer;
++    const auto storage_class =
++        is_ubo ? spv::StorageClass::Uniform : spv::StorageClass::StorageBuffer;
+     const Id struct_pointer_type{TypePointer(storage_class, struct_type)};
+     const Id pointer_type = TypePointer(storage_class, data_type);
+     const Id id{AddGlobalVariable(struct_pointer_type, storage_class)};
+     Decorate(id, spv::Decoration::Binding, binding.unified);
+     Decorate(id, spv::Decoration::DescriptorSet, 0U);
+-    if (!is_written) {
++    if (is_ubo) {
++        // read-only by its storage class
++    } else if (!is_written) {
+         Decorate(id, spv::Decoration::NonWritable);
+     } else if (is_coherent) {
+         // The guest V# MTYPE marks this buffer as shared between invocations;
+@@ -885,7 +892,8 @@ EmitContext::BufferSpv EmitContext::DefineBuffer(bool is_written, bool is_cohere
+         Name(id, "ssbo_shmem");
+         break;
+     default:
+-        Name(id, fmt::format("ssbo_{}", binding.buffer));
++        Name(id, is_ubo ? fmt::format("ubo_{}", binding.buffer)
++                        : fmt::format("ssbo_{}", binding.buffer));
+         break;
+     }
+     interfaces.push_back(id);
+@@ -911,6 +919,20 @@ void EmitContext::DefineBuffers() {
+ 
+         // Define aliases depending on the shader usage.
+         auto& spv_buffer = buffers.emplace_back(binding.buffer++, desc.buffer_type);
++        // DS3 port (BB_CBUF_UBO): read at constant offsets only: a uniform block, whatever
++        // its size class (never through the page table: the block is bound whole).
++        if (desc.IsUniform()) {
++            if (True(desc.used_types & IR::Type::U32)) {
++                spv_buffer.Alias(PointerType::U32) =
++                    DefineBuffer(false, false, 2, desc.buffer_type, U32[1], desc.ubo_dwords);
++            }
++            if (True(desc.used_types & IR::Type::F32)) {
++                spv_buffer.Alias(PointerType::F32) =
++                    DefineBuffer(false, false, 2, desc.buffer_type, F32[1], desc.ubo_dwords);
++            }
++            ++binding.unified;
++            continue;
++        }
+         // bbport BB_LAYER_MEMORY: its descriptor holds the page table record (read as U32).
+         spv_buffer.paged = desc.buffer_type == BufferType::Guest &&
+                            IsPagedBuffer(profile.paged_buffers, buf_sharp);
+diff --git a/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.h b/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.h
+index 3adf067..8ddb038 100644
+--- a/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.h
++++ b/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.h
+@@ -456,8 +456,9 @@ private:
+     SpirvAttribute GetAttributeInfo(AmdGpu::NumberFormat fmt, Id id, u32 num_components,
+                                     bool output, bool loaded = false, bool array = false);
+ 
++    /// `ubo_elems` not 0: a uniform block of that many elements (BufferResource::ubo_dwords).
+     BufferSpv DefineBuffer(bool is_written, bool is_coherent, u32 elem_shift,
+-                           BufferType buffer_type, Id data_type);
++                           BufferType buffer_type, Id data_type, u32 ubo_elems = 0);
+ 
+     Id DefineFloat32ToUfloatM5(u32 mantissa_bits, std::string_view name);
+     Id DefineUfloatM5ToFloat32(u32 mantissa_bits, std::string_view name);
+diff --git a/gpu/shadps4/shader_recompiler/info.h b/gpu/shadps4/shader_recompiler/info.h
+index 1d929bf..6fd445f 100644
+--- a/gpu/shadps4/shader_recompiler/info.h
++++ b/gpu/shadps4/shader_recompiler/info.h
+@@ -156,6 +156,10 @@ struct Info : InfoPersistent {
+ 
+     std::array<Interpolation, IR::NumParams> fs_interpolation{};
+ 
++    /// DS3 port (BB_CBUF_UBO): compiling a later permutation: the program's Info (the first
++    /// permutation's), whose uniform block decisions this one takes (MarkUniformBuffers).
++    const Info* ubo_reference{};
++
+     Info() = default;
+     Info(HwStage stage_, SwStage l_stage_, ShaderParams params)
+         : InfoPersistent(stage_, l_stage_, params.hash), pgm_base{params.Base()},
+diff --git a/gpu/shadps4/shader_recompiler/ir/passes/shader_info_collection_pass.cpp b/gpu/shadps4/shader_recompiler/ir/passes/shader_info_collection_pass.cpp
+index d3ca66c..7e773b6 100644
+--- a/gpu/shadps4/shader_recompiler/ir/passes/shader_info_collection_pass.cpp
++++ b/gpu/shadps4/shader_recompiler/ir/passes/shader_info_collection_pass.cpp
+@@ -1,6 +1,10 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <array>
++#include <cstdio>
++#include <mutex>
++#include <unordered_set>
+ #include "core/emulator_settings.h"
+ #include "shader_recompiler/ir/program.h"
+ #include "shader_recompiler/profile.h"
+@@ -168,6 +172,175 @@ void Visit(Info& info, const IR::Inst& inst) {
+     }
+ }
+ 
++// DS3 port (BB_CBUF_UBO, Profile::max_ubo_size): which guest buffers become uniform blocks. Exactly
++// those the shader never writes and reads only in 32-bit words at constant offsets, the highest
++// below the limit; every other buffer stays a storage buffer.
++static void MarkUniformBuffers(IR::Program& program, const Profile& profile) {
++    Info& info = program.info;
++    if (profile.max_ubo_size == 0) {
++        return;
++    }
++    struct Use {
++        u64 end_bytes = 0;
++        bool read = false;
++        bool dynamic = false; ///< an offset that is not a constant
++        bool other = false;   ///< written, atomics, formatted or not word-sized loads
++    };
++    std::array<Use, NUM_BUFFERS> uses{};
++    bool unknown = false; // a buffer access this pass cannot attribute
++    const auto use_of = [&](const IR::Inst& inst) -> Use* {
++        const IR::Value handle = inst.Arg(0);
++        if (!handle.IsImmediate() || handle.U32() >= info.buffers.size()) {
++            unknown = true;
++            return nullptr;
++        }
++        return &uses[handle.U32()];
++    };
++    const auto load = [&](const IR::Inst& inst, u32 words) {
++        Use* const use = use_of(inst);
++        if (!use) {
++            return;
++        }
++        use->read = true;
++        const IR::Value address = inst.Arg(1);
++        if (!address.IsImmediate()) {
++            use->dynamic = true;
++            return;
++        }
++        use->end_bytes = std::max<u64>(use->end_bytes, (u64(address.U32()) + words) * 4);
++    };
++    for (IR::Block* const block : program.post_order_blocks) {
++        for (IR::Inst& inst : block->Instructions()) {
++            switch (inst.GetOpcode()) {
++            case IR::Opcode::ReadConstBuffer:
++            case IR::Opcode::LoadBufferU32:
++            case IR::Opcode::LoadBufferF32:
++                load(inst, 1);
++                break;
++            case IR::Opcode::LoadBufferU32x2:
++            case IR::Opcode::LoadBufferF32x2:
++                load(inst, 2);
++                break;
++            case IR::Opcode::LoadBufferU32x3:
++            case IR::Opcode::LoadBufferF32x3:
++                load(inst, 3);
++                break;
++            case IR::Opcode::LoadBufferU32x4:
++            case IR::Opcode::LoadBufferF32x4:
++                load(inst, 4);
++                break;
++            case IR::Opcode::LoadBufferU8:
++            case IR::Opcode::LoadBufferU16:
++            case IR::Opcode::LoadBufferU64:
++            case IR::Opcode::LoadBufferFormatF32:
++            case IR::Opcode::StoreBufferU8:
++            case IR::Opcode::StoreBufferU16:
++            case IR::Opcode::StoreBufferU32:
++            case IR::Opcode::StoreBufferU32x2:
++            case IR::Opcode::StoreBufferU32x3:
++            case IR::Opcode::StoreBufferU32x4:
++            case IR::Opcode::StoreBufferU64:
++            case IR::Opcode::StoreBufferF32:
++            case IR::Opcode::StoreBufferF32x2:
++            case IR::Opcode::StoreBufferF32x3:
++            case IR::Opcode::StoreBufferF32x4:
++            case IR::Opcode::StoreBufferFormatF32:
++            case IR::Opcode::BufferAtomicIAdd32:
++            case IR::Opcode::BufferAtomicIAdd64:
++            case IR::Opcode::BufferAtomicISub32:
++            case IR::Opcode::BufferAtomicSMin32:
++            case IR::Opcode::BufferAtomicSMin64:
++            case IR::Opcode::BufferAtomicUMin32:
++            case IR::Opcode::BufferAtomicUMin64:
++            case IR::Opcode::BufferAtomicFMin32:
++            case IR::Opcode::BufferAtomicSMax32:
++            case IR::Opcode::BufferAtomicSMax64:
++            case IR::Opcode::BufferAtomicUMax32:
++            case IR::Opcode::BufferAtomicUMax64:
++            case IR::Opcode::BufferAtomicFMax32:
++            case IR::Opcode::BufferAtomicInc32:
++            case IR::Opcode::BufferAtomicDec32:
++            case IR::Opcode::BufferAtomicAnd32:
++            case IR::Opcode::BufferAtomicOr32:
++            case IR::Opcode::BufferAtomicXor32:
++            case IR::Opcode::BufferAtomicSwap32:
++            case IR::Opcode::BufferAtomicCmpSwap32:
++            case IR::Opcode::BufferAtomicFCmpSwap32:
++                if (Use* const use = use_of(inst)) {
++                    use->other = true;
++                }
++                break;
++            default:
++                break;
++            }
++        }
++    }
++    // A later permutation of a program is bound through the first one's Info (its pipeline
++    // layout and descriptors): it takes the first one's decision. If its own code does not fit
++    // that (a load past the block or at a dynamic offset), the permutation is dropped.
++    const Info* const reference = info.ubo_reference;
++    u32 guest = 0, uniform = 0, written = 0, dynamic = 0, too_big = 0, other = 0, unread = 0;
++    for (u32 i = 0; i < info.buffers.size(); ++i) {
++        auto& buffer = info.buffers[i];
++        if (buffer.buffer_type != BufferType::Guest) {
++            continue;
++        }
++        ++guest;
++        const Use& use = uses[i];
++        const bool word_types =
++            !True(buffer.used_types & (IR::Type::U8 | IR::Type::U16 | IR::Type::U64));
++        u16 value = 0;
++        if (buffer.is_written) {
++            ++written;
++        } else if (unknown || use.other || buffer.is_formatted || !word_types) {
++            ++other;
++        } else if (!use.read) {
++            ++unread;
++        } else if (use.dynamic) {
++            ++dynamic;
++        } else if (use.end_bytes > profile.max_ubo_size || use.end_bytes / 4 > 0xffff) {
++            ++too_big;
++        } else {
++            value = static_cast<u16>(use.end_bytes / 4);
++            ++uniform;
++        }
++        if (reference) {
++            const u16 first = i < reference->buffers.size() &&
++                                      reference->buffers[i].buffer_type == BufferType::Guest
++                                  ? reference->buffers[i].ubo_dwords
++                                  : u16{0};
++            // A buffer the first permutation never read may be read here: the block is empty.
++            const bool fits = first == 0 || !use.read ||
++                              (value != 0 && value <= first);
++            if (!fits) {
++                std::printf("Uniform blocks: CONFLICT: shader %08llx stage %u buffer %u is a "
++                            "uniform block of %u words, a later permutation needs %s: permutation "
++                            "dropped\n",
++                            (unsigned long long)info.pgm_hash, u32(info.sw_stage), i, u32(first),
++                            value != 0 ? "more words" : "a storage buffer");
++                ASSERT_MSG(false, "uniform block conflict in shader {:#x}", info.pgm_hash);
++            }
++            value = first;
++        }
++        if (buffer.ubo_dwords != value) {
++            buffer.ubo_dwords = value;
++        }
++    }
++    if (guest == 0 || reference) {
++        return;
++    }
++    // Once per shader and stage: the coverage, and why the others stay storage buffers.
++    static std::mutex mutex;
++    static std::unordered_set<u64> told;
++    std::scoped_lock lock{mutex};
++    if (told.insert(info.pgm_hash << 4 | u64(info.sw_stage)).second) {
++        std::printf("Uniform blocks: shader %08llx stage %u: %u of %u guest buffers (stay storage: "
++                    "%u written, %u dynamic offset, %u too big, %u other use, %u not read)\n",
++                    (unsigned long long)info.pgm_hash, u32(info.sw_stage), uniform, guest, written,
++                    dynamic, too_big, other, unread);
++    }
++}
++
+ void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
+     Info& info = program.info;
+     for (IR::Block* const block : program.post_order_blocks) {
+@@ -213,6 +386,7 @@ void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
+             });
+         }
+     }
++    MarkUniformBuffers(program, profile);
+ }
+ 
+ } // namespace Shader::Optimization
+diff --git a/gpu/shadps4/shader_recompiler/profile.h b/gpu/shadps4/shader_recompiler/profile.h
+index 047168e..064b9d5 100644
+--- a/gpu/shadps4/shader_recompiler/profile.h
++++ b/gpu/shadps4/shader_recompiler/profile.h
+@@ -74,6 +74,12 @@ struct Profile {
+     /// of the native image (EmitImageRead; Rasterizer::BindTextures). A cache compiled without it
+     /// differs in this field and is rebuilt (it fits in the tail padding, like the field above).
+     bool scene_proxy_fetch{};
++    /// DS3 port (BB_CBUF_UBO=1): a guest buffer that a shader only reads, in 32-bit words at
++    /// constant offsets below this many bytes, is a uniform block instead of a storage buffer
++    /// (BufferResource::ubo_dwords). 0: none. On Adreno (ir3) a storage buffer load is a memory
++    /// load per word for every vertex and pixel, while constant-offset loads of a uniform block
++    /// are uploaded into the shader's constant registers once per draw.
++    u32 max_ubo_size{};
+ 
+     bool operator==(const Profile&) const = default;
+ };
+diff --git a/gpu/shadps4/shader_recompiler/resource.h b/gpu/shadps4/shader_recompiler/resource.h
+index 6ff9558..fe76b80 100644
+--- a/gpu/shadps4/shader_recompiler/resource.h
++++ b/gpu/shadps4/shader_recompiler/resource.h
+@@ -84,11 +84,20 @@ struct BufferResource {
+     bool is_formatted{};
+     SharpFetchPostOp post_op{};
+     u32 post_op_dw1_mask{};
++    /// DS3 port (Profile::max_ubo_size): not 0: the shader only reads the buffer, in 32-bit
++    /// words at constant offsets, the highest below this many words: it is a uniform block of
++    /// that size (set by CollectShaderInfoPass; the pipeline layout, the SPIR-V and the binding
++    /// follow it).
++    u16 ubo_dwords{};
+ 
+     bool IsSpecial() const noexcept {
+         return buffer_type != BufferType::Guest;
+     }
+ 
++    bool IsUniform() const noexcept {
++        return buffer_type == BufferType::Guest && ubo_dwords != 0;
++    }
++
+     constexpr AmdGpu::Buffer GetSharp(const auto& info) const noexcept {
+         AmdGpu::Buffer buffer;
+         if (!sharp_fetch.Fetch(info.FlatUserData().data(), &buffer)) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_compute_pipeline.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_compute_pipeline.cpp
+index 55d4b80..97ac7c4 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_compute_pipeline.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_compute_pipeline.cpp
+@@ -43,7 +43,8 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
+         const auto sharp = preloading ? AmdGpu::Buffer{} : buffer.GetSharp(*info);
+         bindings.push_back({
+             .binding = binding++,
+-            .descriptorType = vk::DescriptorType::eStorageBuffer,
++            .descriptorType = buffer.IsUniform() ? vk::DescriptorType::eUniformBuffer
++                                                 : vk::DescriptorType::eStorageBuffer,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eCompute,
+         });
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index 29a96d4..53b5b8c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -521,7 +521,8 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
+                            : buffer.GetSharp(*stage); // See for the comment in compute PL creation
+             bindings.push_back({
+                 .binding = binding++,
+-                .descriptorType = vk::DescriptorType::eStorageBuffer,
++                .descriptorType = buffer.IsUniform() ? vk::DescriptorType::eUniformBuffer
++                                                     : vk::DescriptorType::eStorageBuffer,
+                 .descriptorCount = 1,
+                 .stageFlags = stage_bit,
+             });
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 109db4b..6cc3b45 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -53,7 +53,7 @@ using Shader::SwStage;
+ constexpr static auto SpirvVersion1_6 = 0x00010600U;
+ 
+ constexpr static std::array DescriptorHeapSizes = {
+-    vk::DescriptorPoolSize{vk::DescriptorType::eUniformBuffer, 512},
++    vk::DescriptorPoolSize{vk::DescriptorType::eUniformBuffer, 8192}, // DS3 port: BB_CBUF_UBO
+     vk::DescriptorPoolSize{vk::DescriptorType::eStorageBuffer, 8192},
+     vk::DescriptorPoolSize{vk::DescriptorType::eSampledImage, 8192},
+     vk::DescriptorPoolSize{vk::DescriptorType::eStorageImage, 1024},
+@@ -452,6 +452,20 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+             const char* env = std::getenv("BB_SCENE_PROXY_FETCH");
+             return env && (env[0] == '1' || env[0] == '2');
+         }(),
++        // DS3 port (BB_CBUF_UBO=1): constant buffers as uniform blocks, up to the device's
++        // uniform buffer range (part of the profile: the shader cache is rebuilt on a change).
++        .max_ubo_size = [&] {
++            const char* env = std::getenv("BB_CBUF_UBO");
++            if (!env || env[0] != '1') {
++                return 0u;
++            }
++            const auto limits = instance_.GetPhysicalDevice().getProperties().limits;
++            const u32 size = std::min<u32>(limits.maxUniformBufferRange, 65536u) & ~3u;
++            std::printf("Uniform blocks: on (BB_CBUF_UBO=1): guest buffers read at constant "
++                        "offsets below %u bytes; uniform buffer alignment %llu\n",
++                        size, (unsigned long long)limits.minUniformBufferOffsetAlignment);
++            return size;
++        }(),
+     };
+     if (profile.scene_proxy_fetch) {
+         const char* env = std::getenv("BB_SCENE_PROXY_FETCH");
+@@ -1380,6 +1394,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage
+             return {};
+         }
+         auto new_info = Shader::Info(hw_stage, sw_stage, params);
++        new_info.ubo_reference = &info; // DS3 port: bound through the first permutation's Info
+         try {
+             module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
+         } catch (const BbCompileGuard::Abort& abort) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+index f5f5f5f..e2ddf5a 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+@@ -17,9 +17,10 @@ namespace Serialization {
+ // DS3 port: 12 for Profile::direct_memory_access (11: UI edge stretch in vertex shaders,
+ // Profile::ui_edge_stretch). The field fits in the profile's tail padding, so the size check
+ // passes and a cache saved before it would read a padding byte as the field: rebuilt once.
+-static constexpr u32 ShaderBinaryVersion = 12u;
+-static constexpr u32 ShaderMetaVersion = 7u; // bbport: ImageResource::needs_native
+-static constexpr u32 PipelineKeyVersion = 5u; // bbport: Info layout (ImageResource::needs_native)
++// DS3 port: 13 / 8 / 6 for Profile::max_ubo_size and BufferResource::ubo_dwords (BB_CBUF_UBO).
++static constexpr u32 ShaderBinaryVersion = 13u;
++static constexpr u32 ShaderMetaVersion = 8u; // bbport: ImageResource::needs_native
++static constexpr u32 PipelineKeyVersion = 6u; // bbport: Info layout (ImageResource::needs_native)
+ } // namespace Serialization
+ 
+ namespace Vulkan {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index b47c08e..b54a0a7 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -4194,7 +4194,78 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
+     for (u32 buffer_index = 0; buffer_index < stage.buffers.size(); ++buffer_index) {
+         const auto& desc = stage.buffers[buffer_index];
+         const RingBinding* ring = num_ring_stages ? FindRingBinding(stage, buffer_index) : nullptr;
+-        if (ring) {
++        if (desc.IsUniform()) {
++            // DS3 port (BB_CBUF_UBO): a uniform block of ubo_dwords words. It is bound whole, at
++            // the device's uniform buffer alignment and with no offset for the shader to add
++            // (its loads keep constant offsets): the constant ring's copy where that covers the
++            // block, else a copy in the stream buffer (zero past the guest buffer's end).
++            const u64 block_size = u64(desc.ubo_dwords) * 4;
++            const u64 ubo_alignment = instance.UniformMinAlignment();
++            auto& stream = buffer_cache.GetStreamBuffer();
++            const auto from_memory = [&](const u8* source, VAddr address, u64 have) {
++                const auto [data, offset] = stream.Map(block_size, ubo_alignment);
++                ASSERT_MSG(data, "No stream memory for a uniform block of {} bytes", block_size);
++                if (source) {
++                    std::memcpy(data, source, have);
++                } else {
++                    memory->CopySparseMemory(address, data, have);
++                }
++                if (have < block_size) {
++                    std::memset(data + have, 0, block_size - have);
++                }
++                stream.Commit();
++                buffer_infos.emplace_back(stream.Handle(), offset, block_size);
++            };
++            push_data.AddOffset(binding.buffer, 0);
++            if (ring) {
++                if (ring->size == 864 && gbuffer_draw &&
++                    memory->IsValidGpuMapping(ring->address, 0)) {
++                    camera_motion->OnConstants(reinterpret_cast<const float*>(ring->address));
++                }
++                if (ring->size >= block_size && ring->offset % ubo_alignment == 0) {
++                    buffer_infos.emplace_back(constant_ring->Handle(), ring->offset, block_size);
++                } else {
++                    from_memory(constant_ring->Data(ring->offset), 0,
++                                std::min<u64>(ring->size, block_size));
++                }
++            } else {
++                const auto vsharp =
++                    prepared ? prepared->buffer_sharps[buffer_index] : desc.GetSharp(stage);
++                const VAddr address = vsharp.base_address;
++                const u64 size = address != 0 && vsharp.GetSize() != 0
++                                     ? memory->ClampRangeSize(address, vsharp.GetSize())
++                                     : 0;
++                if (vsharp.GetSize() == 864 && gbuffer_draw && address != 0 &&
++                    memory->IsValidGpuMapping(address, 0)) {
++                    camera_motion->OnConstants(reinterpret_cast<const float*>(address));
++                }
++                const u64 have = std::min<u64>(size, block_size);
++                if (have == 0) {
++                    buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
++                } else if (!buffer_cache.IsRegionGpuModified(address, have) &&
++                           !VideoCore::BufferCache::LayerMirrored(address, have)) {
++                    from_memory(nullptr, address, have);
++                } else {
++                    // The GPU wrote these bytes: they are in the buffer cache's buffer.
++                    const auto [buffer, offset] =
++                        buffer_cache.ObtainBuffer(address, static_cast<u32>(have), false, false);
++                    if (have == block_size && offset % ubo_alignment == 0) {
++                        buffer_infos.emplace_back(buffer->Handle(), offset, block_size);
++                        bound_buffers.emplace_back(buffer, offset, have, false);
++                        needs_barrier |= runtime.IsBufferAccessed(buffer, offset, have, false);
++                    } else {
++                        const auto [data, dst] = stream.Map(block_size, ubo_alignment);
++                        ASSERT_MSG(data, "No stream memory for a uniform block of {} bytes",
++                                   block_size);
++                        std::memset(data, 0, block_size);
++                        stream.Commit();
++                        const vk::BufferCopy copy{offset, dst, have};
++                        runtime.CopyBuffer(buffer, &stream, std::span{&copy, 1});
++                        buffer_infos.emplace_back(stream.Handle(), dst, block_size);
++                    }
++                }
++            }
++        } else if (ring) {
+             // Copied by the GPU command thread into the constant ring (read-only).
+             if (!desc.IsSpecial()) {
+                 if (ring->size == 864 && gbuffer_draw &&
+@@ -4461,7 +4532,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
+         set_write.dstBinding = binding.unified++;
+         set_write.dstArrayElement = 0;
+         set_write.descriptorCount = 1;
+-        set_write.descriptorType = vk::DescriptorType::eStorageBuffer;
++        set_write.descriptorType = desc.IsUniform() ? vk::DescriptorType::eUniformBuffer
++                                                    : vk::DescriptorType::eStorageBuffer;
+         set_write.pBufferInfo = &buffer_infos.back();
+         ++binding.buffer;
+     }

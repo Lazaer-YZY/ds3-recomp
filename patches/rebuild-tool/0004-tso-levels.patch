@@ -1,0 +1,1008 @@
+diff --git a/README.md b/README.md
+index 3be7e32..d9f5ff4 100644
+--- a/README.md
++++ b/README.md
+@@ -212,6 +212,7 @@ out/recomp-build/bb-recomp-asmtest --variant-selftest
+ out/recomp-build/bb-recomp-asmtest --resume-selftest
+ tests/recomp-pkgs/run.sh out/recomp-build/bb-recomp       # the PKG step on synthetic PKGs and a stand-in PKG tool
+ tests/pcmpstr/run.sh out/recomp-build/bb-recomp-asmtest   # 2048 SSE4.2 string compare tests, the host CPU as the oracle
++out/recomp-build/bb-recomp-asmtest --fex out/recomp-fex --tso=full   # the same tests through a memory ordering level (off | mono | full | paranoid, docs/COMPILER.md)
+ ```
+ 
+ The self-contained release, the AppImage (static LLVM and LLD, SDL3 and Dear ImGui, built against an
+diff --git a/docs/COMPILER.md b/docs/COMPILER.md
+index e623474..36af6c7 100644
+--- a/docs/COMPILER.md
++++ b/docs/COMPILER.md
+@@ -31,7 +31,7 @@ exercised too. Inputs where either side faults or times out are skipped (random
+ calls into imports end in a jump to an unresolved stub); functions with `rdtsc` are skipped. Writes to the data segment
+ are allowed and undone after each lowered run. Result: `out/recomp/difftest.txt`.
+ 
+-Options: `--host armv8.2|armv8.4|armv9`, `--no-multiblock`, `--no-passes`, `--tso`, `--validate`,
++Options: `--host armv8.2|armv8.4|armv9`, `--no-multiblock`, `--no-passes`, `--tso=<level>`, `--validate`,
+ `--no-gap-units`, `--jobs`, `--every N`. The process renices itself to 19 and uses at most 22 threads.
+ `--boot out/boot-linked.bin [--prx-dir <sce_module>] --module libc.prx` tests one module of the runtime's image (the functions of
+ `libc.prx`; calls may leave it). The native oracle is the real 80-bit x87 unit, while the lowering is FEX's reduced-precision x87: functions
+@@ -113,6 +113,39 @@ boot file. Steps before lifting (each prints a line): the non-FDE entries (modul
+ Compile resources: `--plan-only` prints the plan; the shard and worker counts follow the available RAM (`--mem-fraction`, default
+ 0.6; `BBR_FAKE_MEM_GB=12` pretends a smaller PC). `BBR_DEBUG_JUMPS=1` prints the instructions before every indirect jump.
+ 
++### Memory ordering (`--tso=off|mono|full|paranoid`, `--tso-ranges`)
++
++x86 keeps the order of a thread's stores and of its loads (TSO); ARM does not, and LLVM treats plain loads and stores as free of data races,
++so it may hoist, forward, reorder or drop them. The level says how guest memory accesses are lowered, per function:
++
++| level | operands that are not RSP-based, 1/2/4/8 bytes | RSP-based operands, push/pop, x87 and vector element accesses | 16-byte vectors | `rep movs/stos` |
++|---|---|---|---|---|
++| `off` (default) | plain `ldr`/`str` | plain | plain | plain |
++| `mono` | monotonic atomics: still `ldr`/`str`, kept and kept in order by the compiler | plain | plain | plain |
++| `full` | acquire / release: `ldapr` / `stlr` | plain | plain | `dmb ish` before and after |
++| `paranoid` | as `full` | as `full` | two ordered 8-byte halves | as `full` |
++
++- A function above `off` is lifted with FEX's forced TSO ops (`LoadMemTSO`/`StoreMemTSO` for every operand that is not RSP-based, which is FEX's
++  own stack exemption); the lowering then picks the access from the unit's level. An `off` function is lifted and lowered exactly as before the
++  levels existed, so a build that is `off` everywhere is byte for byte the old one.
++- `ldapr`/`stlr` need a naturally aligned address (without LSE2 any unaligned one faults, with it one that crosses 16 bytes), and LLVM turns an
++  under-aligned atomic into a library call. So an ordered access of 2, 4 or 8 bytes tests its address first (`tst x, #size-1; b.ne`); the unaligned
++  path is FEX's half barrier: `ldr; dmb ishld` for a load, `dmb ish; str` for a store. `--tso-unaligned=trap` leaves the test out (the runtime
++  would have to emulate the faulting instruction; nothing does yet).
++- Target features: `+rcpc` in every build (an acquire load is `ldapr`, not the much stronger `ldar`). `--host armv9`, or `+rcpc-immo` appended to
++  a profile (`--host armv8.4+rcpc-immo`), adds `+rcpc-immo`: `ldapur`/`stlur` take an offset and save an `add`. Only for a target that has
++  them (the AYN Thor); they are undefined on a Cortex-A76 (Galaxy S10).
++- `--tso-ranges <file>`: per-function levels over the default. Lines are `[miss] +<hex>[-+<hex>] [off|mono|full|paranoid]` (the syntax of
++  `--extra-entries` plus a level word; no word means `full`; `#` comments). An address names the function that holds it, a range the functions
++  that start in it; the last matching line wins. The shard keys of `--resume` hold the levels of the shard's functions, so a changed range
++  file rebuilds only the shards it touches.
++- `--lock-dmb`: a `dmb ish` after every `lock` operation (diagnostic: on x86 a locked operation is a full barrier; an LSE atomic is not one for
++  the accesses around it).
++- The compile summary names the level, the range file's SHA-256, the feature string and the counts (atomic loads and stores, alignment tests,
++  barriers); `libbbaot.json` of a build that is not `off` everywhere gets `tso`, `tso_ranges_sha256`, `tso_unaligned`, `target_features`.
++- Tests: `bb-recomp-asmtest --tso=<level>` and `bb-recomp-difftest --tso=<level>` run the same tests through that level's lowering on the
++  x86-64 host (values, not ordering: x86 hardware is TSO).
++
+ ### LLVM modes
+ 
+     bb-recomp --elf out/eboot.elf --emit-ll 0x175340 f.ll        # LLVM IR of one function (all its units), before optimisation
+diff --git a/src/aot_json.cpp b/src/aot_json.cpp
+index 877901c..a8dd622 100644
+--- a/src/aot_json.cpp
++++ b/src/aot_json.cpp
+@@ -163,6 +163,9 @@ std::string readGameMeta(const std::string& gameDir, GameMeta& out) {
+   return "";
+ }
+ 
++static std::string g_jsonExtra;
++void setAotJsonExtra(const std::string& lines) { g_jsonExtra = lines; }
++
+ std::string writeAotJson(const std::string& jsonPath, const GameMeta& meta, const SoInfo& so, uint64_t imageSize, const std::string& catalogHash) {
+   std::ostringstream j;
+   j << "{\n"
+@@ -182,6 +185,7 @@ std::string writeAotJson(const std::string& jsonPath, const GameMeta& meta, cons
+     << "  \"compiler_version\": " << jsonStr(BBR_COMPILER_VERSION) << ",\n"
+     << "  \"catalog_hash\": " << jsonStr(catalogHash.empty() ? "cbf29ce484222325" : catalogHash) << ",\n"
+     << "  \"llvm\": " << jsonStr(LLVM_VERSION_STRING) << ",\n"
++    << g_jsonExtra
+     << "  \"created\": " << jsonStr(isoNow()) << ",\n"
+     << "  \"so_size\": " << so.size << ",\n"
+     << "  \"so_sha256\": " << jsonStr(so.sha256) << "\n"
+diff --git a/src/aot_json.h b/src/aot_json.h
+index b116bd5..8740fcc 100644
+--- a/src/aot_json.h
++++ b/src/aot_json.h
+@@ -28,6 +28,10 @@ std::string writeAotJson(const std::string& jsonPath, const GameMeta& meta, cons
+ // readSo + the checks of player mode (ABI version, image hash) + writes the json; "" when ok, else the reason. `so` gets the .so's facts.
+ std::string checkAndWriteAotJson(const std::string& soPath, const std::string& bootPath, const GameMeta& meta, const std::string& jsonPath, SoInfo& so, uint64_t& imageSize, const std::string& catalogHash = "");
+ 
++// More members for every libbbaot.json written from now on (complete `  "key": value,\n` lines; "" for none): a build with a memory ordering
++// level above off records the level, the range file's SHA-256 and the target features.
++void setAotJsonExtra(const std::string& lines);
++
+ std::string isoNow();
+ std::string hex16(uint64_t v);
+ std::string jsonStr(const std::string& s);
+diff --git a/src/asmtest.cpp b/src/asmtest.cpp
+index e3604b6..0d15d16 100644
+--- a/src/asmtest.cpp
++++ b/src/asmtest.cpp
+@@ -148,6 +148,10 @@ void mapFixed(uint64_t addr, size_t size) {
+ 
+ std::string hex(uint64_t v) { char b[32]; snprintf(b, sizeof b, "0x%016lx", (unsigned long)v); return b; }
+ 
++// --tso=<level> [--tso-unaligned=trap] [--lock-dmb]: the tests run through the lowering of that memory ordering level (values only: the host is x86).
++TsoLevel g_tsoLevel = TsoLevel::Off;
++bool g_tsoAlignCheck = true, g_lockDmb = false;
++
+ // Returns the one-line verdict: PASS | FAIL <why> | UNSUP <ops> | LIFT <why> | CRASH <why>
+ std::string runTest(const Test& t, int opt) {
+   const Config& c = t.cfg;
+@@ -163,10 +167,11 @@ std::string runTest(const Test& t, int opt) {
+ 
+   static ElfImage img; // base 0: IR addresses are the guest addresses
+   img.base = 0;
+-  LiftOptions lo; lo.gapUnits = false; lo.multiblock = true;
++  LiftOptions lo; lo.gapUnits = false; lo.multiblock = true; lo.tso = g_tsoLevel;
+   TargetSpec ts; ts.aarch64 = false; ts.opt = opt;
+   Jit jit(img, lo, ts);
+   g_jit = &jit;
++  jit.tsoAlignCheck = g_tsoAlignCheck; jit.lockDmb = g_lockDmb;
+   jit.rangeEnd = [codeHi](uint64_t t) -> uint64_t { return t >= CodeBase && t < codeHi ? codeHi : 0; };
+   if (!jit.err.empty()) return "FAIL jit init: " + jit.err;
+ 
+@@ -823,6 +828,10 @@ int main(int argc, char** argv) {
+     else if (is("-O0")) opt = 0; else if (is("-O1")) opt = 1; else if (is("-O2")) opt = 2;
+     else if (is("-v")) verbose = true;
+     else if (is("--list")) listAll = true;
++    else if (!strncmp(argv[i], "--tso=", 6)) { if (!parseTsoLevel(argv[i] + 6, g_tsoLevel)) { fprintf(stderr, "--tso=off|mono|full|paranoid\n"); return 2; } }
++    else if (is("--tso-unaligned=trap")) g_tsoAlignCheck = false;
++    else if (is("--tso-unaligned=check")) g_tsoAlignCheck = true;
++    else if (is("--lock-dmb")) g_lockDmb = true;
+     else if (is("--resume-selftest")) resumeTest = true;
+     else if (is("--hook-selftest")) hookTest = true;
+     else if (is("--granular-selftest")) granularTest = true;
+diff --git a/src/census.cpp b/src/census.cpp
+index 0f6a6f0..9939923 100644
+--- a/src/census.cpp
++++ b/src/census.cpp
+@@ -155,7 +155,7 @@ int runCensus(const ElfImage& img, const std::vector<Func>& funcs, const CensusO
+     size_t pseudo = 0; for (auto& f : funcs) pseudo += f.kind != 0;
+     both("image:            %zu functions (%zu FDE functions + %zu without an FDE: module starts, PLT stubs, discovered thunks) in %.1f MB; %" PRIu64 " functions censused (every %" PRIu64 ")\n", funcs.size(), funcs.size() - pseudo, pseudo, t.bytes / 1e6, nf, opt.every);
+   }
+-  both("config:           multiblock=%d tso=%d passes=%d host=%s jobs=%u\n", opt.lift.multiblock, opt.lift.tso, opt.lift.passes, opt.lift.host.c_str(), opt.jobs);
++  both("config:           multiblock=%d tso=%s passes=%d host=%s jobs=%u\n", opt.lift.multiblock, tsoLevelName(opt.lift.tso), opt.lift.passes, opt.lift.host.c_str(), opt.jobs);
+   both("time:             %.2f s wall (%.0f functions/s, %.0f x86 instr/s)\n", secs, nf / secs, (t.insts + t.extraInsts) / secs);
+   both("clean:            %" PRIu64 " (%.3f%%)\n", t.byStatus[0], 100.0 * t.byStatus[0] / nf);
+   both("partial:          %" PRIu64 " (%.3f%%)  [lifted, but a block was cut short at an unhandled instruction]\n", t.byStatus[1], 100.0 * t.byStatus[1] / nf);
+diff --git a/src/codegen.cpp b/src/codegen.cpp
+index dd4ad75..7b4f199 100644
+--- a/src/codegen.cpp
++++ b/src/codegen.cpp
+@@ -40,6 +40,14 @@ void initLlvmTargets() {
+   });
+ }
+ 
++std::string targetFeatures(const TargetSpec& t) {
++  // +rcpc (Armv8.3 LRCPC, on every target device): an acquire load is ldapr, which is what x86 ordering needs; without it LLVM picks ldar, which
++  // also orders the load after earlier stores and costs far more. Code without acquire loads (the Off and Mono levels) is the same with or without.
++  std::string feat = t.features.empty() ? "+v8.2a,+lse,+crc,+fp-armv8,+neon,+rcpc" : t.features;
++  if (t.rcpcImmo) feat += ",+rcpc-immo";
++  return feat;
++}
++
+ static Triple tripleOf(const TargetSpec& t) { return Triple(t.aarch64 ? "aarch64-unknown-linux-android30" : "x86_64-unknown-linux-gnu"); }
+ 
+ std::unique_ptr<TargetMachine> makeTargetMachine(const TargetSpec& t, bool jit) {
+@@ -51,7 +59,7 @@ std::unique_ptr<TargetMachine> makeTargetMachine(const TargetSpec& t, bool jit)
+   std::string cpu = t.cpu, feat = t.features;
+   if (t.aarch64) {
+     if (cpu.empty()) cpu = "generic";
+-    if (feat.empty()) feat = "+v8.2a,+lse,+crc,+fp-armv8,+neon";
++    feat = targetFeatures(t);
+   } else {
+     if (cpu.empty()) cpu = sys::getHostCPUName().str();
+     if (feat.empty()) {
+diff --git a/src/codegen.h b/src/codegen.h
+index 2be90c5..b661228 100644
+--- a/src/codegen.h
++++ b/src/codegen.h
+@@ -10,10 +10,13 @@ namespace llvm { class Module; class TargetMachine; class raw_pwrite_stream; }
+ struct TargetSpec {
+   bool aarch64 = true;           // false: x86-64 host (ASM test runner, PC-side checks)
+   int opt = 1;                   // 0, 1 or 2
+-  std::string cpu, features;     // empty: defaults (aarch64: generic + v8.2a + LSE; x86-64: the host's)
++  std::string cpu, features;     // empty: defaults (aarch64: generic + v8.2a + LSE + RCPC; x86-64: the host's)
++  bool rcpcImmo = false;         // aarch64: also +rcpc-immo (Armv8.4 LDAPUR/STLUR, ordered accesses with an offset). Only for a target that has it
++                                 // (the AYN Thor: `ilrcpc`); on the Galaxy S10 (Cortex-A76) those instructions are undefined
+ };
+ 
+ void initLlvmTargets();
++std::string targetFeatures(const TargetSpec& t); // the feature string an aarch64 target machine of `t` gets
+ std::unique_ptr<llvm::TargetMachine> makeTargetMachine(const TargetSpec& t, bool jit = false);
+ void setModuleTarget(llvm::Module& m, llvm::TargetMachine& tm);
+ // Per-function passes only (SROA/mem2reg, EarlyCSE, InstCombine, SimplifyCFG, GVN, DSE ...).
+diff --git a/src/compile.cpp b/src/compile.cpp
+index 598f9e8..efdfa45 100644
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -55,6 +55,7 @@ struct ShardStats {
+   uint64_t funcs = 0, units = 0, unitsWithTrap = 0, trapSites = 0, irOps = 0, directCalls = 0, dispatchCalls = 0, relocConsts = 0;
+   uint64_t liftFailed = 0, objBytes = 0, textBytes = 0;
+   uint64_t granularUnits = 0, granularCases = 0;
++  uint64_t tsoLoads = 0, tsoStores = 0, tsoChecks = 0, tsoFences = 0, tsoFuncs[4] = {0, 0, 0, 0}; // ordered accesses (LowerResult), functions per level
+   uint64_t volatileLoads = 0, resumeCases = 0, switches = 0, switchCases = 0, indJmps = 0, jmpResolved = 0, jmpScanned = 0, jmpMem = 0, jmpReg = 0, jmpFailed = 0, tableBytes = 0;
+   std::vector<uint64_t> unitVaddrs;
+   std::vector<uint64_t> hookSeen;   // hook site addresses that got a slot test in this shard
+@@ -91,6 +92,7 @@ struct Sink : UnitSink {
+     st.trapSites += lr.trapSites; st.irOps += lr.irOps; st.directCalls += lr.directCalls; st.dispatchCalls += lr.dispatchCalls;
+     st.relocConsts += lr.relocConstants; st.switches += lr.switches; st.volatileLoads += lr.volatileLoads; st.switchCases += lr.switchCases; st.resumeCases += lr.resumeCases;
+     st.granularUnits += lr.granularUnits; st.granularCases += lr.granularCases;
++    st.tsoLoads += lr.tsoLoads; st.tsoStores += lr.tsoStores; st.tsoChecks += lr.tsoChecks; st.tsoFences += lr.tsoFences;
+     for (uint64_t v : lr.hookVaddr) st.hookSeen.push_back(v);
+     if (!lr.unsupported.empty()) { ++st.unitsWithTrap; st.trapVaddrs.push_back(entry); for (auto& n : lr.unsupported) ++st.opUnits[n]; }
+   }
+@@ -377,8 +379,8 @@ struct KeyHash {
+ };
+ 
+ uint64_t* const* shardCounters(ShardStats& s, size_t& n) {
+-  static thread_local uint64_t* p[24];
+-  uint64_t* q[] = {&s.funcs, &s.units, &s.unitsWithTrap, &s.trapSites, &s.irOps, &s.directCalls, &s.dispatchCalls, &s.relocConsts, &s.liftFailed, &s.objBytes, &s.textBytes, &s.granularUnits,
++  static thread_local uint64_t* p[32];
++  uint64_t* q[] = {&s.tsoLoads, &s.tsoStores, &s.tsoChecks, &s.tsoFences, &s.tsoFuncs[0], &s.tsoFuncs[1], &s.tsoFuncs[2], &s.tsoFuncs[3], &s.funcs, &s.units, &s.unitsWithTrap, &s.trapSites, &s.irOps, &s.directCalls, &s.dispatchCalls, &s.relocConsts, &s.liftFailed, &s.objBytes, &s.textBytes, &s.granularUnits,
+                    &s.granularCases, &s.volatileLoads, &s.resumeCases, &s.switches, &s.switchCases, &s.indJmps, &s.jmpResolved, &s.jmpScanned, &s.jmpMem, &s.jmpReg, &s.jmpFailed, &s.tableBytes};
+   n = sizeof q / sizeof q[0];
+   for (size_t i = 0; i < n; ++i) p[i] = q[i];
+@@ -709,6 +711,8 @@ int runCompile(const ElfImage& img, const std::vector<Func>& funcs, const Compil
+   lo.resumeEntries = opt.resumeEntries;
+   lo.isKnownUnit = [&starts](uint64_t v) { return std::binary_search(starts.begin(), starts.end(), v); };
+   lo.dirtyCheck = opt.dirtyCheck;
++  lo.tsoAlignCheck = opt.tsoAlignCheck;
++  lo.lockDmb = opt.lockDmb;
+   if (!hookSites.empty()) lo.hookSites = &hookSites;
+   lo.stableHookRefs = true; // a unit names a site by its address, not by its place in the catalog (delta rebuild: the table object defines the symbols)
+   lo.unitIndex = [&starts](uint64_t v) -> int64_t { auto it = std::lower_bound(starts.begin(), starts.end(), v); return it != starts.end() && *it == v ? it - starts.begin() : -1; };
+@@ -732,7 +736,10 @@ int runCompile(const ElfImage& img, const std::vector<Func>& funcs, const Compil
+     h.str(BBR_COMPILER_VERSION); h.u64(img.base); h.u64(imageHash); h.u64(img.file.size());
+     h.u64(opt.target.aarch64); h.u64(opt.target.opt); h.str(opt.target.cpu); h.str(opt.target.features);
+     h.u64(opt.storeFlagsAtCalls | opt.calleeSaved << 1 | opt.dirtyCheck << 2 | opt.resumeEntries << 3); h.u64((uint64_t)opt.granular);
+-    h.u64(liftOpt.multiblock | liftOpt.tso << 1 | liftOpt.gapUnits << 2 | liftOpt.switchTables << 3 | liftOpt.passes << 4 | liftOpt.validate << 5 | liftOpt.granularAll << 6); h.str(liftOpt.host); h.u64(liftOpt.maxInst);
++    // Memory ordering: the levels are per function and go into the shard keys below, so a changed range file only rebuilds the shards it touches. A build
++    // that is Off everywhere keeps the key it had before the levels existed.
++    if (!liftOpt.tsoAllOff() || opt.lockDmb || opt.target.rcpcImmo) { h.str("tso"); h.u64(opt.tsoAlignCheck | opt.lockDmb << 1 | opt.target.rcpcImmo << 2 | !liftOpt.tsoAllOff() << 3); }
++    h.u64(liftOpt.multiblock | 0 << 1 | liftOpt.gapUnits << 2 | liftOpt.switchTables << 3 | liftOpt.passes << 4 | liftOpt.validate << 5 | liftOpt.granularAll << 6); h.str(liftOpt.host); h.u64(liftOpt.maxInst);
+     h.u64(starts.size()); for (uint64_t v : starts) h.u64(v);
+     h.u64(granular.size()); for (uint64_t v : granular) h.u64(v);
+     h.u64(funcs.size()); for (const Func& f : funcs) { h.u64(f.start); h.u64(f.end); h.u64(f.kind); }
+@@ -764,6 +771,7 @@ int runCompile(const ElfImage& img, const std::vector<Func>& funcs, const Compil
+       KeyHash h = globalKey;
+       h.u64(k); h.u64(bound[k]); h.u64(bound[k + 1]);
+       for (size_t j = bound[k]; j < bound[k + 1]; ++j) h.u64(todo[j]);
++      if (!liftOpt.tsoAllOff()) for (size_t j = bound[k]; j < bound[k + 1]; ++j) h.u64((uint64_t)liftOpt.tsoLevelOf(funcs[todo[j]].start, funcs[todo[j]].end));
+       auto in = [&](uint64_t v) { return v >= hullLo[k] && v < hullHi[k]; };
+       for (const auto& [va, hs] : hookSites) {
+         bool hit = in(va);
+@@ -873,6 +881,7 @@ int runCompile(const ElfImage& img, const std::vector<Func>& funcs, const Compil
+         FuncResult fr;
+         lifter.lift(f, fr, nullptr, nullptr, nullptr, &sink);
+         ++st.funcs;
++        ++st.tsoFuncs[(unsigned)liftOpt.tsoLevelOf(f.start, f.end) & 3];
+         st.indJmps += fr.indJmps; st.jmpResolved += fr.jmpResolved; st.jmpScanned += fr.jmpScanned; st.jmpMem += fr.jmpMem; st.jmpReg += fr.jmpReg; st.jmpFailed += fr.jmpFailed; st.tableBytes += fr.tableBytes;
+         if (fr.status == LiftStatus::Failed || fr.status == LiftStatus::Crashed) {
+           ++st.liftFailed; ++st.units; st.unitVaddrs.push_back(f.start);
+@@ -940,6 +949,8 @@ int runCompile(const ElfImage& img, const std::vector<Func>& funcs, const Compil
+     tot.directCalls += s.directCalls; tot.dispatchCalls += s.dispatchCalls; tot.relocConsts += s.relocConsts; tot.liftFailed += s.liftFailed;
+     tot.objBytes += s.objBytes; tot.textBytes += s.textBytes;
+     tot.granularUnits += s.granularUnits; tot.granularCases += s.granularCases;
++    tot.tsoLoads += s.tsoLoads; tot.tsoStores += s.tsoStores; tot.tsoChecks += s.tsoChecks; tot.tsoFences += s.tsoFences;
++    for (int i = 0; i < 4; ++i) tot.tsoFuncs[i] += s.tsoFuncs[i];
+     tot.resumeCases += s.resumeCases; tot.volatileLoads += s.volatileLoads; tot.switches += s.switches; tot.switchCases += s.switchCases; tot.indJmps += s.indJmps; tot.jmpResolved += s.jmpResolved; tot.jmpScanned += s.jmpScanned;
+     tot.jmpMem += s.jmpMem; tot.jmpReg += s.jmpReg; tot.jmpFailed += s.jmpFailed; tot.tableBytes += s.tableBytes;
+     for (auto& [n, c] : s.opUnits) tot.opUnits[n] += c;
+@@ -1129,6 +1140,13 @@ int runCompile(const ElfImage& img, const std::vector<Func>& funcs, const Compil
+   say("indirect jmps %" PRIu64 ": %" PRIu64 " jump tables (%" PRIu64 " bounded + %" PRIu64 " scanned, %.2f MB of tables), %" PRIu64 " jmp [mem], %" PRIu64 " jmp reg tail calls, %" PRIu64 " table-like unresolved; %" PRIu64 " lowered as switch (%" PRIu64 " cases)\n",
+       tot.indJmps, tot.jmpResolved + tot.jmpScanned, tot.jmpResolved, tot.jmpScanned, tot.tableBytes / 1e6, tot.jmpMem, tot.jmpReg, tot.jmpFailed, tot.switches, tot.switchCases);
+   say("spin-wait loads (loops without stores or synchronisation) lowered volatile: %" PRIu64 "\n", tot.volatileLoads);
++  if (!liftOpt.tsoAllOff() || opt.lockDmb) {
++    say("memory ordering: --tso=%s%s%s%s%s, unaligned=%s, target features %s; functions off %" PRIu64 ", mono %" PRIu64 ", full %" PRIu64 ", paranoid %" PRIu64 "\n", tsoLevelName(liftOpt.tso),
++        liftOpt.tsoRanges ? ", ranges sha256 " : "", liftOpt.tsoRanges ? opt.tsoRangesSha.c_str() : "", liftOpt.tsoRanges ? (" (" + std::to_string(liftOpt.tsoRanges->lines) + " lines)").c_str() : "",
++        opt.lockDmb ? ", lock-dmb" : "", opt.tsoAlignCheck ? "check" : "trap", opt.target.aarch64 ? targetFeatures(opt.target).c_str() : "(x86-64 host)",
++        tot.tsoFuncs[0], tot.tsoFuncs[1], tot.tsoFuncs[2], tot.tsoFuncs[3]);
++    say("  atomic loads %" PRIu64 ", atomic stores %" PRIu64 ", alignment tests %" PRIu64 ", barriers %" PRIu64 "\n", tot.tsoLoads, tot.tsoStores, tot.tsoChecks, tot.tsoFences);
++  }
+   if (tot.granularUnits) say("granular entries: %" PRIu64 " units (%" PRIu64 " functions), %" PRIu64 " entry points in their dispatch switches\n", tot.granularUnits, granularAll ? tot.funcs : (uint64_t)granular.size(), tot.granularCases);
+   if (opt.resumeEntries) say("resume entries: %" PRIu64 " call-return blocks reachable through the unit-entry resume switch\n", tot.resumeCases);
+   if (!catalog.groups.empty() || !catalog.hooks.empty()) {
+@@ -1160,3 +1178,5 @@ int runCompile(const ElfImage& img, const std::vector<Func>& funcs, const Compil
+   if (g_sf) fclose(g_sf);
+   return 0;
+ }
++
++std::string bbrSha256OfFile(const std::string& path) { return sha256OfFile(path); }
+diff --git a/src/compile.h b/src/compile.h
+index 81e5bbb..5fad191 100644
+--- a/src/compile.h
++++ b/src/compile.h
+@@ -34,6 +34,9 @@ struct CompileOptions {
+   bool calleeSaved = true;        // see LowerOptions
+   bool dirtyCheck = true;         // every unit tests bbr_dirty[its index] first (--no-dirty-check)
+   bool resumeEntries = false;     // see LowerOptions
++  bool tsoAlignCheck = true;      // see LowerOptions (--tso-unaligned=check|trap)
++  bool lockDmb = false;           // see LowerOptions (--lock-dmb)
++  std::string tsoRangesSha;       // SHA-256 of the --tso-ranges file (the summary and libbbaot.json name it)
+   // Granular entries (docs/RECOMP_ABI.md, "Granular entries"): units that can be entered at every instruction boundary. Jumps (default): the functions
+   // with a table-like indirect jump whose cases are not known for sure; All: every function (a size and compile time experiment); Off.
+   enum class Granular { Off, Jumps, All } granular = Granular::Jumps;
+@@ -49,4 +52,5 @@ struct CompileOptions {
+   mutable std::vector<std::string> workFiles; // out: the files this compile made next to the .so (objects, .stat files, the stub and helper objects): --clean-work deletes them
+ };
+ 
++std::string bbrSha256OfFile(const std::string& path); // hex; "" when unreadable
+ int runCompile(const ElfImage& img, const std::vector<Func>& funcs, const CompileOptions& opt);
+diff --git a/src/difftest.cpp b/src/difftest.cpp
+index 8f889f7..3b5ec3b 100644
+--- a/src/difftest.cpp
++++ b/src/difftest.cpp
+@@ -353,6 +353,7 @@ int main(int argc, char** argv) {
+   unsigned inputs = 6, jobs = 22, seed = 1;
+   uint64_t dumpLo = 0, dumpHi = 0; std::string dumpFile; // --dump-range <lo> <hi> <file>: the image bytes of [lo, hi) (for objdump -b binary), then exit
+   bool verbose = false;
++  TsoLevel tsoLevel = TsoLevel::Off; bool tsoAlignCheck = true, lockDmb = false; // --tso=<level> [--tso-unaligned=trap] [--lock-dmb]: the lowered side at that memory ordering level
+   for (int i = 1; i < argc; ++i) {
+     auto is = [&](const char* s) { return !strcmp(argv[i], s); };
+     auto arg = [&]() -> const char* { if (i + 1 >= argc) { fprintf(stderr, "missing argument\n"); exit(2); } return argv[++i]; };
+@@ -370,7 +371,12 @@ int main(int argc, char** argv) {
+     else if (is("--high-addresses")) { base = 0x200000000000ull; BufA = 0x300000000000ull; BufB = 0x300000100000ull; StackBase = 0x300000200000ull; }
+     else if (is("--out")) outFile = arg();
+     else if (is("-v")) verbose = true;
++    else if (!strncmp(argv[i], "--tso=", 6)) { if (!parseTsoLevel(argv[i] + 6, tsoLevel)) { fprintf(stderr, "--tso=off|mono|full|paranoid\n"); return 2; } }
++    else if (is("--tso-unaligned=trap")) tsoAlignCheck = false;
++    else if (is("--tso-unaligned=check")) tsoAlignCheck = true;
++    else if (is("--lock-dmb")) lockDmb = true;
+     else { fprintf(stderr, "usage: bb-recomp-difftest --elf <eboot.elf> [--limit n] [--every n] [--inputs n] [--seed n] [--func hex] [--jobs n] [--out file] [-v]\n"
++                    "  --tso=off|mono|full|paranoid [--tso-unaligned=trap] [--lock-dmb]: the memory ordering level of the lowered side (default off)\n"
+                     "  --boot <boot-linked.bin> --prx-dir <dir> [--module <name>]: the runtime's image (eboot + libc.prx + libSceFios2.prx); --module keeps one module's functions\n"); return 2; }
+   }
+   ElfImage img; std::string err;
+@@ -427,7 +433,7 @@ int main(int argc, char** argv) {
+   for (uint64_t a : {BufA, BufB, StackBase})
+         if (mmap((void*)a, a == StackBase ? StackSize : BufSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != (void*)a) { fprintf(stderr, "mmap failed\n"); _exit(3); }
+       g_shared = (NativeRegs*)mmap(nullptr, sizeof(NativeRegs), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+-      LiftOptions lo; lo.gapUnits = true; lo.multiblock = true;
++      LiftOptions lo; lo.gapUnits = true; lo.multiblock = true; lo.tso = tsoLevel;
+       TargetSpec ts; ts.aarch64 = false; ts.opt = 1;
+       // a fresh JIT every few hundred functions: ORC slows down with thousands of modules
+       std::unique_ptr<Jit> jitp;
+@@ -437,6 +443,7 @@ int main(int argc, char** argv) {
+         jitp->liftBase = base;
+         for (auto& sg : img.loads) jitp->imageSize = std::max(jitp->imageSize, sg.vaddr + sg.memsz);
+         jitp->calleeSaved = false;
++        jitp->tsoAlignCheck = tsoAlignCheck; jitp->lockDmb = lockDmb;
+       };
+       newJit();
+       g_allowSyscalls = false;
+diff --git a/src/discover.cpp b/src/discover.cpp
+index 04329b9..bcb45cd 100644
+--- a/src/discover.cpp
++++ b/src/discover.cpp
+@@ -46,6 +46,99 @@ std::vector<uint64_t> readEntryList(const char* path, std::string& err) {
+   return out;
+ }
+ 
++// ---- memory ordering levels (--tso, --tso-ranges)
++const char* tsoLevelName(TsoLevel l) {
++  switch (l) {
++  case TsoLevel::Off: return "off";
++  case TsoLevel::Mono: return "mono";
++  case TsoLevel::Full: return "full";
++  case TsoLevel::Paranoid: return "paranoid";
++  }
++  return "?";
++}
++bool parseTsoLevel(const std::string& s, TsoLevel& out) {
++  for (TsoLevel l : {TsoLevel::Off, TsoLevel::Mono, TsoLevel::Full, TsoLevel::Paranoid})
++    if (s == tsoLevelName(l)) { out = l; return true; }
++  return false;
++}
++
++void TsoRanges::addPoint(uint64_t a, TsoLevel l) {
++  points[a] = Hit {l, (uint32_t)lines++};
++  if (l != TsoLevel::Off) anyAbove = true;
++}
++void TsoRanges::addSpan(uint64_t lo, uint64_t hi, TsoLevel l) {
++  const Hit h {l, (uint32_t)lines++};
++  if (lo >= hi) return;
++  if (l != TsoLevel::Off) anyAbove = true;
++  // Paint [lo, hi) over what is there: cut the piece that starts before lo, drop or cut the pieces inside.
++  auto it = spans.lower_bound(lo);
++  if (it != spans.begin()) {
++    auto p = std::prev(it);
++    if (p->second.first > lo) {
++      const auto old = p->second;
++      p->second.first = lo;
++      if (old.first > hi) spans[hi] = old;
++    }
++  }
++  it = spans.lower_bound(lo);
++  while (it != spans.end() && it->first < hi) {
++    const auto old = it->second;
++    it = spans.erase(it);
++    if (old.first > hi) { spans[hi] = old; break; }
++  }
++  spans[lo] = {hi, h};
++}
++bool TsoRanges::lookup(uint64_t start, uint64_t end, TsoLevel& out) const {
++  bool found = false;
++  Hit best {TsoLevel::Off, 0};
++  auto take = [&](const Hit& h) { if (!found || h.line > best.line) best = h; found = true; };
++  auto s = spans.upper_bound(start);
++  if (s != spans.begin()) { --s; if (start < s->second.first) take(s->second.second); }
++  for (auto p = points.lower_bound(start); p != points.end() && p->first < std::max(end, start + 1); ++p) take(p->second);
++  if (found) out = best.level;
++  return found;
++}
++bool TsoRanges::read(const char* path, std::string& err) {
++  FILE* f = fopen(path, "r");
++  if (!f) { err = std::string("cannot open ") + path; return false; }
++  char line[1024];
++  unsigned no = 0;
++  while (fgets(line, sizeof line, f)) {
++    ++no;
++    const char* p = line;
++    auto blanks = [&] { while (*p == ' ' || *p == '\t') ++p; };
++    auto bad = [&](const char* why) { err = std::string(path) + ":" + std::to_string(no) + ": " + why; fclose(f); return false; };
++    blanks();
++    if (*p == '#' || *p == '\n' || *p == '\r' || !*p) continue;
++    if (!strncmp(p, "miss ", 5)) p += 5;
++    blanks();
++    auto addr = [&](uint64_t& a) {
++      if (*p == '+') ++p;
++      char* e = nullptr;
++      a = strtoull(p, &e, 16);
++      const bool ok = e != p;
++      p = e;
++      return ok;
++    };
++    uint64_t lo = 0, hi = 0;
++    if (!addr(lo)) return bad("no address");
++    const bool span = *p == '-';
++    if (span) { ++p; if (!addr(hi) || hi <= lo) return bad("bad range (lo-hi, hi above lo)"); }
++    blanks();
++    TsoLevel l = TsoLevel::Full;
++    // The level word, when the rest of the line starts with one; anything else there (the fields of a misses log, a comment) is not ours.
++    if (*p && *p != '#' && *p != '\n' && *p != '\r') {
++      size_t n = 0;
++      while (p[n] && p[n] != ' ' && p[n] != '\t' && p[n] != '\n' && p[n] != '\r' && p[n] != '#') ++n;
++      TsoLevel w;
++      if (parseTsoLevel(std::string(p, n), w)) l = w;
++    }
++    if (span) addSpan(lo, hi, l); else addPoint(lo, l);
++  }
++  fclose(f);
++  return true;
++}
++
+ DiscoverResult discoverEntries(const ElfImage& img, std::vector<Func>& funcs, std::map<uint64_t, std::vector<uint64_t>>& entryUnits, const LiftOptions& liftOpt, unsigned jobs,
+                                const std::vector<uint64_t>* extra) {
+   DiscoverResult res;
+diff --git a/src/jit_host.cpp b/src/jit_host.cpp
+index b69f77a..b64bc93 100644
+--- a/src/jit_host.cpp
++++ b/src/jit_host.cpp
+@@ -117,6 +117,7 @@ bool Jit::compile(uint64_t from, uint64_t hi) {
+       lo.aarch64 = false; lo.hiddenUnits = false; lo.calleeSaved = j.calleeSaved; lo.resumeEntries = j.resumeEntries; lo.storeFlagsAtCalls = true;
+       lo.isKnownUnit = [](uint64_t) { return false; };
+       lo.hookSites = j.hookSites;
++      lo.tsoAlignCheck = j.tsoAlignCheck; lo.lockDmb = j.lockDmb;
+       lo.stableHookRefs = true;
+       ul.reset(new UnitLowerer(*ctx, *mod, lo));
+     }
+diff --git a/src/jit_host.h b/src/jit_host.h
+index 883c4c0..1807056 100644
+--- a/src/jit_host.h
++++ b/src/jit_host.h
+@@ -46,6 +46,7 @@ class Jit {
+   bool resumeEntries = false;           // lower with resume entries (call-return blocks re-enterable with the resume flag)
+   const HookSites* hookSites = nullptr; // native hook sites of the units compiled from now on (the lifter must have been given forceGuestOpcode for them)
+   bool calleeSaved = false;             // false: reload everything after calls (exact); true: the game's setting
++  bool tsoAlignCheck = true, lockDmb = false; // LowerOptions (the level comes from the LiftOptions)
+ 
+   Lifter lifter;
+   TargetSpec spec;
+diff --git a/src/lifter.cpp b/src/lifter.cpp
+index 043611f..c496e68 100644
+--- a/src/lifter.cpp
++++ b/src/lifter.cpp
+@@ -148,9 +148,12 @@ void setConfig(const LiftOptions& o) {
+     Config::Initialize();
+     Config::Set(Config::CONFIG_IS64BIT_MODE, "1");
+     Config::Set(Config::CONFIG_MULTIBLOCK, o.multiblock ? "1" : "0");
+-    Config::Set(Config::CONFIG_TSOENABLED, o.tso ? "1" : "0");
+-    Config::Set(Config::CONFIG_VECTORTSOENABLED, o.tso ? "1" : "0");
+-    Config::Set(Config::CONFIG_MEMCPYSETTSOENABLED, o.tso ? "1" : "0");
++    // Memory ordering is chosen per function (LiftOptions::tsoLevelOf) and applied by the lowering: FEX's own TSO switches stay off, and a function
++    // above Off is lifted with ForceTSO, which turns every operand that is not RSP-based into LoadMemTSO/StoreMemTSO. MemcpySetTSO only makes the
++    // single (not `rep`) movs/stos take that same path under ForceTSO; without ForceTSO it changes nothing in the IR.
++    Config::Set(Config::CONFIG_TSOENABLED, "0");
++    Config::Set(Config::CONFIG_VECTORTSOENABLED, "0");
++    Config::Set(Config::CONFIG_MEMCPYSETTSOENABLED, o.tsoAllOff() ? "0" : "1");
+     Config::Set(Config::CONFIG_HALFBARRIERTSOENABLED, "0");
+     Config::Set(Config::CONFIG_X87REDUCEDPRECISION, "1");
+     Config::Set(Config::CONFIG_DISABLETELEMETRY, "1");
+@@ -367,6 +370,7 @@ struct Lifter::Impl {
+     std::vector<uint64_t> instAt;     // granular functions: image vaddr of every instruction lifted
+   };
+   bool granular = false;             // the function being lifted gets granular entries: a GuestOpcode marker at every instruction
++  TsoLevel tso = TsoLevel::Off;      // the memory ordering level of the function being lifted
+   bool generate(uint64_t rip, uint64_t lo, uint64_t hi, Gen& g);
+   void decode(uint64_t rip, uint64_t lo, uint64_t hi, const std::set<uint64_t>& seeds);
+   std::vector<jt::Jump> analyseJumps(uint64_t lo, uint64_t hi, Gen* g);
+@@ -546,7 +550,7 @@ bool Lifter::Impl::generate(uint64_t GuestRIP, uint64_t lo, uint64_t hi, Gen& g)
+         auto Fn = TableInfo->OpcodeDispatcher.OpDispatch;
+         OD.ResetHandledLock();
+         OD.ResetDecodeFailure();
+-        OD.SetForceTSO((DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) ? IR::ForceTSOMode::ForceEnabled : IR::ForceTSOMode::NoOverride);
++        OD.SetForceTSO((tso != TsoLevel::Off || (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO)) ? IR::ForceTSOMode::ForceEnabled : IR::ForceTSOMode::NoOverride);
+         std::invoke(Fn, OD, DecodedInfo);
+         if (OD.HadDecodeFailure()) {
+           HadDispatchError = true;
+@@ -701,6 +705,7 @@ void Lifter::lift(const Func& f, FuncResult& r, std::vector<uint32_t>* opCounts,
+   impl_->fnJumps.clear();
+   impl_->granular = impl_->opt.granularAll || (impl_->opt.granularFuncs && impl_->opt.granularFuncs->count(f.start));
+   r.granular = impl_->granular;
++  impl_->tso = impl_->opt.tsoLevelOf(f.start, f.end);
+   Impl::Gen g;
+   std::vector<uint64_t> extraEntries, retSites, outTargets, leaTargets; // gap unit entries (host addresses), setjmp return sites and out-of-function branch targets (image vaddrs)
+   impl_->tables.clear();
+@@ -737,6 +742,7 @@ void Lifter::lift(const Func& f, FuncResult& r, std::vector<uint32_t>* opCounts,
+       if (sink) {
+         UnitMeta meta;
+         meta.granular = impl_->granular;
++        meta.tso = impl_->tso;
+         if (meta.granular) {
+           // Each instruction boundary belongs to one unit of the function, the first that decoded it (the entry unit, then the gap and secondary
+           // units): the units duplicate code (a secondary entry repeats what follows it), and a switch entry and a block split for every copy would
+diff --git a/src/lifter.h b/src/lifter.h
+index e240f0e..6654864 100644
+--- a/src/lifter.h
++++ b/src/lifter.h
+@@ -14,9 +14,38 @@
+ #include <string>
+ #include <vector>
+ 
++// x86 memory ordering (TSO) on the weakly ordered target, per function (docs/COMPILER.md, "Memory ordering"):
++//   Off       plain loads and stores (what the shipped FEX config does: TSOEnabled=0)
++//   Mono      guest accesses of 1, 2, 4, 8 bytes that are not RSP-based are monotonic atomics: still ldr/str, but the compiler may no longer
++//             hoist, forward or drop them (it treats plain accesses as free of data races)
++//   Full      those accesses are acquire loads / release stores (ldapr / stlr), `rep movs/stos` get a full barrier before and after
++//   Paranoid  Full, plus the stack (RSP-based operands, push, pop), x87 and vector accesses (16 bytes: two ordered 8-byte halves)
++enum class TsoLevel : uint8_t { Off = 0, Mono = 1, Full = 2, Paranoid = 3 };
++const char* tsoLevelName(TsoLevel l);
++bool parseTsoLevel(const std::string& s, TsoLevel& out);
++
++// --tso-ranges: per-function levels over the default. A line is `[miss] [+]<hex>[-[+]<hex>] [off|mono|full|paranoid]` ('#' comments; no word: full).
++// A single address names the function that holds it; a range `a-b` names the functions that start in [a, b). The last matching line wins.
++struct TsoRanges {
++  struct Hit { TsoLevel level; uint32_t line; };
++  std::map<uint64_t, Hit> points;                       // single addresses
++  std::map<uint64_t, std::pair<uint64_t, Hit>> spans;   // disjoint [lo, hi) pieces of the ranges, later lines painted over earlier ones
++  size_t lines = 0;
++  bool anyAbove = false;                                // a line asks for more than Off
++  bool read(const char* path, std::string& err);
++  void addPoint(uint64_t a, TsoLevel l);
++  void addSpan(uint64_t lo, uint64_t hi, TsoLevel l);
++  bool lookup(uint64_t start, uint64_t end, TsoLevel& out) const; // false: no line names the function [start, end)
++};
++
+ struct LiftOptions {
+   bool multiblock = true;     // whole function as one IR unit (the shipped config, Multiblock=1)
+-  bool tso = false;           // TSOEnabled; the game runs with it off (fex-compatible.json)
++  TsoLevel tso = TsoLevel::Off;           // --tso=<level>: the level of every function no range line names
++  const TsoRanges* tsoRanges = nullptr;   // --tso-ranges (shared, owned by the caller, must outlive the lifters)
++  // The level of the function [start, end). A function above Off is lifted with FEX's forced TSO ops (LoadMemTSO/StoreMemTSO for every
++  // operand that is not RSP-based); an Off function is lifted exactly as without any of this.
++  TsoLevel tsoLevelOf(uint64_t start, uint64_t end) const { TsoLevel l = tso; if (tsoRanges) tsoRanges->lookup(start, end, l); return l; }
++  bool tsoAllOff() const { return tso == TsoLevel::Off && !(tsoRanges && tsoRanges->anyAbove); }
+   bool gapUnits = true;       // lift code the entry unit does not reach (switch case bodies) as extra units
+   bool switchTables = true;   // resolve jump tables: case targets become blocks of the unit, the jump a `switch`
+   bool validate = false;      // also run FEX's IR validation pass (errors become a failure reason)
+@@ -96,6 +125,7 @@ struct UnitMeta {
+   std::vector<SwitchInfo> switches;
+   uint64_t end = 0; /* image vaddr just past the last decoded byte of the unit (0: unknown) */
+   bool granular = false;          // the unit gets an entry at every instruction boundary it holds (insts)
++  TsoLevel tso = TsoLevel::Off;   // the memory ordering level of the unit's function
+   std::vector<uint64_t> insts;    // image vaddrs of the instruction boundaries the unit decoded (granular units only), sorted, unique
+ };
+ 
+diff --git a/src/lower_impl.h b/src/lower_impl.h
+index f497269..9f78d35 100644
+--- a/src/lower_impl.h
++++ b/src/lower_impl.h
+@@ -78,6 +78,7 @@ struct Lower {
+   // good in the region (IR block, between two splits) it was defined in. A use from another region reads the value from an alloca that the definition
+   // stores to (made on first need): mem2reg turns it back into phis, undefined on the switch edges.
+   bool granularUnit = false;
++  TsoLevel tso = TsoLevel::Off;          // memory ordering level of the unit (UnitMeta::tso)
+   uint32_t curRegion = 0;
+   std::vector<uint32_t> regionOf;        // node id -> region of its definition
+   std::vector<llvm::AllocaInst*> slotOf; // node id -> the alloca holding a value that is used from another region
+@@ -169,8 +170,14 @@ struct Lower {
+   bool emitVectorOp(Ref node, IR::IROp_Header* op);  // lower_vector.cpp
+   void trapUnsupported(Ref node, IR::IROp_Header* op);
+   Value* memAddr(W addr, W off, IR::MemOffsetType t, uint8_t scale);
+-  Value* loadVal(Value* addrI64, unsigned bytes, bool fpr);
+-  void storeVal(Value* addrI64, Value* v, unsigned bytes, bool fpr);
++  // tsoOp: the access comes from a LoadMemTSO/StoreMemTSO op (an operand FEX orders under TSO); false: one FEX leaves alone (RSP-based, push/pop, x87, vector elements).
++  Value* loadVal(Value* addrI64, unsigned bytes, bool fpr, bool tsoOp = false);
++  void storeVal(Value* addrI64, Value* v, unsigned bytes, bool fpr, bool tsoOp = false);
++  enum class MemOrd { Plain, Mono, Ordered };
++  MemOrd memOrd(unsigned bytes, bool tsoOp) const;
++  Value* loadOrdered(Value* addrI64, unsigned bytes, MemOrd ord);            // iN (bytes 1, 2, 4, 8), <2 x i64> (16), iN (others)
++  void storeOrdered(Value* addrI64, Value* v, unsigned bytes, MemOrd ord);   // v: as loadOrdered returns
++  void tsoFence(bool full);                                                   // fence seq_cst (dmb ish) / fence acquire (dmb ishld)
+   Value* ctxLoad(uint64_t off, unsigned bytes, bool fpr, Value* base = nullptr);
+   void ctxStore(uint64_t off, Value* v, unsigned bytes, bool fpr, Value* base = nullptr);
+   void setVar(W outNode, Value* v);                  // update an RMWHandle/Allocate node in place
+diff --git a/src/lower_llvm.cpp b/src/lower_llvm.cpp
+index e96b1d3..3a323a8 100644
+--- a/src/lower_llvm.cpp
++++ b/src/lower_llvm.cpp
+@@ -62,6 +62,7 @@ Lower::Lower(ModuleCtx& mc, const IR::IRListView& ir, LowerResult* r, uint64_t e
+   regionOf.assign(IR.GetSSACount() + 2, 0);
+   slotOf.assign(IR.GetSSACount() + 2, nullptr);
+   granularUnit = um && um->granular;
++  if (um) tso = um->tso;
+ }
+ 
+ AllocaInst* Lower::newAlloca(Type* t, const char* name) {
+@@ -678,7 +679,10 @@ bool Lower::emitOp(Ref node, IR::IROp_Header* op) {
+   }
+   if (emitScalarOp(node, op)) return true;
+   if (emitMemOp(node, op)) return true;
+-  if (emitAtomicOp(node, op)) return true;
++  if (emitAtomicOp(node, op)) {
++    if (m.O.lockDmb) tsoFence(true);
++    return true;
++  }
+   if (emitVectorOp(node, op)) return true;
+   return false;
+ }
+diff --git a/src/lower_llvm.h b/src/lower_llvm.h
+index d78ec33..47fa412 100644
+--- a/src/lower_llvm.h
++++ b/src/lower_llvm.h
+@@ -39,6 +39,10 @@ struct LowerOptions {
+   std::function<std::string(uint64_t)> callName; // direct-call symbol of a target (isKnownUnit must be true for it); default unitName(vaddr)
+   std::string defPrefix;                        // prefix of the functions defined here ("bbr_" when empty); variants use "bbrv<k>_"
+   const HookSites* hookSites = nullptr;         // native hook sites (every unit that holds the instruction gets the slot test)
++  // Memory ordering (LiftOptions::tso; the level itself comes with each unit, UnitMeta::tso):
++  bool tsoAlignCheck = true;                    // an ordered access of 2, 4 or 8 bytes tests its address first; unaligned: a plain access with a barrier (the FEX half
++                                                // barrier). false (--tso-unaligned=trap): no test, the runtime must emulate the faulting ldapr/stlr
++  bool lockDmb = false;                         // --lock-dmb: a full barrier after every `lock` operation
+   bool stableHookRefs = false;                  // reach a site's slot through the symbol bbr_hook_slot_<hex vaddr> (the table object defines it as &bbr_hook_slot[k]) and
+                                                 // derive k at run time, so that no unit depends on the catalog order of the sites (delta rebuild); false: bbr_hook_slot[k] with k a constant
+ };
+@@ -55,6 +59,9 @@ struct LowerResult {
+   std::vector<uint64_t> hookVaddr;      // ... their site addresses
+   uint32_t switches = 0, switchCases = 0; // indirect jumps lowered as an LLVM switch over the unit's blocks, and their cases
+   uint32_t volatileLoads = 0;           // guest loads in loops without stores, atomics or exits (spin-waits), lowered volatile
++  uint32_t tsoLoads = 0, tsoStores = 0; // guest loads / stores lowered as atomics (monotonic, or acquire / release)
++  uint32_t tsoChecks = 0;               // ... of which behind an alignment test (with the half-barrier path next to it)
++  uint32_t tsoFences = 0;               // barriers added for ordering (half-barrier paths, rep movs/stos, --lock-dmb)
+ };
+ 
+ // bbr_trap kinds (second argument of bbr_trap). Bit 63 set: unsupported IR op, low bits = op index.
+diff --git a/src/lower_ops.cpp b/src/lower_ops.cpp
+index e5a7b1b..6f52d11 100644
+--- a/src/lower_ops.cpp
++++ b/src/lower_ops.cpp
+@@ -5,6 +5,8 @@
+ // zero-extends; 8/16-bit ops run as 32-bit ops); FPR values are <2 x i64>.
+ #include "lower_impl.h"
+ 
++#include <llvm/IR/MDBuilder.h>
++
+ using namespace llvm;
+ 
+ namespace bbr {
+@@ -43,7 +45,115 @@ static Value* shiftBy(IRBuilder<>& B, IR::ShiftType t, Value* v, unsigned amt) {
+   return v;
+ }
+ 
+-Value* Lower::loadVal(Value* addr, unsigned bytes, bool fpr) {
++// ---- memory ordering (LiftOptions::tso)
++// Which accesses are ordered at which level:
++//   Mono      *TSO ops of 1, 2, 4, 8 bytes: monotonic atomics (ldr/str; no hoisting, forwarding or dropping by the compiler)
++//   Full      *TSO ops of 1, 2, 4, 8 bytes: acquire / release (ldapr / stlr with +rcpc)
++//   Paranoid  every guest access: those, the ones FEX leaves alone (RSP-based operands, push, pop, x87, vector elements) and the wider ones
++//             (16 bytes: two ordered 8-byte halves; other sizes: a plain access with a barrier)
++// Everything else is the plain access of the Off level. Context (guest state) accesses are never guest memory.
++Lower::MemOrd Lower::memOrd(unsigned bytes, bool tsoOp) const {
++  if (tso == TsoLevel::Off) return MemOrd::Plain;
++  const bool word = bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8;
++  if (tso == TsoLevel::Paranoid) return MemOrd::Ordered;
++  if (!tsoOp || !word) return MemOrd::Plain;
++  return tso == TsoLevel::Mono ? MemOrd::Mono : MemOrd::Ordered;
++}
++void Lower::tsoFence(bool full) {
++  B.CreateFence(full ? AtomicOrdering::SequentiallyConsistent : AtomicOrdering::Acquire);
++  ++res->tsoFences;
++}
++
++// An ordered load. An acquire load must be naturally aligned: LLVM turns an under-aligned atomic into a library call, and ldapr faults on an
++// address that is not (without LSE2: any unaligned one; with it: one that crosses 16 bytes). So the address is tested first; the unaligned
++// path is FEX's half barrier, a plain load followed by `dmb ishld`.
++Value* Lower::loadOrdered(Value* addr, unsigned bytes, MemOrd ord) {
++  Value* p = B.CreateIntToPtr(addr, Ptr);
++  auto* ty = iN(bytes * 8);
++  auto atomicLoad = [&](Type* t, Value* ptr, unsigned al, AtomicOrdering o) {
++    auto* l = B.CreateAlignedLoad(t, ptr, Align(al));
++    l->setAtomic(o);
++    ++res->tsoLoads;
++    return l;
++  };
++  auto plainThenBarrier = [&](Type* t) {
++    auto* l = B.CreateAlignedLoad(t, p, Align(1));
++    l->setVolatile(true);
++    tsoFence(false);
++    return l;
++  };
++  if (ord == MemOrd::Mono) return atomicLoad(ty, p, bytes, AtomicOrdering::Monotonic); // (ldr takes any address: no test)
++  const bool word = bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8;
++  if (!word && bytes != 16) return plainThenBarrier(ty);
++  const unsigned al = bytes == 16 ? 8 : bytes; // 16 bytes: two 8-byte halves
++  auto fast = [&]() -> Value* {
++    if (bytes != 16) return atomicLoad(ty, p, al, AtomicOrdering::Acquire);
++    Value* lo = atomicLoad(I64, p, 8, AtomicOrdering::Acquire);
++    Value* hi = atomicLoad(I64, B.CreateIntToPtr(B.CreateAdd(addr, c64(8)), Ptr), 8, AtomicOrdering::Acquire);
++    return B.CreateInsertElement(B.CreateInsertElement(PoisonValue::get(V128), lo, (uint64_t)0), hi, (uint64_t)1);
++  };
++  if (al == 1 || !m.O.tsoAlignCheck) return fast();
++  ++res->tsoChecks;
++  auto* fastBB = newBB("ldord");
++  auto* slowBB = newBB("ldhalf");
++  auto* done = newBB("lddone");
++  auto* br = B.CreateCondBr(B.CreateICmpEQ(B.CreateAnd(addr, c64(al - 1)), c64(0)), fastBB, slowBB);
++  br->setMetadata(LLVMContext::MD_prof, MDBuilder(C).createBranchWeights(2000, 1));
++  B.SetInsertPoint(fastBB);
++  Value* a = fast();
++  B.CreateBr(done);
++  B.SetInsertPoint(slowBB);
++  Value* b = plainThenBarrier(bytes == 16 ? V128 : ty);
++  B.CreateBr(done);
++  B.SetInsertPoint(done);
++  PHINode* phi = B.CreatePHI(a->getType(), 2);
++  phi->addIncoming(a, fastBB);
++  phi->addIncoming(b, slowBB);
++  return phi;
++}
++// An ordered store: a release store when the address is aligned, else `dmb ish` and a plain store.
++void Lower::storeOrdered(Value* addr, Value* v, unsigned bytes, MemOrd ord) {
++  Value* p = B.CreateIntToPtr(addr, Ptr);
++  auto atomicStore = [&](Value* x, Value* ptr, unsigned al, AtomicOrdering o) {
++    B.CreateAlignedStore(x, ptr, Align(al))->setAtomic(o);
++    ++res->tsoStores;
++  };
++  auto barrierThenPlain = [&] {
++    tsoFence(true);
++    B.CreateAlignedStore(v, p, Align(1))->setVolatile(true);
++  };
++  if (ord == MemOrd::Mono) { atomicStore(v, p, bytes, AtomicOrdering::Monotonic); return; }
++  const bool word = bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8;
++  if (!word && bytes != 16) { barrierThenPlain(); return; }
++  const unsigned al = bytes == 16 ? 8 : bytes;
++  auto fast = [&] {
++    if (bytes != 16) { atomicStore(v, p, al, AtomicOrdering::Release); return; }
++    atomicStore(B.CreateExtractElement(v, (uint64_t)0), p, 8, AtomicOrdering::Release);
++    atomicStore(B.CreateExtractElement(v, (uint64_t)1), B.CreateIntToPtr(B.CreateAdd(addr, c64(8)), Ptr), 8, AtomicOrdering::Release);
++  };
++  if (al == 1 || !m.O.tsoAlignCheck) { fast(); return; }
++  ++res->tsoChecks;
++  auto* fastBB = newBB("stord");
++  auto* slowBB = newBB("sthalf");
++  auto* done = newBB("stdone");
++  auto* br = B.CreateCondBr(B.CreateICmpEQ(B.CreateAnd(addr, c64(al - 1)), c64(0)), fastBB, slowBB);
++  br->setMetadata(LLVMContext::MD_prof, MDBuilder(C).createBranchWeights(2000, 1));
++  B.SetInsertPoint(fastBB);
++  fast();
++  B.CreateBr(done);
++  B.SetInsertPoint(slowBB);
++  barrierThenPlain();
++  B.CreateBr(done);
++  B.SetInsertPoint(done);
++}
++
++Value* Lower::loadVal(Value* addr, unsigned bytes, bool fpr, bool tsoOp) {
++  if (const MemOrd ord = memOrd(bytes, tsoOp); ord != MemOrd::Plain) {
++    Value* x = loadOrdered(addr, bytes, ord);
++    if (!fpr) return zx(x);
++    if (bytes == 16) return x;
++    return toV(B.CreateZExt(x, I128));
++  }
+   Value* p = B.CreateIntToPtr(addr, Ptr);
+   // In a loop that neither stores nor synchronises (a spin-wait such as `L: cmp eax, [r13 + 0x18]; jg L`), a plain load is
+   // loop-invariant to LLVM: the backend hoists it and the loop never sees another thread's store (the game's main thread
+@@ -55,7 +165,12 @@ Value* Lower::loadVal(Value* addr, unsigned bytes, bool fpr) {
+   if (bytes == 16) return ld(V128);
+   return toV(B.CreateZExt(ld(iN(bytes * 8)), I128));
+ }
+-void Lower::storeVal(Value* addr, Value* v, unsigned bytes, bool fpr) {
++void Lower::storeVal(Value* addr, Value* v, unsigned bytes, bool fpr, bool tsoOp) {
++  if (const MemOrd ord = memOrd(bytes, tsoOp); ord != MemOrd::Plain) {
++    Value* x = !fpr ? tr(v, bytes * 8) : bytes == 16 ? v : B.CreateTrunc(fromV(v), iN(bytes * 8));
++    storeOrdered(addr, x, bytes, ord);
++    return;
++  }
+   Value* p = B.CreateIntToPtr(addr, Ptr);
+   if (!fpr) B.CreateAlignedStore(tr(v, bytes * 8), p, Align(1));
+   else if (bytes == 16) B.CreateAlignedStore(v, p, Align(1));
+@@ -738,6 +853,10 @@ bool Lower::emitExtraOp(Ref node, IR::IROp_Header* op) {
+     if (K(o->Direction, dk)) back = ConstantInt::get(I1, (int64_t)dk == -1);
+     else back = B.CreateICmpNE(B.CreateAnd(A(o->Direction), c64(2)), c64(0));
+     Value* bytes = B.CreateMul(n, c64(es));
++    // `rep stos` under Full and above: the block is written plainly, between two full barriers (what the thread stored before is ordered before
++    // the block, the block before what follows).
++    const bool barriers = tso >= TsoLevel::Full;
++    if (barriers) tsoFence(true);
+     auto* pre = curBB();
+     auto* loop = newBB("msloop");
+     auto* done = newBB("msdone");
+@@ -752,6 +871,7 @@ bool Lower::emitExtraOp(Ref node, IR::IROp_Header* op) {
+     i->addIncoming(i1, loop);
+     B.CreateCondBr(B.CreateICmpNE(i1, n), loop, done);
+     B.SetInsertPoint(done);
++    if (barriers) tsoFence(true);
+     def(node, B.CreateSelect(back, B.CreateSub(base, bytes), B.CreateAdd(base, bytes)));
+     return true;
+   }
+@@ -809,6 +929,17 @@ bool Lower::emitMemOp(Ref node, IR::IROp_Header* op) {
+     storeVal(memAddr(o->Addr, o->Offset, o->OffsetType, o->OffsetScale), A(o->Value), size, o->Class == RegClass::FPR);
+     return true;
+   }
++  // The TSO forms (a function above the Off level is lifted with them, lifter.cpp): the same access, ordered as the unit's level says.
++  case OP_LOADMEMTSO: {
++    auto* o = op->C<IROp_LoadMemTSO>();
++    def(node, loadVal(memAddr(o->Addr, o->Offset, o->OffsetType, o->OffsetScale), size, o->Class == RegClass::FPR, true));
++    return true;
++  }
++  case OP_STOREMEMTSO: {
++    auto* o = op->C<IROp_StoreMemTSO>();
++    storeVal(memAddr(o->Addr, o->Offset, o->OffsetType, o->OffsetScale), A(o->Value), size, o->Class == RegClass::FPR, true);
++    return true;
++  }
+   case OP_LOADMEMPAIR: {
+     auto* o = op->C<IROp_LoadMemPair>();
+     const bool f = o->Class == RegClass::FPR;
+@@ -885,6 +1016,8 @@ bool Lower::emitMemOp(Ref node, IR::IROp_Header* op) {
+     if (K(o->Direction, dk)) back = ConstantInt::get(I1, (int64_t)dk == -1);
+     else back = B.CreateICmpNE(B.CreateAnd(A(o->Direction), c64(2)), c64(0));
+     Value* bytes = B.CreateMul(n, c64(es));
++    const bool barriers = tso >= TsoLevel::Full; // `rep movs`: as `rep stos` above
++    if (barriers) tsoFence(true);
+     auto* done = newBB("mcdone");
+     auto* chk = newBB("mcchk");
+     B.CreateCondBr(B.CreateICmpEQ(n, c64(0)), done, chk);
+@@ -916,6 +1049,7 @@ bool Lower::emitMemOp(Ref node, IR::IROp_Header* op) {
+     i->addIncoming(i1, loop);
+     B.CreateCondBr(B.CreateICmpNE(i1, n), loop, done);
+     B.SetInsertPoint(done);
++    if (barriers) tsoFence(true);
+     setVar(o->OutDstAddress, B.CreateSelect(back, B.CreateSub(dst, bytes), B.CreateAdd(dst, bytes)));
+     setVar(o->OutSrcAddress, B.CreateSelect(back, B.CreateSub(src, bytes), B.CreateAdd(src, bytes)));
+     return true;
+diff --git a/src/main.cpp b/src/main.cpp
+index f9731ef..2400b1c 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -57,9 +57,18 @@ static void usage() {
+         "  --base <hex>         host address of image vaddr 0 (default 0x2b00000000: no plain constant of the game falls in it;\n"
+         "                       a multiple of 4 GB below 0x8000000000, so that it also fits a 39-bit address space; others are tried when it cannot be mapped)\n"
+ #endif
+-        "  --host <profile>     target features: armv8.2 | armv8.4 (default) | armv9\n"
++        "  --host <profile>     target features: armv8.2 | armv8.4 (default) | armv9; armv9 (the AYN Thor), or any profile with +rcpc-immo appended\n"
++        "                       (armv8.4+rcpc-immo), lets ordered accesses use ldapur/stlur. Never for the Galaxy S10: they are undefined there\n"
+         "  --no-multiblock      one basic block per unit (FEX default is multiblock; the game ships Multiblock=1)\n"
+-        "  --tso                lift with x86 TSO memory ordering (the game runs with it off)\n"
++        "  --tso=<level>        x86 memory ordering on the ARM target, off | mono | full | paranoid (default off; --tso alone is full):\n"
++        "                       mono: guest loads/stores are monotonic atomics (still ldr/str; the compiler may not hoist, forward or drop them);\n"
++        "                       full: acquire loads and release stores (ldapr/stlr) except RSP-based operands, push and pop, a barrier around rep movs/stos;\n"
++        "                       paranoid: full plus the stack, x87 and vector accesses (an oracle build, slow)\n"
++        "  --tso-ranges <file>  per-function levels: lines `[miss] +<hex>[-+<hex>] [off|mono|full|paranoid]` (no word: full; '#' comments). An address names\n"
++        "                       the function holding it, a range the functions starting in it; the last matching line wins\n"
++        "  --tso-unaligned=check|trap   an ordered 2/4/8-byte access tests its address and takes a plain access with a barrier when unaligned (check, the\n"
++        "                       default), or is emitted without the test (trap: the runtime must emulate the faulting instruction; nothing does yet)\n"
++        "  --lock-dmb           a full barrier after every lock-prefixed operation (diagnostic)\n"
+         "  --no-gap-units       do not lift code the entry unit does not reach as extra units\n"
+         "  --no-switch-tables   do not resolve jump tables (indirect jmps go through the dispatcher)\n"
+         "  --no-discovery       skip the search for code without an FDE (data pointers, branch targets outside every function)\n"
+@@ -178,6 +187,9 @@ static int recompRun(int argc, char** argv) {
+   uint64_t base = kDefaultLiftBase;  // see elf_image.h
+   bool scanOnly = false, nice = true, dump = false, noSecondary = false, noDiscovery = false;
+   CensusOptions co;
++  static TsoRanges tsoRanges;
++  std::string tsoRangesFile;
++  bool rcpcImmo = false, tsoAlignCheck = true, lockDmb = false;
+ #ifdef BB_RECOMP_LLVM
+   CompileOptions cc;
+   bool shardsSet = false, jobsSet = false;
+@@ -205,9 +217,19 @@ static int recompRun(int argc, char** argv) {
+     else if (is("--limit")) co.limit = strtoull(arg(), nullptr, 0);
+     else if (is("--every")) co.every = std::max<uint64_t>(1, strtoull(arg(), nullptr, 0));
+     else if (is("--base")) { base = strtoull(arg(), nullptr, 16); baseSet = true; }
+-    else if (is("--host")) co.lift.host = arg();
++    else if (is("--host")) {
++      co.lift.host = arg();
++      const std::string sfx = "+rcpc-immo";
++      if (co.lift.host.size() > sfx.size() && co.lift.host.compare(co.lift.host.size() - sfx.size(), sfx.size(), sfx) == 0) { co.lift.host.resize(co.lift.host.size() - sfx.size()); rcpcImmo = true; }
++      if (co.lift.host == "armv9") rcpcImmo = true;
++    }
+     else if (is("--no-multiblock")) co.lift.multiblock = false;
+-    else if (is("--tso")) co.lift.tso = true;
++    else if (is("--tso")) co.lift.tso = TsoLevel::Full;
++    else if (!strncmp(argv[i], "--tso=", 6)) { if (!parseTsoLevel(argv[i] + 6, co.lift.tso)) usageExit(); }
++    else if (is("--tso-ranges")) tsoRangesFile = arg();
++    else if (is("--tso-unaligned=check")) tsoAlignCheck = true;
++    else if (is("--tso-unaligned=trap")) tsoAlignCheck = false;
++    else if (is("--lock-dmb")) lockDmb = true;
+     else if (is("--no-gap-units")) co.lift.gapUnits = false;
+     else if (is("--no-switch-tables")) co.lift.switchTables = false;
+     else if (is("--no-secondary")) noSecondary = true;
+@@ -271,6 +293,33 @@ static int recompRun(int argc, char** argv) {
+     printf("%016" PRIx64 "\n", h);
+     return 0;
+   }
++#endif
++  if (!tsoRangesFile.empty()) {
++    std::string e;
++    tsoRanges = TsoRanges();
++    if (!tsoRanges.read(tsoRangesFile.c_str(), e)) { bbrError("--tso-ranges: %s", e.c_str()); return 1; }
++    co.lift.tsoRanges = &tsoRanges;
++    printf("memory ordering: default %s, %zu range lines from %s\n", tsoLevelName(co.lift.tso), tsoRanges.lines, tsoRangesFile.c_str());
++  }
++#ifdef BB_RECOMP_LLVM
++  cc.target.rcpcImmo = rcpcImmo; cc.tsoAlignCheck = tsoAlignCheck; cc.lockDmb = lockDmb;
++  if (!tsoRangesFile.empty()) cc.tsoRangesSha = bbrSha256OfFile(tsoRangesFile);
++#ifdef BB_RECOMP_PLAYER
++  {
++    // libbbaot.json names the ordering of a build that is not Off everywhere (an Off build's json is what it always was).
++    std::string x;
++    if (!co.lift.tsoAllOff() || lockDmb) {
++      x = "  \"tso\": " + jsonStr(tsoLevelName(co.lift.tso)) + ",\n";
++      if (!tsoRangesFile.empty()) x += "  \"tso_ranges_sha256\": " + jsonStr(cc.tsoRangesSha) + ",\n";
++      x += std::string("  \"tso_unaligned\": ") + jsonStr(tsoAlignCheck ? "check" : "trap") + ",\n";
++      if (lockDmb) x += "  \"lock_dmb\": true,\n";
++      x += "  \"target_features\": " + jsonStr(targetFeatures(cc.target)) + ",\n";
++    }
++    setAotJsonExtra(x);
++  }
++#endif
++#else
++  (void)rcpcImmo; (void)tsoAlignCheck; (void)lockDmb;
+ #endif
+   co.jobs = std::min(co.jobs, 22u); // 2 of 24 cores stay free on the dev PC
+ #ifndef _WIN32
+diff --git a/src/player.cpp b/src/player.cpp
+index 52bfba3..40ea6d6 100644
+--- a/src/player.cpp
++++ b/src/player.cpp
+@@ -121,6 +121,8 @@ void playerUsage() {
+         "  --variants <dir>   a variant catalog to use instead of the one next to the tool (--no-variants: none)\n"
+         "  --extra-entries <file>  addresses the app reported as missing native entries: the misses log of the phone (logs/aot-misses.log) as it is.\n"
+         "                     Each becomes an entry of the library; rebuild with this when the app says a native entry is missing\n"
++        "  --tso=<level>, --tso-ranges <file>, --tso-unaligned=check|trap, --lock-dmb, --host <profile>\n"
++        "                     memory ordering of the compiled code (off | mono | full | paranoid; default off) and the target profile: as bb-recomp --elf (see its usage)\n"
+         "  --keep-work        keep the work folder (<out>/work: the game image and the object files)\n"
+         "\n"
+         "It takes a few minutes and needs about 3 GB of free disk space while it works. Then copy the game folder (or just its aot folder,\n"
+@@ -180,7 +182,8 @@ int runPrepare(const std::string& game, const std::string& data, std::string& er
+ } // namespace
+ 
+ int playerMain(int argc, char** argv) {
+-  std::string gameArg, pkgsArg, outArg = "bb-recomp-out", variantsArg, jobs, memFraction, toolArg, extraArg;
++  std::string gameArg, pkgsArg, outArg = "bb-recomp-out", variantsArg, jobs, memFraction, toolArg, extraArg, tsoRangesArg, hostArg;
++  std::vector<std::string> passArgs; // options handed to the compile as they are (memory ordering)
+   bool keepWork = false, noVariants = false;
+   std::string checkOnly;
+   for (int i = 1; i < argc; ++i) {
+@@ -193,6 +196,9 @@ int playerMain(int argc, char** argv) {
+     else if (is("--mem-fraction")) memFraction = arg();
+     else if (is("--variants")) variantsArg = arg();
+     else if (is("--extra-entries")) extraArg = arg();
++    else if (is("--tso") || !strncmp(argv[i], "--tso=", 6) || !strncmp(argv[i], "--tso-unaligned=", 16) || is("--lock-dmb")) passArgs.push_back(argv[i]);
++    else if (is("--tso-ranges")) tsoRangesArg = arg();
++    else if (is("--host")) hostArg = arg();
+     else if (is("--no-variants")) noVariants = true;
+     else if (is("--keep-work")) keepWork = true;
+     else if (is("--pkg-tool")) toolArg = arg();
+@@ -327,6 +333,14 @@ int playerMain(int argc, char** argv) {
+     if (xec || !fs::is_regular_file(extra, xec)) { cleanup(); die("--extra-entries: cannot read " + extraArg); }
+     args.push_back("--extra-entries"); args.push_back(extra.string());
+   }
++  for (auto& a : passArgs) args.push_back(a);
++  if (!hostArg.empty()) { args.push_back("--host"); args.push_back(hostArg); }
++  if (!tsoRangesArg.empty()) {
++    std::error_code xec;
++    const fs::path rf = fs::absolute(tsoRangesArg, xec);
++    if (xec || !fs::is_regular_file(rf, xec)) { cleanup(); die("--tso-ranges: cannot read " + tsoRangesArg); }
++    args.push_back("--tso-ranges"); args.push_back(rf.string());
++  }
+   std::string variantNote = "none (this build has no variant support)", catalogHashHex;
+ #ifdef BBR_HAVE_VARIANTS
+   {

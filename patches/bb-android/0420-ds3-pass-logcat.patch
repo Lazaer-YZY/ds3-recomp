@@ -1,0 +1,114 @@
+From 1518ab237447a0a3421d43464b3c96d9c4994280 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Sat, 5 Dec 2026 07:54:21 +0700
+Subject: [PATCH] DS3 port (0420): DS3_PASS_LOGCAT=N, each pass of one frame in
+ N written to logcat (tag DS3PASS) under the profiler label from the recording
+ thread (diagnostic, off when unset)
+
+---
+ .../renderer_vulkan/vk_rasterizer.cpp         | 52 +++++++++++++++++++
+ .../renderer_vulkan/vk_rasterizer.h           |  4 ++
+ 2 files changed, 56 insertions(+)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index db66ac0..2ce6928 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -76,6 +76,9 @@
+ #include "video_core/texture_cache/texture_cache.h"
+ 
+ namespace Vulkan {
++namespace {
++u32 Ds3PassLogcatEvery(); // DS3 port (0420), defined beside Rasterizer::LogcatPass
++} // namespace
+ 
+ static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
+     // TODO(roamic): Add support for multiple viewports and geometry shaders when ViewportIndex
+@@ -4554,6 +4557,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+         if (Ds3PassAudit::On()) [[unlikely]] {
+             AuditPass(pipeline, state); // DS3 port (0256)
+         }
++        if (Ds3PassLogcatEvery() != 0) [[unlikely]] {
++            LogcatPass(pipeline, state); // DS3 port (0420)
++        }
+         // DS3 port (stage 2, DS3_LOAD_DONT_CARE): attachments this draw overwrites whole.
+         scheduler.SetPassOverwriteHint(OverwriteMask(pipeline, state, no_effect));
+         if (scheduler.BeginRendering(state, true)) {
+@@ -5009,6 +5015,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
+         if (Ds3PassAudit::On()) [[unlikely]] {
+             AuditPass(pipeline, state); // DS3 port (0256)
+         }
++        if (Ds3PassLogcatEvery() != 0) [[unlikely]] {
++            LogcatPass(pipeline, state); // DS3 port (0420)
++        }
+         if (scheduler.BeginRendering(state, true)) {
+             // DS3 port (DS3_HOIST_SEGMENT): as in DrawRecord.
+             EmitVertexBuffers();
+@@ -12593,6 +12602,49 @@ void Rasterizer::MarkPass(const GraphicsPipeline* pipeline, const RenderState& s
+     profiler->Mark(PassLabelKey(pipeline, state), [&] { return PassLabelText(pipeline, state); });
+ }
+ 
++namespace {
++/// DS3 port (0420): DS3_PASS_LOGCAT=N (0 or unset: off), read once.
++u32 Ds3PassLogcatEvery() {
++    static const u32 every = [] {
++        const char* env = std::getenv("DS3_PASS_LOGCAT");
++        return env ? u32(std::strtoul(env, nullptr, 10)) : 0u;
++    }();
++    return every;
++}
++using AndroidLogPrint = int (*)(int, const char*, const char*, ...);
++AndroidLogPrint Ds3AndroidLog() {
++    static const AndroidLogPrint fn = [] {
++        void* lib = dlopen("liblog.so", RTLD_NOW | RTLD_LOCAL);
++        return lib ? reinterpret_cast<AndroidLogPrint>(dlsym(lib, "__android_log_print")) : nullptr;
++    }();
++    return fn;
++}
++} // namespace
++
++void Rasterizer::LogcatPass(const GraphicsPipeline* pipeline, const RenderState& state) {
++    const u32 every = Ds3PassLogcatEvery();
++    if (every == 0 || !scheduler.WillBeginRendering(state)) {
++        return;
++    }
++    const u64 frame = BbStats::frame_number.load(std::memory_order_relaxed);
++    if (frame % every != 0) {
++        return;
++    }
++    if (!Ds3AndroidLog()) {
++        return;
++    }
++    // Written by the thread that records the pass (Scheduler::Record: a recorder worker when recording is threaded),
++    // where Turnip writes its TU_DEBUG=perf lines for the pass's draws: one thread's lines are in recording order.
++    std::array<char, 224> text{};
++    std::snprintf(text.data(), text.size(), "frame %llu pass %ux%u targets %u depth %d stencil %d: %s",
++                  (unsigned long long)frame, unsigned(state.width), unsigned(state.height),
++                  unsigned(state.num_color_attachments), state.depth_stencil_attachment.has_depth ? 1 : 0,
++                  state.depth_stencil_attachment.has_stencil ? 1 : 0, PassLabelText(pipeline, state).c_str());
++    scheduler.Record([text](vk::CommandBuffer) {
++        Ds3AndroidLog()(4 /* ANDROID_LOG_INFO */, "DS3PASS", "%s", text.data());
++    });
++}
++
+ void Rasterizer::AuditPass(const GraphicsPipeline* pipeline, const RenderState& state) {
+     // DS3 port (0256, DS3_PASS_AUDIT; vk_ds3_pass_audit.h): the pass about to begin, under the GPU
+     // profiler's label, with its targets' formats (the bytes its load-op clears write).
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 9b785c5..317e9e5 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -499,6 +499,10 @@ private:
+     u64 PassLabelKey(const GraphicsPipeline* pipeline, const RenderState& state);
+     std::string PassLabelText(const GraphicsPipeline* pipeline, const RenderState& state);
+     void AuditPass(const GraphicsPipeline* pipeline, const RenderState& state);
++    /// DS3 port (0420, DS3_PASS_LOGCAT=N): the pass about to begin written to logcat (tag DS3PASS) under the GPU
++    /// profiler's label, for every pass of one frame in N, so Turnip's TU_DEBUG=perf lines (LRZ) fall between
++    /// named passes. Off (one cached test) when unset.
++    void LogcatPass(const GraphicsPipeline* pipeline, const RenderState& state);
+     void AuditDraw();
+     void BindVertexBuffers(const GraphicsPipeline* pipeline,
+                            const PreparedDraw* prepared = nullptr);
+-- 
+2.43.0
+

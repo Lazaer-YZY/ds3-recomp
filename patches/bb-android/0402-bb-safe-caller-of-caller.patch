@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Wed, 02 Dec 2026 12:00:00 +0800
+Subject: [PATCH] DS3 port (0402, heat lane, issue #20): no __builtin_return_address(1) in the renderer. It reads
+ the caller's frame record through x29 unchecked; without frame pointers (build class "lto", 0400) x29 is a
+ plain register there and Scheduler::EndRendering faulted at 0xa during the level load on every launch.
+ New gpu/shim/bbport_frames.h: BbFrames::CallerOfCaller follows one frame record only inside this thread's
+ stack, else nullptr. Used for the pass-end callers (BB_FRAME_STATS) and the write-watch callers
+ (DS3_GPU_WRITE_WATCH). With frame pointers (the default build) the result is unchanged.
+
+---
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -16,6 +16,7 @@
+ #include "bbport_guest_memory.h"
+ #include "bbport_uma.h"
+ #include "bbport_tex_home.h"
++#include "bbport_frames.h" // DS3 port (0402)
+ #include "game_profile.h"
+ #include "bblayer_gpu_memory.h"
+ #include "bblayer_write_traps.h"
+@@ -1914,7 +1915,8 @@
+         // binding passes here: shader buffers, the copy-shader HLE, DMA_DATA, image tails).
+         if (WatchOverlaps(device_addr, device_addr + size)) [[unlikely]] {
+             NoteWatchedWrite(device_addr, size, scheduler.CurrentTick(),
+-                             __builtin_return_address(0), __builtin_return_address(1));
++                             __builtin_return_address(0),
++                             BbFrames::CallerOfCaller(__builtin_frame_address(0))); // DS3 port (0402)
+         }
+     }
+     // DS3 port (device-lost diagnosis): every request of 64 MiB or more (the rasterizer's
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -19,6 +19,7 @@
+ #include "bbport_cpu.h"
+ #include "bbport_wait.h"
+ #include "bbport_cpu_relief.h" // DS3 port (0374)
++#include "bbport_frames.h"     // DS3 port (0402)
+ #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+ #include "bbport_toggles.h"
+ #include "ds3_perdraw.h"
+@@ -518,8 +519,10 @@
+         pass_end_caller = __builtin_return_address(0);
+     }
+     if (count_passes) {
+-        // DS3 port (BB_FRAME_STATS): who ended it, two frames up (the build keeps frame pointers).
+-        pass_end_by = {__builtin_return_address(0), __builtin_return_address(1)};
++        // DS3 port (BB_FRAME_STATS): who ended it, two frames up. DS3 port (0402): the second through
++        // BbFrames::CallerOfCaller, not __builtin_return_address(1), which faults when the caller has no
++        // frame pointer (renderer build class "lto", 0400: SIGSEGV at 0xa here on every launch).
++        pass_end_by = {__builtin_return_address(0), BbFrames::CallerOfCaller(__builtin_frame_address(0))};
+     }
+     CarrySuspend(true);
+     is_rendering = false;
+diff --git a/gpu/shim/bbport_frames.h b/gpu/shim/bbport_frames.h
+new file mode 100644
+--- /dev/null
++++ b/gpu/shim/bbport_frames.h
+@@ -0,0 +1,70 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// bbport (DS3 port, 0402): the caller's caller, without trusting frame pointers.
++//
++// __builtin_return_address(1) loads the caller's frame record through the saved x29 (rbp on x86-64) with no
++// check. That is only valid when every caller keeps frame pointers. In the renderer build class "lto" (0400,
++// -fomit-frame-pointer) x29 is an ordinary register in the caller, so the load reads whatever it held: APK 0400
++// faulted in Scheduler::EndRendering at address 0xa (x29 was 0x2) on the draw-pipe thread, every launch.
++// CallerOfCaller(__builtin_frame_address(0)) follows the one record only when the saved frame pointer is
++// 16-byte aligned, above the current frame and inside this thread's stack (bounds read once per thread), and
++// returns nullptr otherwise. With frame pointers it returns exactly what __builtin_return_address(1) did;
++// without them it may return a stale stack word, but it never faults. Only for diagnostics (pass-end
++// callers, write-watch callers).
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#if defined(__linux__) || defined(__ANDROID__)
++#include <pthread.h>
++#endif
++
++namespace BbFrames {
++
++inline bool ThreadStack(std::uintptr_t& lo, std::uintptr_t& hi) {
++#if defined(__linux__) || defined(__ANDROID__)
++    thread_local std::uintptr_t t_lo = 0, t_hi = 0;
++    thread_local bool t_read = false;
++    if (!t_read) [[unlikely]] {
++        t_read = true;
++        pthread_attr_t attr;
++        if (pthread_getattr_np(pthread_self(), &attr) == 0) {
++            void* base = nullptr;
++            std::size_t size = 0;
++            if (pthread_attr_getstack(&attr, &base, &size) == 0 && base && size) {
++                t_lo = reinterpret_cast<std::uintptr_t>(base);
++                t_hi = t_lo + size;
++            }
++            pthread_attr_destroy(&attr);
++        }
++    }
++    lo = t_lo;
++    hi = t_hi;
++    return hi != 0;
++#else
++    lo = hi = 0;
++    return false;
++#endif
++}
++
++/// `frame` must be __builtin_frame_address(0) of the function that wants its caller's return address.
++inline const void* CallerOfCaller(const void* frame) {
++    std::uintptr_t lo, hi;
++    const auto own = reinterpret_cast<std::uintptr_t>(frame);
++    if (!ThreadStack(lo, hi) || own < lo || own + 16 > hi) {
++        return nullptr;
++    }
++    const auto next = *reinterpret_cast<const std::uintptr_t*>(own); // the caller's saved frame pointer
++    if ((next & 15) != 0 || next <= own || next + 16 > hi) {
++        return nullptr;
++    }
++    std::uintptr_t ret = reinterpret_cast<const std::uintptr_t*>(next)[1];
++#if defined(__aarch64__)
++    // Strip a return-address signature, as __builtin_return_address does (xpaclri is a NOP before ARMv8.3).
++    register std::uintptr_t x30 asm("x30") = ret;
++    asm("xpaclri" : "+r"(x30));
++    ret = x30;
++#endif
++    return reinterpret_cast<const void*>(ret);
++}
++
++} // namespace BbFrames

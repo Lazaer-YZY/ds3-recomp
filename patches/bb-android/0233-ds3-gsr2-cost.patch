@@ -1,0 +1,915 @@
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index 7a12873..6a4fe47 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -148,6 +148,8 @@ add_host_shader(ds3_motion.comp ds3_motion_debug_comp DEBUG_VIEW=1)
+ add_host_shader(gsr2_upscale.comp gsr2_upscale_ds3_comp DS3_OUTPUT=1)
+ # DS3 port (0218): the same pass as a fragment shader into colour attachments (DS3_UPSCALE_FRAG=1).
+ add_host_shader_stage(gsr2_upscale.comp gsr2_upscale_ds3_frag frag DS3_OUTPUT=1 DS3_FRAGMENT=1)
++# DS3 port (0233): its float16 variant (DS3_GSR2_FP16=1).
++add_host_shader_stage(gsr2_upscale.comp gsr2_upscale_ds3_h_frag frag DS3_OUTPUT=1 DS3_FRAGMENT=1 DS3_FP16=1)
+ # DS3 port (0211): GSR 2's convert pass taking the DS3 motion pass's history rejection as its depth clip.
+ add_host_shader(gsr2_convert.comp gsr2_convert_ds3_comp DS3_REJECT=1)
+ # DS3 port (0213): the reactive mask of blended effects (vk_ds3_temporal.cpp).
+diff --git a/gpu/shadps4/video_core/host_shaders/gsr2_upscale.comp b/gpu/shadps4/video_core/host_shaders/gsr2_upscale.comp
+index c99be14..56a31c6 100644
+--- a/gpu/shadps4/video_core/host_shaders/gsr2_upscale.comp
++++ b/gpu/shadps4/video_core/host_shaders/gsr2_upscale.comp
+@@ -21,6 +21,56 @@
+ // drawn as a full-screen triangle (fs_tri.vert) into two colour attachments instead of two storage images:
+ // location 0 the RGBA8 output, location 1 the RGBA16F history. The pixel is gl_FragCoord's (render area and
+ // viewport the output's size: every pixel once, no bounds check needed); the arithmetic is unchanged.
++// DS3 port (0233): the pass's GPU cost (the S10's whole view upscale was 7.9 ms).
++//  - The history's fourth channel is always 0: both images are cleared to 0 whenever the history starts (vk_gsr2.cpp,
++//    `clear`, the first frame and every reset), and every frame stores Wfactor there, which is clamp(|that channel|)
++//    of what it read, so 0 again; nothing else writes the history. Wfactor is the constant 0 now, and with the
++//    Catmull-Rom filter (historyFilter 1) the single bilinear history fetch, which only fed that channel, is gone
++//    (the bilinear mode keeps it for its colour). The same pixels.
++//  - DS3_FP16 (the fragment variant; vk_gsr2.cpp, DS3_GSR2_FP16=1): the decoded colours, the colour box's weights and
++//    bounds, the history's fetches and Catmull-Rom filter, the history clamp and the YCoCg maths in mediump (16-bit on
++//    Turnip: its RelaxedPrecision ALU is lowered to float16). Highp stay: the coordinates (Hruv, Jitteruv, PrevUV,
++//    srcpos, the Catmull-Rom positions), the motion, the samples' offsets and the Lanczos weights and their sums (where
++//    the weights nearly cancel, float16 there gave outliers of up to 89/255 on lavapipe), the box's mean and variance
++//    sums (they cancel too), the blend factors.
++//  - The specialization constant HistoryUnorm (DS3_GSR2_HISTORY_FMT=a2b10g10r10, fragment pass only): the history in
++//    A2B10G10R10 unorm (4 bytes a pixel instead of 8). It holds YCoCg, so it is stored affinely in 0..1: Y from
++//    -0.0625..0.5625, Co and Cg from -0.3125..0.3125 (the convert pass's tonemapped LDR colour has Y <= 0.5 and
++//    |Co|, |Cg| <= 0.25; the colour box adds 0.05), decoded after the filter (an affine map commutes with the
++//    bilinear and Catmull-Rom weights, which are normalised). A step of 0.6 / 1023 against float16's 0.5 / 2048.
++
++#ifdef DS3_FP16
++precision highp float; // (the defaults already; stated, as glslang asks once mediump appears)
++precision highp int;
++#define MP mediump
++#else
++#define MP
++#endif
++
++// 0233: a mediump value taken on in highp, and a highp one in mediump (identities without DS3_FP16).
++vec3 Highp(MP vec3 value)
++{
++    return value;
++}
++
++MP float Mediump(float value)
++{
++    return value;
++}
++
++// 0233: the history's encoding (HistoryUnorm 0: as computed, RGBA16F).
++layout(constant_id = 0) const uint HistoryUnorm = 0u;
++const vec3 HistoryBias = vec3(0.1, 0.5, 0.5);
++
++MP vec3 DecodeHistory(MP vec3 stored)
++{
++    return HistoryUnorm != 0u ? (stored - HistoryBias) * 0.625 : stored;
++}
++
++MP vec3 EncodeHistory(MP vec3 color)
++{
++    return HistoryUnorm != 0u ? color * 1.6 + HistoryBias : color;
++}
+ 
+ float FastLanczos(float base)
+ {
+@@ -30,7 +80,7 @@ float FastLanczos(float base)
+ 	return y_temp * y2;
+ }
+ 
+-vec3 DecodeColor(uint sample32)
++MP vec3 DecodeColor(uint sample32)
+ {
+ 	uint x11 = sample32 >> 21u;
+ 	uint y11 = sample32 & (2047u << 10u);
+@@ -46,13 +96,14 @@ vec3 DecodeColor(uint sample32)
+ #ifndef DS3_FRAGMENT
+ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+ #endif
+-layout(binding = 0) uniform sampler2D PrevHistoryOutput;
++// (0233: DS3_FP16: the history and the input colour's alpha fetched as mediump.)
++layout(binding = 0) uniform MP sampler2D PrevHistoryOutput;
+ layout(binding = 1) uniform sampler2D MotionDepthClipAlphaBuffer;
+ layout(binding = 2) uniform usampler2D YCoCgColor;
+ #ifdef DS3_FRAGMENT
+ layout(location = 0) out vec4 SceneColorOutput;
+ layout(location = 1) out vec4 HistoryOutput;
+-layout(binding = 5) uniform sampler2D InputColor;
++layout(binding = 5) uniform MP sampler2D InputColor;
+ #elif defined(DS3_OUTPUT)
+ layout(binding = 3, rgba8) uniform writeonly image2D SceneColorOutput;
+ layout(binding = 5) uniform sampler2D InputColor;
+@@ -81,7 +132,8 @@ layout(push_constant) uniform Params
+ // bbport: the previous output through a Catmull-Rom kernel, the 9-tap form collapsed to 5 bilinear
+ // fetches (Jimenez, "Filmic SMAA"; the corner taps are dropped and the weights renormalised).
+ // PrevHistoryOutput must have a linear sampler. Ringing is left to the color box clamp in main().
+-vec3 SampleHistoryCatmullRom(vec2 uv)
++// (0233: DS3_FP16: the weights and the sum in mediump; the positions highp.)
++MP vec3 SampleHistoryCatmullRom(vec2 uv)
+ {
+     vec2 size = vec2(textureSize(PrevHistoryOutput, 0));
+     vec2 pos = uv * size;
+@@ -89,20 +141,20 @@ vec3 SampleHistoryCatmullRom(vec2 uv)
+     vec2 f = pos - center;
+     vec2 f2 = f * f;
+     vec2 f3 = f2 * f;
+-    vec2 w0 = -0.5 * f3 + f2 - 0.5 * f;
++    MP vec2 w0 = -0.5 * f3 + f2 - 0.5 * f;
+     vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+     vec2 w2 = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
+-    vec2 w3 = 0.5 * f3 - 0.5 * f2;
+-    vec2 w12 = w1 + w2;
+-    vec2 tc12 = (center + w2 / w12) / size;
++    MP vec2 w3 = 0.5 * f3 - 0.5 * f2;
++    MP vec2 w12 = w1 + w2;
++    vec2 tc12 = (center + w2 / (w1 + w2)) / size;
+     vec2 tc0 = (center - 1.0) / size;
+     vec2 tc3 = (center + 2.0) / size;
+-    vec3 c = textureLod(PrevHistoryOutput, vec2(tc12.x, tc0.y), 0.0).xyz * (w12.x * w0.y)
++    MP vec3 c = textureLod(PrevHistoryOutput, vec2(tc12.x, tc0.y), 0.0).xyz * (w12.x * w0.y)
+            + textureLod(PrevHistoryOutput, vec2(tc0.x, tc12.y), 0.0).xyz * (w0.x * w12.y)
+            + textureLod(PrevHistoryOutput, vec2(tc12.x, tc12.y), 0.0).xyz * (w12.x * w12.y)
+            + textureLod(PrevHistoryOutput, vec2(tc3.x, tc12.y), 0.0).xyz * (w3.x * w12.y)
+            + textureLod(PrevHistoryOutput, vec2(tc12.x, tc3.y), 0.0).xyz * (w12.x * w3.y);
+-    float wsum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
++    MP float wsum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+     return c / wsum;
+ }
+ 
+@@ -136,10 +188,15 @@ void main()
+     float depthfactor = mda.z;
+     float ColorMax = mda.w;
+ 
+-    vec4 History = textureLod(PrevHistoryOutput, PrevUV, 0.0);
+-    vec3 HistoryColor = params.historyFilter != 0u ? SampleHistoryCatmullRom(PrevUV) : History.xyz;
+-    float Historyw = History.w;
+-    float Wfactor = clamp(abs(Historyw), 0.0, 1.0);
++    // DS3 port (0233): the history's fourth channel is always 0 (above): no fetch for it, Wfactor the constant 0.
++    MP vec3 HistoryColor;
++    if (params.historyFilter != 0u) {
++        HistoryColor = SampleHistoryCatmullRom(PrevUV);
++    } else {
++        HistoryColor = textureLod(PrevHistoryOutput, PrevUV, 0.0).xyz;
++    }
++    HistoryColor = DecodeHistory(HistoryColor);
++    const float Wfactor = 0.0;
+ 
+     /////upsample and compute box
+     vec4 Upsampledcw = vec4(0.0);
+@@ -149,7 +206,7 @@ void main()
+     float biasfactor = max(0.25f * depthfactor, kernelfactor);
+     float kernelbias = mix(biasmax, biasmin, biasfactor);
+     float motion_viewport_len = length(Motion * HistoryInfoViewportSize);
+-    float curvebias = mix(-2.0, -3.0, clamp(motion_viewport_len * 0.02, 0.0, 1.0));
++    MP float curvebias = mix(-2.0, -3.0, clamp(motion_viewport_len * 0.02, 0.0, 1.0));
+ 
+     vec3 rectboxcenter = vec3(0.0);
+     vec3 rectboxvar = vec3(0.0);
+@@ -182,145 +239,145 @@ void main()
+ 		topRight.x = btmRight.y;
+ 	}
+ 
+-    vec3 rectboxmin;
+-    vec3 rectboxmax;
++    MP vec3 rectboxmin;
++    MP vec3 rectboxmax;
+     {
+-        vec3 samplecolor = DecodeColor(bottomLeft.y);
++        MP vec3 samplecolor = DecodeColor(bottomLeft.y);
+         vec2 baseoffset = srcpos_srcOutputPos + vec2(0.0, 1.0);
+         float baseoffset_dot = dot(baseoffset, baseoffset);
+         float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
+         float weight = FastLanczos(base);
+         Upsampledcw += vec4(samplecolor * weight, weight);
+-        float boxweight = exp(baseoffset_dot * curvebias);
++        MP float boxweight = exp(Mediump(baseoffset_dot) * curvebias);
+         rectboxmin = samplecolor;
+         rectboxmax = samplecolor;
+-        vec3 wsample = samplecolor * boxweight;
++        vec3 wsample = Highp(samplecolor) * boxweight;
+         rectboxcenter += wsample;
+-        rectboxvar += (samplecolor * wsample);
++        rectboxvar += (Highp(samplecolor) * wsample);
+         rectboxweight += boxweight;
+     }
+     {
+-        vec3 samplecolor = DecodeColor(topRight.x);
++        MP vec3 samplecolor = DecodeColor(topRight.x);
+         vec2 baseoffset = srcpos_srcOutputPos + vec2(1.0, 0.0);
+         float baseoffset_dot = dot(baseoffset, baseoffset);
+         float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
+         float weight = FastLanczos(base);
+         Upsampledcw += vec4(samplecolor * weight, weight);
+-        float boxweight = exp(baseoffset_dot * curvebias);
++        MP float boxweight = exp(Mediump(baseoffset_dot) * curvebias);
+         rectboxmin = min(rectboxmin, samplecolor);
+         rectboxmax = max(rectboxmax, samplecolor);
+-        vec3 wsample = samplecolor * boxweight;
++        vec3 wsample = Highp(samplecolor) * boxweight;
+         rectboxcenter += wsample;
+-        rectboxvar += (samplecolor * wsample);
++        rectboxvar += (Highp(samplecolor) * wsample);
+         rectboxweight += boxweight;
+     }
+     {
+-        vec3 samplecolor = DecodeColor(topleft.x);
++        MP vec3 samplecolor = DecodeColor(topleft.x);
+         vec2 baseoffset = srcpos_srcOutputPos + vec2(-1.0, 0.0);
+         float baseoffset_dot = dot(baseoffset, baseoffset);
+         float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
+         float weight = FastLanczos(base);
+         Upsampledcw += vec4(samplecolor * weight, weight);
+-        float boxweight = exp(baseoffset_dot * curvebias);
++        MP float boxweight = exp(Mediump(baseoffset_dot) * curvebias);
+         rectboxmin = min(rectboxmin, samplecolor);
+         rectboxmax = max(rectboxmax, samplecolor);
+-        vec3 wsample = samplecolor * boxweight;
++        vec3 wsample = Highp(samplecolor) * boxweight;
+         rectboxcenter += wsample;
+-        rectboxvar += (samplecolor * wsample);
++        rectboxvar += (Highp(samplecolor) * wsample);
+         rectboxweight += boxweight;
+     }
+     {
+-        vec3 samplecolor = DecodeColor(topleft.y);
++        MP vec3 samplecolor = DecodeColor(topleft.y);
+         vec2 baseoffset = srcpos_srcOutputPos;
+         float baseoffset_dot = dot(baseoffset, baseoffset);
+         float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
+         float weight = FastLanczos(base);
+         Upsampledcw += vec4(samplecolor * weight, weight);
+-        float boxweight = exp(baseoffset_dot * curvebias);
++        MP float boxweight = exp(Mediump(baseoffset_dot) * curvebias);
+         rectboxmin = min(rectboxmin, samplecolor);
+         rectboxmax = max(rectboxmax, samplecolor);
+-        vec3 wsample = samplecolor * boxweight;
++        vec3 wsample = Highp(samplecolor) * boxweight;
+         rectboxcenter += wsample;
+-        rectboxvar += (samplecolor * wsample);
++        rectboxvar += (Highp(samplecolor) * wsample);
+         rectboxweight += boxweight;
+     }
+     {
+-        vec3 samplecolor = DecodeColor(topleft.z);
++        MP vec3 samplecolor = DecodeColor(topleft.z);
+         vec2 baseoffset = srcpos_srcOutputPos + vec2(0.0, -1.0);
+         float baseoffset_dot = dot(baseoffset, baseoffset);
+         float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
+         float weight = FastLanczos(base);
+         Upsampledcw += vec4(samplecolor * weight, weight);
+-        float boxweight = exp(baseoffset_dot * curvebias);
++        MP float boxweight = exp(Mediump(baseoffset_dot) * curvebias);
+         rectboxmin = min(rectboxmin, samplecolor);
+         rectboxmax = max(rectboxmax, samplecolor);
+-        vec3 wsample = samplecolor * boxweight;
++        vec3 wsample = Highp(samplecolor) * boxweight;
+         rectboxcenter += wsample;
+-        rectboxvar += (samplecolor * wsample);
++        rectboxvar += (Highp(samplecolor) * wsample);
+         rectboxweight += boxweight;
+     }
+ 
+     if (sameCameraFrmNum!=0u)
+     {
+         {
+-            vec3 samplecolor = DecodeColor(btmRight);
++            MP vec3 samplecolor = DecodeColor(btmRight);
+             vec2 baseoffset = srcpos_srcOutputPos + vec2(1.0, 1.0);
+             float baseoffset_dot = dot(baseoffset, baseoffset);
+             float base = clamp(baseoffset_dot * kernelbias2, 0.0, 1.0);
+             float weight = FastLanczos(base);
+             Upsampledcw += vec4(samplecolor * weight, weight);
+-            float boxweight = exp(baseoffset_dot * curvebias);
++            MP float boxweight = exp(Mediump(baseoffset_dot) * curvebias);
+             rectboxmin = min(rectboxmin, samplecolor);
+             rectboxmax = max(rectboxmax, samplecolor);
+-            vec3 wsample = samplecolor * boxweight;
++            vec3 wsample = Highp(samplecolor) * boxweight;
+             rectboxcenter += wsample;
+-            rectboxvar += (samplecolor * wsample);
++            rectboxvar += (Highp(samplecolor) * wsample);
+             rectboxweight += boxweight;
+         }
+         {
+-            vec3 samplecolor = DecodeColor(bottomLeft.x);
++            MP vec3 samplecolor = DecodeColor(bottomLeft.x);
+             vec2 baseoffset = srcpos_srcOutputPos + vec2(-1.0, 1.0);
+             float baseoffset_dot = dot(baseoffset, baseoffset);
+             float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
+             float weight = FastLanczos(base);
+             Upsampledcw += vec4(samplecolor * weight, weight);
+-            float boxweight = exp(baseoffset_dot * curvebias);
++            MP float boxweight = exp(Mediump(baseoffset_dot) * curvebias);
+             rectboxmin = min(rectboxmin, samplecolor);
+             rectboxmax = max(rectboxmax, samplecolor);
+-            vec3 wsample = samplecolor * boxweight;
++            vec3 wsample = Highp(samplecolor) * boxweight;
+             rectboxcenter += wsample;
+-            rectboxvar += (samplecolor * wsample);
++            rectboxvar += (Highp(samplecolor) * wsample);
+             rectboxweight += boxweight;
+         }
+         {
+-            vec3 samplecolor = DecodeColor(topRight.y);
++            MP vec3 samplecolor = DecodeColor(topRight.y);
+             vec2 baseoffset = srcpos_srcOutputPos + vec2(1.0, -1.0);
+             float baseoffset_dot = dot(baseoffset, baseoffset);
+             float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
+             float weight = FastLanczos(base);
+             Upsampledcw += vec4(samplecolor * weight, weight);
+-            float boxweight = exp(baseoffset_dot * curvebias);
++            MP float boxweight = exp(Mediump(baseoffset_dot) * curvebias);
+             rectboxmin = min(rectboxmin, samplecolor);
+             rectboxmax = max(rectboxmax, samplecolor);
+-            vec3 wsample = samplecolor * boxweight;
++            vec3 wsample = Highp(samplecolor) * boxweight;
+             rectboxcenter += wsample;
+-            rectboxvar += (samplecolor * wsample);
++            rectboxvar += (Highp(samplecolor) * wsample);
+             rectboxweight += boxweight;
+         }
+ 
+         {
+-            vec3 samplecolor = DecodeColor(topleft.w);
++            MP vec3 samplecolor = DecodeColor(topleft.w);
+             vec2 baseoffset = srcpos_srcOutputPos + vec2(-1.0, -1.0);
+             float baseoffset_dot = dot(baseoffset, baseoffset);
+             float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
+             float weight = FastLanczos(base);
+             Upsampledcw += vec4(samplecolor * weight, weight);
+-            float boxweight = exp(baseoffset_dot * curvebias);
++            MP float boxweight = exp(Mediump(baseoffset_dot) * curvebias);
+             rectboxmin = min(rectboxmin, samplecolor);
+             rectboxmax = max(rectboxmax, samplecolor);
+-            vec3 wsample = samplecolor * boxweight;
++            vec3 wsample = Highp(samplecolor) * boxweight;
+             rectboxcenter += wsample;
+-            rectboxvar += (samplecolor * wsample);
++            rectboxvar += (Highp(samplecolor) * wsample);
+             rectboxweight += boxweight;
+         }
+     }
+@@ -349,7 +406,7 @@ void main()
+     rectboxmax = min(rectboxmax, boxmax);
+     rectboxmin = max(rectboxmin, boxmin);
+ 
+-    vec3 clampedcolor = clamp(HistoryColor, rectboxmin, rectboxmax);
++    MP vec3 clampedcolor = clamp(HistoryColor, rectboxmin, rectboxmax);
+     float startLerpValue = params.MinLerpContribution; //params.MinLerpContribution; //MinLerpContribution;
+     if ((abs(mda.x) + abs(mda.y)) > 0.000001) startLerpValue = 0.0;
+ 	float lerpcontribution = (any(greaterThan(rectboxmin, HistoryColor)) || any(greaterThan(HistoryColor, rectboxmax))) ? startLerpValue : 1.0f;
+@@ -364,19 +421,19 @@ void main()
+     Upsampledcw.xyz = mix(HistoryColor, Upsampledcw.xyz, alpha);
+     
+ #ifdef DS3_FRAGMENT
+-    HistoryOutput = vec4(Upsampledcw.xyz, Wfactor);
++    HistoryOutput = vec4(EncodeHistory(Upsampledcw.xyz), Wfactor);
+ #else
+-    imageStore(HistoryOutput, ivec2(OutputPixel), vec4(Upsampledcw.xyz, Wfactor));
++    imageStore(HistoryOutput, ivec2(OutputPixel), vec4(EncodeHistory(Upsampledcw.xyz), Wfactor));
+ #endif
+ 
+     ////ycocg to rgb
+-    float x_z = Upsampledcw.x - Upsampledcw.z;
++    MP float x_z = Upsampledcw.x - Upsampledcw.z;
+     Upsampledcw.xyz = vec3(
+         clamp(x_z + Upsampledcw.y, 0.0, 1.0),
+         clamp(Upsampledcw.x + Upsampledcw.z, 0.0, 1.0),
+         clamp(x_z - Upsampledcw.y, 0.0, 1.0));
+ 
+-    float compMax = max(Upsampledcw.x, Upsampledcw.y);
++    MP float compMax = max(Upsampledcw.x, Upsampledcw.y);
+     compMax = clamp(max(compMax, Upsampledcw.z), 0.0f, 1.0f);
+     float scale = params.preExposure /  ((1.0f + 600.0f / 65504.0f) - compMax);
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
+index 9416813..c899863 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
+@@ -77,14 +77,15 @@ float Halton(u32 index, u32 base) {
+     return result;
+ }
+ 
+-/// 0205: the jitter's phases for a view of `width` (DS3_JITTER_PHASES overrides).
++/// 0205: the jitter's phases for a view of `width` (DS3_JITTER_PHASES overrides). DS3 port (0233): over the width
++/// GSR 2 accumulates at (Gsr2Size: 1920, or DS3_GSR2_SCALE's).
+ u32 JitterPhasesFor(u32 width) {
+     static const u32 forced = [] {
+         const char* env = std::getenv("DS3_JITTER_PHASES");
+         const unsigned long value = env && env[0] ? std::strtoul(env, nullptr, 10) : 0ul;
+         return value >= 1 && value <= 1024 ? u32(value) : 0u;
+     }();
+-    return forced ? forced : Motion::JitterPhases(width, 1920);
++    return forced ? forced : Motion::JitterPhases(width, Ds3Temporal::Gsr2Size(width, 1920, 1080)[0]);
+ }
+ 
+ /// The field of view, near and far plane of a camera, from its clip rows (diagnostics).
+@@ -736,6 +737,35 @@ bool Ds3Temporal::Gsr2Fragment() const noexcept {
+     return gsr2 && gsr2->Fragment();
+ }
+ 
++std::array<u32, 2> Ds3Temporal::Gsr2Size(u32 w, u32 dw, u32 dh) noexcept {
++    // DS3 port (0233): DS3_GSR2_SCALE=<lines> (vk_ds3_temporal.h).
++    static const u32 lines = [] {
++        const char* env = std::getenv("DS3_GSR2_SCALE");
++        if (!env || !env[0]) {
++            return 0u;
++        }
++        const unsigned long value = std::strtoul(env, nullptr, 10);
++        if (value < 144 || value >= 1080) {
++            std::printf("View upscale: DS3_GSR2_SCALE=%s is not a height from 144 to 1079: GSR 2 at the display's "
++                        "size\n",
++                        env);
++            return 0u;
++        }
++        std::printf("View upscale: DS3_GSR2_SCALE=%lu: GSR 2 accumulates at %lu lines (output and history), then RCAS "
++                    "over the linear stretch (a linear blit at sharpness 0) takes it to the display, before the HUD\n",
++                    value, value);
++        return u32(value);
++    }();
++    if (!lines || !dh || lines >= dh) {
++        return {dw, dh};
++    }
++    const u32 width = ((dw * lines + dh / 2) / dh) & ~1u;
++    if (w >= width) {
++        return {dw, dh}; // (a view this wide gains nothing from it)
++    }
++    return {width, lines};
++}
++
+ bool Ds3Temporal::RecordGsr2(vk::ImageView color, vk::ImageView depth, u32 w, u32 h, vk::ImageView output,
+                              vk::Image output_image, u32 ow, u32 oh, const Reprojection& r, bool reset,
+                              bool fragment) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
+index 2c88551..3948c7b 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
+@@ -155,6 +155,13 @@ public:
+     /// 0218: GSR 2's upscale pass can go through a render pass (DS3_UPSCALE_FRAG=1 and its pipeline made; after
+     /// Gsr2Ready).
+     [[nodiscard]] bool Gsr2Fragment() const noexcept;
++    /// DS3 port (0233): the size GSR 2 accumulates at (its output and history) for a view `w` pixels wide shown on a
++    /// dw x dh display: the display's (the default), or with DS3_GSR2_SCALE=<lines> (read once; e.g. 720: 1280x720,
++    /// 810: 1440x810, 900: 1600x900) that height at the display's aspect, when it is below the display's and the view
++    /// is narrower than it. The rasterizer then takes GSR 2's output to the display by RCAS over the linear stretch
++    /// (Ds3Upscaler::RecordStretchIntermediate; a linear blit at sharpness 0), before the HUD is drawn at the
++    /// display's size. The jitter's phases follow this size (EndFrame).
++    [[nodiscard]] static std::array<u32, 2> Gsr2Size(u32 w, u32 dw, u32 dh) noexcept;
+ 
+     /// A G-buffer draw's camera: the frame's first one is the frame's camera (DS3_CAMERA_LOG: later ones that
+     /// differ are counted).
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.cpp
+index d910cc1..cf11acf 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.cpp
+@@ -363,8 +363,8 @@ void Ds3Upscaler::RecordSharpenFragment(vk::ImageView source, u32 w, u32 h, vk::
+     scheduler.GetDynamicState().Invalidate();
+ }
+ 
+-void Ds3Upscaler::EnsureFragmentIntermediate(u32 width, u32 height) {
+-    if (frag_intermediate && width == frag_width && height == frag_height) {
++void Ds3Upscaler::EnsureFragmentIntermediate(u32 width, u32 height, bool blit_source) {
++    if (frag_intermediate && width == frag_width && height == frag_height && (!blit_source || frag_blit)) {
+         return;
+     }
+     if (frag_intermediate) {
+@@ -380,9 +380,11 @@ void Ds3Upscaler::EnsureFragmentIntermediate(u32 width, u32 height) {
+         .arrayLayers = 1,
+         .samples = vk::SampleCountFlagBits::e1,
+         .tiling = vk::ImageTiling::eOptimal,
+-        .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled,
++        .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled |
++                 (blit_source ? vk::ImageUsageFlagBits::eTransferSrc : vk::ImageUsageFlags{}),
+         .initialLayout = vk::ImageLayout::eUndefined,
+     });
++    frag_blit = blit_source;
+     SetObjectName(instance.GetDevice(), static_cast<vk::Image>(frag_intermediate),
+                   "DS3 upscaler EASU output (fragment) {}x{}", width, height);
+     frag_intermediate_view = Check<"create the DS3 upscaler's image view">(
+@@ -515,8 +517,9 @@ float Ds3Upscaler::RcasStops(float sharpness) noexcept {
+     return 2.0f * (1.0f - std::min(sharpness, 1.0f));
+ }
+ 
+-void Ds3Upscaler::EnsureIntermediate(u32 width, u32 height) {
+-    if (intermediate && width == intermediate_width && height == intermediate_height) {
++void Ds3Upscaler::EnsureIntermediate(u32 width, u32 height, bool blit_source) {
++    if (intermediate && width == intermediate_width && height == intermediate_height &&
++        (!blit_source || intermediate_blit)) {
+         return;
+     }
+     // The output size is the game's display (1920x1080): made once. Another size waits for the
+@@ -534,9 +537,11 @@ void Ds3Upscaler::EnsureIntermediate(u32 width, u32 height) {
+         .arrayLayers = 1,
+         .samples = vk::SampleCountFlagBits::e1,
+         .tiling = vk::ImageTiling::eOptimal,
+-        .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
++        .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
++                 (blit_source ? vk::ImageUsageFlagBits::eTransferSrc : vk::ImageUsageFlags{}),
+         .initialLayout = vk::ImageLayout::eUndefined,
+     });
++    intermediate_blit = blit_source;
+     SetObjectName(instance.GetDevice(), static_cast<vk::Image>(intermediate),
+                   "DS3 upscaler EASU output {}x{}", width, height);
+     intermediate_view = Check<"create the DS3 upscaler's image view">(
+@@ -635,16 +640,60 @@ void Ds3Upscaler::Record(vk::ImageView source, u32 w, u32 h, vk::ImageView targe
+     });
+ }
+ 
+-Ds3Upscaler::Output Ds3Upscaler::Intermediate(u32 width, u32 height) {
+-    EnsureIntermediate(width, height);
++Ds3Upscaler::Output Ds3Upscaler::Intermediate(u32 width, u32 height, bool blit_source) {
++    EnsureIntermediate(width, height, blit_source);
+     return {static_cast<vk::Image>(intermediate), *intermediate_view};
+ }
+ 
+-Ds3Upscaler::Output Ds3Upscaler::FragmentIntermediate(u32 width, u32 height) {
+-    EnsureFragmentIntermediate(width, height);
++Ds3Upscaler::Output Ds3Upscaler::FragmentIntermediate(u32 width, u32 height, bool blit_source) {
++    EnsureFragmentIntermediate(width, height, blit_source);
+     return {static_cast<vk::Image>(frag_intermediate), *frag_intermediate_view};
+ }
+ 
++void Ds3Upscaler::RecordStretchIntermediate(bool fragment, u32 w, u32 h, vk::ImageView target,
++                                            vk::Image target_image, u32 ow, u32 oh, float stops) {
++    // DS3 port (0233): DS3_GSR2_SCALE (vk_ds3_upscale.h).
++    const bool sharpen = stops >= 0.0f;
++    const vk::Image mid = fragment ? static_cast<vk::Image>(frag_intermediate) : static_cast<vk::Image>(intermediate);
++    const vk::ImageView mid_view = fragment ? *frag_intermediate_view : *intermediate_view;
++    scheduler.Record([mid, fragment, sharpen](vk::CommandBuffer cmd) {
++        // Written by GSR 2's upscale pass: read by the stretch's shader, or by the blit.
++        const vk::ImageMemoryBarrier2 to_read{
++            .srcStageMask = fragment ? vk::PipelineStageFlagBits2::eColorAttachmentOutput
++                                     : vk::PipelineStageFlagBits2::eComputeShader,
++            .srcAccessMask = fragment ? vk::AccessFlagBits2::eColorAttachmentWrite
++                                      : vk::AccessFlagBits2::eShaderStorageWrite,
++            .dstStageMask = !sharpen ? vk::PipelineStageFlagBits2::eBlit
++                            : fragment ? vk::PipelineStageFlagBits2::eFragmentShader
++                                       : vk::PipelineStageFlagBits2::eComputeShader,
++            .dstAccessMask = sharpen ? vk::AccessFlagBits2::eShaderSampledRead : vk::AccessFlagBits2::eTransferRead,
++            .oldLayout = fragment ? vk::ImageLayout::eColorAttachmentOptimal : vk::ImageLayout::eGeneral,
++            .newLayout = sharpen ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::eTransferSrcOptimal,
++            .image = mid,
++            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
++        };
++        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_read});
++    });
++    if (sharpen) {
++        if (fragment) {
++            RecordSharpenFragment(mid_view, w, h, target, ow, oh, stops);
++        } else {
++            RecordSharpen(mid_view, w, h, target, ow, oh, stops);
++        }
++        return;
++    }
++    const vk::ImageBlit blit{
++        .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
++        .srcOffsets = std::array{vk::Offset3D{0, 0, 0}, vk::Offset3D{s32(w), s32(h), 1}},
++        .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
++        .dstOffsets = std::array{vk::Offset3D{0, 0, 0}, vk::Offset3D{s32(ow), s32(oh), 1}},
++    };
++    scheduler.Record([mid, target_image, blit](vk::CommandBuffer cmd) {
++        cmd.blitImage(mid, vk::ImageLayout::eTransferSrcOptimal, target_image, vk::ImageLayout::eTransferDstOptimal,
++                      blit, vk::Filter::eLinear);
++    });
++}
++
+ void Ds3Upscaler::RecordRcasFragment(vk::ImageView target, u32 ow, u32 oh, float stops) {
+     EnsureFragmentIntermediate(ow, oh);
+     Constants constants{};
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.h
+index edd000d..756204f 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.h
+@@ -62,15 +62,25 @@ public:
+         vk::Image image{};
+         vk::ImageView view{};
+     };
+-    Output Intermediate(u32 width, u32 height);
++    /// DS3 port (0233): `blit_source`: also usable as a blit's source (RecordStretchIntermediate at sharpness 0); made
++    /// again when it is not.
++    Output Intermediate(u32 width, u32 height, bool blit_source = false);
+     /// RCAS alone, from the intermediate (written by compute shaders, in General) over `target` (as Record's).
+     void RecordRcas(vk::ImageView target, u32 ow, u32 oh, float stops);
+     /// DS3 port (0218): the same for GSR 2's fragment pass: the fragment path's output-size image (colour attachment
+     /// and sampled; GSR 2 writes it in ColorAttachmentOptimal when RCAS follows), and RCAS from it over `target` as
+     /// RecordFragment's second pass (`target` an AttachmentView in ColorAttachmentOptimal after the caller's barrier;
+     /// the scheduler's dynamic state invalidated). Only with Fragment().
+-    Output FragmentIntermediate(u32 width, u32 height);
++    Output FragmentIntermediate(u32 width, u32 height, bool blit_source = false);
+     void RecordRcasFragment(vk::ImageView target, u32 ow, u32 oh, float stops);
++    /// DS3 port (0233): DS3_GSR2_SCALE (Ds3Temporal::Gsr2Size): GSR 2's output at an intermediate size, w x h, in
++    /// Intermediate (written by its compute pass, General) or FragmentIntermediate (`fragment`: by its fragment pass,
++    /// ColorAttachmentOptimal), taken over `target` (ow x oh): RCAS over its linear stretch (`stops` >= 0) as
++    /// RecordSharpen (`target` a storage view in General) or RecordSharpenFragment (an attachment view in
++    /// ColorAttachmentOptimal); at `stops` < 0 a linear blit into `target_image` (TransferDstOptimal after the caller's
++    /// barrier; the intermediate made with `blit_source`).
++    void RecordStretchIntermediate(bool fragment, u32 w, u32 h, vk::ImageView target, vk::Image target_image, u32 ow,
++                                   u32 oh, float stops);
+ 
+     /// DS3 port (0214): DS3_UPSCALE_FRAG=1 and its pipelines made: Record's fragment path is used.
+     [[nodiscard]] bool Fragment() const noexcept {
+@@ -93,10 +103,10 @@ public:
+                                float stops);
+ 
+ private:
+-    void EnsureIntermediate(u32 width, u32 height);
++    void EnsureIntermediate(u32 width, u32 height, bool blit_source = false);
+     /// 0214: the fragment pipelines (DS3_UPSCALE_FRAG=1); false (said) when they cannot be made.
+     bool MakeFragmentPipelines();
+-    void EnsureFragmentIntermediate(u32 width, u32 height);
++    void EnsureFragmentIntermediate(u32 width, u32 height, bool blit_source = false);
+ 
+     const Instance& instance;
+     Scheduler& scheduler;
+@@ -111,6 +121,7 @@ private:
+     VideoCore::UniqueImage intermediate;
+     vk::UniqueImageView intermediate_view;
+     u32 intermediate_width = 0, intermediate_height = 0;
++    bool intermediate_blit = false, frag_blit = false; ///< 0233: made with transfer-source usage
+ 
+     // 0214: the fragment path: its layout (the input at binding 0, the sampler at 2), pipelines, EASU's output
+     // (colour attachment and sampled, no storage usage) and the target's attachment views.
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp
+index 40d3f90..0fe21a1 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp
+@@ -16,6 +16,7 @@
+ #include "video_core/host_shaders/gsr2_upscale_comp.h"
+ #include "video_core/host_shaders/gsr2_upscale_ds3_comp.h"
+ #include "video_core/host_shaders/gsr2_upscale_ds3_frag.h"
++#include "video_core/host_shaders/gsr2_upscale_ds3_h_frag.h"
+ #include "video_core/host_shaders/fs_tri_vert.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_platform.h"
+@@ -62,6 +63,37 @@ struct GsrUpscaler::Impl {
+     /// 0218: the layout each history image was left in by its last use (General after the compute pass or a
+     /// read, ColorAttachmentOptimal after the fragment pass), so that frames of either pass can follow each other.
+     std::array<vk::ImageLayout, 2> history_layout{vk::ImageLayout::eUndefined, vk::ImageLayout::eUndefined};
++    /// DS3 port (0233): DS3_GSR2_FP16=1: the fragment upscale pass's float16 variant (gsr2_upscale.comp DS3_FP16).
++    const bool want_fp16 = [] {
++        const char* env = std::getenv("DS3_GSR2_FP16");
++        return env && env[0] == '1';
++    }();
++    /// 0233: DS3_GSR2_HISTORY_FMT=a2b10g10r10 (default rgba16f): the history in A2B10G10R10 unorm, YCoCg stored
++    /// affinely (gsr2_upscale.comp HistoryUnorm), for the fragment pass only. R11G11B10 float cannot hold it: Co and
++    /// Cg are negative as often as not.
++    const bool want_unorm = [] {
++        const char* env = std::getenv("DS3_GSR2_HISTORY_FMT");
++        if (!env || !env[0] || std::strcmp(env, "rgba16f") == 0) {
++            return false;
++        }
++        if (std::strcmp(env, "a2b10g10r10") == 0) {
++            return true;
++        }
++        std::printf("Upscaler: DS3_GSR2_HISTORY_FMT=%s is not rgba16f or a2b10g10r10 (r11g11b10 cannot hold the "
++                    "history: it is YCoCg, Co and Cg negative): RGBA16F\n",
++                    env);
++        return false;
++    }();
++    /// 0233: the fragment pipeline writes an A2B10G10R10 history (want_unorm, the format supported).
++    bool history_unorm = false;
++    /// 0233: the history images' storage usage and format as made. Storage usage only for the compute pass: with it
++    /// Turnip does not compress an image on GPUs before a7xx (the S10's Adreno 640), and the fragment pass, which
++    /// writes the history as a colour attachment and samples it, does not need it.
++    bool history_storage = false;
++    vk::Format history_format = vk::Format::eR16G16B16A16Sfloat;
++    /// 0233: a frame took the compute pass although the fragment one was made (its target could not be a colour
++    /// attachment): the history has storage usage from then on.
++    bool compute_frames = false;
+ 
+     vk::UniqueDescriptorSetLayout convert_layout, upscale_layout;
+     vk::UniquePipelineLayout convert_pipeline_layout, upscale_pipeline_layout;
+@@ -227,6 +259,25 @@ struct GsrUpscaler::Impl {
+                                       "its history written as colour attachments"
+                                     : "fragment pipeline could not be made: the compute pass");
+         }
++        // DS3 port (0233): the opt-in variants (the fragment pass only).
++        if (ds3_output && (want_fp16 || want_unorm)) {
++            if (!fragment_ok) {
++                std::printf("Upscaler: DS3_GSR2_FP16 / DS3_GSR2_HISTORY_FMT apply to the fragment upscale pass only "
++                            "(DS3_UPSCALE_FRAG=1): not used\n");
++            } else {
++                if (want_fp16) {
++                    std::printf("Upscaler: DS3_GSR2_FP16=1: GSR 2's fragment upscale pass in float16 (gsr2_upscale.comp "
++                                "DS3_FP16: colours, box bounds, history filter; coordinates and kernel sums 32-bit)\n");
++                }
++                if (want_unorm) {
++                    std::printf(history_unorm
++                                    ? "Upscaler: DS3_GSR2_HISTORY_FMT=a2b10g10r10: GSR 2's history in A2B10G10R10 unorm "
++                                      "(YCoCg stored affinely, 4 bytes a pixel)\n"
++                                    : "Upscaler: DS3_GSR2_HISTORY_FMT=a2b10g10r10: this GPU cannot draw to and filter "
++                                      "A2B10G10R10: RGBA16F\n");
++                }
++            }
++        }
+         pipelines_ok = true;
+         return true;
+     }
+@@ -264,7 +315,17 @@ struct GsrUpscaler::Impl {
+         }
+         upscale_frag_pipeline_layout = std::move(layout.value);
+         const std::span<const u32> vertex_code(FS_TRI_VERT);
+-        const std::span<const u32> fragment_code(GSR2_UPSCALE_DS3_FRAG);
++        // DS3 port (0233): DS3_GSR2_FP16=1: the float16 variant; DS3_GSR2_HISTORY_FMT=a2b10g10r10: the history
++        // attachment A2B10G10R10 and the shader's HistoryUnorm (specialization constant 0) 1.
++        const std::span<const u32> fragment_code = want_fp16 ? std::span<const u32>(GSR2_UPSCALE_DS3_H_FRAG)
++                                                             : std::span<const u32>(GSR2_UPSCALE_DS3_FRAG);
++        history_unorm = want_unorm && instance.IsFormatSupported(vk::Format::eA2B10G10R10UnormPack32,
++                                                                 vk::FormatFeatureFlagBits2::eColorAttachment |
++                                                                     vk::FormatFeatureFlagBits2::eSampledImage |
++                                                                     vk::FormatFeatureFlagBits2::eSampledImageFilterLinear);
++        const u32 unorm_value = history_unorm ? 1u : 0u;
++        const vk::SpecializationMapEntry unorm_entry{0, 0, sizeof(u32)};
++        const vk::SpecializationInfo unorm_info{1, &unorm_entry, sizeof(u32), &unorm_value};
+         auto vertex = device.createShaderModuleUnique({
+             .codeSize = vertex_code.size_bytes(),
+             .pCode = vertex_code.data(),
+@@ -282,9 +343,11 @@ struct GsrUpscaler::Impl {
+                                               .pName = "main"},
+             vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eFragment,
+                                               .module = *fragment.value,
+-                                              .pName = "main"},
++                                              .pName = "main",
++                                              .pSpecializationInfo = history_unorm ? &unorm_info : nullptr},
+         };
+-        const std::array formats{vk::Format::eR8G8B8A8Unorm, vk::Format::eR16G16B16A16Sfloat};
++        const std::array formats{vk::Format::eR8G8B8A8Unorm, history_unorm ? vk::Format::eA2B10G10R10UnormPack32
++                                                                           : vk::Format::eR16G16B16A16Sfloat};
+         const vk::PipelineRenderingCreateInfo rendering{
+             .colorAttachmentCount = u32(formats.size()),
+             .pColorAttachmentFormats = formats.data(),
+@@ -364,7 +427,14 @@ struct GsrUpscaler::Impl {
+     }
+ 
+     void EnsureImages(u32 rw, u32 rh, u32 ow, u32 oh) {
+-        if (mdc_image && rw == render_w && rh == render_h && ow == display_w && oh == display_h) {
++        // DS3 port (0233): the history's storage usage only for the compute pass (none made, or a frame of it seen),
++        // its format A2B10G10R10 only when the fragment pass alone writes it. A change makes the images again (the
++        // history then starts over).
++        const bool storage = !fragment_ok || compute_frames;
++        const vk::Format format =
++            history_unorm && !storage ? vk::Format::eA2B10G10R10UnormPack32 : vk::Format::eR16G16B16A16Sfloat;
++        if (mdc_image && rw == render_w && rh == render_h && ow == display_w && oh == display_h &&
++            storage == history_storage && format == history_format) {
+             return;
+         }
+         // Submitted frames may still use the old images: destroyed once the GPU is past them
+@@ -383,13 +453,17 @@ struct GsrUpscaler::Impl {
+         const auto sampled_storage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled;
+         MakeImage(mdc_image, mdc_view, vk::Format::eR16G16B16A16Sfloat, rw, rh, sampled_storage);
+         MakeImage(ycocg_image, ycocg_view, vk::Format::eR32Uint, rw, rh, sampled_storage);
+-        // (0218: written as colour attachments by the fragment pass; storage usage kept for the compute one.)
++        // (0218: written as colour attachments by the fragment pass; storage usage kept for the compute one. 0233: only
++        // for it.)
+         for (u32 i = 0; i < 2; ++i) {
+-            MakeImage(history_image[i], history_view[i], vk::Format::eR16G16B16A16Sfloat, ow, oh,
+-                      sampled_storage | vk::ImageUsageFlagBits::eTransferDst |
++            MakeImage(history_image[i], history_view[i], format, ow, oh,
++                      vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst |
++                          (storage ? vk::ImageUsageFlagBits::eStorage : vk::ImageUsageFlags{}) |
+                           (fragment_ok ? vk::ImageUsageFlagBits::eColorAttachment : vk::ImageUsageFlags{}));
+             history_layout[i] = vk::ImageLayout::eUndefined;
+         }
++        history_storage = storage;
++        history_format = format;
+         render_w = rw;
+         render_h = rh;
+         display_w = ow;
+@@ -397,6 +471,11 @@ struct GsrUpscaler::Impl {
+         current = 0;
+         fresh = true;
+         std::printf("Upscaler: GSR 2 %ux%u -> %ux%u\n", rw, rh, ow, oh);
++        std::printf("Upscaler: GSR 2 history %ux%u %s, %s\n", ow, oh,
++                    format == vk::Format::eA2B10G10R10UnormPack32 ? "A2B10G10R10 unorm" : "RGBA16F",
++                    storage ? (fragment_ok ? "storage usage too (a frame of the compute pass)"
++                                           : "storage usage (the compute pass writes it)")
++                            : "colour attachment and sampled, no storage usage (0233: compressible)");
+         std::printf(history_catmull_rom
+                         ? "Upscaler: GSR 2 history Catmull-Rom (BB_GSR2_HISTORY=bilinear: upstream's bilinear)\n"
+                         : "Upscaler: GSR 2 history bilinear (upstream's; default: Catmull-Rom)\n");
+@@ -463,6 +542,18 @@ struct GsrUpscaler::Impl {
+         if (frame.fragment && !fragment_ok) {
+             return false; // (the caller asks only when Fragment() says so)
+         }
++        // DS3 port (0233): a frame of the compute pass although the fragment one exists (its target cannot be a colour
++        // attachment): the history needs storage usage from now on (EnsureImages makes it again, and it starts over).
++        // An A2B10G10R10 history becomes RGBA16F, which the fragment pipeline does not write: it ends (Fragment()).
++        if (!frame.fragment && fragment_ok && !compute_frames) {
++            compute_frames = true;
++            std::printf("Upscaler: GSR 2: a frame of the compute upscale pass: its history is made again with storage "
++                        "usage%s\n",
++                        history_unorm ? ", as RGBA16F; the fragment pass (an A2B10G10R10 history) ends this session" : "");
++            if (history_unorm) {
++                fragment_ok = false;
++            }
++        }
+         EnsureImages(frame.render_width, frame.render_height, frame.output_width,
+                      frame.output_height);
+         const u32 slice = u32(frames % kSlices);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.h b/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.h
+index c273c34..ff42790 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.h
+@@ -28,6 +28,10 @@ public:
+     /// fragment shader (gsr2_upscale.comp DS3_FRAGMENT, a full-screen triangle) writing its output and the history
+     /// as two colour attachments in one render pass, for frames whose Frame::fragment asks for it (Fragment()).
+     /// The history images then have colour attachment usage too; the convert pass stays compute.
++    /// DS3 port (0233): with the fragment pass made, the history images have no storage usage (Turnip compresses them
++    /// then on Adreno 6xx too) until a frame takes the compute pass (made again with it, the history starting over).
++    /// Opt-in, the fragment pass only: DS3_GSR2_FP16=1 (gsr2_upscale.comp DS3_FP16) and DS3_GSR2_HISTORY_FMT=a2b10g10r10
++    /// (an A2B10G10R10 history, its shader's HistoryUnorm; after a compute frame RGBA16F and the fragment pass ends).
+     GsrUpscaler(const Instance& instance, Scheduler& scheduler, bool ds3_output = false, bool fragment = false);
+     ~GsrUpscaler();
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 752d6b3..9016a01 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -8684,6 +8684,9 @@ void Rasterizer::Ds3StretchView(const char* why) {
+                     ds3_upscaler->Denoise() ? "with" : "without");
+     }
+     const float stops = Ds3Upscaler::RcasStops(ds3_upscale.sharpness);
++    // DS3 port (0233): DS3_GSR2_SCALE: GSR 2 at an intermediate size, then stretched to the display (below).
++    const std::array<u32, 2> gsr2_size = Ds3Temporal::Gsr2Size(w, Ds3DisplayWidth, Ds3DisplayHeight);
++    const bool gsr2_scaled = temporal && (gsr2_size[0] != Ds3DisplayWidth || gsr2_size[1] != Ds3DisplayHeight);
+     // The storage view first: making a view may give the image a new backing (another format list).
+     vk::ImageView target_view{};
+     if (spatial || debug) {
+@@ -8709,6 +8712,9 @@ void Rasterizer::Ds3StretchView(const char* why) {
+     // (Profiler labels by the string's address: one per method.)
+     const Runtime::TransferMark mark{runtime,
+                                      debug        ? "view upscale (motion debug view, FSR 1)"
++                                     : gsr2_scaled && stops < 0 ? "view upscale (GSR 2 scaled + linear blit)"
++                                     : gsr2_scaled && fragment  ? "view upscale (GSR 2 scaled + RCAS stretch, fragment)"
++                                     : gsr2_scaled              ? "view upscale (GSR 2 scaled + RCAS stretch)"
+                                      : temporal && fragment
+                                          ? (stops >= 0 ? "view upscale (GSR 2 + RCAS, fragment)"
+                                                        : "view upscale (GSR 2, fragment)")
+@@ -8821,7 +8827,14 @@ void Rasterizer::Ds3StretchView(const char* why) {
+         // into FSR 1's output-size image and RCAS from there into the target.
+         // 0218: with `fragment`, the same through render passes: the target as a colour attachment, GSR 2's upscale
+         // pass into it (or into the fragment path's output-size image), RCAS as FSR 1's fragment RCAS.
+-        if (fragment) {
++        // DS3 port (0233): DS3_GSR2_SCALE (`gsr2_scaled`): GSR 2 into FSR 1's intermediate image at Gsr2Size (its
++        // history that size too), then RCAS over the linear stretch of it over the target (the target as RCAS writes
++        // it), or at sharpness 0 a linear blit (the target a transfer destination).
++        const bool sharpen = stops >= 0;
++        if (gsr2_scaled && !sharpen) {
++            runtime.Transit(image, vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eBlit,
++                            vk::AccessFlagBits2::eTransferWrite);
++        } else if (fragment) {
+             runtime.Transit(image, vk::ImageLayout::eColorAttachmentOptimal,
+                             vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                             vk::AccessFlagBits2::eColorAttachmentWrite);
+@@ -8830,17 +8843,24 @@ void Rasterizer::Ds3StretchView(const char* why) {
+                             vk::AccessFlagBits2::eShaderStorageWrite);
+         }
+         runtime.FlushBarriers();
+-        const bool sharpen = stops >= 0;
++        const u32 gsr2_w = gsr2_scaled ? gsr2_size[0] : Ds3DisplayWidth;
++        const u32 gsr2_h = gsr2_scaled ? gsr2_size[1] : Ds3DisplayHeight;
+         const Ds3Upscaler::Output mid =
+-            !sharpen  ? Ds3Upscaler::Output{}
+-            : fragment ? ds3_upscaler->FragmentIntermediate(Ds3DisplayWidth, Ds3DisplayHeight)
+-                       : ds3_upscaler->Intermediate(Ds3DisplayWidth, Ds3DisplayHeight);
++            gsr2_scaled ? (fragment ? ds3_upscaler->FragmentIntermediate(gsr2_w, gsr2_h, true)
++                                    : ds3_upscaler->Intermediate(gsr2_w, gsr2_h, true))
++            : !sharpen  ? Ds3Upscaler::Output{}
++            : fragment  ? ds3_upscaler->FragmentIntermediate(Ds3DisplayWidth, Ds3DisplayHeight)
++                        : ds3_upscaler->Intermediate(Ds3DisplayWidth, Ds3DisplayHeight);
+         gsr_done = ds3_temporal->RecordGsr2(*temp->view, motion.depth_view, w, h,
+-                                            sharpen ? mid.view : (fragment ? attachment_view : target_view),
+-                                            mid.image, Ds3DisplayWidth, Ds3DisplayHeight, motion.reprojection,
+-                                            reset, fragment);
++                                            gsr2_scaled || sharpen ? mid.view
++                                                                   : (fragment ? attachment_view : target_view),
++                                            mid.image, gsr2_w, gsr2_h, motion.reprojection, reset, fragment);
+         if (gsr_done) {
+-            if (sharpen && fragment) {
++            if (gsr2_scaled) {
++                ds3_upscaler->RecordStretchIntermediate(fragment, gsr2_w, gsr2_h,
++                                                        fragment ? attachment_view : target_view, target,
++                                                        Ds3DisplayWidth, Ds3DisplayHeight, stops);
++            } else if (sharpen && fragment) {
+                 ds3_upscaler->RecordRcasFragment(attachment_view, Ds3DisplayWidth, Ds3DisplayHeight, stops);
+             } else if (sharpen) {
+                 ds3_upscaler->RecordRcas(target_view, Ds3DisplayWidth, Ds3DisplayHeight, stops);
+@@ -8853,7 +8873,7 @@ void Rasterizer::Ds3StretchView(const char* why) {
+             // (Not expected after Ds3PrepareMotion.) FSR 1 from the copy instead (compute: the target a storage
+             // image again).
+             ++ds3_counts.temporal_fallbacks;
+-            if (fragment) {
++            if (fragment || (gsr2_scaled && !sharpen)) {
+                 runtime.Transit(image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+                                 vk::AccessFlagBits2::eShaderStorageWrite);
+                 runtime.FlushBarriers();
+@@ -8918,6 +8938,10 @@ void Rasterizer::Ds3StretchView(const char* why) {
+     ++ds3_counts.stretches;
+     const bool fsr1 = spatial && !debug_view && !gsr_done;
+     const char* method = debug_view  ? "the motion debug view by FSR 1"
++                         : gsr_done && gsr2_scaled
++                             ? (stops < 0  ? "GSR 2 at DS3_GSR2_SCALE's size + a linear blit"
++                                : fragment ? "GSR 2 at DS3_GSR2_SCALE's size + RCAS over the linear stretch (fragment)"
++                                           : "GSR 2 at DS3_GSR2_SCALE's size + RCAS over the linear stretch")
+                          : gsr_done && fragment ? (stops >= 0 ? "GSR 2 + RCAS (fragment)" : "GSR 2 (fragment)")
+                          : gsr_done   ? (stops >= 0 ? "GSR 2 + RCAS" : "GSR 2")
+                          : !spatial   ? (linear ? "linear" : "nearest")

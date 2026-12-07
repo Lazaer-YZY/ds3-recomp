@@ -1,0 +1,221 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 593c801..9db9059 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -2187,7 +2187,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+ 
+     const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
+     // DS3 port: the view stretch (DS3_VIEW_STRETCH): a pending view rectangle it reads first.
+-    Ds3BeforeDispatch(cs, cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
++    Ds3BeforeDispatch(cs, &cs_program, cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
+     // After the resource binding: its transfers (image uploads, downloads) mark themselves.
+     const auto mark = [&] {
+         if (auto* profiler = GpuProfiler::Get()) {
+@@ -2336,7 +2336,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
+     scheduler.PopPendingOperations();
+     const u32 offset = 0;
+     // DS3 port: the view stretch (DS3_VIEW_STRETCH): a pending view rectangle it reads first.
+-    Ds3BeforeDispatch(pipeline->GetStage(Shader::SwStage::Compute), 0, 0, 0);
++    Ds3BeforeDispatch(pipeline->GetStage(Shader::SwStage::Compute), nullptr, 0, 0, 0);
+ 
+     if (!BindResources(pipeline)) {
+         return;
+@@ -5120,16 +5120,19 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
+ 
+ namespace {
+ /// DS3 port: the view stretch. Dark Souls III with its own scene size (bbport.ini ds3_scene_res;
+-/// src/probe.c patches the game's view size) renders its 3D view at WxH and draws it into its
+-/// 1920x1080 display buffer with the view's viewport, at 0,0: the view's own offset inside the
+-/// display ((display - view) / 2) is read only by UI code (cursor and marker positions). The UI is
+-/// drawn over it at 1920x1080. DS3_VIEW_STRETCH=WxH (run-bionic.sh) puts the scene over the whole
+-/// display, whatever shader drew it:
+-/// - draws into a display-size target that write the view's rectangle (their viewport, or their
+-///   scissor for screen-space draws, is WxH at 0,0 or at the centred offset) leave it pending;
++/// src/probe.c patches the game's view size) renders its 3D view at WxH, and its last scene pass,
++/// a compute shader (cs 7b8ab9da, a grid of the view's size), writes it at 0,0 of its 1920x1080
++/// back buffer (0x106c900000): the view's own offset inside the display ((display - view) / 2) is
++/// read only by UI code (cursor and marker positions). The UI is drawn over it at 1920x1080, and a
++/// last draw copies the back buffer into the display buffer. DS3_VIEW_STRETCH=WxH (run-bionic.sh)
++/// puts the scene over the whole display, whatever shader drew it:
++/// - a dispatch whose grid covers the view from 0,0 and that writes a display-size image, and
++///   draws into a display-size target that write the view's rectangle (their viewport, or their
++///   scissor for screen-space draws, is WxH at 0,0 or at the centred offset), leave it pending;
+ /// - the first operation after them (a draw writing colour elsewhere or with another rectangle, a
+-///   dispatch, a DMA copy or fill, the flip) stretches it first: the rectangle is copied to a WxH
+-///   image and blitted over the whole target, filtered linearly (Ds3StretchView);
++///   dispatch or DMA copy or fill touching the target, the flip) stretches it first: the
++///   rectangle is copied to a WxH image and blitted over the whole target, filtered linearly
++///   (Ds3StretchView);
+ /// - view draws into a target already stretched in this frame are stretched where they draw:
+ ///   viewport and scissor scaled about the rectangle's corner (UpdateViewportScissorState), when
+ ///   clipping is on and their pixel shader does not read its pixel position.
+@@ -5332,9 +5335,13 @@ void Rasterizer::Ds3NoteDraw(const GraphicsPipeline* pipeline, const RenderState
+     if (!ds3_trace_left) {
+         return;
+     }
+-    const auto* color = cb_descs[0].first ? &texture_cache.GetImage(cb_descs[0].first) : nullptr;
++    // (Slot 0 of a draw without it holds an earlier draw's target.)
++    const bool cb0 = (pipeline->GetGraphicsKey().mrt_mask & 1u) && regs.color_buffers[0];
++    const auto* color =
++        cb0 && cb_descs[0].first ? &texture_cache.GetImage(cb_descs[0].first) : nullptr;
+     const auto* depth = db_desc.first ? &texture_cache.GetImage(db_desc.first) : nullptr;
+-    const bool stencil = regs.depth_control.stencil_enable && depth;
++    const bool stencil =
++        regs.depth_control.stencil_enable && depth && depth->info.props.has_stencil;
+     if (!(color && DisplaySize(*color)) && !(stencil && !color)) {
+         return;
+     }
+@@ -5377,16 +5384,42 @@ void Rasterizer::Ds3NoteDraw(const GraphicsPipeline* pipeline, const RenderState
+                 textures.empty() ? " -" : textures.c_str(), what[0] ? ": " : "", what);
+ }
+ 
+-void Rasterizer::Ds3BeforeDispatch(const Shader::Info& cs, u32 x, u32 y, u32 z) {
++void Rasterizer::Ds3BeforeDispatch(const Shader::Info& cs, const AmdGpu::ComputeProgram* program,
++                                   u32 x, u32 y, u32 z) {
+     ds3_inplace = false;
+     ++ds3_draw_index;
+-    if (ds3_pending.address) {
++    const ViewStretch& view = Ds3ViewStretch();
++    // A dispatch writing the view's rectangle of a display-size image: Dark Souls III's last scene
++    // pass is a compute shader (cs 7b8ab9da) that writes the view at 0,0 of its 1920x1080 back
++    // buffer, a grid of the view's size (160x90 groups of 8x8 at 1280x720). Its grid covers the
++    // view from group 0,0, in groups of the program's size or of 8x8.
++    VAddr view_target = 0;
++    if (view.w != 0 && program && program->start_x == 0 && program->start_y == 0 && z == 1) {
++        const auto covers = [](u32 groups, u32 local, float size) {
++            return local != 0 && groups == (u32(size) + local - 1) / local;
++        };
++        const bool grid = (covers(x, program->num_thread_x.full, view.w) &&
++                           covers(y, program->num_thread_y.full, view.h)) ||
++                          (covers(x, 8, view.w) && covers(y, 8, view.h));
++        for (const auto& image : cs.images) {
++            if (!grid) {
++                break;
++            }
++            const auto sharp = image.GetSharp(cs);
++            if (image.is_written && u32(sharp.width) + 1 == Ds3DisplayWidth &&
++                u32(sharp.height) + 1 == Ds3DisplayHeight) {
++                view_target = sharp.Address();
++                break;
++            }
++        }
++    }
++    if (ds3_pending.address && view_target != ds3_pending.address) {
+         // Only one that binds the target's memory (as an image or a buffer).
+         const auto overlaps = [&](VAddr address, u64 size) {
+             return address < ds3_pending.address + ds3_pending.size &&
+                    ds3_pending.address < address + std::max<u64>(size, 1);
+         };
+-        bool reads = false;
++        bool reads = view_target != 0; // the view of another target: this one first
+         for (const auto& image : cs.images) {
+             reads |= overlaps(image.GetSharp(cs).Address(), 1);
+         }
+@@ -5400,6 +5433,35 @@ void Rasterizer::Ds3BeforeDispatch(const Shader::Info& cs, u32 x, u32 y, u32 z)
+             Ds3StretchView("dispatch");
+         }
+     }
++    const char* what = "";
++    if (view.on && view_target && view_target == ds3_pending.address) {
++        what = ": view group";
++    } else if (view.on && view_target) {
++        if (std::find(ds3_stretched.begin(), ds3_stretched.end(), view_target) !=
++            ds3_stretched.end()) {
++            // A second scene in a frame stretched already: a dispatch cannot be stretched where
++            // it writes.
++            ++ds3_counts.inplace_refused;
++            what = ": a target stretched already, left at the view's size";
++        } else {
++            VideoCore::ImageId id{};
++            const VideoCore::Image* image = Ds3DisplayImage(view_target, id);
++            ds3_pending = {view_target,
++                           image ? image->info.guest_size
++                                 : u64(Ds3DisplayWidth) * Ds3DisplayHeight * 4,
++                           id, image ? image->image_uid : 0, {0, 0}};
++            what = ": view group begins";
++            static bool said = false;
++            if (!said) {
++                said = true;
++                std::printf("View stretch: the view is written by a dispatch (cs %016llx, %ux%u "
++                            "groups of %ux%u) into %#llx\n",
++                            static_cast<unsigned long long>(cs.pgm_hash), x, y,
++                            u32(program->num_thread_x.full), u32(program->num_thread_y.full),
++                            static_cast<unsigned long long>(view_target));
++            }
++        }
++    }
+     if (!ds3_trace_left) {
+         return;
+     }
+@@ -5414,9 +5476,28 @@ void Rasterizer::Ds3BeforeDispatch(const Shader::Info& cs, u32 x, u32 y, u32 z)
+     if (written.empty() || !Ds3TraceLine()) {
+         return;
+     }
+-    std::printf("ViewTrace: f%u #%u dispatch cs %016llx %ux%ux%u writes%s\n", ds3_frame,
++    std::printf("ViewTrace: f%u #%u dispatch cs %016llx %ux%ux%u of %ux%u writes%s%s\n", ds3_frame,
+                 ds3_draw_index, static_cast<unsigned long long>(cs.pgm_hash), x, y, z,
+-                written.c_str());
++                program ? u32(program->num_thread_x.full) : 0u,
++                program ? u32(program->num_thread_y.full) : 0u, written.c_str(), what);
++}
++
++VideoCore::Image* Rasterizer::Ds3DisplayImage(VAddr address, VideoCore::ImageId& id) {
++    // The display-size image at the address that the GPU wrote last (one, as a rule).
++    VideoCore::Image* found = nullptr;
++    texture_cache.ForEachImageInRegion(
++        address, 1, [&](VideoCore::ImageId image_id, VideoCore::Image& image) {
++            if (image.info.guest_address != address || !DisplaySize(image) ||
++                !(image.flags & VideoCore::ImageFlagBits::Registered) || !image.backing ||
++                image.backing->num_samples != 1) {
++                return;
++            }
++            if (!found || image.gpu_write_tick > found->gpu_write_tick) {
++                found = &image;
++                id = image_id;
++            }
++        });
++    return found;
+ }
+ 
+ bool Rasterizer::Ds3TraceLine() {
+@@ -5443,10 +5524,17 @@ void Rasterizer::Ds3StretchView(const char* why) {
+         return;
+     }
+     const ViewStretch& view = Ds3ViewStretch();
+-    VideoCore::Image* image = texture_cache.TryGetImage(pending.image, pending.uid);
++    VideoCore::Image* image =
++        pending.image ? texture_cache.TryGetImage(pending.image, pending.uid) : nullptr;
+     if (!image || !(image->flags & VideoCore::ImageFlagBits::Registered) ||
+         image->info.guest_address != pending.address || !DisplaySize(*image) || !image->backing ||
+         image->backing->num_samples != 1) {
++        // Replaced since (a dispatch's storage binding may make a new image), or not known
++        // before the dispatch that left it pending: the image at the address.
++        VideoCore::ImageId id{};
++        image = Ds3DisplayImage(pending.address, id);
++    }
++    if (!image) {
+         ++ds3_counts.gone;
+         if (Ds3TraceLine()) {
+             std::printf("ViewTrace: f%u: target %#llx gone before its stretch (%s)\n", ds3_frame,
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 5b958e0..69277b9 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -524,9 +524,14 @@ private:
+     /// rectangle pending. Traces the draw (DS3_VIEW_TRACE).
+     void Ds3NoteDraw(const GraphicsPipeline* pipeline, const RenderState& state, bool view_draw,
+                      bool indirect);
+-    /// Every dispatch: one that binds the pending target's memory stretches it first. Traces
+-    /// those that write images (DS3_VIEW_TRACE).
+-    void Ds3BeforeDispatch(const Shader::Info& cs, u32 x, u32 y, u32 z);
++    /// Every dispatch: one that binds the pending target's memory stretches it first; one whose
++    /// grid writes the view's rectangle of a display-size image (the game's last scene pass)
++    /// leaves that rectangle pending. `program`: null for indirect dispatches (grid unknown).
++    /// Traces those that write images (DS3_VIEW_TRACE).
++    void Ds3BeforeDispatch(const Shader::Info& cs, const AmdGpu::ComputeProgram* program, u32 x,
++                           u32 y, u32 z);
++    /// The display-size image at `address` the GPU wrote last (Ds3StretchView), or null.
++    VideoCore::Image* Ds3DisplayImage(VAddr address, VideoCore::ImageId& id);
+     /// DMA copies and fills: one from or over the pending target's memory stretches it first.
+     void Ds3BeforeAccess(const char* what, VAddr address, u64 size);
+     /// DS3_VIEW_TRACE: whether this frame may print one more line.

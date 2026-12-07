@@ -1,0 +1,90 @@
+From dd20b87ba3c94b4a142f86f3672fa9d368cb2a00 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Mon, 30 Nov 2026 11:26:18 +0800
+Subject: [PATCH] DS3 port (0361): DS3_COMPILE_LOG=1 (measurement only, off):
+ one line per compile on the GPU thread, kind, key hash (pipeline key or
+ program hash), stage/perm or why it waited, ms; for the shader pre-build (A1)
+ coverage gate
+
+---
+ .../renderer_vulkan/vk_pipeline_cache.cpp     | 36 ++++++++++++++++---
+ 1 file changed, 32 insertions(+), 4 deletions(-)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index dcd13e8..e4a068f 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -661,14 +661,37 @@ std::atomic<u32> g_kind_n[u32(CompileKind::Count)];
+ std::atomic<u32> g_reason_n[u32(SyncReason::Count)];
+ std::atomic<u64> g_reason_ns[u32(SyncReason::Count)];
+ SyncReason g_last_reason = SyncReason::Off; // AsyncSkippable's last "no" (GPU thread only)
++/// DS3 port (0361, measurement only): DS3_COMPILE_LOG=1 prints one line per compile on the GPU thread (the frame's
++/// path): "Compile: <kind> <key> <stage/perm or reason> <ms>". The key is the pipeline key's hash (graphics,
++/// compute) or the program's hash (translation): what a pre-build list (PLAN 6d, A1) would hold, so the lines of
++/// sessions from a cold cache give the list's coverage of in-play compile time (tools/analysis/compile_coverage.py).
++bool CompileLogOn() {
++    static const bool on = [] {
++        const char* v = std::getenv("DS3_COMPILE_LOG");
++        return v != nullptr && v[0] == '1';
++    }();
++    return on;
++}
++const char* const kCompileKindName[] = {"translate", "graphics", "compute"};
++const char* const kSyncReasonName[] = {"off", "loading", "fullscreen", "indirect", "not-every-frame"};
+ struct CompileTimer {
+     CompileKind kind;
+     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+-    explicit CompileTimer(CompileKind k = CompileKind::Graphics) : kind(k) {}
++    u64 log_key = 0;      // 0361: the key for DS3_COMPILE_LOG
++    const char* log_what = nullptr; // 0361: the stage and permutation of a translation
++    explicit CompileTimer(CompileKind k = CompileKind::Graphics, u64 key = 0, const char* what = nullptr)
++        : kind(k), log_key(key), log_what(what) {}
+     ~CompileTimer() {
+         const u64 ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - start)
+                                .count());
++        if (CompileLogOn()) {
++            std::printf("Compile: %s %016llx %s %.3f\n", kCompileKindName[u32(kind)],
++                        (unsigned long long)log_key,
++                        kind == CompileKind::Graphics ? kSyncReasonName[u32(g_last_reason)]
++                                                      : (log_what ? log_what : "-"),
++                        double(ns) / 1e6);
++        }
+         g_bb_compile_ns += ns;
+         ++g_bb_compiles;
+         g_kind_ns[u32(kind)] += ns;
+@@ -947,7 +970,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
+     if (is_new) {
+         const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(sel.graphics_key);
+         LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
+-        CompileTimer timer{CompileKind::Graphics};
++        CompileTimer timer{CompileKind::Graphics, u64(pipeline_hash)};
+ 
+         GraphicsPipeline::SerializationSupport sdata{};
+         it.value() = std::make_unique<GraphicsPipeline>(
+@@ -1087,7 +1110,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
+     if (is_new) {
+         const auto pipeline_hash = std::hash<ComputePipelineKey>{}(compute_key);
+         LOG_INFO(Render_Vulkan, "Compiling compute pipeline {:#x}", pipeline_hash);
+-        CompileTimer timer{CompileKind::Compute};
++        CompileTimer timer{CompileKind::Compute, u64(pipeline_hash)};
+ 
+         ComputePipeline::SerializationSupport sdata{};
+         it.value() = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
+@@ -1481,7 +1504,12 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
+              perm_idx != 0 ? "(permutation)" : "");
+     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
+-    CompileTimer timer{CompileKind::Translate};
++    // 0361: the stage and permutation as "<stage>/<perm>" for DS3_COMPILE_LOG.
++    char log_what[32] = "-";
++    if (CompileLogOn()) {
++        std::snprintf(log_what, sizeof(log_what), "%s/%zu", fmt::format("{}", info.hw_stage).c_str(), perm_idx);
++    }
++    CompileTimer timer{CompileKind::Translate, u64(info.pgm_hash), log_what};
+ 
+     // DS3 port: a failed assertion or an instruction the recompiler lacks throws BbCompileGuard::Abort out of
+     // the translation and the SPIR-V emission (GetProgram drops the shader) instead of stopping the process.
+-- 
+2.43.0
+

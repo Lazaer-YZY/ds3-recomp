@@ -1,0 +1,1967 @@
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index 3a40ed3..23cc6fd 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -171,6 +171,8 @@ add_host_shader(ds3_fxaa.frag ds3_fxaa_p12_frag FXAA_QUALITY_PRESET=12)
+ add_host_shader(ds3_fxaa.frag ds3_fxaa_p23_frag FXAA_QUALITY_PRESET=23)
+ add_host_shader(ds3_fxaa.frag ds3_fxaa_p29_frag FXAA_QUALITY_PRESET=29)
+ add_host_shader(ds3_fxaa.frag ds3_fxaa_p39_frag FXAA_QUALITY_PRESET=39)
++# DS3 port (0264): preset 29 with mediump luma and colour arithmetic (DS3_FXAA_MEDIUMP=1, a measurement).
++add_host_shader(ds3_fxaa.frag ds3_fxaa_p29_mediump_frag FXAA_QUALITY_PRESET=29 DS3_FXAA_MEDIUMP=1)
+ add_host_shader(post_process.frag post_process_frag)
+ add_host_shader(camera_motion.comp camera_motion_comp)
+ add_host_shader(upscale_merge.comp upscale_merge_comp)
+diff --git a/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv.cpp b/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv.cpp
+index d0d2a7e..9f46092 100644
+--- a/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv.cpp
++++ b/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv.cpp
+@@ -4,6 +4,7 @@
+ #include <cstdio>
+ #include <span>
+ #include <type_traits>
++#include <unordered_set>
+ #include <utility>
+ #include <vector>
+ #include <magic_enum/magic_enum.hpp>
+@@ -154,6 +155,9 @@ Id TypeId(const EmitContext& ctx, IR::Type type) {
+ 
+ void Traverse(EmitContext& ctx, const IR::Program& program) {
+     IR::Block* current_block{};
++    // DS3 port (0264, DS3_RELAXED_PS): the result ids decorated RelaxedPrecision so far (each once: an instruction
++    // the backend folds into another's id is not decorated twice).
++    std::unordered_set<u32> relaxed_ids;
+     for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
+         switch (node.type) {
+         case IR::AbstractSyntaxNode::Type::Block: {
+@@ -165,6 +169,13 @@ void Traverse(EmitContext& ctx, const IR::Program& program) {
+             ctx.AddLabel(label);
+             for (IR::Inst& inst : node.data.block->Instructions()) {
+                 EmitInst(ctx, &inst);
++                // DS3 port (0264): an instruction Ds3RelaxedPrecisionPass marked (its result only).
++                if (!program.ds3_relaxed.empty() && program.ds3_relaxed.contains(&inst)) {
++                    const Id result = inst.Definition<Id>();
++                    if (result.value != 0 && relaxed_ids.insert(result.value).second) {
++                        ctx.Decorate(result, spv::Decoration::RelaxedPrecision);
++                    }
++                }
+             }
+             ctx.first_to_last_label_map[label.value] = ctx.last_label;
+             break;
+diff --git a/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp b/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
+index 0ee29b3..ab7b888 100644
+--- a/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
++++ b/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
+@@ -308,6 +308,22 @@ void EmitSetAttribute(EmitContext& ctx, IR::Attribute attr, Id value, u32 elemen
+             // Emulates GCN's factor-scaled min/max blend: min/max(src*src, dst*dst).
+             value = ctx.OpFMul(ctx.F32[1], value, value);
+         }
++        // DS3 port (0264, DS3_HDR_TRIM=N, measurement only; vk_ds3_shader_tests.h): what goes to a 16_16_16_16 float
++        // target is rounded to N of the half's 10 mantissa bits (the store's conversion to half is then exact for
++        // normal halves): bits + 2^(22-N), the low 23-N bits cleared (half away from zero; a carry into the exponent
++        // is the right rounding). An exponent of all ones (NaN, Inf) is stored as it is.
++        if (const u32 bits_kept = ctx.runtime_info.hw.fs.ds3_hdr_trim;
++            bits_kept != 0 && bits_kept < 10 && !info.is_integer &&
++            ctx.runtime_info.hw.fs.color_buffers[index].data_format == AmdGpu::DataFormat::Format16_16_16_16 &&
++            ctx.runtime_info.hw.fs.color_buffers[index].num_format == AmdGpu::NumberFormat::Float) {
++            const Id bits = ctx.OpBitcast(ctx.U32[1], value);
++            const Id rounded = ctx.OpBitwiseAnd(
++                ctx.U32[1], ctx.OpIAdd(ctx.U32[1], bits, ctx.ConstU32(1u << (22 - bits_kept))),
++                ctx.ConstU32(~((1u << (23 - bits_kept)) - 1u)));
++            const Id exponent = ctx.OpBitwiseAnd(ctx.U32[1], bits, ctx.ConstU32(0x7f800000u));
++            const Id special = ctx.OpIEqual(ctx.U1[1], exponent, ctx.ConstU32(0x7f800000u));
++            value = ctx.OpBitcast(ctx.F32[1], ctx.OpSelect(ctx.U32[1], special, bits, rounded));
++        }
+         if (info.num_components == 1) {
+             return op_store(info.id);
+         } else {
+diff --git a/gpu/shadps4/shader_recompiler/ir/passes/ds3_relaxed_precision_pass.cpp b/gpu/shadps4/shader_recompiler/ir/passes/ds3_relaxed_precision_pass.cpp
+new file mode 100644
+index 0000000..4af9b59
+--- /dev/null
++++ b/gpu/shadps4/shader_recompiler/ir/passes/ds3_relaxed_precision_pass.cpp
+@@ -0,0 +1,299 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0264, DS3_RELAXED_PS, measurement only; video_core vk_ds3_shader_tests.h): which results of a pixel
++// shader's colour arithmetic the SPIR-V backend decorates RelaxedPrecision (Turnip then computes them with 16-bit
++// ALU: tu_spirv_options.mediump_16bit_alu). It runs last (TranslateProgram), on the pixel shaders the switch names
++// (HwFragmentRuntimeInfo::ds3_relaxed), and fills IR::Program::ds3_relaxed.
++//
++// Candidates (an instruction whose own result is a fresh 32-bit float value):
++//   - arithmetic: FPAbs32, FPAdd32, FPSub32, FPFma32, FPMul32, FPDiv32, FPNeg32, FPMin32, FPMax32, FPMinTri32,
++//     FPMaxTri32, FPMedTri32, FPClamp32, FPSaturate32, FPRecip32, FPRecipSqrt32, FPSqrt, FPExp2, FPLog2, FPPow
++//     (not FPSin/FPCos, FPFloor/FPCeil/FPFract/FPTrunc/FPRoundEven, FPLdexp, FPFrexp*: periodic, quantizing or
++//     exponent arithmetic stays full precision);
++//   - plumbing: SelectF32, F32 phis, CompositeConstruct/Extract/Insert/ShuffleF32xN;
++//   - texture results: ImageSampleRaw, ImageSampleImplicitLod, ImageSampleExplicitLod, ImageGradient, ImageRead
++//     (the result only: their coordinates, LOD and offsets are uses, which keep their producers full precision).
++// Kept full precision, and everything computed from it (forward):
++//   - every input read (GetAttribute: interpolated texture coordinates, view rays, positions, colours; FragCoord,
++//     barycentrics and the other system values);
++//   - depth compares (the Dref samples and gathers, and any sample the frontend flags as a compare), every gather
++//     (DS3 gathers depth), and texture reads of which only the first channel is used (depth, linear depth, R32F):
++//     so the position math built on a depth read stays full precision;
++//   - integer-to-float conversions and unpacks (ConvertF32S32/U32/U16/F16, Unpack*), LOD queries.
++//   Constants (buffer loads and bitcasts of loaded words) are not inputs: arithmetic on them alone may be relaxed.
++// And backward: a candidate is relaxed only when every use of its result is another relaxed candidate (not as a
++// texture operand) or a store to a colour target of at most half precision (8-bit Unorm/Srgb/Snorm, 16-bit float,
++// 11/10-bit float, 10-bit and the 16-bit packed Unorm formats, without a number conversion). Any other use keeps it
++// full precision: texture coordinates and LOD, compares and conditions (discard, branches, selects' conditions),
++// float-to-integer conversions and bitcasts read as integers, buffer and image stores, depth, sample mask, stencil,
++// 32-bit or integer colour targets, exports to other stages.
++// The input and output variables are not decorated (no 16-bit varyings: Turnip has no 16-bit vertex outputs).
++
++#include <cstdio>
++#include <unordered_map>
++#include <unordered_set>
++#include <vector>
++
++#include "shader_recompiler/ir/attribute.h"
++#include "shader_recompiler/ir/basic_block.h"
++#include "shader_recompiler/ir/passes/ir_passes.h"
++#include "shader_recompiler/ir/program.h"
++#include "shader_recompiler/ir/reg.h"
++#include "shader_recompiler/runtime_info.h"
++
++namespace Shader::Optimization {
++
++namespace {
++
++enum class Kind : u8 { None, Arith, Plumbing, Texture };
++
++Kind CandidateKind(const IR::Inst& inst) {
++    switch (inst.GetOpcode()) {
++    case IR::Opcode::FPAbs32:
++    case IR::Opcode::FPAdd32:
++    case IR::Opcode::FPSub32:
++    case IR::Opcode::FPFma32:
++    case IR::Opcode::FPMul32:
++    case IR::Opcode::FPDiv32:
++    case IR::Opcode::FPNeg32:
++    case IR::Opcode::FPMin32:
++    case IR::Opcode::FPMax32:
++    case IR::Opcode::FPMinTri32:
++    case IR::Opcode::FPMaxTri32:
++    case IR::Opcode::FPMedTri32:
++    case IR::Opcode::FPClamp32:
++    case IR::Opcode::FPSaturate32:
++    case IR::Opcode::FPRecip32:
++    case IR::Opcode::FPRecipSqrt32:
++    case IR::Opcode::FPSqrt:
++    case IR::Opcode::FPExp2:
++    case IR::Opcode::FPLog2:
++    case IR::Opcode::FPPow:
++        return Kind::Arith;
++    case IR::Opcode::SelectF32:
++    case IR::Opcode::CompositeConstructF32x2:
++    case IR::Opcode::CompositeConstructF32x3:
++    case IR::Opcode::CompositeConstructF32x4:
++    case IR::Opcode::CompositeConstructF32x2x2:
++    case IR::Opcode::CompositeExtractF32x2:
++    case IR::Opcode::CompositeExtractF32x3:
++    case IR::Opcode::CompositeExtractF32x4:
++    case IR::Opcode::CompositeInsertF32x2:
++    case IR::Opcode::CompositeInsertF32x3:
++    case IR::Opcode::CompositeInsertF32x4:
++    case IR::Opcode::CompositeShuffleF32x2:
++    case IR::Opcode::CompositeShuffleF32x3:
++    case IR::Opcode::CompositeShuffleF32x4:
++        return Kind::Plumbing;
++    case IR::Opcode::Phi:
++        return inst.Flags<IR::Type>() == IR::Type::F32 ? Kind::Plumbing : Kind::None;
++    case IR::Opcode::ImageSampleRaw:
++    case IR::Opcode::ImageSampleImplicitLod:
++    case IR::Opcode::ImageSampleExplicitLod:
++    case IR::Opcode::ImageGradient:
++    case IR::Opcode::ImageRead:
++        return inst.Flags<IR::TextureInstInfo>().is_depth ? Kind::None : Kind::Texture;
++    default:
++        return Kind::None;
++    }
++}
++
++bool IsTextureOp(IR::Opcode op) {
++    switch (op) {
++    case IR::Opcode::ImageSampleRaw:
++    case IR::Opcode::ImageSampleImplicitLod:
++    case IR::Opcode::ImageSampleExplicitLod:
++    case IR::Opcode::ImageSampleDrefImplicitLod:
++    case IR::Opcode::ImageSampleDrefExplicitLod:
++    case IR::Opcode::ImageGather:
++    case IR::Opcode::ImageGatherDref:
++    case IR::Opcode::ImageGradient:
++    case IR::Opcode::ImageRead:
++    case IR::Opcode::ImageQueryLod:
++        return true;
++    default:
++        return false;
++    }
++}
++
++/// A texture read whose result is used only through its first channel (depth, linear depth, R32F data).
++bool FirstChannelOnly(const IR::Inst& inst) {
++    if (!inst.HasUses()) {
++        return false;
++    }
++    for (const IR::Use& use : inst.Uses()) {
++        const IR::Opcode op = use.user->GetOpcode();
++        if (op != IR::Opcode::CompositeExtractF32x4 || use.operand != 0) {
++            return false;
++        }
++        const IR::Value index = use.user->Arg(1);
++        if (!index.IsImmediate() || index.U32() != 0) {
++            return false;
++        }
++    }
++    return true;
++}
++
++/// Starts full precision for everything computed from it.
++bool IsHighSource(const IR::Inst& inst) {
++    switch (inst.GetOpcode()) {
++    case IR::Opcode::GetAttribute:
++    case IR::Opcode::GetAttributeU32:
++    case IR::Opcode::GetAttributeU1:
++    case IR::Opcode::ConvertF32S32:
++    case IR::Opcode::ConvertF32U32:
++    case IR::Opcode::ConvertF32U16:
++    case IR::Opcode::ConvertF32F16:
++    case IR::Opcode::UnpackUnorm2x16:
++    case IR::Opcode::UnpackSnorm2x16:
++    case IR::Opcode::UnpackUint2x16:
++    case IR::Opcode::UnpackSint2x16:
++    case IR::Opcode::UnpackHalf2x16:
++    case IR::Opcode::UnpackUnorm4x8:
++    case IR::Opcode::UnpackSnorm4x8:
++    case IR::Opcode::UnpackUint4x8:
++    case IR::Opcode::UnpackSint4x8:
++    case IR::Opcode::ImageSampleDrefImplicitLod:
++    case IR::Opcode::ImageSampleDrefExplicitLod:
++    case IR::Opcode::ImageGather:
++    case IR::Opcode::ImageGatherDref:
++    case IR::Opcode::ImageQueryLod:
++        return true;
++    case IR::Opcode::ImageSampleRaw:
++    case IR::Opcode::ImageSampleImplicitLod:
++    case IR::Opcode::ImageSampleExplicitLod:
++    case IR::Opcode::ImageGradient:
++    case IR::Opcode::ImageRead:
++        return inst.Flags<IR::TextureInstInfo>().is_depth || FirstChannelOnly(inst);
++    default:
++        return false;
++    }
++}
++
++/// A colour target of at most half precision per channel, written as it is (no number conversion).
++bool LowPrecisionTarget(const PsColorBuffer& target) {
++    using DF = AmdGpu::DataFormat;
++    using NF = AmdGpu::NumberFormat;
++    if (target.num_conversion != AmdGpu::NumberConversion::None) {
++        return false;
++    }
++    switch (target.data_format) {
++    case DF::Format8:
++    case DF::Format8_8:
++    case DF::Format8_8_8_8:
++        return target.num_format == NF::Unorm || target.num_format == NF::Srgb || target.num_format == NF::Snorm;
++    case DF::Format16:
++    case DF::Format16_16:
++    case DF::Format16_16_16_16:
++    case DF::Format10_11_11:
++    case DF::Format11_11_10:
++        return target.num_format == NF::Float;
++    case DF::Format10_10_10_2:
++    case DF::Format2_10_10_10:
++    case DF::Format5_6_5:
++    case DF::Format1_5_5_5:
++    case DF::Format5_5_5_1:
++    case DF::Format4_4_4_4:
++        return target.num_format == NF::Unorm;
++    default:
++        return false;
++    }
++}
++
++} // namespace
++
++void Ds3RelaxedPrecisionPass(IR::Program& program, const RuntimeInfo& runtime_info) {
++    program.ds3_relaxed.clear();
++    if (runtime_info.hw_stage != HwStage::Fragment || !runtime_info.hw.fs.ds3_relaxed) {
++        return;
++    }
++    const auto& targets = runtime_info.hw.fs.color_buffers;
++    std::unordered_map<const IR::Inst*, Kind> marked;
++    std::vector<IR::Inst*> sources;
++    u32 candidates = 0;
++    for (IR::Block* const block : program.blocks) {
++        for (IR::Inst& inst : block->Instructions()) {
++            const Kind kind = CandidateKind(inst);
++            if (kind != Kind::None) {
++                marked.emplace(&inst, kind);
++                ++candidates;
++            }
++            if (IsHighSource(inst)) {
++                sources.push_back(&inst);
++            }
++        }
++    }
++    // Forward: what is computed from an input, a depth-like read, a gather or a conversion.
++    std::unordered_set<const IR::Inst*> high;
++    while (!sources.empty()) {
++        IR::Inst* inst = sources.back();
++        sources.pop_back();
++        if (!high.insert(inst).second) {
++            continue;
++        }
++        for (const IR::Use& use : inst->Uses()) {
++            if (!high.contains(use.user)) {
++                sources.push_back(use.user);
++            }
++        }
++    }
++    u32 kept_forward = 0;
++    for (auto it = marked.begin(); it != marked.end();) {
++        if (high.contains(it->first)) {
++            ++kept_forward;
++            it = marked.erase(it);
++        } else {
++            ++it;
++        }
++    }
++    // Backward, to a fixed point: every use must be a relaxed candidate's operand (not a texture operand) or a
++    // low-precision colour store.
++    const auto acceptable = [&](const IR::Use& use) {
++        const IR::Inst* user = use.user;
++        if (user->GetOpcode() == IR::Opcode::SetAttribute) {
++            const IR::Value attr = user->Arg(0);
++            if (use.operand != 1 || !attr.IsImmediate() || !IR::IsMrt(attr.Attribute())) {
++                return false;
++            }
++            const u32 index = u32(attr.Attribute()) - u32(IR::Attribute::RenderTarget0);
++            return index < targets.size() && LowPrecisionTarget(targets[index]);
++        }
++        const auto it = marked.find(user);
++        return it != marked.end() && it->second != Kind::Texture && !IsTextureOp(user->GetOpcode());
++    };
++    u32 kept_backward = 0;
++    for (bool changed = true; changed;) {
++        changed = false;
++        for (auto it = marked.begin(); it != marked.end();) {
++            bool ok = it->first->HasUses();
++            for (const IR::Use& use : it->first->Uses()) {
++                if (!ok || !acceptable(use)) {
++                    ok = false;
++                    break;
++                }
++            }
++            if (ok) {
++                ++it;
++            } else {
++                ++kept_backward;
++                it = marked.erase(it);
++                changed = true;
++            }
++        }
++    }
++    u32 arith = 0, plumbing = 0, texture = 0;
++    for (const auto& [inst, kind] : marked) {
++        program.ds3_relaxed.insert(inst);
++        arith += kind == Kind::Arith ? 1 : 0;
++        plumbing += kind == Kind::Plumbing ? 1 : 0;
++        texture += kind == Kind::Texture ? 1 : 0;
++    }
++    std::printf("Relaxed precision: ps %016llx: %zu of %u candidate results decorated RelaxedPrecision (%u arithmetic, "
++                "%u texture results, %u select/phi/composite); kept full precision: %u computed from inputs, "
++                "FragCoord, depth-like or gathered reads or conversions, %u used other than for colour "
++                "(coordinates, conditions, integers, stores, wide or integer targets)\n",
++                static_cast<unsigned long long>(program.info.pgm_hash), program.ds3_relaxed.size(), candidates,
++                arith, texture, plumbing, kept_forward, kept_backward);
++    std::fflush(stdout);
++}
++
++} // namespace Shader::Optimization
+diff --git a/gpu/shadps4/shader_recompiler/ir/passes/ir_passes.h b/gpu/shadps4/shader_recompiler/ir/passes/ir_passes.h
+index df4bd56..4e990a3 100644
+--- a/gpu/shadps4/shader_recompiler/ir/passes/ir_passes.h
++++ b/gpu/shadps4/shader_recompiler/ir/passes/ir_passes.h
+@@ -25,6 +25,9 @@ void LowerPhisToRegsPass(IR::Program& program);
+ void DeadCodeEliminationPass(IR::Program& program);
+ /// bbport: exact integers from interpolated float varyings on GPUs without manual interpolation.
+ void InterpolatedIntegerPass(IR::Program& program);
++/// DS3 port (0264, DS3_RELAXED_PS): marks the pixel shader's colour arithmetic for RelaxedPrecision
++/// (IR::Program::ds3_relaxed; ds3_relaxed_precision_pass.cpp says exactly what is and is not marked).
++void Ds3RelaxedPrecisionPass(IR::Program& program, const RuntimeInfo& runtime_info);
+ void ConstantPropagationPass(IR::BlockList& program);
+ void FlattenExtendedUserdataPass(IR::Program& program);
+ void ReadLaneEliminationPass(IR::Program& program);
+diff --git a/gpu/shadps4/shader_recompiler/ir/program.h b/gpu/shadps4/shader_recompiler/ir/program.h
+index 548c090..7df378c 100644
+--- a/gpu/shadps4/shader_recompiler/ir/program.h
++++ b/gpu/shadps4/shader_recompiler/ir/program.h
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <string>
++#include <unordered_set>
+ #include "shader_recompiler/frontend/instruction.h"
+ #include "shader_recompiler/info.h"
+ #include "shader_recompiler/ir/abstract_syntax_list.h"
+@@ -20,6 +21,9 @@ struct Program {
+     std::vector<Gcn::GcnInst> ins_list;
+     u32 next_reg_index{};
+     Info& info;
++    /// DS3 port (0264, DS3_RELAXED_PS): the instructions whose results the SPIR-V backend decorates
++    /// RelaxedPrecision (Optimization::Ds3RelaxedPrecisionPass); empty: none.
++    std::unordered_set<const Inst*> ds3_relaxed;
+ };
+ 
+ void DumpProgram(const Program& program, const Info& info, const std::string& type = "");
+diff --git a/gpu/shadps4/shader_recompiler/recompiler.cpp b/gpu/shadps4/shader_recompiler/recompiler.cpp
+index 6ceae6b..43edabe 100644
+--- a/gpu/shadps4/shader_recompiler/recompiler.cpp
++++ b/gpu/shadps4/shader_recompiler/recompiler.cpp
+@@ -144,6 +144,10 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
+         Shader::Optimization::InterpolatedIntegerPass(program);
+     }
+     Shader::Optimization::CollectShaderInfoPass(program, profile);
++    // DS3 port (0264, DS3_RELAXED_PS): last, on the final instructions (the backend decorates what it marks).
++    if (info.sw_stage == SwStage::Fragment && runtime_info.hw.fs.ds3_relaxed) {
++        Shader::Optimization::Ds3RelaxedPrecisionPass(program, runtime_info);
++    }
+     Shader::IR::DumpProgram(program, info);
+ 
+     return program;
+diff --git a/gpu/shadps4/shader_recompiler/runtime_info.h b/gpu/shadps4/shader_recompiler/runtime_info.h
+index 43ce32d..b3f5416 100644
+--- a/gpu/shadps4/shader_recompiler/runtime_info.h
++++ b/gpu/shadps4/shader_recompiler/runtime_info.h
+@@ -194,10 +194,16 @@ struct PsColorBuffer {
+     // pattern min/max(src*src, dst*dst) the shader squares its color output instead, keeping
+     // the attachment in the squared domain end to end.
+     u32 blend_self_scale : 1;
++    /// DS3 port (0264, DS3_FRAME_FORMAT_LIST): the attachment is the R8G8B8A8 format's B8G8R8A8 twin (the
++    /// pipeline's colour format) and `swizzle` has its red and blue entries exchanged: the same bytes reach
++    /// memory as through an R8G8B8A8 view. Only the display pass's twin pipeline sets it (a spare bit: keys and
++    /// runtime infos made before have 0 here, their memset; the serialized layouts are unchanged).
++    u32 ds3_swap_rb : 1;
+     AmdGpu::CompMapping swizzle;
+ 
+     bool operator==(const PsColorBuffer& other) const = default;
+ };
++static_assert(sizeof(PsColorBuffer) == 8, "PsColorBuffer is part of serialized keys: its size must not change");
+ 
+ struct HwFragmentRuntimeInfo {
+     struct PsInput {
+@@ -229,6 +235,14 @@ struct HwFragmentRuntimeInfo {
+     bool clip_distance_emulation{false};
+     /// bbport: writes the object motion vector to MotionVectors::Output.
+     bool motion_vectors{false};
++    /// DS3 port (0264, measurement switches; vk_ds3_shader_tests.h). They take what were the struct's two padding
++    /// bytes (RuntimeInfo::Initialize zeroes them, so a shader cache made before reads 0: off), and they are part
++    /// of the specialization: a shader made with them is another permutation (another module, pipeline key and
++    /// cache entry), never mixed up with the one without.
++    /// DS3_HDR_TRIM=N: colour written to a 16_16_16_16 float target rounded to N mantissa bits (0: as before).
++    u8 ds3_hdr_trim{};
++    /// DS3_RELAXED_PS: 1: the colour arithmetic decorated RelaxedPrecision (Optimization::Ds3RelaxedPrecisionPass).
++    u8 ds3_relaxed{};
+ 
+     bool operator==(const HwFragmentRuntimeInfo& other) const noexcept {
+         return std::ranges::equal(color_buffers, other.color_buffers) &&
+@@ -238,11 +252,14 @@ struct HwFragmentRuntimeInfo {
+                front_face_all_bits == other.front_face_all_bits &&
+                dual_source_blending == other.dual_source_blending &&
+                clip_distance_emulation == other.clip_distance_emulation &&
+-               motion_vectors == other.motion_vectors &&
++               motion_vectors == other.motion_vectors && ds3_hdr_trim == other.ds3_hdr_trim &&
++               ds3_relaxed == other.ds3_relaxed &&
+                std::ranges::equal(inputs.begin(), inputs.begin() + num_inputs, other.inputs.begin(),
+                                   other.inputs.begin() + num_inputs);
+     }
+ };
++// DS3 port (0264): the two bytes above must stay in the old padding (RuntimeInfo is serialized as raw bytes).
++static_assert(sizeof(HwFragmentRuntimeInfo) == 216, "HwFragmentRuntimeInfo grew: the shader cache layout changes");
+ 
+ struct HwComputeRuntimeInfo {
+     u32 shared_memory_size;
+diff --git a/gpu/shadps4/video_core/host_shaders/ds3_fxaa.frag b/gpu/shadps4/video_core/host_shaders/ds3_fxaa.frag
+index 9869334..e238f1c 100644
+--- a/gpu/shadps4/video_core/host_shaders/ds3_fxaa.frag
++++ b/gpu/shadps4/video_core/host_shaders/ds3_fxaa.frag
+@@ -292,14 +292,30 @@
+ #define FxaaHalf4 vec4
+ #define FxaaInt2 ivec2
+ #define FxaaTex sampler2D
++// DS3 port (0264, DS3_FXAA_MEDIUMP=1; vk_ds3_fxaa.h): with DS3_FXAA_MEDIUMP defined (gpu/CMakeLists.txt, a second
++// build of preset 29), the luma and colour arithmetic, the three tuning parameters and the input texture are mediump
++// (glslang decorates them RelaxedPrecision; Turnip computes them with 16-bit ALU and 16-bit texture results). The
++// positions (posM, posB, posN, posP, offNP, lengthSign, the span and pixel offsets) stay highp: half floats cannot
++// address 1280 texels. Without it FxaaLumaF is plain float: the same shader as before, bit for bit.
++#ifdef DS3_FXAA_MEDIUMP
++    precision highp float;
++    precision highp int;
++    #define FxaaLumaF mediump float
++    #define FxaaLumaF4 mediump vec4
++    #define DS3_FXAA_SAMPLER_PRECISION mediump
++#else
++    #define FxaaLumaF float
++    #define FxaaLumaF4 vec4
++    #define DS3_FXAA_SAMPLER_PRECISION
++#endif
+ 
+ #define FxaaSat(x) clamp(x, 0.0, 1.0)
+ #define FxaaTexTop(t, p) textureLod(t, p, 0.0)
+ #define FxaaTexOff(t, p, o, r) textureLodOffset(t, p, 0.0, o)
+ 
+-FxaaFloat FxaaLuma(FxaaFloat4 rgba) { return dot(rgba.rgb, FxaaFloat3(0.299, 0.587, 0.114)); }
++FxaaLumaF FxaaLuma(FxaaLumaF4 rgba) { return dot(rgba.rgb, FxaaFloat3(0.299, 0.587, 0.114)); }
+ 
+-FxaaFloat4 FxaaPixelShader(
++FxaaLumaF4 FxaaPixelShader(
+     //
+     // Use noperspective interpolation here (turn off perspective interpolation).
+     // {xy} = center of pixel
+@@ -327,7 +343,7 @@ FxaaFloat4 FxaaPixelShader(
+     //   0.50 - lower limit (sharper, less sub-pixel aliasing removal)
+     //   0.25 - almost off
+     //   0.00 - completely off
+-    FxaaFloat fxaaQualitySubpix,
++    FxaaLumaF fxaaQualitySubpix,
+     //
+     // Only used on FXAA Quality.
+     // This used to be the FXAA_QUALITY_EDGE_THRESHOLD define.
+@@ -338,7 +354,7 @@ FxaaFloat4 FxaaPixelShader(
+     //   0.166 - default
+     //   0.125 - high quality
+     //   0.063 - overkill (slower)
+-    FxaaFloat fxaaQualityEdgeThreshold,
++    FxaaLumaF fxaaQualityEdgeThreshold,
+     //
+     // Only used on FXAA Quality.
+     // This used to be the FXAA_QUALITY_EDGE_THRESHOLD_MIN define.
+@@ -353,79 +369,79 @@ FxaaFloat4 FxaaPixelShader(
+     //   will appear very dark in the green channel!
+     //   Tune by looking at mostly non-green content,
+     //   then start at zero and increase until aliasing is a problem.
+-    FxaaFloat fxaaQualityEdgeThresholdMin
++    FxaaLumaF fxaaQualityEdgeThresholdMin
+ ) {
+ /*--------------------------------------------------------------------------*/
+     FxaaFloat2 posM;
+     posM.x = pos.x;
+     posM.y = pos.y;
+-    FxaaFloat4 rgbyM = FxaaTexTop(tex, posM);
+-    FxaaFloat lumaM = FxaaLuma(rgbyM);
+-    FxaaFloat lumaS = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2( 0, 1), fxaaQualityRcpFrame.xy));
+-    FxaaFloat lumaE = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2( 1, 0), fxaaQualityRcpFrame.xy));
+-    FxaaFloat lumaN = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2( 0,-1), fxaaQualityRcpFrame.xy));
+-    FxaaFloat lumaW = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2(-1, 0), fxaaQualityRcpFrame.xy));
+-/*--------------------------------------------------------------------------*/
+-    FxaaFloat maxSM = max(lumaS, lumaM);
+-    FxaaFloat minSM = min(lumaS, lumaM);
+-    FxaaFloat maxESM = max(lumaE, maxSM);
+-    FxaaFloat minESM = min(lumaE, minSM);
+-    FxaaFloat maxWN = max(lumaN, lumaW);
+-    FxaaFloat minWN = min(lumaN, lumaW);
+-    FxaaFloat rangeMax = max(maxWN, maxESM);
+-    FxaaFloat rangeMin = min(minWN, minESM);
+-    FxaaFloat rangeMaxScaled = rangeMax * fxaaQualityEdgeThreshold;
+-    FxaaFloat range = rangeMax - rangeMin;
+-    FxaaFloat rangeMaxClamped = max(fxaaQualityEdgeThresholdMin, rangeMaxScaled);
++    FxaaLumaF4 rgbyM = FxaaTexTop(tex, posM);
++    FxaaLumaF lumaM = FxaaLuma(rgbyM);
++    FxaaLumaF lumaS = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2( 0, 1), fxaaQualityRcpFrame.xy));
++    FxaaLumaF lumaE = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2( 1, 0), fxaaQualityRcpFrame.xy));
++    FxaaLumaF lumaN = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2( 0,-1), fxaaQualityRcpFrame.xy));
++    FxaaLumaF lumaW = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2(-1, 0), fxaaQualityRcpFrame.xy));
++/*--------------------------------------------------------------------------*/
++    FxaaLumaF maxSM = max(lumaS, lumaM);
++    FxaaLumaF minSM = min(lumaS, lumaM);
++    FxaaLumaF maxESM = max(lumaE, maxSM);
++    FxaaLumaF minESM = min(lumaE, minSM);
++    FxaaLumaF maxWN = max(lumaN, lumaW);
++    FxaaLumaF minWN = min(lumaN, lumaW);
++    FxaaLumaF rangeMax = max(maxWN, maxESM);
++    FxaaLumaF rangeMin = min(minWN, minESM);
++    FxaaLumaF rangeMaxScaled = rangeMax * fxaaQualityEdgeThreshold;
++    FxaaLumaF range = rangeMax - rangeMin;
++    FxaaLumaF rangeMaxClamped = max(fxaaQualityEdgeThresholdMin, rangeMaxScaled);
+     FxaaBool earlyExit = range < rangeMaxClamped;
+ /*--------------------------------------------------------------------------*/
+     if(earlyExit)
+         return rgbyM;
+ /*--------------------------------------------------------------------------*/
+-    FxaaFloat lumaNW = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2(-1,-1), fxaaQualityRcpFrame.xy));
+-    FxaaFloat lumaSE = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2( 1, 1), fxaaQualityRcpFrame.xy));
+-    FxaaFloat lumaNE = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2( 1,-1), fxaaQualityRcpFrame.xy));
+-    FxaaFloat lumaSW = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2(-1, 1), fxaaQualityRcpFrame.xy));
+-/*--------------------------------------------------------------------------*/
+-    FxaaFloat lumaNS = lumaN + lumaS;
+-    FxaaFloat lumaWE = lumaW + lumaE;
+-    FxaaFloat subpixRcpRange = 1.0/range;
+-    FxaaFloat subpixNSWE = lumaNS + lumaWE;
+-    FxaaFloat edgeHorz1 = (-2.0 * lumaM) + lumaNS;
+-    FxaaFloat edgeVert1 = (-2.0 * lumaM) + lumaWE;
+-/*--------------------------------------------------------------------------*/
+-    FxaaFloat lumaNESE = lumaNE + lumaSE;
+-    FxaaFloat lumaNWNE = lumaNW + lumaNE;
+-    FxaaFloat edgeHorz2 = (-2.0 * lumaE) + lumaNESE;
+-    FxaaFloat edgeVert2 = (-2.0 * lumaN) + lumaNWNE;
+-/*--------------------------------------------------------------------------*/
+-    FxaaFloat lumaNWSW = lumaNW + lumaSW;
+-    FxaaFloat lumaSWSE = lumaSW + lumaSE;
+-    FxaaFloat edgeHorz4 = (abs(edgeHorz1) * 2.0) + abs(edgeHorz2);
+-    FxaaFloat edgeVert4 = (abs(edgeVert1) * 2.0) + abs(edgeVert2);
+-    FxaaFloat edgeHorz3 = (-2.0 * lumaW) + lumaNWSW;
+-    FxaaFloat edgeVert3 = (-2.0 * lumaS) + lumaSWSE;
+-    FxaaFloat edgeHorz = abs(edgeHorz3) + edgeHorz4;
+-    FxaaFloat edgeVert = abs(edgeVert3) + edgeVert4;
+-/*--------------------------------------------------------------------------*/
+-    FxaaFloat subpixNWSWNESE = lumaNWSW + lumaNESE;
++    FxaaLumaF lumaNW = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2(-1,-1), fxaaQualityRcpFrame.xy));
++    FxaaLumaF lumaSE = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2( 1, 1), fxaaQualityRcpFrame.xy));
++    FxaaLumaF lumaNE = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2( 1,-1), fxaaQualityRcpFrame.xy));
++    FxaaLumaF lumaSW = FxaaLuma(FxaaTexOff(tex, posM, FxaaInt2(-1, 1), fxaaQualityRcpFrame.xy));
++/*--------------------------------------------------------------------------*/
++    FxaaLumaF lumaNS = lumaN + lumaS;
++    FxaaLumaF lumaWE = lumaW + lumaE;
++    FxaaLumaF subpixRcpRange = 1.0/range;
++    FxaaLumaF subpixNSWE = lumaNS + lumaWE;
++    FxaaLumaF edgeHorz1 = (-2.0 * lumaM) + lumaNS;
++    FxaaLumaF edgeVert1 = (-2.0 * lumaM) + lumaWE;
++/*--------------------------------------------------------------------------*/
++    FxaaLumaF lumaNESE = lumaNE + lumaSE;
++    FxaaLumaF lumaNWNE = lumaNW + lumaNE;
++    FxaaLumaF edgeHorz2 = (-2.0 * lumaE) + lumaNESE;
++    FxaaLumaF edgeVert2 = (-2.0 * lumaN) + lumaNWNE;
++/*--------------------------------------------------------------------------*/
++    FxaaLumaF lumaNWSW = lumaNW + lumaSW;
++    FxaaLumaF lumaSWSE = lumaSW + lumaSE;
++    FxaaLumaF edgeHorz4 = (abs(edgeHorz1) * 2.0) + abs(edgeHorz2);
++    FxaaLumaF edgeVert4 = (abs(edgeVert1) * 2.0) + abs(edgeVert2);
++    FxaaLumaF edgeHorz3 = (-2.0 * lumaW) + lumaNWSW;
++    FxaaLumaF edgeVert3 = (-2.0 * lumaS) + lumaSWSE;
++    FxaaLumaF edgeHorz = abs(edgeHorz3) + edgeHorz4;
++    FxaaLumaF edgeVert = abs(edgeVert3) + edgeVert4;
++/*--------------------------------------------------------------------------*/
++    FxaaLumaF subpixNWSWNESE = lumaNWSW + lumaNESE;
+     FxaaFloat lengthSign = fxaaQualityRcpFrame.x;
+     FxaaBool horzSpan = edgeHorz >= edgeVert;
+-    FxaaFloat subpixA = subpixNSWE * 2.0 + subpixNWSWNESE;
++    FxaaLumaF subpixA = subpixNSWE * 2.0 + subpixNWSWNESE;
+ /*--------------------------------------------------------------------------*/
+     if(!horzSpan) lumaN = lumaW;
+     if(!horzSpan) lumaS = lumaE;
+     if(horzSpan) lengthSign = fxaaQualityRcpFrame.y;
+-    FxaaFloat subpixB = (subpixA * (1.0/12.0)) - lumaM;
++    FxaaLumaF subpixB = (subpixA * (1.0/12.0)) - lumaM;
+ /*--------------------------------------------------------------------------*/
+-    FxaaFloat gradientN = lumaN - lumaM;
+-    FxaaFloat gradientS = lumaS - lumaM;
+-    FxaaFloat lumaNN = lumaN + lumaM;
+-    FxaaFloat lumaSS = lumaS + lumaM;
++    FxaaLumaF gradientN = lumaN - lumaM;
++    FxaaLumaF gradientS = lumaS - lumaM;
++    FxaaLumaF lumaNN = lumaN + lumaM;
++    FxaaLumaF lumaSS = lumaS + lumaM;
+     FxaaBool pairN = abs(gradientN) >= abs(gradientS);
+-    FxaaFloat gradient = max(abs(gradientN), abs(gradientS));
++    FxaaLumaF gradient = max(abs(gradientN), abs(gradientS));
+     if(pairN) lengthSign = -lengthSign;
+-    FxaaFloat subpixC = FxaaSat(abs(subpixB) * subpixRcpRange);
++    FxaaLumaF subpixC = FxaaSat(abs(subpixB) * subpixRcpRange);
+ /*--------------------------------------------------------------------------*/
+     FxaaFloat2 posB;
+     posB.x = posM.x;
+@@ -442,15 +458,15 @@ FxaaFloat4 FxaaPixelShader(
+     FxaaFloat2 posP;
+     posP.x = posB.x + offNP.x * FXAA_QUALITY_P0;
+     posP.y = posB.y + offNP.y * FXAA_QUALITY_P0;
+-    FxaaFloat subpixD = ((-2.0)*subpixC) + 3.0;
+-    FxaaFloat lumaEndN = FxaaLuma(FxaaTexTop(tex, posN));
+-    FxaaFloat subpixE = subpixC * subpixC;
+-    FxaaFloat lumaEndP = FxaaLuma(FxaaTexTop(tex, posP));
++    FxaaLumaF subpixD = ((-2.0)*subpixC) + 3.0;
++    FxaaLumaF lumaEndN = FxaaLuma(FxaaTexTop(tex, posN));
++    FxaaLumaF subpixE = subpixC * subpixC;
++    FxaaLumaF lumaEndP = FxaaLuma(FxaaTexTop(tex, posP));
+ /*--------------------------------------------------------------------------*/
+     if(!pairN) lumaNN = lumaSS;
+-    FxaaFloat gradientScaled = gradient * 1.0/4.0;
+-    FxaaFloat lumaMM = lumaM - lumaNN * 0.5;
+-    FxaaFloat subpixF = subpixD * subpixE;
++    FxaaLumaF gradientScaled = gradient * 1.0/4.0;
++    FxaaLumaF lumaMM = lumaM - lumaNN * 0.5;
++    FxaaLumaF subpixF = subpixD * subpixE;
+     FxaaBool lumaMLTZero = lumaMM < 0.0;
+ /*--------------------------------------------------------------------------*/
+     lumaEndN -= lumaNN * 0.5;
+@@ -661,9 +677,9 @@ FxaaFloat4 FxaaPixelShader(
+     FxaaBool directionN = dstN < dstP;
+     FxaaFloat dst = min(dstN, dstP);
+     FxaaBool goodSpan = directionN ? goodSpanN : goodSpanP;
+-    FxaaFloat subpixG = subpixF * subpixF;
++    FxaaLumaF subpixG = subpixF * subpixF;
+     FxaaFloat pixelOffset = (dst * (-spanLengthRcp)) + 0.5;
+-    FxaaFloat subpixH = subpixG * fxaaQualitySubpix;
++    FxaaLumaF subpixH = subpixG * fxaaQualitySubpix;
+ /*--------------------------------------------------------------------------*/
+     FxaaFloat pixelOffsetGood = goodSpan ? pixelOffset : 0.0;
+     FxaaFloat pixelOffsetSubpix = max(pixelOffsetGood, subpixH);
+@@ -674,7 +690,7 @@ FxaaFloat4 FxaaPixelShader(
+ 
+ // DS3 port (0262): the pass (vk_ds3_fxaa.cpp). The input is the image the game's antialiasing pass samples, the
+ // size of the target; each pixel is filtered at its centre.
+-layout(set = 0, binding = 0) uniform sampler2D ds3_input;
++layout(set = 0, binding = 0) uniform DS3_FXAA_SAMPLER_PRECISION sampler2D ds3_input;
+ layout(push_constant) uniform Ds3FxaaParams {
+     vec2 rcp_frame; // 1 / the input's width and height
+     float subpix;   // fxaaQualitySubpix
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_compute_pipeline.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_compute_pipeline.cpp
+index 97ac7c4..d8a6b9b 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_compute_pipeline.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_compute_pipeline.cpp
+@@ -7,6 +7,8 @@
+ #include "shader_recompiler/info.h"
+ #include "video_core/renderer_vulkan/vk_shader_util.h"
+ #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
++#include "video_core/renderer_vulkan/vk_ds3_shader_tests.h"
++#include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+ 
+@@ -105,7 +107,15 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
+     pipeline_layout = std::move(layout);
+     SetObjectName(device, *pipeline_layout, "Compute PipelineLayout {}", debug_str);
+ 
++    // DS3 port (0264): DS3_SHADER_STATS (vk_ds3_shader_tests.h): a listed compute program's statistics and
++    // representations (the first 4 pipelines of each permutation).
++    const std::array<u64, 1> programs{info_.pgm_hash};
++    const std::array<u64, 1> permutations{u64(compute_key.value)};
++    const bool capture_ir = Ds3ShaderTests::WantShaderStats(programs, permutations);
+     const vk::ComputePipelineCreateInfo compute_pipeline_ci = {
++        .flags = capture_ir ? vk::PipelineCreateFlagBits::eCaptureStatisticsKHR |
++                                  vk::PipelineCreateFlagBits::eCaptureInternalRepresentationsKHR
++                            : vk::PipelineCreateFlags{},
+         .stage = shader_ci,
+         .layout = *pipeline_layout,
+     };
+@@ -123,6 +133,11 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
+                vk::to_string(pipeline_result));
+     pipeline = std::move(pipe);
+     SetObjectName(device, *pipeline, "Compute Pipeline {}", debug_str);
++    if (capture_ir) {
++        Ds3LogExecutables(device, *pipeline,
++                          fmt::format("compute cs {:x}{}", info_.pgm_hash, preloading ? " (from the shader cache)" : ""),
++                          fmt::format("cs_cs{:x}_k{:08x}", info_.pgm_hash, u32(compute_key.value)));
++    }
+ }
+ 
+ ComputePipeline::~ComputePipeline() = default;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_display_direct.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_display_direct.h
+index 251d95a..ab1bfd8 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_display_direct.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_display_direct.h
+@@ -35,6 +35,16 @@
+ //   - DS3_DISPLAY_DIRECT_FALLBACK=N (a test): every N-th flip that would be shown straight goes through the
+ //     presenter's pass instead (copied back, its frame a spare; counted "forced"; N=1 also triggers the back-off).
+ //
++// 0264 (DS3_FRAME_FORMAT_LIST, vk_presenter.cpp RecreateFrame): the frames may be made with a format list of their
++// own channel order only (B8G8R8A8 Unorm and Srgb), so that the driver keeps them tiled and UBWC-compressed (Turnip
++// makes a mutable image without a list linear). A tiled image keeps its channels in one order whatever view reads
++// it, so the old R8G8B8A8 view of a B8G8R8A8 frame would exchange red and blue. The display pass then draws through
++// a B8G8R8A8 view with a twin of its pipeline whose colour export exchanges red and blue (PsColorBuffer::ds3_swap_rb:
++// the attachment format B8G8R8A8, the swizzle's red and blue entries exchanged): the bytes in memory are the ones
++// the old view got, so the presenter's blit, the copies back into the display buffer and the frame generation see
++// what they saw before. A display pass without a twin (an export swizzle other than identity or BGRA) is refused
++// ("no channel-order twin": the presenter's pass, as with display direct off).
++//
+ // Log: one start-up line ("Display direct: on|off (...)": what auto chose and why), one when the first frame is drawn
+ // straight, and a count line every 5 s (flips drawn straight, through the presenter's pass by reason, copies back
+ // by cause, back-offs) only when a flip did not go straight or a copy was made; every 5 s with
+@@ -83,6 +93,8 @@ enum class Reason : u8 {
+     Skipped,          ///< the display pass's draw was not recorded
+     BackedOff,        ///< (0261) refused for a while after costly flips in a row (BackoffAfter, BackoffFlips)
+     Forced,           ///< (0261) DS3_DISPLAY_DIRECT_FALLBACK: sent through the presenter's pass as a test
++    ChannelOrder,     ///< (0264) the frames list one channel order (DS3_FRAME_FORMAT_LIST) and the display pass
++                      ///< has no red/blue-exchanged twin pipeline for it
+     Count,
+ };
+ 
+@@ -122,6 +134,8 @@ inline const char* ReasonName(Reason reason) {
+         return "backed off";
+     case Reason::Forced:
+         return "forced (test)";
++    case Reason::ChannelOrder:
++        return "no channel-order twin";
+     default:
+         return "?";
+     }
+@@ -191,11 +205,21 @@ class Host {
+ public:
+     struct Target {
+         vk::Image image;    ///< the presentation frame (Undefined: the caller's barrier makes it a colour attachment)
+-        vk::ImageView view; ///< a view of it in the display pass's target format
++        vk::ImageView view; ///< a view of it in the display pass's target format (0264: or its other channel order)
++        /// 0264 (DS3_FRAME_FORMAT_LIST): the view is in the other channel order than the display pass's target
++        /// (B8G8R8A8 for R8G8B8A8): the pass must draw with its pipeline's red/blue-exchanged twin
++        /// (GraphicsPipeline::Ds3SwapRbVariant), which writes the same bytes through that view.
++        bool swap_rb = false;
+     };
+     /// A presentation frame for the display pass drawing into `image` (taken without waiting): None and `target`
+-    /// filled, the display buffer marked as held by the frame; or why not.
+-    virtual Reason Take(VideoCore::ImageId id, VideoCore::Image& image, vk::Format view_format, Target& target) = 0;
++    /// filled, the display buffer marked as held by the frame; or why not. 0264: `swap_rb_ok`: the pass has a
++    /// red/blue-exchanged twin pipeline (needed when the frames list only their own channel order).
++    virtual Reason Take(VideoCore::ImageId id, VideoCore::Image& image, vk::Format view_format, bool swap_rb_ok,
++                        Target& target) = 0;
++    /// 0264: the frames are made with a format list of their own channel order only (DS3_FRAME_FORMAT_LIST): a
++    /// display pass in the other order needs the twin pipeline (the rasterizer's thread that selects pipelines
++    /// asks; constant after the presenter is made).
++    virtual bool SwapRbWanted() const = 0;
+     /// The display pass did not draw straight (counted at the flip).
+     virtual void Refuse(Reason why) = 0;
+     /// The frame Take gave is not drawn after all (the draw was not recorded): back, the display buffer as it was.
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_fxaa.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_fxaa.cpp
+index f84c4b3..b7526fb 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_fxaa.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_fxaa.cpp
+@@ -7,13 +7,16 @@
+ #include <cstring>
+ #include <span>
+ #include <sys/stat.h>
++#include <fmt/format.h>
+ 
+ #include "video_core/host_shaders/ds3_fxaa_p12_frag.h"
+ #include "video_core/host_shaders/ds3_fxaa_p23_frag.h"
+ #include "video_core/host_shaders/ds3_fxaa_p29_frag.h"
++#include "video_core/host_shaders/ds3_fxaa_p29_mediump_frag.h"
+ #include "video_core/host_shaders/ds3_fxaa_p39_frag.h"
+ #include "video_core/host_shaders/fs_tri_vert.h"
+ #include "video_core/renderer_vulkan/vk_ds3_fxaa.h"
++#include "video_core/renderer_vulkan/vk_ds3_shader_tests.h"
+ #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_platform.h"
+@@ -133,6 +136,15 @@ Ds3Fxaa::Ds3Fxaa(const Instance& instance_, Scheduler& scheduler_) : instance{in
+     }
+     const char* log = std::getenv("DS3_FXAA_LOG");
+     log_always = log && std::strcmp(log, "1") == 0;
++    // DS3 port (0264): DS3_FXAA_MEDIUMP=1, the mediump build of preset 29 (vk_ds3_fxaa.h).
++    if (const char* mp = std::getenv("DS3_FXAA_MEDIUMP"); mp && std::strcmp(mp, "1") == 0) {
++        mediump = preset == 29;
++        std::printf("FXAA: DS3_FXAA_MEDIUMP=1 (a measurement): %s\n",
++                    mediump ? "the mediump build of preset 29: luma and colour arithmetic and the input texture "
++                              "RelaxedPrecision (16-bit on Turnip; IR3_SHADER_DEBUG=nofp16 the same-build control), "
++                              "positions full precision"
++                            : "only preset 29 has a mediump build: this preset stays full precision");
++    }
+     if (const char* live = std::getenv("DS3_CTRL_LIVE"); live && live[0]) {
+         live_path = live;
+         Stamp(live_path, live_stamp); // the start's content: what DS3_AA_MODE gave (run-bionic.sh)
+@@ -280,7 +292,8 @@ bool Ds3Fxaa::MakeObjects() {
+         code = DS3_FXAA_P39_FRAG;
+         break;
+     default:
+-        code = DS3_FXAA_P29_FRAG;
++        // DS3 port (0264): DS3_FXAA_MEDIUMP=1, the mediump build.
++        code = mediump ? std::span<const u32>{DS3_FXAA_P29_MEDIUMP_FRAG} : std::span<const u32>{DS3_FXAA_P29_FRAG};
+         break;
+     }
+     auto made_fragment = device.createShaderModuleUnique({
+@@ -360,8 +373,13 @@ vk::Pipeline Ds3Fxaa::Get(const PipelineRenderingFormats& formats, vk::ColorComp
+         .dynamicStateCount = u32(dynamic_states.size()),
+         .pDynamicStates = dynamic_states.data(),
+     };
++    // DS3 port (0264): DS3_SHADER_STATS=...,fxaa: its statistics and ir3 assembly (vk_ds3_shader_tests.h).
++    const bool capture = Ds3ShaderTests::WantFxaaStats();
+     auto made = device.createGraphicsPipelineUnique(VK_NULL_HANDLE, {
+         .pNext = &rendering,
++        .flags = capture ? vk::PipelineCreateFlagBits::eCaptureStatisticsKHR |
++                               vk::PipelineCreateFlagBits::eCaptureInternalRepresentationsKHR
++                         : vk::PipelineCreateFlags{},
+         .stageCount = u32(stages.size()),
+         .pStages = stages.data(),
+         .pVertexInputState = &vertex_input,
+@@ -382,6 +400,12 @@ vk::Pipeline Ds3Fxaa::Get(const PipelineRenderingFormats& formats, vk::ColorComp
+         return {};
+     }
+     SetObjectName(device, *made.value, "ds3_fxaa.frag [preset {}, {}]", preset, vk::to_string(color_format));
++    if (capture) {
++        Ds3LogExecutables(device, *made.value,
++                          fmt::format("fxaa (ours) preset {}{} into {}", preset, mediump ? " mediump" : "",
++                                      vk::to_string(color_format)),
++                          fmt::format("fxaa_p{}{}_{}", preset, mediump ? "_mediump" : "", u32(color_format)));
++    }
+     entry.pipeline = std::move(made.value);
+     return *entry.pipeline;
+ }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_fxaa.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_fxaa.h
+index 1d58665..a9f21f1 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_fxaa.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_fxaa.h
+@@ -40,7 +40,12 @@
+ //   DS3_FXAA_PRESET=12|23|29|39 the quality preset (compiled in), 29: the finest of the quality presets with less
+ //                               dither (12 search steps along an edge, 1 to 8 pixels apart); its steps past 23's only
+ //                               run on long edges. 12 and 23 are cheaper, 39 has no dither and is the costliest;
+-//   DS3_FXAA_LOG=1              the count line every 20 s also when every replaceable draw was ours.
++//   DS3_FXAA_LOG=1              the count line every 20 s also when every replaceable draw was ours;
++//   DS3_FXAA_MEDIUMP=1          (0264, a measurement) preset 29 built with its luma and colour arithmetic and its input
++//                               texture mediump (RelaxedPrecision: Turnip's 16-bit ALU and texture results), the
++//                               positions highp (ds3_fxaa.frag); the cleanest measure of what half ALU gives on the
++//                               740 (its pass label "fxaa (ours)" against the full-precision build). Only preset 29
++//                               has the build: another preset stays full precision (said at start).
+ // Log: one start-up line ("FXAA: ..."), one at the first frame drawn by ours, one when the CTRL menu changes the mode,
+ // and every 20 s, while the mode is fxaa, a count line only when the game's own pass drew instead of ours.
+ // GPU profile label: "fxaa (ours) WxH [format] in place of ps e16d5650" (the game's draw shows as skipped there).
+@@ -119,6 +124,7 @@ private:
+     float subpix = 0.25f, edge = 0.166f, edge_min = 0.0625f;
+     u32 preset = 29;
+     bool log_always = false;
++    bool mediump = false; ///< DS3 port (0264): DS3_FXAA_MEDIUMP=1 with preset 29
+ 
+     // The CTRL menu's live file (DS3_CTRL_LIVE): its identity, looked at once a second.
+     std::string live_path;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_shader_tests.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_shader_tests.cpp
+index b13283d..6631645 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_shader_tests.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_shader_tests.cpp
+@@ -16,6 +16,7 @@
+ namespace Vulkan::Ds3ShaderTests {
+ namespace {
+ 
++using u8 = std::uint8_t;
+ using u32 = std::uint32_t;
+ using u64 = std::uint64_t;
+ 
+@@ -449,6 +450,84 @@ bool EditGeometry(std::span<const u32> in, Geom mode, std::vector<u32>& out, u32
+     return true;
+ }
+ 
++// --- 0264: DS3_HDR_TRIM, DS3_RELAXED_PS, DS3_SHADER_STATS ----------------------------------------------------
++
++struct PrecisionSettings {
++    const char* trim_env = nullptr;
++    u8 trim_bits = 0; ///< 0: off
++    bool trim_valid = true;
++    std::vector<u64> trim_hashes; ///< DS3_HDR_TRIM_PS; empty: every pixel shader
++    const char* relaxed_env = nullptr;
++    std::vector<u64> relaxed_hashes;
++};
++
++const PrecisionSettings& Precision() {
++    static const PrecisionSettings settings = [] {
++        PrecisionSettings p;
++        p.trim_env = std::getenv("DS3_HDR_TRIM");
++        if (p.trim_env && p.trim_env[0]) {
++            char* end = nullptr;
++            const long n = std::strtol(p.trim_env, &end, 10);
++            if (end && *end == '\0' && n >= 1 && n <= 9) {
++                p.trim_bits = u8(n);
++            } else {
++                p.trim_valid = n == 0 && end && *end == '\0';
++            }
++        }
++        if (const char* list = std::getenv("DS3_HDR_TRIM_PS"); list && list[0]) {
++            p.trim_hashes = ParseHashes(list);
++        }
++        p.relaxed_env = std::getenv("DS3_RELAXED_PS");
++        if (p.relaxed_env && p.relaxed_env[0]) {
++            p.relaxed_hashes = ParseHashes(p.relaxed_env);
++        }
++        return p;
++    }();
++    return settings;
++}
++
++struct ShaderStatsSettings {
++    const char* env = nullptr;
++    std::vector<u64> hashes;
++    bool fxaa = false; ///< the "fxaa" token: our FXAA's pipelines (vk_ds3_fxaa.cpp)
++    bool requested = false;
++};
++constexpr u32 ShaderStatsPerHash = 4; ///< pipelines captured per listed program (a vertex shader has many)
++
++const ShaderStatsSettings& ShaderStats() {
++    static const ShaderStatsSettings settings = [] {
++        ShaderStatsSettings s;
++        s.env = std::getenv("DS3_SHADER_STATS");
++        if (!s.env || !s.env[0] || std::string_view{s.env} == "0") {
++            return s;
++        }
++        std::string token;
++        for (const char* p = s.env;; ++p) {
++            if (*p == ',' || *p == ' ' || *p == ';' || *p == '\0') {
++                if (token == "fxaa") {
++                    s.fxaa = true;
++                } else if (!token.empty()) {
++                    if (const u64 hash = std::strtoull(token.c_str(), nullptr, 16)) {
++                        s.hashes.push_back(hash);
++                    }
++                }
++                token.clear();
++                if (*p == '\0') {
++                    break;
++                }
++            } else {
++                token += *p;
++            }
++        }
++        s.requested = s.fxaa || !s.hashes.empty();
++        return s;
++    }();
++    return settings;
++}
++
++std::unordered_map<u64, u32> shader_stats_taken; ///< per listed program: pipelines captured (wave_mutex)
++u32 fxaa_stats_taken = 0;
++
+ } // namespace
+ 
+ void LogSettings(bool fragment_size_control) {
+@@ -475,6 +554,36 @@ void LogSettings(bool fragment_size_control) {
+                         stats.first ? "the first 15 distinct pixel shaders" : "pixel shaders ",
+                         stats.first ? "" : HashList(stats.hashes).c_str());
+         }
++        // DS3 port (0264): the precision probe switches (all off unless set).
++        const auto& precision = Precision();
++        if (!precision.trim_valid) {
++            std::printf("Precision test: DS3_HDR_TRIM=%s is not 1-9: off\n", precision.trim_env);
++        } else if (precision.trim_bits != 0) {
++            std::printf("Precision test: DS3_HDR_TRIM=%u: colour written to 16_16_16_16 float targets rounded to %u "
++                        "of their 10 mantissa bits (half up; NaN and Inf as they are) by %s; measurement only, "
++                        "those shaders are other permutations (other modules, pipelines and cache entries)\n",
++                        precision.trim_bits, precision.trim_bits,
++                        precision.trim_hashes.empty()
++                            ? "every pixel shader"
++                            : ("ps " + HashList(precision.trim_hashes) + " (DS3_HDR_TRIM_PS)").c_str());
++        }
++        if (!precision.relaxed_hashes.empty()) {
++            std::printf("Precision test: DS3_RELAXED_PS=%s: the colour arithmetic of these pixel shaders decorated "
++                        "RelaxedPrecision (Turnip: 16-bit ALU; IR3_SHADER_DEBUG=nofp16 is the same-build control); "
++                        "texture coordinates, depth, positions and what comes from inputs stay full precision; one "
++                        "\"Relaxed precision:\" line per shader translated (none for one the shader cache holds)\n",
++                        HashList(precision.relaxed_hashes).c_str());
++        }
++        const auto& shader_stats = ShaderStats();
++        if (shader_stats.requested) {
++            std::printf("Shader stats: DS3_SHADER_STATS=%s: the driver's statistics of every stage of the first %u "
++                        "pipelines with each of %s%s, one \"Shader stats:\" line per executable, and their NIR "
++                        "and ir3 assembly in files (the line names them)%s\n",
++                        shader_stats.env, ShaderStatsPerHash,
++                        shader_stats.hashes.empty() ? "" : HashList(shader_stats.hashes).c_str(),
++                        shader_stats.fxaa ? (shader_stats.hashes.empty() ? "our FXAA" : " and our FXAA") : "",
++                        stats_available ? "" : " (NOT available: no VK_KHR_pipeline_executable_properties)");
++        }
+         const auto& geom = Geometry();
+         if (!geom.valid) {
+             std::printf("Geometry test: DS3_GEOM_TEST=%s is not w, vary or mtx: off\n", geom.env);
+@@ -575,6 +684,62 @@ bool WantWaveStats(std::uint64_t ps_hash) {
+     return true;
+ }
+ 
++std::uint8_t HdrTrimBits(std::uint64_t ps_hash) {
++    const auto& p = Precision();
++    if (p.trim_bits == 0 || (!p.trim_hashes.empty() &&
++                             std::find(p.trim_hashes.begin(), p.trim_hashes.end(), ps_hash) == p.trim_hashes.end())) {
++        return 0;
++    }
++    return p.trim_bits;
++}
++
++bool RelaxedPs(std::uint64_t ps_hash) {
++    const auto& hashes = Precision().relaxed_hashes;
++    return std::find(hashes.begin(), hashes.end(), ps_hash) != hashes.end();
++}
++
++bool ShaderStatsRequested() {
++    return ShaderStats().requested;
++}
++
++bool WantShaderStats(std::span<const std::uint64_t> programs, std::span<const std::uint64_t> permutations) {
++    const auto& settings = ShaderStats();
++    if (settings.hashes.empty()) {
++        return false;
++    }
++    std::scoped_lock lock{wave_mutex};
++    if (!stats_available) {
++        return false;
++    }
++    // Counted per permutation of a listed program (its stage hash in the pipeline key): a permutation made by a
++    // switch (DS3_RELAXED_PS, DS3_HDR_TRIM, the display pass's twin) is captured besides the cached ones.
++    const auto listed = [&](u64 hash) {
++        return hash != 0 && std::find(settings.hashes.begin(), settings.hashes.end(), hash) != settings.hashes.end();
++    };
++    bool want = false;
++    for (size_t i = 0; i < programs.size() && i < permutations.size(); ++i) {
++        if (listed(programs[i]) && shader_stats_taken[permutations[i]] < ShaderStatsPerHash) {
++            want = true;
++        }
++    }
++    if (want) {
++        for (size_t i = 0; i < programs.size() && i < permutations.size(); ++i) {
++            if (listed(programs[i])) {
++                ++shader_stats_taken[permutations[i]];
++            }
++        }
++    }
++    return want;
++}
++
++bool WantFxaaStats() {
++    if (!ShaderStats().fxaa) {
++        return false;
++    }
++    std::scoped_lock lock{wave_mutex};
++    return stats_available && fxaa_stats_taken++ < ShaderStatsPerHash;
++}
++
+ bool ApplyGeometryTest(std::span<const std::uint32_t> spirv, std::uint64_t pgm_hash,
+                        std::vector<std::uint32_t>& out) {
+     const auto& geom = Geometry();
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_shader_tests.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_shader_tests.h
+index 1fdac54..66e8f17 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_shader_tests.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_shader_tests.h
+@@ -63,7 +63,8 @@ void LogWaveSummary(const char* when);
+ 
+ /// BB_FS_WAVE_STATS set.
+ bool WaveStatsRequested();
+-/// The device was created with VK_KHR_pipeline_executable_properties (Instance, for BB_FS_WAVE_STATS).
++/// The device was created with VK_KHR_pipeline_executable_properties (Instance, for BB_FS_WAVE_STATS and, 0264,
++/// DS3_SHADER_STATS).
+ void SetWaveStatsAvailable(bool available);
+ /// Whether to capture the statistics of a pipeline with this pixel shader (each pixel shader once).
+ bool WantWaveStats(std::uint64_t ps_hash);
+@@ -73,4 +74,35 @@ bool WantWaveStats(std::uint64_t ps_hash);
+ bool ApplyGeometryTest(std::span<const std::uint32_t> spirv, std::uint64_t pgm_hash,
+                        std::vector<std::uint32_t>& out);
+ 
++// DS3 port (0264): the precision probe, every switch off unless set (measurement only; "Precision test:" and
++// "Shader stats:" lines at start).
++//
++// DS3_HDR_TRIM=N (1-9): what a pixel shader writes to a 16_16_16_16 float colour target is rounded to N of the
++// half's 10 mantissa bits before the store (per component: bits + 2^(22-N), the low 23-N bits cleared; exponent all
++// ones, NaN and Inf, left as they are), so that UBWC finds equal low bits. Relative error at most 2^-(N+1).
++// DS3_HDR_TRIM_PS=<hash,...>: only these pixel shaders (else every one). Done where the SPIR-V backend stores the
++// colour (EmitSetAttribute), from the target formats the shader is made for (runtime_info.h PsColorBuffer).
++// DS3_RELAXED_PS=<hash,...>: Optimization::Ds3RelaxedPrecisionPass on these pixel shaders: the results of their colour
++// arithmetic are decorated RelaxedPrecision (ir_passes.h says exactly which). Both switches are carried in the
++// fragment runtime info (HwFragmentRuntimeInfo::ds3_hdr_trim, ds3_relaxed): a shader made with them is another
++// permutation, so the shader cache and the pipeline keys keep the two apart.
++// DS3_SHADER_STATS=<hash,...>[,fxaa]: pipelines with any of these programs (any stage; the first 4 per program)
++// and, with "fxaa", our FXAA's pipelines are made with CAPTURE_STATISTICS and CAPTURE_INTERNAL_REPRESENTATIONS
++// (VK_KHR_pipeline_executable_properties, enabled only then): one "Shader stats:" line per executable (every
++// stage) with the driver's statistics (Turnip: instructions by category, full and half registers, max waves,
++// sync stalls...) and its NIR and ir3 assembly in a file under the log folder (ds3_shader_ir/).
++
++/// DS3_HDR_TRIM: the mantissa bits for this pixel shader's 16_16_16_16 float targets, 0: off.
++std::uint8_t HdrTrimBits(std::uint64_t ps_hash);
++/// DS3_RELAXED_PS: whether this pixel shader's colour arithmetic is decorated RelaxedPrecision.
++bool RelaxedPs(std::uint64_t ps_hash);
++/// DS3_SHADER_STATS set (the device then needs VK_KHR_pipeline_executable_properties: SetWaveStatsAvailable).
++bool ShaderStatsRequested();
++/// Whether to capture a pipeline made of these stage programs (`programs`, 0: no such stage) with these stage
++/// permutations (`permutations`: the pipeline key's stage hashes): any program listed, while that permutation has
++/// had fewer than 4 pipelines captured.
++bool WantShaderStats(std::span<const std::uint64_t> programs, std::span<const std::uint64_t> permutations);
++/// DS3_SHADER_STATS has "fxaa": capture our FXAA's pipeline (the first 4).
++bool WantFxaaStats();
++
+ } // namespace Vulkan::Ds3ShaderTests
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index c597400..b8256aa 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -3,13 +3,16 @@
+ 
+ #include <algorithm>
+ #include <cstdio>
++#include <filesystem>
+ #include <string>
++#include <system_error>
+ #include <utility>
+ #include <vector>
+ #include <boost/container/small_vector.hpp>
+ 
+ #include "common/serdes.h"
+ #include "common/assert.h"
++#include "common/path_util.h"
+ #include "shader_recompiler/backend/spirv/emit_spirv_discard_frag.h"
+ #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
+ #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+@@ -102,8 +105,127 @@ void LogWaveStats(vk::Device device, vk::Pipeline pipeline, u64 vs_hash, u64 ps_
+                     free_to_pick ? "free to pick" : "required 64 or the driver's own", text.c_str());
+     }
+ }
++
++/// DS3 port (0264): an executable's name as a file name part.
++std::string FileNamePart(const char* text) {
++    std::string out;
++    for (const char* p = text; *p && out.size() < 40; ++p) {
++        const char c = *p;
++        out += (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ? c : '_';
++    }
++    return out;
++}
+ } // namespace
+ 
++void Ds3LogExecutables(vk::Device device, vk::Pipeline pipeline, const std::string& label, const std::string& tag) {
++    // DS3 port (0264, DS3_SHADER_STATS; vk_ds3_shader_tests.h).
++    const auto get_properties = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPipelineExecutablePropertiesKHR;
++    const auto get_statistics = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPipelineExecutableStatisticsKHR;
++    const auto get_representations =
++        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPipelineExecutableInternalRepresentationsKHR;
++    if (!get_properties || !get_statistics) {
++        std::printf("Shader stats: %s: the driver gives no executable statistics\n", label.c_str());
++        return;
++    }
++    const VkDevice dev = static_cast<VkDevice>(device);
++    const VkPipeline pipe = static_cast<VkPipeline>(pipeline);
++    const VkPipelineInfoKHR info{.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR, .pipeline = pipe};
++    u32 count = 0;
++    if (get_properties(dev, &info, &count, nullptr) != VK_SUCCESS || count == 0) {
++        std::printf("Shader stats: %s: no executables\n", label.c_str());
++        return;
++    }
++    std::vector<VkPipelineExecutablePropertiesKHR> properties(
++        count, {.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR});
++    if (get_properties(dev, &info, &count, properties.data()) != VK_SUCCESS) {
++        return;
++    }
++    properties.resize(count);
++    std::error_code error;
++    const std::filesystem::path dir =
++        Common::FS::GetUserPath(Common::FS::PathType::LogDir) / "ds3_shader_ir";
++    std::filesystem::create_directories(dir, error);
++    for (u32 i = 0; i < count; ++i) {
++        const VkPipelineExecutableInfoKHR executable{
++            .sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR, .pipeline = pipe, .executableIndex = i};
++        u32 num_stats = 0;
++        std::vector<VkPipelineExecutableStatisticKHR> stats;
++        if (get_statistics(dev, &executable, &num_stats, nullptr) == VK_SUCCESS && num_stats) {
++            stats.resize(num_stats, {.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR});
++            if (get_statistics(dev, &executable, &num_stats, stats.data()) != VK_SUCCESS) {
++                stats.clear();
++            }
++            stats.resize(std::min<size_t>(stats.size(), num_stats));
++        }
++        // Every statistic, zeros too (a before/after comparison needs "half registers 0").
++        std::string text;
++        for (const auto& stat : stats) {
++            switch (stat.format) {
++            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR:
++                text += fmt::format("; {} {}", stat.name, stat.value.b32 ? "yes" : "no");
++                break;
++            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR:
++                text += fmt::format("; {} {}", stat.name, stat.value.i64);
++                break;
++            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
++                text += fmt::format("; {} {}", stat.name, stat.value.u64);
++                break;
++            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR:
++                text += fmt::format("; {} {:.3g}", stat.name, stat.value.f64);
++                break;
++            default:
++                break;
++            }
++        }
++        // The representations (NIR, ir3 assembly), to a file.
++        std::string written = "no representations";
++        u32 num_representations = 0;
++        if (get_representations &&
++            get_representations(dev, &executable, &num_representations, nullptr) == VK_SUCCESS &&
++            num_representations != 0) {
++            std::vector<VkPipelineExecutableInternalRepresentationKHR> representations(
++                num_representations, {.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR});
++            // First the sizes (pData null), then the text.
++            if (get_representations(dev, &executable, &num_representations, representations.data()) ==
++                VK_SUCCESS) {
++                representations.resize(num_representations);
++                std::vector<std::vector<char>> buffers(representations.size());
++                for (size_t r = 0; r < representations.size(); ++r) {
++                    buffers[r].resize(representations[r].dataSize + 1, '\0');
++                    representations[r].pData = buffers[r].data();
++                }
++                const VkResult result =
++                    get_representations(dev, &executable, &num_representations, representations.data());
++                if (result == VK_SUCCESS || result == VK_INCOMPLETE) {
++                    const auto path = dir / fmt::format("{}_e{}_{}.txt", tag, i, FileNamePart(properties[i].name));
++                    if (FILE* file = std::fopen(path.string().c_str(), "wb")) {
++                        std::fprintf(file, "%s, executable %u: %s (%s), subgroup size %u\n%s\n\n", label.c_str(), i,
++                                     properties[i].name, properties[i].description, properties[i].subgroupSize,
++                                     text.empty() ? "" : text.c_str() + 2);
++                        for (size_t r = 0; r < representations.size(); ++r) {
++                            std::fprintf(file, "==== %s: %s%s ====\n", representations[r].name,
++                                         representations[r].description,
++                                         representations[r].isText ? "" : " (binary, not written)");
++                            if (representations[r].isText) {
++                                std::fputs(buffers[r].data(), file);
++                            }
++                            std::fputs("\n\n", file);
++                        }
++                        std::fclose(file);
++                        written = path.string();
++                    } else {
++                        written = "could not write " + path.string();
++                    }
++                }
++            }
++        }
++        std::printf("Shader stats: %s, executable %u: %s (%s): subgroup size %u%s; IR: %s\n", label.c_str(), i,
++                    properties[i].name, properties[i].description, properties[i].subgroupSize, text.c_str(),
++                    written.c_str());
++    }
++    std::fflush(stdout);
++}
++
+ GraphicsPipeline::GraphicsPipeline(
+     const Instance& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
+     const Shader::Profile& profile, const GraphicsPipelineKey& key_,
+@@ -358,8 +480,15 @@ GraphicsPipeline::GraphicsPipeline(
+     for (s32 i = 0; i < key.num_color_attachments; ++i) {
+         const auto& col_buf = key.color_buffers[i];
+         const auto format = LiverpoolToVK::SurfaceFormat(col_buf.data_format, col_buf.num_format);
+-        const auto color_format =
++        auto color_format =
+             instance.GetSupportedFormat(format, vk::FormatFeatureFlagBits2::eColorAttachment);
++        // DS3 port (0264, DS3_FRAME_FORMAT_LIST): the display pass's twin draws into a B8G8R8A8 view of a
++        // presentation frame (its export exchanges red and blue: the same bytes; runtime_info.h ds3_swap_rb).
++        if (col_buf.ds3_swap_rb) {
++            color_format = color_format == vk::Format::eR8G8B8A8Unorm ? vk::Format::eB8G8R8A8Unorm
++                           : color_format == vk::Format::eR8G8B8A8Srgb ? vk::Format::eB8G8R8A8Srgb
++                                                                       : color_format;
++        }
+         if (!instance.IsFormatSupported(color_format,
+                                         vk::FormatFeatureFlagBits2::eColorAttachment)) {
+             LOG_WARNING(Render_Vulkan,
+@@ -520,11 +649,24 @@ GraphicsPipeline::GraphicsPipeline(
+     // DS3 port (0203): BB_FS_WAVE_STATS, the driver's statistics of this pipeline's pixel shader.
+     const auto* ps_info = infos[u32(Shader::SwStage::Fragment)];
+     const bool capture_stats = ps_info && Ds3ShaderTests::WantWaveStats(ps_info->pgm_hash);
++    // DS3 port (0264): DS3_SHADER_STATS, every stage's statistics and representations of a pipeline with a listed
++    // program (counted per stage permutation: the key's stage hashes).
++    std::array<u64, MaxShaderStages> programs{};
++    for (u32 i = 0; i < MaxShaderStages; ++i) {
++        programs[i] = infos[i] ? infos[i]->pgm_hash : 0;
++    }
++    const bool capture_ir = Ds3ShaderTests::WantShaderStats(programs, key.stage_hashes);
++    vk::PipelineCreateFlags capture_flags{};
++    if (capture_stats || capture_ir) {
++        capture_flags |= vk::PipelineCreateFlagBits::eCaptureStatisticsKHR;
++    }
++    if (capture_ir) {
++        capture_flags |= vk::PipelineCreateFlagBits::eCaptureInternalRepresentationsKHR;
++    }
+ 
+     const vk::GraphicsPipelineCreateInfo pipeline_info = {
+         .pNext = &pipeline_rendering_ci,
+-        .flags = capture_stats ? vk::PipelineCreateFlags{vk::PipelineCreateFlagBits::eCaptureStatisticsKHR}
+-                               : vk::PipelineCreateFlags{},
++        .flags = capture_flags,
+         .stageCount = static_cast<u32>(shader_stages.size()),
+         .pStages = shader_stages.data(),
+         .pVertexInputState = !instance.IsVertexInputDynamicState() ? &vertex_input_info : nullptr,
+@@ -566,6 +708,36 @@ GraphicsPipeline::GraphicsPipeline(
+         LogWaveStats(device, *pipeline, vs_info ? vs_info->pgm_hash : 0, ps_info->pgm_hash,
+                      fs_free_to_pick);
+     }
++    if (capture_ir) {
++        // DS3 port (0264): the label names the programs and the switches this pipeline was made with.
++        const auto& fs_runtime = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
++        std::string label = "graphics";
++        std::string tag = "gfx";
++        for (u32 i = 0; i < MaxShaderStages; ++i) {
++            if (programs[i] != 0) {
++                static constexpr std::array<const char*, 6> names{"ps", "tcs", "tes", "vs", "gs", "cs"};
++                const char* name = i < names.size() ? names[i] : "stage";
++                label += fmt::format(" {} {:x}", name, programs[i]);
++                tag += fmt::format("_{}{:x}", name, programs[i]);
++            }
++        }
++        tag += fmt::format("_k{:08x}", u32(std::hash<GraphicsPipelineKey>{}(key)));
++        if (ps_info && key.color_buffers[0].ds3_swap_rb) {
++            label += " (the display pass's red/blue-exchanged twin)";
++        }
++        if (preloading) {
++            // The preload does not rebuild the runtime infos: what the shader was made with is in its permutation.
++            label += " (from the shader cache)";
++        } else if (ps_info) {
++            if (fs_runtime.ds3_relaxed) {
++                label += " (DS3_RELAXED_PS)";
++            }
++            if (fs_runtime.ds3_hdr_trim) {
++                label += fmt::format(" (DS3_HDR_TRIM={})", fs_runtime.ds3_hdr_trim);
++            }
++        }
++        Ds3LogExecutables(device, *pipeline, label, tag);
++    }
+ }
+ 
+ GraphicsPipeline::~GraphicsPipeline() = default;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.h b/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.h
+index bcbf7ee..e9c530d 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.h
+@@ -3,6 +3,8 @@
+ 
+ #pragma once
+ 
++#include <atomic>
++#include <string>
+ #include <boost/container/static_vector.hpp>
+ #include <xxhash.h>
+ 
+@@ -131,6 +133,21 @@ public:
+                          VertexInputs<AmdGpu::Buffer>& guest_buffers, u32 step_rate_0,
+                          u32 step_rate_1, std::span<const AmdGpu::Buffer> sharps = {}) const;
+ 
++    /// DS3 port (0264, DS3_FRAME_FORMAT_LIST; vk_ds3_display_direct.h): the display pass's red/blue-exchanged twin
++    /// (the same key with PsColorBuffer::ds3_swap_rb on target 0: a B8G8R8A8 attachment, the export's red and blue
++    /// exchanged), asked once by the thread that selects pipelines (Rasterizer::Draw, the draw's own registers)
++    /// before the draw is handed to the recording thread; null: not asked, or it cannot be made.
++    const GraphicsPipeline* Ds3SwapRbVariant() const noexcept {
++        return ds3_swap_rb_variant.load(std::memory_order_acquire);
++    }
++    bool Ds3SwapRbAsked() const noexcept {
++        return ds3_swap_rb_asked.load(std::memory_order_acquire);
++    }
++    void SetDs3SwapRbVariant(const GraphicsPipeline* variant) const noexcept {
++        ds3_swap_rb_variant.store(variant, std::memory_order_release);
++        ds3_swap_rb_asked.store(true, std::memory_order_release);
++    }
++
+ private:
+     void BuildDescSetLayout(bool preloading);
+ 
+@@ -138,8 +155,16 @@ private:
+     GraphicsPipelineKey key;
+     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
+     PipelineRenderingFormats rendering_formats{};
++    mutable std::atomic<const GraphicsPipeline*> ds3_swap_rb_variant{nullptr}; ///< DS3 port (0264)
++    mutable std::atomic<bool> ds3_swap_rb_asked{false};                        ///< DS3 port (0264)
+ };
+ 
++/// DS3 port (0264, DS3_SHADER_STATS; vk_ds3_shader_tests.h): one "Shader stats:" line per executable of a
++/// pipeline made with CAPTURE_STATISTICS (every stage: subgroup size and the driver's statistics) and, when it was
++/// made with CAPTURE_INTERNAL_REPRESENTATIONS too, its representations (Turnip: NIR from SPIR-V, final NIR, ir3
++/// assembly) in one file per executable under the log folder's ds3_shader_ir/, named from `tag`.
++void Ds3LogExecutables(vk::Device device, vk::Pipeline pipeline, const std::string& label, const std::string& tag);
++
+ struct ClipDistanceShaderKey {
+     std::array<std::tuple<u8, u8>, 8> clip_locations;
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+index 0de17b1..31e60c9 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+@@ -1240,14 +1240,17 @@ bool Instance::CreateDevice() {
+         TRACY_GPU_ENABLED ? add_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) : false;
+     // DS3 port (0203, measurement only): the driver's shader statistics for BB_FS_WAVE_STATS
+     // (vk_ds3_shader_tests.h). Not enabled otherwise: the device is created as before.
++    // 0264: also for DS3_SHADER_STATS (every stage, with the NIR and ir3 assembly).
++    const bool executable_info_wanted =
++        Ds3ShaderTests::WaveStatsRequested() || Ds3ShaderTests::ShaderStatsRequested();
+     const bool pipeline_executable_info =
+-        Ds3ShaderTests::WaveStatsRequested() &&
++        executable_info_wanted &&
+         feature_chain.get<vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>()
+             .pipelineExecutableInfo &&
+         add_extension(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+     Ds3ShaderTests::SetWaveStatsAvailable(pipeline_executable_info);
+-    if (Ds3ShaderTests::WaveStatsRequested() && !pipeline_executable_info) {
+-        std::printf("Wave stats: BB_FS_WAVE_STATS: the driver has no "
++    if (executable_info_wanted && !pipeline_executable_info) {
++        std::printf("Wave stats: BB_FS_WAVE_STATS / DS3_SHADER_STATS: the driver has no "
+                     "VK_KHR_pipeline_executable_properties: no statistics\n");
+     }
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
+index 0bc92d9..6a4d9f9 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
+@@ -466,6 +466,27 @@ public:
+         }
+         return Ds3DeviceDefaults() && AdrenoSeries() == 7 ? 2 : 0;
+     }
++    /// DS3 port (0264): DS3_FRAME_FORMAT_LIST (vk_presenter.cpp RecreateFrame): the presentation frames are made
++    /// with a format list of their own channel order only (their format and its Unorm/Srgb twin), so Turnip keeps
++    /// them tiled and UBWC-compressed; 0: without a list, as before (a mutable image without one is linear on the
++    /// 740). Not set: on for an Adreno 7xx with the device defaults, else off (not measured elsewhere yet). `why`:
++    /// what decided, for the start-up line.
++    bool FrameFormatList(std::string* why = nullptr) const {
++        if (const char* env = std::getenv("DS3_FRAME_FORMAT_LIST"); env && env[0]) {
++            if (why) {
++                *why = std::string{"DS3_FRAME_FORMAT_LIST="} + env;
++            }
++            return env[0] != '0';
++        }
++        const bool adreno7 = AdrenoSeries() == 7;
++        const bool on = Ds3DeviceDefaults() && adreno7;
++        if (why) {
++            *why = on        ? "auto: an Adreno 7xx with the device defaults; DS3_FRAME_FORMAT_LIST=0 turns it off"
++                   : adreno7 ? "auto: off without the device defaults (BB_DS3_DEVICE_DEFAULTS=1)"
++                             : "auto: off, not an Adreno 7xx (not measured there); DS3_FRAME_FORMAT_LIST=1 turns it on";
++        }
++        return on;
++    }
+     /// BB_CBUF_UBO (Profile::max_ubo_size); not set: on for an Adreno 6xx with the device
+     /// defaults (measured on the 640: +9%; the 7xx hoists these loads itself: no gain there).
+     bool CbufUniformBlocks() const {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index f674bc0..bfea72a 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -767,6 +767,18 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
+     return it->second.get();
+ }
+ 
++const GraphicsPipeline* PipelineCache::GetDs3SwapRbVariant() {
++    // DS3 port (0264): the regular selection with the twin's key (RefreshGraphicsKey, sel.ds3_swap_rb), never
++    // left to a background compile (`indirect`: the draw waits for it, once; the shader cache keeps it after).
++    sel.ds3_swap_rb = true;
++    const GraphicsPipeline* pipeline = GetGraphicsPipeline({}, nullptr, true);
++    sel.ds3_swap_rb = false;
++    if (pipeline && !pipeline->GetGraphicsKey().color_buffers[0].ds3_swap_rb) {
++        return nullptr; // target 0 not written: no twin
++    }
++    return pipeline;
++}
++
+ const GraphicsPipeline* PipelineCache::FinishPipeline(const GraphicsPipelineKey& key,
+                                                       PendingPipeline& job) {
+     const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(key);
+@@ -920,6 +932,26 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
+         color_buffer.num_conversion = col_buf.GetNumberConversion();
+         color_buffer.export_format = regs.color_export_format.GetFormat(cb);
+         color_buffer.swizzle = col_buf.Swizzle();
++        // DS3 port (0264, DS3_FRAME_FORMAT_LIST; vk_ds3_display_direct.h): the display pass's red/blue-exchanged
++        // twin (GetDs3SwapRbVariant): target 0 a B8G8R8A8 attachment (vk_graphics_pipeline.cpp) and the swizzle's
++        // red and blue entries exchanged, so the same bytes reach memory as through the R8G8B8A8 view. Only for an
++        // 8_8_8_8 Unorm/Srgb target whose swizzle is the identity or BGRA: both exchanges are their own inverse, so
++        // the write mask (second pass, ApplyMask) follows the channels exactly.
++        if (sel.ds3_swap_rb && cb == 0) {
++            using AmdGpu::CompSwizzle;
++            const auto& s = color_buffer.swizzle;
++            const bool identity = s.r == CompSwizzle::Red && s.g == CompSwizzle::Green && s.b == CompSwizzle::Blue &&
++                                  s.a == CompSwizzle::Alpha;
++            const bool bgra = s.r == CompSwizzle::Blue && s.g == CompSwizzle::Green && s.b == CompSwizzle::Red &&
++                              s.a == CompSwizzle::Alpha;
++            if ((!identity && !bgra) || color_buffer.data_format != AmdGpu::DataFormat::Format8_8_8_8 ||
++                (color_buffer.num_format != AmdGpu::NumberFormat::Unorm &&
++                 color_buffer.num_format != AmdGpu::NumberFormat::Srgb)) {
++                return false;
++            }
++            std::swap(color_buffer.swizzle.r, color_buffer.swizzle.b);
++            color_buffer.ds3_swap_rb = 1;
++        }
+ 
+         const auto& bc = regs.blend_control[cb];
+         color_buffer.blend_self_scale =
+@@ -1262,6 +1294,18 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage
+                                                 const Shader::ShaderParams& params,
+                                                 Shader::Backend::Bindings& binding) {
+     auto runtime_info = BuildRuntimeInfo(sel, hw_stage, sw_stage);
++    // DS3 port (0264): DS3_HDR_TRIM and DS3_RELAXED_PS (vk_ds3_shader_tests.h) by program: part of the fragment
++    // runtime info, so of the specialization (another permutation, module, pipeline key and cache entry). Before
++    // the worker's lookup below, which must find the same permutation.
++    if (hw_stage == HwStage::Fragment) {
++        const u8 trim = Ds3ShaderTests::HdrTrimBits(params.hash);
++        const u8 relaxed = Ds3ShaderTests::RelaxedPs(params.hash) ? 1 : 0;
++        runtime_info.hw.fs.ds3_hdr_trim = trim;
++        runtime_info.hw.fs.ds3_relaxed = relaxed;
++        auto& stored = sel.runtime_infos[u32(sw_stage)].hw.fs; // what the pipeline is given
++        stored.ds3_hdr_trim = trim;
++        stored.ds3_relaxed = relaxed;
++    }
+     if (sel.worker) {
+         // bbport: draw-preparation worker: look up only, with the worker's own Info copy.
+         auto& worker = *sel.worker;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.h b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.h
+index 2756ed2..ca4e963 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.h
+@@ -96,6 +96,8 @@ struct PipelineSelection {
+     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
+     GraphicsPipelineKey graphics_key{};
+     bool motion = false;
++    /// DS3 port (0264): RefreshGraphicsKey makes the red/blue-exchanged twin's key (GetDs3SwapRbVariant).
++    bool ds3_swap_rb = false;
+     DrawIndirectParams draw_indirect_params{};
+     struct PrepWorker* worker{}; ///< set: read-only selection for a draw-preparation worker
+ };
+@@ -137,6 +139,12 @@ public:
+                                                 const PreparedDraw* prepared = nullptr,
+                                                 bool indirect = false);
+ 
++    /// DS3 port (0264, DS3_FRAME_FORMAT_LIST; vk_ds3_display_direct.h): for the draw whose pipeline
++    /// GetGraphicsPipeline just gave (the same registers, the GPU command thread), its twin with target 0 a
++    /// B8G8R8A8 attachment and the export's red and blue exchanged (PsColorBuffer::ds3_swap_rb); compiled at once
++    /// if new. Null when target 0 is not an 8_8_8_8 Unorm/Srgb target with an identity or BGRA export swizzle.
++    const GraphicsPipeline* GetDs3SwapRbVariant();
++
+     /// bbport: worker side of draw preparation: selects the pipeline key for `sel.regs` without
+     /// creating anything. False when a program or permutation does not exist yet.
+     bool PrepareGraphicsPipeline(PipelineSelection& sel);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+index 51e8ede..1c1c210 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+@@ -271,6 +271,8 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
+         static_cast<float>(EmulatorSettings.GetRcasAttenuation() / 1000.f);
+ 
+     fsr_pass.Create(device, instance.GetAllocator(), num_images);
++    // DS3 port (0264): DS3_FRAME_FORMAT_LIST, before any frame is made (RecreateFrame; its first frame says it).
++    frame_list.on = instance.FrameFormatList(&frame_list.why);
+     // DS3 port (0261): display direct is chosen first: it sets the frames' format, which the post process is made
+     // for (the swapchain is made, so the rotation and the output size are known).
+     DirectChoose();
+@@ -394,6 +396,39 @@ bool Presenter::IsVideoOutSurface(const AmdGpu::ColorBuffer& color_buffer) const
+     return std::ranges::find(vo_buffers_addr, color_buffer.Address()) != vo_buffers_addr.cend();
+ }
+ 
++namespace {
++/// DS3 port (0264): a frame format's Unorm/Srgb twin (the same channel order), else undefined.
++vk::Format SrgbTwin(vk::Format format) {
++    switch (format) {
++    case vk::Format::eR8G8B8A8Unorm:
++        return vk::Format::eR8G8B8A8Srgb;
++    case vk::Format::eR8G8B8A8Srgb:
++        return vk::Format::eR8G8B8A8Unorm;
++    case vk::Format::eB8G8R8A8Unorm:
++        return vk::Format::eB8G8R8A8Srgb;
++    case vk::Format::eB8G8R8A8Srgb:
++        return vk::Format::eB8G8R8A8Unorm;
++    default:
++        return vk::Format::eUndefined;
++    }
++}
++/// DS3 port (0264): the same 8-bit format in the other channel order (R8G8B8A8 <-> B8G8R8A8), else undefined.
++vk::Format OtherOrder(vk::Format format) {
++    switch (format) {
++    case vk::Format::eR8G8B8A8Unorm:
++        return vk::Format::eB8G8R8A8Unorm;
++    case vk::Format::eR8G8B8A8Srgb:
++        return vk::Format::eB8G8R8A8Srgb;
++    case vk::Format::eB8G8R8A8Unorm:
++        return vk::Format::eR8G8B8A8Unorm;
++    case vk::Format::eB8G8R8A8Srgb:
++        return vk::Format::eR8G8B8A8Srgb;
++    default:
++        return vk::Format::eUndefined;
++    }
++}
++} // namespace
++
+ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
+     const vk::Device device = instance.GetDevice();
+     if (direct.on) {
+@@ -424,8 +459,25 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
+     }
+ 
+     const vk::Format format = FrameFormat(); // DS3 port (0257): the swapchain's unless DS3_DISPLAY_DIRECT=1
++    // DS3 port (0264, DS3_FRAME_FORMAT_LIST): the formats the frame's views take, of its own channel order only:
++    // its format and that format's Unorm/Srgb twin (a 10-bit or HDR format has none: one format, not mutable).
++    // Every view of a frame is in this list: the frame view (`format`: the post process, the blank frame and the
++    // pre-rotation draw), and the display pass's direct view (Take: the display pass's target format, made in the
++    // frame's channel order with the twin pipeline when it is the other order). The presenter's blits, the frame
++    // generation's blit, the dumps and the copies back into display buffers take no view (vkCmdBlitImage converts
++    // by channel; vkCmdCopyImage copies the bytes, which Turnip does correctly for a tiled B8G8R8A8 image through
++    // a staging copy). RGBA and BGRA never share a list: the 740 gives them different UBWC types, and a list with a
++    // swapped format besides an unswapped one makes Turnip choose linear again.
++    std::array<vk::Format, 2> listed{format, SrgbTwin(format)};
++    const u32 num_listed = frame_list.on ? (listed[1] != vk::Format::eUndefined ? 2u : 1u) : 0u;
++    const vk::ImageFormatListCreateInfo list_ci{
++        .viewFormatCount = num_listed,
++        .pViewFormats = listed.data(),
++    };
+     const vk::ImageCreateInfo image_info = {
+-        .flags = vk::ImageCreateFlagBits::eMutableFormat,
++        .pNext = num_listed == 2 ? &list_ci : nullptr,
++        // 0264: one listed format is not mutable at all; no list (off) is as before.
++        .flags = num_listed == 1 ? vk::ImageCreateFlags{} : vk::ImageCreateFlagBits::eMutableFormat,
+         .imageType = vk::ImageType::e2D,
+         .format = format,
+         .extent = {width, height, 1},
+@@ -457,6 +509,32 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
+     }
+     frame->image = vk::Image{unsafe_image};
+     SetObjectName(device, frame->image, "Frame image #{}", frame->id);
++    // DS3 port (0264): once per frame size and format, what the frames were made with and their memory size: a
++    // linear RGBA8 frame needs exactly width x height x 4 bytes on Turnip (1920x1080: 8294400); a tiled one more
++    // (rows padded to the tile height), with UBWC its flag buffer besides (about 8.39 MB at 1920x1080). TU_DEBUG=perf
++    // names any frame that still loses UBWC ("Disabling UBWC on 1920x1080 ... mutable formats").
++    {
++        const u64 bytes = device.getImageMemoryRequirements(frame->image).size;
++        char line[640];
++        std::snprintf(line, sizeof(line),
++                      "Frame format list: %s (%s): %ux%u %s frames %s; memory %llu bytes (%ux%ux4 = %llu: the "
++                      "linear size; more: tiled)\n",
++                      frame_list.on ? "on" : "off", frame_list.why.c_str(), width, height,
++                      vk::to_string(format).c_str(),
++                      num_listed == 2   ? ("list " + vk::to_string(listed[0]) + ", " + vk::to_string(listed[1]) +
++                                         ": tiled, UBWC where the driver keeps it")
++                                            .c_str()
++                      : num_listed == 1 ? "not mutable (one format): tiled, UBWC where the driver keeps it"
++                                        : "mutable without a list (as before: linear on Turnip, no UBWC)",
++                      static_cast<unsigned long long>(bytes), width, height,
++                      static_cast<unsigned long long>(u64(width) * height * 4));
++        std::scoped_lock lock{frame_list.mutex};
++        if (std::ranges::find(frame_list.told, std::string{line}) == frame_list.told.end()) {
++            frame_list.told.emplace_back(line);
++            std::fputs(line, stdout);
++            std::fflush(stdout);
++        }
++    }
+ 
+     const vk::ImageViewCreateInfo view_info = {
+         .image = frame->image,
+@@ -1689,8 +1767,12 @@ vk::Format DirectShownFormat(Libraries::VideoOut::PixelFormat format) {
+ }
+ } // namespace
+ 
++bool Presenter::SwapRbWanted() const {
++    return frame_list.on && direct.on; // DS3 port (0264): both constant after the constructor
++}
++
+ Ds3DisplayDirect::Reason Presenter::Take(VideoCore::ImageId id, VideoCore::Image& image, vk::Format view_format,
+-                                         Target& target) {
++                                         bool swap_rb_ok, Target& target) {
+     // DS3 port (0257, DS3_DISPLAY_DIRECT; vk_ds3_display_direct.h): the rasterizer's thread, in the display pass's
+     // BeginRendering. Nothing here waits: the oldest free frame is taken only when its presentation is complete.
+     using Reason = Ds3DisplayDirect::Reason;
+@@ -1721,6 +1803,19 @@ Ds3DisplayDirect::Reason Presenter::Take(VideoCore::ImageId id, VideoCore::Image
+         !Rgba8Class(view_format) || pp_settings.gamma != 1.0f || pp_settings.hdr) {
+         return Reason::Format;
+     }
++    // DS3 port (0264, DS3_FRAME_FORMAT_LIST; vk_ds3_display_direct.h): the frames list their own channel order
++    // only. A target format of the other order (DS3: an R8G8B8A8Unorm display pass, B8G8R8A8Unorm frames) becomes
++    // its twin in the frame's order, which the display pass draws through with its red/blue-exchanged twin
++    // pipeline: the same bytes as the old R8G8B8A8 view of a linear frame. Without that pipeline: refused.
++    vk::Format draw_format = view_format;
++    bool swap_rb = false;
++    if (frame_list.on && Bgra(view_format) != Bgra(FrameFormat())) {
++        if (!swap_rb_ok) {
++            return Reason::ChannelOrder;
++        }
++        draw_format = OtherOrder(view_format);
++        swap_rb = true;
++    }
+     if (direct.rotation.load(std::memory_order_relaxed) != 0) {
+         return Reason::Rotation;
+     }
+@@ -1753,17 +1848,17 @@ Ds3DisplayDirect::Reason Presenter::Take(VideoCore::ImageId id, VideoCore::Image
+             RecreateFrame(frame, width, height);
+         }
+     }
+-    if (!frame->direct_view || frame->direct_view_format != view_format) {
++    if (!frame->direct_view || frame->direct_view_format != draw_format) {
+         if (const vk::ImageView old = frame->direct_view) {
+             draw_scheduler.DeferOperation([device, old] { device.destroyImageView(old); });
+         }
+         frame->direct_view = Check<"create direct frame view">(device.createImageView({
+             .image = frame->image,
+             .viewType = vk::ImageViewType::e2D,
+-            .format = view_format,
++            .format = draw_format, // 0264: in the frame's list (its channel order) when the list is on
+             .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+         }));
+-        frame->direct_view_format = view_format;
++        frame->direct_view_format = draw_format;
+     }
+     {
+         std::scoped_lock lock{direct.mutex};
+@@ -1782,10 +1877,11 @@ Ds3DisplayDirect::Reason Presenter::Take(VideoCore::ImageId id, VideoCore::Image
+                           .frame = frame,
+                           .uses = frame->uses,
+                           .layout = vk::ImageLayout::eColorAttachmentOptimal,
+-                          .was_stale = image.ds3_direct_stale};
++                          .was_stale = image.ds3_direct_stale,
++                          .swap_rb = swap_rb};
+         image.ds3_direct_stale = true;
+     }
+-    target = {.image = frame->image, .view = frame->direct_view};
++    target = {.image = frame->image, .view = frame->direct_view, .swap_rb = swap_rb};
+     return Reason::None;
+ }
+ 
+@@ -1959,14 +2055,17 @@ Frame* Presenter::DirectAtFlip(VAddr address, const Libraries::VideoOut::BufferA
+             direct.held.push_back(pending);
+             if (!direct.told_first) {
+                 direct.told_first = true;
+-                char line[320];
++                char line[480];
+                 std::snprintf(line, sizeof(line),
+                               "Display direct: first frame drawn straight: display buffer %#llx %ux%u (shown as %s), "
+-                              "drawn through %s into a %s frame\n",
++                              "drawn through %s into a %s frame%s\n",
+                               static_cast<unsigned long long>(address), attribute.attrib.width,
+                               attribute.attrib.height, vk::to_string(view).c_str(),
+                               vk::to_string(pending.frame->direct_view_format).c_str(),
+-                              vk::to_string(FrameFormat()).c_str());
++                              vk::to_string(FrameFormat()).c_str(),
++                              pending.swap_rb ? " by the display pass's red/blue-exchanged twin pipeline (0264, "
++                                                "DS3_FRAME_FORMAT_LIST: the frames list their own channel order)"
++                                              : "");
+                 first_line = line;
+             }
+         } else {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h
+index 3278237..2340a15 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h
+@@ -149,9 +149,11 @@ public:
+ 
+     /// DS3 port (0257, DS3_DISPLAY_DIRECT=1; vk_ds3_display_direct.h): the rasterizer's display pass.
+     Ds3DisplayDirect::Reason Take(VideoCore::ImageId id, VideoCore::Image& image, vk::Format view_format,
+-                                  Target& target) override;
++                                  bool swap_rb_ok, Target& target) override;
+     void Refuse(Ds3DisplayDirect::Reason why) override;
+     void Cancel() override;
++    /// DS3 port (0264): DS3_FRAME_FORMAT_LIST with display direct on (the display pass may need its twin).
++    bool SwapRbWanted() const override;
+ 
+ private:
+     /// What a presentation submission blits into the swapchain image: a game frame (`frame`: waits
+@@ -222,6 +224,7 @@ private:
+         vk::ImageLayout layout{vk::ImageLayout::eColorAttachmentOptimal}; ///< the frame's layout now
+         bool was_stale{}; ///< (pending) the buffer's content was in another frame already
+         bool repaired{};  ///< (pending) copied back before its flip
++        bool swap_rb{};   ///< 0264: drawn by the display pass's red/blue-exchanged twin (for the first-frame line)
+     };
+     /// PrepareFrame: the frame the display pass drew into, when it is shown as it is; else null (the pending
+     /// frame, if any, copied back and freed). `dump_due`: a present dump this flip (asked once here).
+@@ -314,6 +317,15 @@ private:
+         u32 flip_copies = 0;
+         u64 straight_seen = 0; ///< 0261: flips that would go straight (DS3_DISPLAY_DIRECT_FALLBACK's count)
+     } direct;
++    /// DS3 port (0264): DS3_FRAME_FORMAT_LIST (Instance::FrameFormatList), chosen in the constructor before any
++    /// frame is made; `on` and `why` constant after that. RecreateFrame says once per frame size and format what
++    /// the frames were made with (`told`).
++    struct {
++        bool on = false;
++        std::string why;
++        std::mutex mutex;
++        std::vector<std::string> told;
++    } frame_list;
+ #ifdef __ANDROID__
+     /// DS3 port (0249): the pre-rotation draw, made with the first pre-rotated frame (none while
+     /// BB_PRESENT_PREROTATE is off). Last: destroyed first, after the destructor's Finish().
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index b6835af..4d7cc13 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -2940,6 +2940,15 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
+     if (!pipeline) {
+         return;
+     }
++    // DS3 port (0264, DS3_FRAME_FORMAT_LIST; vk_ds3_display_direct.h): the display pass's red/blue-exchanged twin,
++    // asked once per pipeline here, where pipelines are selected from this draw's registers (DrawRecord may run on
++    // the recording thread later); BeginRenderingFull lets the presenter use it.
++    if (ds3_direct_host && !pipeline->Ds3SwapRbAsked() && ds3_direct_host->SwapRbWanted()) {
++        const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++        if (ps && ps->pgm_hash == Ds3DisplayDirect::DisplayPs) {
++            Ds3AskSwapRbVariant(pipeline);
++        }
++    }
+     if (pipelined && FilterDrawPasses()) {
+         PostDraw(pipeline, used_prepared, is_indexed, index_offset, nullptr, nullptr, instance_base);
+         return;
+@@ -2947,6 +2956,39 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
+     DrawRecord(pipeline, used_prepared, is_indexed, index_offset, instance_base);
+ }
+ 
++void Rasterizer::Ds3AskSwapRbVariant(const GraphicsPipeline* pipeline) {
++    // DS3 port (0264): see Draw. The pipeline cache's selection state is this thread's (as for the draw's own).
++    const GraphicsPipeline* twin = pipeline_cache.GetDs3SwapRbVariant();
++    pipeline->SetDs3SwapRbVariant(twin);
++    const auto& cb = pipeline->GetGraphicsKey().color_buffers[0];
++    const auto& s = cb.swizzle;
++    const auto channel = [](AmdGpu::CompSwizzle c) {
++        switch (c) {
++        case AmdGpu::CompSwizzle::Red:
++            return 'r';
++        case AmdGpu::CompSwizzle::Green:
++            return 'g';
++        case AmdGpu::CompSwizzle::Blue:
++            return 'b';
++        case AmdGpu::CompSwizzle::Alpha:
++            return 'a';
++        case AmdGpu::CompSwizzle::One:
++            return '1';
++        default:
++            return '0';
++        }
++    };
++    std::printf("Display direct: the display pass's (ps %08llx) red/blue-exchanged twin pipeline %s (target 0: data "
++                "format %u, number format %u, export swizzle %c%c%c%c; the twin's attachment %s)\n",
++                static_cast<unsigned long long>(Ds3DisplayDirect::DisplayPs),
++                twin ? "made: it draws into the B8G8R8A8 frames"
++                     : "NOT made (target 0 is not an 8_8_8_8 Unorm/Srgb target with an identity or BGRA swizzle): its "
++                       "flips go through the presenter's pass (\"no channel-order twin\")",
++                u32(cb.data_format), u32(cb.num_format), channel(s.r), channel(s.g), channel(s.b), channel(s.a),
++                twin ? vk::to_string(twin->GetRenderingFormats().colors[0]).c_str() : "-");
++    std::fflush(stdout);
++}
++
+ CullDraw Rasterizer::EvaluateCull(const GraphicsPipeline* pipeline, const RenderState& state,
+                                   const PreparedDraw* prepared, bool is_indexed, u32 index_offset) {
+     CullDraw cull{};
+@@ -3732,6 +3774,15 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     ds3_direct_allowed = ds3_direct_host != nullptr; // DS3 port (0257): DS3_DISPLAY_DIRECT, direct draws only
+     const auto state = BeginRendering(pipeline);
+     ds3_direct_allowed = false;
++    // DS3 port (0264, DS3_FRAME_FORMAT_LIST; vk_ds3_display_direct.h): the display pass draws into a frame through
++    // the frame's own channel order (B8G8R8A8): with its twin, from here on. The twin has the same stages, programs,
++    // resources and layout definition (the descriptors and constants bound above fit it); only its colour export
++    // exchanges red and blue and its attachment format is B8G8R8A8: the same bytes in the frame.
++    if (ds3_direct_armed && ds3_direct_swap_rb) {
++        if (const GraphicsPipeline* twin = pipeline->Ds3SwapRbVariant()) {
++            pipeline = twin;
++        }
++    }
+     Ds3NoteDraw(pipeline, state, ds3_view_draw, false); // DS3 port: the view stretch
+     // DS3 port (DS3_SKIP_EMPTY_PASS): a draw without effect is not recorded (below), and it begins
+     // no render pass either: an open one stays open. The rest of it is kept (its bindings and
+@@ -7666,6 +7717,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
+ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+     BB_SECTION(BeginRendering);
+     ds3_direct_armed = false; // DS3 port (0257): BeginRenderingFull sets it
++    ds3_direct_swap_rb = false; // DS3 port (0264): likewise
+     // bbport: RenderStateMemo (see BeginMemo).
+     const bool memo_on = !BbToggle::Disabled(BbToggle::RenderStateMemo) && !FrameCapture::Active();
+     if (BbStats::enabled && ((begin_memo_hits + begin_memo_misses) & 0x3FFFF) == 0x3FFFF) {
+@@ -7847,7 +7899,9 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
+                          : reduced ? Reason::Shape
+                                    : Ds3DirectShape(pipeline, *image, image_view.info, is_clear);
+             if (why == Reason::None) {
+-                why = ds3_direct_host->Take(image_id, *image, image_view.info.format, direct_target);
++                // 0264: the pipeline's red/blue-exchanged twin (asked in Draw) for frames of the other order.
++                why = ds3_direct_host->Take(image_id, *image, image_view.info.format,
++                                            pipeline->Ds3SwapRbVariant() != nullptr, direct_target);
+             }
+             direct = why == Reason::None;
+             if (!direct) {
+@@ -7938,6 +7992,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
+         }
+         if (cb == 0) {
+             ds3_direct_armed = direct; // DS3 port (0257)
++            ds3_direct_swap_rb = direct && direct_target.swap_rb; // DS3 port (0264): DrawRecord takes the twin
+             // DS3 port (0261, DS3_DISPLAY_DIRECT_PROBE=1, a test): the frame cleared to magenta at the pass's begin
+             // instead of starting undefined, so a pixel the display pass leaves out shows (not over the game's own
+             // clear, which covers it).
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index dce8fea..53d61bd 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -322,6 +322,12 @@ private:
+     Ds3DisplayDirect::Host* ds3_direct_host = nullptr; ///< DS3 port (0257): SetDisplayDirectHost
+     bool ds3_direct_allowed = false; ///< DS3 port (0257): BeginRendering of a direct draw (DrawRecord)
+     bool ds3_direct_armed = false;   ///< DS3 port (0257): this draw's pass draws into a presentation frame
++    /// DS3 port (0264): ...through the frame's other channel order: DrawRecord draws with the pipeline's
++    /// red/blue-exchanged twin (GraphicsPipeline::Ds3SwapRbVariant).
++    bool ds3_direct_swap_rb = false;
++    /// DS3 port (0264, DS3_FRAME_FORMAT_LIST): Draw (the thread that selects pipelines) asks the pipeline cache once
++    /// for the display pass pipeline's twin and logs what it got.
++    void Ds3AskSwapRbVariant(const GraphicsPipeline* pipeline);
+     /// bbport: a draw continuing the open render pass with the same inputs gets the same render
+     /// state (RenderStateMemo); nothing can have broken the pass in between (barriers, copies and
+     /// dispatches end it).

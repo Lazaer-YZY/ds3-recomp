@@ -1,0 +1,82 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 73f6ccb..cfc3f4f 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1,6 +1,8 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <mutex>
++#include <set>
+ #include <algorithm>
+ #include <cmath>
+ #include <cxxabi.h>
+@@ -4285,11 +4287,57 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
+                 }
+                 needs_barrier = true;
+             } else {
+-                const u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
++                u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
+                 if (size != vsharp.GetSize()) {
+                     LOG_ERROR(Render, "Clamped size from {} to {} for stage {:#x}",
+                               vsharp.GetSize(), size, stage.pgm_hash);
+                 }
++                // DS3 port: a guest buffer over the device's limits (DS3's compute shader 1550f894
++                // binds a 653 MiB formatted buffer; the Adreno 640 loses the device). Every guest
++                // buffer is a storage buffer descriptor: its range is cut to maxStorageBufferRange,
++                // and for a formatted buffer to maxTexelBufferElements elements as well. Only a
++                // binding over a limit changes. DS3_BUFFER_CLAMP=0: off; 2: the request is cut too
++                // (arena, uploads and GPU-write tracking cover the cut range only).
++                static const u32 clamp_mode = [] {
++                    const char* env = std::getenv("DS3_BUFFER_CLAMP");
++                    return env && env[0] >= '0' && env[0] <= '2' ? u32(env[0] - '0') : 1u;
++                }();
++                static const auto device_limits = instance.GetPhysicalDevice().getProperties().limits;
++                u64 range_limit = ~0ull;
++                if (clamp_mode != 0) {
++                    range_limit = device_limits.maxStorageBufferRange;
++                    if (desc.is_formatted) {
++                        range_limit = std::min<u64>(
++                            range_limit, u64(device_limits.maxTexelBufferElements) *
++                                             std::max<u32>(vsharp.GetStride(), 1));
++                    }
++                    range_limit &= ~3ull;
++                    if (size > range_limit) {
++                        static std::mutex clamp_mutex;
++                        static std::set<std::pair<u64, u32>> clamp_logged;
++                        std::scoped_lock lk{clamp_mutex};
++                        if (clamp_logged.emplace(stage.pgm_hash, binding.buffer).second) {
++                            std::printf("Buffer clamp: shader %016llx stage %u slot %u: %#llx + %llu "
++                                        "bytes (%llu elements of %u bytes), %s%s, cut to %llu bytes "
++                                        "(maxStorageBufferRange %u, maxTexelBufferElements %u; %s; "
++                                        "DS3_BUFFER_CLAMP=%u)\n",
++                                        (unsigned long long)stage.pgm_hash, u32(stage.sw_stage),
++                                        binding.buffer, (unsigned long long)vsharp.base_address,
++                                        (unsigned long long)size,
++                                        (unsigned long long)(size / std::max<u32>(vsharp.GetStride(), 1)),
++                                        u32(vsharp.GetStride()), desc.is_written ? "written" : "read",
++                                        desc.is_formatted ? ", formatted" : "",
++                                        (unsigned long long)range_limit,
++                                        device_limits.maxStorageBufferRange,
++                                        device_limits.maxTexelBufferElements,
++                                        clamp_mode == 2 ? "descriptor and request" : "descriptor only",
++                                        clamp_mode);
++                        }
++                        if (clamp_mode == 2) {
++                            size = range_limit;
++                        }
++                    }
++                }
+                 // bbport BB_UMA: every guest buffer is a storage buffer descriptor here; by use:
+                 // formatted = texel, written = storage, the rest (read-only) = constant.
+                 const BbUma::ClassScope buffer_class{
+@@ -4329,7 +4377,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
+                 // guest chunk's buffer.
+                 buffer_infos.emplace_back(
+                     buffer->Handle(), offset_aligned,
+-                    std::min<u64>(size + adjust, buffer->SizeBytes() - offset_aligned));
++                    std::min<u64>({size + adjust, buffer->SizeBytes() - offset_aligned,
++                                   range_limit}));
+                 bound_buffers.emplace_back(buffer, offset, size, desc.is_written);
+                 if (desc.is_written) {
+                     // Raw storage-buffer writes can also make an aliased cached image stale.

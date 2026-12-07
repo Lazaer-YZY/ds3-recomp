@@ -1,0 +1,127 @@
+From 4919a56b3e82bbd4f0d5e2dd335ab28d2526f29a Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Sun, 29 Nov 2026 22:19:05 +0800
+Subject: [PATCH] DS3 port (0296): DS3_FETCH_TEST=stride0 and
+ DS3_GEOM_TEST=w+vary, measurement-only tests of the vertex fetch share
+ (shader review)
+
+---
+ .../renderer_vulkan/vk_ds3_shader_tests.cpp   | 43 ++++++++++++++++++-
+ .../renderer_vulkan/vk_ds3_shader_tests.h     |  4 ++
+ .../renderer_vulkan/vk_rasterizer.cpp         |  7 +++
+ 3 files changed, 52 insertions(+), 2 deletions(-)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_shader_tests.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_shader_tests.cpp
+index 6631645..10cc5a1 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_shader_tests.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_shader_tests.cpp
+@@ -164,7 +164,7 @@ void PrintSummary(const char* when) {
+ 
+ // --- DS3_GEOM_TEST ----------------------------------------------------------------------------------------
+ 
+-enum class Geom { Off, W, Vary, Mtx };
++enum class Geom { Off, W, Vary, Mtx, WVary };
+ 
+ struct GeomSettings {
+     const char* env = nullptr;
+@@ -189,6 +189,13 @@ const GeomSettings& Geometry() {
+             g.mode = Geom::Vary;
+             g.name = "vary";
+             g.what = "the varyings (outputs with a location, not the position) written as 0";
++        } else if (value == "w+vary") {
++            // DS3 port (0296): both edits (the clipper rejects every triangle and the varyings are 0, so the
++            // vertex shader is position-only): against "w" alone, the varyings' decode, ALU and output share.
++            g.mode = Geom::WVary;
++            g.name = "w+vary";
++            g.what = "clip-space w = -1 and the varyings written as 0 (a position-only vertex shader whose "
++                     "triangles are all rejected)";
+         } else if (value == "mtx") {
+             g.mode = Geom::Mtx;
+             g.name = "mtx";
+@@ -749,7 +756,16 @@ bool ApplyGeometryTest(std::span<const std::uint32_t> spirv, std::uint64_t pgm_h
+     }
+     u32 edits = 0;
+     std::string why;
+-    const bool applied = EditGeometry(spirv, geom.mode, out, edits, why);
++    bool applied = false;
++    if (geom.mode == Geom::WVary) {
++        std::vector<std::uint32_t> first;
++        u32 edits_w = 0;
++        applied = EditGeometry(spirv, Geom::W, first, edits_w, why) &&
++                  EditGeometry(first, Geom::Vary, out, edits, why);
++        edits += edits_w;
++    } else {
++        applied = EditGeometry(spirv, geom.mode, out, edits, why);
++    }
+     std::scoped_lock lock{geom_mutex};
+     if (geom_logged.insert(pgm_hash).second) {
+         if (applied) {
+@@ -764,4 +780,27 @@ bool ApplyGeometryTest(std::span<const std::uint32_t> spirv, std::uint64_t pgm_h
+     return applied;
+ }
+ 
++bool FetchStrideZero(std::uint64_t vs_hash) {
++    // DS3 port (0296, DS3_FETCH_TEST=stride0; measurement only, the picture changes): every vertex binding of
++    // the listed vertex shaders (DS3_GEOM_TEST_VS, default 612549bc and fd44ce67) gets stride 0, so every vertex
++    // reads its draw's first record: the same shader, decode and invocations with almost no vertex memory
++    // traffic. With DS3_GEOM_TEST=w, the difference against w alone is the vertex fetch's memory share.
++    static const bool on = [] {
++        const char* env = std::getenv("DS3_FETCH_TEST");
++        const bool enabled = env && std::string_view{env} == "stride0";
++        if (env && env[0]) {
++            std::printf("Fetch test: DS3_FETCH_TEST=%s: %s\n", env,
++                        enabled ? "stride 0 on every vertex binding of the geometry test's vertex shaders "
++                                  "(measurement only: the picture changes)"
++                                : "not stride0: off");
++        }
++        return enabled;
++    }();
++    if (!on) {
++        return false;
++    }
++    const auto& hashes = Geometry().hashes;
++    return std::find(hashes.begin(), hashes.end(), vs_hash) != hashes.end();
++}
++
+ } // namespace Vulkan::Ds3ShaderTests
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_shader_tests.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_shader_tests.h
+index 66e8f17..393791f 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_shader_tests.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_shader_tests.h
+@@ -105,4 +105,8 @@ bool WantShaderStats(std::span<const std::uint64_t> programs, std::span<const st
+ /// DS3_SHADER_STATS has "fxaa": capture our FXAA's pipeline (the first 4).
+ bool WantFxaaStats();
+ 
++/// DS3 port (0296): DS3_FETCH_TEST=stride0 and this vertex shader is in the geometry test's list (measurement
++/// only): its vertex bindings get stride 0.
++bool FetchStrideZero(std::uint64_t vs_hash);
++
+ } // namespace Vulkan::Ds3ShaderTests
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index c3a7568..081798b 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -43,6 +43,7 @@
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+ #include "video_core/renderer_vulkan/vk_rasterizer.h"
++#include "video_core/renderer_vulkan/vk_ds3_shader_tests.h"
+ #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+ #include "video_core/renderer_vulkan/vk_measure_skip.h"
+ #include "bbport_threads.h"
+@@ -6660,6 +6661,12 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
+     if (instance.IsVertexInputDynamicState() && Ds3ViMerge()) {
+         Ds3MergeVertexBindings(); // DS3 port (0295)
+     }
++    if (instance.IsVertexInputDynamicState() &&
++        Ds3ShaderTests::FetchStrideZero(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash)) {
++        for (auto& binding : v.bindings) {
++            binding.stride = 0; // DS3 port (0296, DS3_FETCH_TEST=stride0; measurement only)
++        }
++    }
+ }
+ 
+ void Rasterizer::BindIndexBuffer(u32 index_offset) {
+-- 
+2.43.0
+

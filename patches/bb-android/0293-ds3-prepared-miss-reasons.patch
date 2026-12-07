@@ -1,0 +1,92 @@
+From 4dc0025561f1b258065bcfb6f1cede960298c111 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Sun, 29 Nov 2026 22:20:16 +0800
+Subject: [PATCH] DS3 port (0293): why prepared pipelines go unused, counted by
+ reason (frame stats only; a Prepared pipelines (5 s) line)
+
+---
+ .../renderer_vulkan/vk_pipeline_cache.cpp     | 47 ++++++++++++++++---
+ 1 file changed, 40 insertions(+), 7 deletions(-)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 4d78598..dcd13e8 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -764,10 +764,42 @@ bool PipelineCache::PrepareGraphicsPipeline(PipelineSelection& worker_sel) {
+     return RefreshGraphicsKey(worker_sel) && !worker_sel.worker->failed;
+ }
+ 
++namespace {
++/// DS3 port (0293): TryPreparedPipeline's outcomes (GPU thread only; counted with frame stats).
++enum class PrepOutcome : u32 { Used, NotReady, Registers, NoProgram, Program, UserData, NoPipeline, Count };
++u64 g_prep_outcomes[u32(PrepOutcome::Count)];
++const GraphicsPipeline* PrepNote(PrepOutcome outcome, const GraphicsPipeline* result) {
++    if (!BbStats::enabled) {
++        return result;
++    }
++    ++g_prep_outcomes[u32(outcome)];
++    static u32 printed = 0;
++    const u32 second = BbStats::coarse_second.load(std::memory_order_relaxed);
++    if (second - printed >= 5) {
++        printed = second;
++        u64 n[u32(PrepOutcome::Count)];
++        u64 all = 0;
++        for (u32 i = 0; i < u32(PrepOutcome::Count); ++i) {
++            n[i] = std::exchange(g_prep_outcomes[i], 0);
++            all += n[i];
++        }
++        std::printf("Prepared pipelines (5 s): %llu draws with one prepared, %llu used (%.0f%%); not used: not ready "
++                    "%llu, registers changed %llu, no whole program %llu, another program %llu, other user data "
++                    "%llu, no such pipeline %llu\n",
++                    (unsigned long long)all, (unsigned long long)n[0], all ? 100.0 * double(n[0]) / double(all) : 0.0,
++                    (unsigned long long)n[1], (unsigned long long)n[2], (unsigned long long)n[3],
++                    (unsigned long long)n[4], (unsigned long long)n[5], (unsigned long long)n[6]);
++    }
++    return result;
++}
++} // namespace
++
+ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& prepared) {
+-    if (prepared.state.load(std::memory_order_acquire) != PreparedDraw::Ready ||
+-        prepared.reg_checksum != liverpool->gfx_reg_checksum) {
+-        return nullptr;
++    if (prepared.state.load(std::memory_order_acquire) != PreparedDraw::Ready) {
++        return PrepNote(PrepOutcome::NotReady, nullptr);
++    }
++    if (prepared.reg_checksum != liverpool->gfx_reg_checksum) {
++        return PrepNote(PrepOutcome::Registers, nullptr);
+     }
+     // Same registers; the stage programs and their flattened user data (which also covers
+     // everything read from guest memory for the specialization) must match as well. This is
+@@ -778,11 +810,11 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
+         const auto* pgm = regs.ProgramForStage(static_cast<u32>(stage.hw_stage));
+         // bbport: not a whole program now: the regular path decides (LooksLikeProgram).
+         if (!pgm || !pgm->Address<u32*>() || !AmdGpu::DirectBinaryInfo(pgm->Address<u32*>())) {
+-            return nullptr;
++            return PrepNote(PrepOutcome::NoProgram, nullptr);
+         }
+         const auto params = AmdGpu::GetParams(*pgm);
+         if (params.hash != stage.hash) {
+-            return nullptr;
++            return PrepNote(PrepOutcome::Program, nullptr);
+         }
+         auto& info = const_cast<Program*>(stage.program)->info;
+         info.pgm_base = params.Base();
+@@ -791,11 +823,12 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
+         if (info.pgm_base != stage.pgm_base || info.flattened_ud_buf.size() != stage.flat_size ||
+             std::memcmp(info.flattened_ud_buf.data(), stage.flat,
+                         stage.flat_size * sizeof(u32)) != 0) {
+-            return nullptr;
++            return PrepNote(PrepOutcome::UserData, nullptr);
+         }
+     }
+     const auto it = graphics_pipelines.find(prepared.key);
+-    return it != graphics_pipelines.end() ? it->second.get() : nullptr;
++    return it != graphics_pipelines.end() ? PrepNote(PrepOutcome::Used, it->second.get())
++                                          : PrepNote(PrepOutcome::NoPipeline, nullptr);
+ }
+ 
+ namespace {
+-- 
+2.43.0
+

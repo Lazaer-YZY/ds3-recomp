@@ -1,0 +1,273 @@
+From 2324ca9ebaab4f8e250ecaed735e1d2a8b964f58 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Tue, 1 Dec 2026 00:20:20 +0800
+Subject: [PATCH] DS3 port (0362): BB_PACER_NAP=1|N (off by default): the frame
+ pacer (SprjFlipper +0x17fe730) waits for its target by polling gettimeofday;
+ the loop that runs (+0x17fede0, r12b from +0x5333e0 = 1) has no sleep, so the
+ main thread spins through all of a capped frame's slack. A gettimeofday poll
+ that returns to one of the pacer's two loops (+0x17fedf8, +0x17feec1; guest
+ return address) sleeps once, CLOCK_MONOTONIC absolute, to the pacer's own
+ deadline (flipper+0x20 start + the float target at tv-8) minus a margin (150
+ us, or N in 20..5000), then the loop spins the margin as compiled. Applied
+ only when the pacer's code hashes as expected. A start line, a first-nap line
+ and, with frame stats, a per-window line (naps/s, ms/s napped, polls per
+ loop, late wakes)
+
+---
+ .../core/libraries/videoout/driver.cpp        |  11 ++
+ src/probe.c                                   |   1 +
+ src/runtime.h                                 |   5 +
+ src/runtime_kernel.c                          |   1 +
+ src/runtime_pacer.c                           | 158 ++++++++++++++++++
+ src/runtime_time.c                            |   1 +
+ 6 files changed, 177 insertions(+)
+ create mode 100755 src/runtime_pacer.c
+
+diff --git a/gpu/shadps4/core/libraries/videoout/driver.cpp b/gpu/shadps4/core/libraries/videoout/driver.cpp
+index 6dfc1bd..310b2cd 100644
+--- a/gpu/shadps4/core/libraries/videoout/driver.cpp
++++ b/gpu/shadps4/core/libraries/videoout/driver.cpp
+@@ -36,6 +36,7 @@ extern "C" void runtime_memory_lock_stats(uint64_t* protect_wait_ns, uint64_t* p
+ #include "core/libraries/kernel/equeue.h"
+ 
+ extern "C" void runtime_sleep_stats(uint64_t* calls, uint64_t* ns);
++extern "C" int runtime_pacer_nap_stats(uint64_t out[8]); // DS3 port (0362): BB_PACER_NAP (src/runtime_pacer.c)
+ extern "C" void runtime_wait_report(double frames);
+ extern "C" void runtime_stub_report(int final); // DS3 port: stub call counters (src/runtime_stubs.c)
+ #include "video_core/page_manager.h"
+@@ -1146,6 +1147,16 @@ void VideoOutDriver::Flip(const Request& req) {
+                                 sleep_ns / (frames * 1e6));
+                 }
+             }
++            // DS3 port (0362): BB_PACER_NAP, only while it is on.
++            if (uint64_t pn[8]; runtime_pacer_nap_stats(pn) && window > 0) {
++                std::printf("Pacer nap (BB_PACER_NAP): %.1f naps/s, %.1f ms/s napped (%.2f ms/frame); pacer polls "
++                            "%.0f/s in the loop without sleep, %.0f/s in the usleep loop; %.1f/s too close to "
++                            "nap, %llu rejected; %llu woke after the deadline (max %llu us)\n",
++                            pn[2] / window, pn[3] / (window * 1e6),
++                            frames ? pn[3] / (frames * 1e6) : 0.0, pn[0] / window, pn[1] / window,
++                            pn[4] / window, (unsigned long long)pn[5], (unsigned long long)pn[6],
++                            (unsigned long long)pn[7]);
++            }
+             if (const u64 copies = BbStats::shadow_copies.exchange(0)) {
+                 std::printf("Shadow copies: %.0f/frame, %.1f MB/frame (in-place data the CPU writes, "
+                             "copied into VRAM for reading)\n",
+diff --git a/src/probe.c b/src/probe.c
+index b7967eb..837dafc 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -2062,6 +2062,7 @@ int main(int argc, char **argv) {
+     for (int i=0;i<patch_count;++i) apply_patches(patch_files[i], segments, ns, relocs, nr);
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_scene_size(size); /* DS3 port: DS3_SCENE_RES */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_fps_unlock(size); /* DS3 port: DS3_FPS_UNLOCK */
++    if (runtime_game() == RUNTIME_GAME_DS3) runtime_pacer_nap_setup(image, size); /* DS3 port (0362): BB_PACER_NAP */
+ #ifndef _WIN32
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_lod_level(size); /* DS3 port: DS3_LOD_LEVEL */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_lod_settings(size); /* DS3 port: DS3_LOD_OVERRIDE and the biases */
+diff --git a/src/runtime.h b/src/runtime.h
+index 4181f9d..23df373 100644
+--- a/src/runtime.h
++++ b/src/runtime.h
+@@ -188,6 +188,11 @@ uintptr_t runtime_sema_resolve(const char *name);
+ void runtime_sema_report(void);
+ unsigned runtime_sema_waiters(uint32_t id);
+ uintptr_t runtime_time_resolve(const char *name);
++/* DS3 port (0362): BB_PACER_NAP (runtime_pacer.c): the frame pacer's gettimeofday polls sleep to its target. */
++extern int runtime_pacer_nap_on;
++void runtime_pacer_nap_setup(unsigned char *image, uint64_t image_size);
++void runtime_pacer_nap(const void *tv, uintptr_t native_return);
++int runtime_pacer_nap_stats(uint64_t out[8]);
+ void runtime_content_configure(const uint32_t values[5]);
+ uintptr_t runtime_content_resolve(const char *name);
+ void runtime_content_report(void);
+diff --git a/src/runtime_kernel.c b/src/runtime_kernel.c
+index de5ea6e..62cad8c 100644
+--- a/src/runtime_kernel.c
++++ b/src/runtime_kernel.c
+@@ -135,6 +135,7 @@ static ABI int32_t kernel_gettimezone(GuestTimezone *tz) {
+ }
+ static ABI int32_t posix_gettimeofday(GuestTimeval *tv,GuestTimezone *tz) {
+     struct timeval t;
++    if (__builtin_expect(runtime_pacer_nap_on,0)) runtime_pacer_nap(tv,(uintptr_t)__builtin_return_address(0)); /* 0362 */
+     gettimeofday(&t,NULL);
+     if (tv) { tv->sec=t.tv_sec; tv->usec=t.tv_usec; }
+     if (tz) kernel_gettimezone(tz);
+diff --git a/src/runtime_pacer.c b/src/runtime_pacer.c
+new file mode 100755
+index 0000000..5e77001
+--- /dev/null
++++ b/src/runtime_pacer.c
+@@ -0,0 +1,158 @@
++/* DS3 port (0362): BB_PACER_NAP (default off). The game's frame pacer (SprjFlipper, image +0x17fe730) waits for its
++ * frame target by polling gettimeofday (libScePosix n88vx3C5nW8) in a loop. Of its two wait loops the one that runs
++ * is the one with no sleep at all (+0x17fede0..+0x17fee5a: the flag in r12b comes from +0x5333e0, which returns 1),
++ * so the main thread spins through all of a capped frame's slack. The other loop (+0x17fee70..+0x17fef18) sleeps with
++ * sceKernelUsleep until 5 ms remain and spins the rest; both are handled.
++ *
++ * Each poll is `gettimeofday(rbp-0x68, 0)` and the loop ends once
++ *     T + (now_us - start_us) / -1e6 < 0,
++ * T being a float in seconds at rbp-0x70 (the target computed before the loop; tv - 8 from the poll's own argument)
++ * and start_us the u64 at flipper+0x20 (the previous frame's end; the flipper is the singleton at +0x4bee8e8, r14 in
++ * the loop). So the deadline is known exactly: start_us + T * 1e6 on gettimeofday's clock. When a poll returns to
++ * one of the two loops' call sites (the guest return address, read from the guest stack), it sleeps once to the
++ * deadline minus a margin (CLOCK_MONOTONIC, absolute) and then reads the time; the loop runs as compiled and spins
++ * the margin. Nothing in the guest changes but when the clock call returns.
++ *
++ * BB_PACER_NAP=1: margin 150 us; BB_PACER_NAP=N with N in 20..5000: margin N us. Unset or 0: off, and the hot path
++ * is one load of runtime_pacer_nap_on per gettimeofday call. Applied only when the pacer's code (+0x17fea50..
++ * +0x17fef1e) is the expected one. Other gettimeofday callers pay a return-address read while it is on. */
++#define _GNU_SOURCE
++#include "runtime.h"
++#include "guest_cpu.h"
++#include <inttypes.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#ifndef _WIN32
++#include <errno.h>
++#include <time.h>
++#include <sys/time.h>
++
++int runtime_pacer_nap_on;
++
++#define PACER_CODE_LO   0x17fea50u            /* movq [+0x4bee8e8],r14 ... */
++#define PACER_CODE_HI   0x17fef1eu            /* ... the loops' common exit */
++#define PACER_CODE_FNV  0x0aa55fd7f641e611ull /* FNV-1a 64 of the bytes above in the DS3 eboot of this port */
++#define PACER_FLIPPER   0x4bee8e8u            /* SprjFlipper* singleton */
++#define PACER_RET_SPIN  0x17fedf8u            /* after the poll in the loop without sleep */
++#define PACER_RET_SLEEP 0x17feec1u            /* after the poll in the loop with sceKernelUsleep */
++
++static unsigned char *pacer_image;
++static uintptr_t pacer_ret[2];
++static int64_t pacer_margin_us = 150;
++/* Counters since the last stats line (main thread only writes; relaxed atomics for the reader). */
++static uint64_t st_polls[2], st_naps, st_nap_ns, st_short, st_rejected, st_late, st_late_max_us;
++static int told_first;
++
++static uint64_t fnv1a(const unsigned char *p, size_t n) {
++    uint64_t h = 0xcbf29ce484222325ull;
++    for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001b3ull; }
++    return h;
++}
++
++void runtime_pacer_nap_setup(unsigned char *image, uint64_t image_size) {
++    const char *env = getenv("BB_PACER_NAP");
++    if (!env || !*env || !strcmp(env, "0")) return;
++    char *end = NULL;
++    const long v = strtol(env, &end, 10);
++    if (end && !*end && v >= 20 && v <= 5000) pacer_margin_us = v;
++    if (image_size < PACER_FLIPPER + 8) {
++        printf("Pacer nap: BB_PACER_NAP=%s but the image is too small (%#" PRIx64 "): not applied\n", env, image_size);
++        return;
++    }
++    const uint64_t h = fnv1a(image + PACER_CODE_LO, PACER_CODE_HI - PACER_CODE_LO);
++    if (h != PACER_CODE_FNV) {
++        printf("Pacer nap: BB_PACER_NAP=%s but the frame pacer at +%#x is not the expected code (%016" PRIx64
++               "; another build of the game?): not applied\n", env, PACER_CODE_LO, h);
++        return;
++    }
++    pacer_image = image;
++    pacer_ret[0] = (uintptr_t)image + PACER_RET_SPIN;
++    pacer_ret[1] = (uintptr_t)image + PACER_RET_SLEEP;
++    __atomic_store_n(&runtime_pacer_nap_on, 1, __ATOMIC_RELEASE);
++    printf("Pacer nap: on (BB_PACER_NAP=%s): the frame pacer's gettimeofday polls (returns +%#x, +%#x) sleep to "
++           "%" PRId64 " us before its target, then it spins as compiled\n", env, PACER_RET_SPIN, PACER_RET_SLEEP,
++           pacer_margin_us);
++}
++
++static int64_t tv_now_us(void) {
++    struct timeval t;
++    gettimeofday(&t, NULL);
++    return (int64_t)t.tv_sec * 1000000 + t.tv_usec;
++}
++
++/* Called first by the gettimeofday HLEs while the switch is on. `tv` is the guest's timeval pointer, `native_return`
++ * the HLE's __builtin_return_address(0) (the guest return address on hosts that run the guest natively). */
++void runtime_pacer_nap(const void *tv, uintptr_t native_return) {
++    const uintptr_t ret = guest_cpu_return_address(native_return);
++    int site;
++    if (ret == pacer_ret[0]) site = 0;
++    else if (ret == pacer_ret[1]) site = 1;
++    else return;
++    __atomic_fetch_add(&st_polls[site], 1, __ATOMIC_RELAXED);
++    if (!tv) return;
++    uint64_t flipper;
++    memcpy(&flipper, pacer_image + PACER_FLIPPER, 8);
++    float target_s;
++    memcpy(&target_s, (const unsigned char *)tv - 8, 4);
++    if (!flipper || !(target_s > 0.0f && target_s <= 0.1f)) {
++        __atomic_fetch_add(&st_rejected, 1, __ATOMIC_RELAXED);
++        return;
++    }
++    const int64_t start_us = (int64_t)__atomic_load_n((const uint64_t *)(uintptr_t)(flipper + 0x20), __ATOMIC_RELAXED);
++    const int64_t target_us = (int64_t)((double)target_s * 1e6);
++    const int64_t deadline = start_us + target_us;
++    const int64_t now = tv_now_us();
++    const int64_t rest = deadline - now;
++    if (rest <= pacer_margin_us) {
++        __atomic_fetch_add(&st_short, 1, __ATOMIC_RELAXED);
++        return;
++    }
++    if (rest > target_us + 1000) { /* a clock step or a start time not on this clock */
++        __atomic_fetch_add(&st_rejected, 1, __ATOMIC_RELAXED);
++        return;
++    }
++    struct timespec a, until;
++    clock_gettime(CLOCK_MONOTONIC, &a);
++    const int64_t wake_ns = (int64_t)a.tv_sec * 1000000000 + a.tv_nsec + (rest - pacer_margin_us) * 1000;
++    until.tv_sec = (time_t)(wake_ns / 1000000000);
++    until.tv_nsec = (long)(wake_ns % 1000000000);
++    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, NULL) == EINTR) {}
++    struct timespec b;
++    clock_gettime(CLOCK_MONOTONIC, &b);
++    const int64_t slept = ((int64_t)b.tv_sec - a.tv_sec) * 1000000000 + (b.tv_nsec - a.tv_nsec);
++    __atomic_fetch_add(&st_naps, 1, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&st_nap_ns, (uint64_t)(slept > 0 ? slept : 0), __ATOMIC_RELAXED);
++    const int64_t late = tv_now_us() - deadline;
++    if (late > 0) {
++        __atomic_fetch_add(&st_late, 1, __ATOMIC_RELAXED);
++        if ((uint64_t)late > __atomic_load_n(&st_late_max_us, __ATOMIC_RELAXED))
++            __atomic_store_n(&st_late_max_us, (uint64_t)late, __ATOMIC_RELAXED);
++    }
++    if (!told_first) {
++        told_first = 1;
++        printf("Pacer nap: first nap at +%#x (%s), target %.2f ms, slept %.2f ms, woke %" PRId64 " us %s the deadline\n",
++               site ? PACER_RET_SLEEP : PACER_RET_SPIN, site ? "loop with usleep" : "loop without sleep",
++               target_s * 1e3, slept / 1e6, late > 0 ? late : -late, late > 0 ? "after" : "before");
++    }
++}
++
++/* For the frame stats line (videoout driver): counters since the last call. Returns 0 while the switch is off. */
++int runtime_pacer_nap_stats(uint64_t out[8]) {
++    if (!__atomic_load_n(&runtime_pacer_nap_on, __ATOMIC_ACQUIRE)) return 0;
++    out[0] = __atomic_exchange_n(&st_polls[0], 0, __ATOMIC_RELAXED);
++    out[1] = __atomic_exchange_n(&st_polls[1], 0, __ATOMIC_RELAXED);
++    out[2] = __atomic_exchange_n(&st_naps, 0, __ATOMIC_RELAXED);
++    out[3] = __atomic_exchange_n(&st_nap_ns, 0, __ATOMIC_RELAXED);
++    out[4] = __atomic_exchange_n(&st_short, 0, __ATOMIC_RELAXED);
++    out[5] = __atomic_exchange_n(&st_rejected, 0, __ATOMIC_RELAXED);
++    out[6] = __atomic_exchange_n(&st_late, 0, __ATOMIC_RELAXED);
++    out[7] = __atomic_exchange_n(&st_late_max_us, 0, __ATOMIC_RELAXED);
++    return 1;
++}
++#else
++int runtime_pacer_nap_on;
++void runtime_pacer_nap_setup(unsigned char *image, uint64_t image_size) { (void)image; (void)image_size; }
++void runtime_pacer_nap(const void *tv, uintptr_t native_return) { (void)tv; (void)native_return; }
++int runtime_pacer_nap_stats(uint64_t out[8]) { (void)out; return 0; }
++#endif
+diff --git a/src/runtime_time.c b/src/runtime_time.c
+index c5470c1..8d16c0e 100644
+--- a/src/runtime_time.c
++++ b/src/runtime_time.c
+@@ -11,6 +11,7 @@ typedef struct { int32_t minuteswest, dsttime; } GuestTimezone;
+ static ABI int guest_gettimeofday(GuestTimeval *value,GuestTimezone *zone) {
+     struct timeval t;
+     struct timezone z;
++    if (__builtin_expect(runtime_pacer_nap_on,0)) runtime_pacer_nap(value,(uintptr_t)__builtin_return_address(0)); /* 0362 */
+     if (gettimeofday(&t,&z)) {
+         /* Guest errno/TLS failure path is not implemented yet. */
+         perror("STOP: host gettimeofday failed"); exit(21);
+-- 
+2.43.0
+

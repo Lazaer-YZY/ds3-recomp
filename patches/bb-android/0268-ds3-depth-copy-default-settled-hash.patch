@@ -1,0 +1,659 @@
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index 13f77a0..2cef3ff 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -2320,6 +2320,45 @@ bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
+     return false;
+ }
+ 
++bool BufferCache::Ds3GpuDataPending(VAddr addr, u64 size) {
++    // DS3 port (0268): see the declaration. In place (layer memory included) the GPU writes the game's memory
++    // itself: what IsRegionGpuModified says (a write not done yet, at the write ticks' 64 KiB grain).
++    if (size == 0) {
++        return false;
++    }
++    if (GuestInPlace()) {
++        return IsRegionGpuModified(addr, size);
++    }
++    // Copy mode: a flush (DownloadMemory) writes the GPU-written bytes of GPU-modified pages, nothing else.
++    return memory_tracker->IsRegionGpuModified(addr, size) && gpu_modified_ranges.Intersects(addr, size);
++}
++
++bool BufferCache::Ds3ReadBackForHash(VAddr addr, u64 size) {
++    // DS3 port (0268): see the declaration. Copy mode: DownloadMemory over the range's tracker pages, so that the
++    // pages it marks as no longer GPU-modified hold no GPU bytes it left out (GPU bytes past the range on a shared
++    // page come along: written back, as any readback of that page would). It waits for the newest write it takes
++    // (readback queue, mapped chunks, or a copy and Finish), as a read fault on this thread does.
++    if (size == 0) {
++        return true;
++    }
++    const VAddr lo = Common::AlignDown(addr, TRACKER_BYTES_PER_PAGE);
++    const VAddr hi = Common::AlignUp(addr + size, TRACKER_BYTES_PER_PAGE);
++    if (GuestInPlace()) {
++        const u64 tick = WriteTicks().Newest(lo, hi - lo);
++        if (tick != 0 && !scheduler.IsFree(tick)) {
++            scheduler.Wait(tick);
++        }
++    } else if (memory_tracker->IsRegionGpuModified(lo, hi - lo)) {
++        const OpenCount readback_open{TwinOnFault() ? &readbacks_in_flight : nullptr}; // as ReadMemory
++        BbStats::readbacks.fetch_add(1, std::memory_order_relaxed);
++        readback_requester = "ds3 depth copy";
++        readback_is_write = false;
++        const auto* arena = GetArena(lo >> block_shift, (hi - 1) >> block_shift);
++        DownloadMemory(arena, lo, hi - lo);
++    }
++    return !Ds3GpuDataPending(addr, size);
++}
++
+ void BufferCache::ProcessFaultBuffer() {
+     fault_manager->ProcessFaultBuffer();
+ }
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.h b/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
+index 4d521ad..a842613 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
+@@ -241,6 +241,22 @@ public:
+     /// Return true when a region is modified from the GPU
+     [[nodiscard]] bool IsRegionGpuModified(VAddr addr, size_t size);
+ 
++    /// DS3 port (0268, DS3_DEPTH_IMAGE_COPY): whether GPU data for [addr, addr + size) is pending
++    /// that a later flush would write over the game's bytes there. Copy mode: exactly those bytes
++    /// (a GPU-modified page in the range, and GPU-written bytes inside the range: DownloadMemory
++    /// writes back only those, so GPU bytes just past the range on a shared page do not count).
++    /// In place or with layer memory: IsRegionGpuModified (a write in flight, 64 KiB grain).
++    [[nodiscard]] bool Ds3GpuDataPending(VAddr addr, u64 size);
++    /// DS3 port (0268): the GPU's pending data over [addr, addr + size) brought into the game's
++    /// memory now, for a hash of the guest's bytes (TextureCache::Ds3CopyImageOver's settled hash).
++    /// Only on the thread that owns the caches (the draw recording thread, or the GPU command
++    /// thread after a drain), without the texture cache's lock: as a read fault on that thread
++    /// would (ReadMemory with assume_locks), but over the range's tracker pages only, not the
++    /// 512 KiB window around it. It waits for the GPU writes it takes (a submission of them first
++    /// if one is still being recorded, as DownloadMemory does). In place the newest write's
++    /// submission is waited for. True: nothing is pending over the range now.
++    bool Ds3ReadBackForHash(VAddr addr, u64 size);
++
+     /// Processes the fault buffer.
+     void ProcessFaultBuffer();
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+index 1c1c210..db28284 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+@@ -1807,10 +1807,13 @@ Ds3DisplayDirect::Reason Presenter::Take(VideoCore::ImageId id, VideoCore::Image
+     // only. A target format of the other order (DS3: an R8G8B8A8Unorm display pass, B8G8R8A8Unorm frames) becomes
+     // its twin in the frame's order, which the display pass draws through with its red/blue-exchanged twin
+     // pipeline: the same bytes as the old R8G8B8A8 view of a linear frame. Without that pipeline: refused.
++    // DS3 port (0268, Fable's review F2): the twin exists in that direction only (GraphicsPipeline: an R8G8B8A8
++    // attachment becomes B8G8R8A8); a B8G8R8A8 target over R8G8B8A8 frames is refused too, so that only the mapped
++    // direction is ever asked for (not reachable in DS3: FrameFormat() makes R8G8B8A8Unorm frames B8G8R8A8).
+     vk::Format draw_format = view_format;
+     bool swap_rb = false;
+     if (frame_list.on && Bgra(view_format) != Bgra(FrameFormat())) {
+-        if (!swap_rb_ok) {
++        if (!swap_rb_ok || Bgra(view_format)) {
+             return Reason::ChannelOrder;
+         }
+         draw_format = OtherOrder(view_format);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 33547d8..fdf38b6 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -809,6 +809,19 @@ Ds3CopyPlan Ds3PlanCopy(const Shader::Info& cs, const AmdGpu::ComputeProgram& pr
+ // without a hash gets one seeded by Skip (DS3_DEPTH_COPY_SEED, texture_cache.cpp: by default only while no GPU data
+ // in its memory is newer than the guest's bytes), and until then runs at level 1. The first 12 refusals of each
+ // reason name the pair (addresses, sizes, pitch, tile mode, format, flags, hash).
++// Correction (0268, Fable's review D1): that seed is not what guarded the 720p pair through 0267. Its first Skip finds
++// GPU data pending (Unsettled), the dispatch runs at level 1, and Keep, which has to set the missing hash, hashes the
++// guest's bytes while its own memory copy is still pending (copy mode: in the arena); every later Skip trusted any
++// hash it found ("seeded 0" all through q132). So with the default seed the hash in use was Keep's, taken with GPU
++// data pending: not exact if that data is flushed over the guest's bytes later. From 0268 Skip (seed 1) uses only a
++// settled hash (texture_cache.cpp, Ds3DepthCopySeedMode): one it took itself with nothing pending over the range; any
++// other it takes again, after reading the pending data back into the game's memory when there is some (ReadBack:
++// BufferCache::Ds3ReadBackForHash, here, on the thread that owns the caches, without the texture cache's lock; once
++// per destination image, as a rule its second copy). The 5 s line counts those and every upload of a destination
++// Skip wrote from its memory for a CPU write ("uploaded from memory": the rule is 0).
++// DS3 port (0268, D4): the copies over both planes end at the distance between the two addresses (no overlap for any
++// size taken), so the 640x360 D32S8 -> R32F pair, which lies exactly a copy's size apart, is whole too (depth to
++// colour: VK_KHR_maintenance8, else "format").
+ // DS3 port (0266): on the PS4 a D32S8 depth buffer is two planes: the depth plane (the image's guest range) and the
+ // stencil plane at the stencil base register, a quarter of its size. The game's copy of the 720p pair moves the
+ // buffer's whole allocation (q125: 5,013,504 bytes = depth 3,932,160 + stencil 983,040 + 98,304, the size of its
+@@ -825,20 +838,31 @@ Ds3CopyPlan Ds3PlanCopy(const Shader::Info& cs, const AmdGpu::ComputeProgram& pr
+ // RGBA8 and RGBA16F/A2B10G10R10 colour pairs); otherwise not recorded.
+ int Ds3DepthCopyLevel() {
+     static const int level = [] {
++        // DS3 port (0268): 2 by default (Fable's review of 0260/0263/0266, after D1 and D4); 0 is the copy through
++        // memory of before, 1 the image copy after it. Nothing here depends on the device: the 720p pair is depth to
++        // depth (vkCmdCopyImage, core); a depth/colour pair (the 640x360 D32S8 -> R32F one) needs VK_KHR_maintenance8
++        // and is otherwise refused ("format") and runs as at 0 - our Turnip has it on the Adreno 740 (Vulkan 1.4),
++        // not on the Adreno 640 (Vulkan 1.3: "Extension VK_KHR_maintenance8 unavailable").
++        constexpr int default_level = 2;
+         const char* env = std::getenv("DS3_DEPTH_IMAGE_COPY");
+-        const int want = env && (env[0] == '1' || env[0] == '2') ? env[0] - '0' : 0;
++        const bool set = env && env[0] >= '0' && env[0] <= '2' && env[1] == '\0';
++        const int want = set ? env[0] - '0' : default_level;
+         if (want == 0) {
++            std::printf("Depth image copy: off (DS3_DEPTH_IMAGE_COPY=0; the default is %d): the copies by cs "
++                        "12b159b3 run through memory as before\n",
++                        default_level);
+             return 0;
+         }
+         if (Ds3CopyHle2Level() >= 2) {
+-            std::printf("Depth image copy: DS3_DEPTH_IMAGE_COPY=%d is off with DS3_COPY_HLE2=2 (its skip keeps a "
++            std::printf("Depth image copy: DS3_DEPTH_IMAGE_COPY=%d%s is off with DS3_COPY_HLE2=2 (its skip keeps a "
+                         "record of each copy's destination memory)\n",
+-                        want);
++                        want, set ? "" : " (the default)");
+             return 0;
+         }
+-        std::printf("Depth image copy: on (DS3_DEPTH_IMAGE_COPY=%d): a copy by cs 12b159b3 of one GPU-written "
+-                    "image's whole memory over another image of its layout %s\n",
+-                    want,
++        std::printf("Depth image copy: on (DS3_DEPTH_IMAGE_COPY=%d, %s %d; =0 the copy through memory as before): a "
++                    "copy by cs 12b159b3 of one GPU-written image's whole memory over another image of its layout "
++                    "%s\n",
++                    want, set ? "set; the default is" : "not set: the default", default_level,
+                     want == 2 ? "is an image copy in place of the dispatch (no download, no memory copy) when it "
+                                 "is one dispatch and the destination's hash guards it; else, and for pieces, the "
+                                 "memory copy stays and the image is copied after it"
+@@ -860,6 +884,17 @@ int Ds3DepthCopyLevel() {
+                     want == 2 ? "in place of the dispatch the bytes past the destination image (its stencil plane "
+                                 "and what follows) are copied as a buffer"
+                               : "the memory copy moves the bytes past the destination image, as before");
++        // DS3 port (0268)
++        const char* apart_env = std::getenv("DS3_DEPTH_COPY_APART");
++        const bool apart = !(apart_env && apart_env[0] == '0');
++        std::printf("Depth image copy (0268): %s; copies over both planes %s (DS3_DEPTH_COPY_APART=%d)\n",
++                    want == 2 && seed == 1
++                        ? "in place of the dispatch only with a settled hash (taken by the image copy with no GPU "
++                          "data pending over the destination; else taken again, after reading that data back once)"
++                        : "no settled hash needed (level 1, or seed 0/2 as before)",
++                    apart ? "up to the distance between the two addresses (no overlap)"
++                          : "refused when the largest one would overlap, as 0266",
++                    apart ? 1 : 0);
+         return want;
+     }();
+     return level;
+@@ -900,6 +935,8 @@ const char* Ds3ImageCopyName(VideoCore::TextureCache::ImageCopy why) {
+         return "destination never GPU-written";
+     case IC::Unsettled:
+         return "no hash to seed yet (GPU data in its memory newer than the guest's bytes)"; // 0263
++    case IC::ReadBack:
++        return "hash not settled, GPU data still pending after a readback"; // 0268
+     default:
+         return "?";
+     }
+@@ -913,6 +950,9 @@ struct Ds3DepthCopyStats {
+     /// 0266: image copies over both planes (with the stencil aspect), Skip's buffer copies of the bytes past the
+     /// destination and their bytes, and of the unrecorded dispatches those the image-copy HLE took.
+     u64 planes = 0, planes_stencil = 0, tails = 0, tail_bytes = 0, by_hle = 0;
++    /// 0268: hashes Skip took again (settled), readbacks for them and those that left GPU data pending, their time
++    u64 settled = 0, read_backs = 0, read_backs_pending = 0;
++    double read_back_ms = 0.0;
+     std::array<u64, u32(VideoCore::TextureCache::ImageCopy::Count)> left{};      ///< left as before, by reason
+     std::array<u64, u32(VideoCore::TextureCache::ImageCopy::Count)> skip_kept{}; ///< 2: kept as 1, by reason
+     VAddr last_src = 0, last_dst = 0;
+@@ -931,7 +971,7 @@ std::string Ds3ImageCopyReasons(const std::array<u64, u32(VideoCore::TextureCach
+     return out.empty() ? "none" : out;
+ }
+ 
+-void Ds3DepthCopyReport() {
++void Ds3DepthCopyReport(VideoCore::TextureCache& texture_cache) {
+     static u32 printed = 0;
+     const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
+     if (now - printed < 5) {
+@@ -939,6 +979,7 @@ void Ds3DepthCopyReport() {
+     }
+     printed = now;
+     auto& st = ds3_depth_stats;
++    const u64 skip_uploads = texture_cache.Ds3TakeSkipUploads(); // DS3 port (0268)
+     const u64 copies = st.replaced + st.kept_whole + st.kept_runs;
+     std::printf("Depth image copy (DS3_DEPTH_IMAGE_COPY=%d) in 5 s: %llu image copies (%.1f MiB): %llu in place of "
+                 "a dispatch, %llu after the memory copy (%llu of one dispatch, %llu of a run of pieces, %llu "
+@@ -949,7 +990,9 @@ void Ds3DepthCopyReport() {
+                 "copies of guest sizes that differ (padding rows) %llu; 0266: over both planes %llu (the stencil "
+                 "aspect copied %llu), in place of a dispatch with the bytes past the destination copied as a buffer "
+                 "%llu (%.1f KiB a copy); of the hoisted or unrecorded: hoisted %llu, taken by the image-copy HLE "
+-                "(IsComputeImageCopy: an image copy already) %llu, otherwise not recorded %llu\n",
++                "(IsComputeImageCopy: an image copy already) %llu, otherwise not recorded %llu; 0268: hashes taken "
++                "again by the image copy (settled) %llu, readbacks of pending GPU data for them %llu (%.1f ms, %llu "
++                "left data pending), Skip destination uploaded from memory %llu\n",
+                 Ds3DepthCopyLevel(), (unsigned long long)copies, double(st.bytes) / (1024.0 * 1024.0),
+                 (unsigned long long)st.replaced, (unsigned long long)(st.kept_whole + st.kept_runs),
+                 (unsigned long long)st.kept_whole, (unsigned long long)st.kept_runs,
+@@ -964,7 +1007,9 @@ void Ds3DepthCopyReport() {
+                 (unsigned long long)st.tails,
+                 st.tails != 0 ? double(st.tail_bytes) / double(st.tails) / 1024.0 : 0.0,
+                 (unsigned long long)st.hoisted, (unsigned long long)st.by_hle,
+-                (unsigned long long)(st.unbound - std::min(st.unbound, st.by_hle)));
++                (unsigned long long)(st.unbound - std::min(st.unbound, st.by_hle)), (unsigned long long)st.settled,
++                (unsigned long long)st.read_backs, st.read_back_ms, (unsigned long long)st.read_backs_pending,
++                (unsigned long long)skip_uploads);
+     st = {};
+ }
+ 
+@@ -1009,13 +1054,20 @@ std::string Ds3PlanesText(const VideoCore::TextureCache::ImageCopyInfo& info) {
+     }
+     std::string out = fmt::format("; whole copies: {}-{} bytes (the depth plane)", info.depth_lo, info.depth_hi);
+     if (info.planes_lo != 0) {
+-        out += fmt::format(", {}-{} (both planes: stencil {} bytes at +{:#x}, up to {} KiB more)", info.planes_lo,
++        // DS3 port (0268, D4): and at most the distance between the two (no overlap)
++        out += fmt::format(", {}-{} (both planes: stencil {} bytes at +{:#x}, up to {} KiB more{})", info.planes_lo,
+                            info.planes_hi, info.stencil_plane, info.stencil_offset,
+-                           VideoCore::TextureCache::Ds3PlanesPad / 1024);
++                           VideoCore::TextureCache::Ds3PlanesPad / 1024,
++                           info.planes_hi < info.planes_pad_hi
++                               ? fmt::format(", bounded by the {} bytes between the two", info.apart)
++                               : std::string{});
+     } else {
+-        out += fmt::format(", not over both planes ({}{})", Ds3PlanesWhyName(info.planes_why),
++        out += fmt::format(", not over both planes ({}{}{})", Ds3PlanesWhyName(info.planes_why),
+                            info.stencil_plane != 0
+                                ? fmt::format(": stencil {} bytes at +{:#x}", info.stencil_plane, info.stencil_offset)
++                               : std::string{},
++                           info.planes_why == VideoCore::TextureCache::PlanesWhy::Overlap
++                               ? fmt::format(", the two {} bytes apart", info.apart) // DS3 port (0268)
+                                : std::string{});
+     }
+     return out;
+@@ -1094,6 +1146,22 @@ void Ds3DepthCopyNoteFirst(const char* what, VAddr src, VAddr dst, u64 bytes, u6
+                 (unsigned long long)dst, vk::to_string(info.dst_format).c_str(), (unsigned long long)bytes,
+                 (unsigned long long)image_size, planes.c_str());
+ }
++
++/// DS3 port (0268): the first 12 readbacks of a Skip destination's pending GPU data (its hash not settled).
++void Ds3DepthCopyNoteReadBack(VAddr src, VAddr dst, const VideoCore::TextureCache::ImageCopyInfo& info, bool settled,
++                              double ms) {
++    static u32 lines = 0;
++    if (lines >= 12) {
++        return;
++    }
++    ++lines;
++    std::printf("Depth image copy: readback (%u of 12): the GPU's pending data over the destination %#llx (%ux%u %s, "
++                "%llu bytes; copied from %#llx) brought into the game's memory in %.2f ms before its hash is taken "
++                "again: %s\n",
++                lines, (unsigned long long)dst, info.width, info.height, vk::to_string(info.dst_format).c_str(),
++                (unsigned long long)info.dst.guest_size, (unsigned long long)src, ms,
++                settled ? "nothing pending now" : "data still pending (the memory copy stays for this dispatch)");
++}
+ } // namespace
+ 
+ bool Rasterizer::Ds3DepthCopyBefore(const Shader::Info& cs, const AmdGpu::ComputeProgram& program,
+@@ -1116,7 +1184,7 @@ bool Rasterizer::Ds3DepthCopyBefore(const Shader::Info& cs, const AmdGpu::Comput
+             ++st.broken;
+             run = {};
+         }
+-        Ds3DepthCopyReport();
++        Ds3DepthCopyReport(texture_cache);
+         return false;
+     }
+     const bool stage_b = DrawPipe::OnStageB();
+@@ -1131,7 +1199,7 @@ bool Rasterizer::Ds3DepthCopyBefore(const Shader::Info& cs, const AmdGpu::Comput
+                 keep = {run.src, run.dst, run.size, run.pieces};
+                 run = {};
+             }
+-            Ds3DepthCopyReport();
++            Ds3DepthCopyReport(texture_cache);
+             return false; // the piece runs as before
+         }
+         ++st.broken;
+@@ -1144,7 +1212,7 @@ bool Rasterizer::Ds3DepthCopyBefore(const Shader::Info& cs, const AmdGpu::Comput
+     if (why != IC::Done) {
+         ++st.left[u32(why)];
+         Ds3DepthCopyNoteRefusal(why, "check", piece.size, info); // DS3 port (0263)
+-        Ds3DepthCopyReport();
++        Ds3DepthCopyReport(texture_cache);
+         return false;
+     }
+     // DS3 port (0263): `image_size` is the destination's guest size; a whole copy is any size from the smaller of
+@@ -1162,20 +1230,39 @@ bool Rasterizer::Ds3DepthCopyBefore(const Shader::Info& cs, const AmdGpu::Comput
+             ++st.runs;
+             Ds3DepthCopyNoteFirst("a run of pieces begins", piece.src, piece.dst, piece.size, image_size, info);
+         }
+-        Ds3DepthCopyReport();
++        Ds3DepthCopyReport(texture_cache);
+         return false;
+     }
+     if (!info.Whole(piece.size)) { // DS3 port (0266): neither the depth plane nor both planes
+         ++st.left[u32(IC::Size)];
+         Ds3DepthCopyNoteRefusal(IC::Size, "check", piece.size, info); // DS3 port (0263)
+-        Ds3DepthCopyReport();
++        Ds3DepthCopyReport(texture_cache);
+         return false;
+     }
+     if (info.src.guest_size != info.dst.guest_size) {
+         ++st.padded; // DS3 port (0263)
+     }
+     if (Ds3DepthCopyLevel() >= 2) {
+-        const IC skip = texture_cache.Ds3CopyImageOver(piece.src, piece.dst, piece.size, Mode::Skip, nullptr, &info);
++        IC skip = texture_cache.Ds3CopyImageOver(piece.src, piece.dst, piece.size, Mode::Skip, nullptr, &info);
++        if (skip == IC::ReadBack) {
++            // DS3 port (0268, Fable's review D1): the destination's hash is not settled and GPU data is pending over
++            // its range (as a rule its first Skip after Keep, whose memory copy is still in the arena): that data is
++            // brought into the game's memory now, here (this thread owns the caches; the texture cache's lock is not
++            // held), and Skip asked again takes the hash of the guest's bytes after it. Once per destination image:
++            // from then on only a CPU write changes those bytes. Data still pending (in place: a write in the same
++            // 64 KiB): refused for this dispatch (level 1), counted.
++            const auto start = std::chrono::steady_clock::now();
++            const bool settled = buffer_cache.Ds3ReadBackForHash(piece.dst, info.dst.guest_size);
++            const double ms =
++                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++            ++st.read_backs;
++            st.read_backs_pending += settled ? 0 : 1;
++            st.read_back_ms += ms;
++            Ds3DepthCopyNoteReadBack(piece.src, piece.dst, info, settled, ms);
++            if (settled) {
++                skip = texture_cache.Ds3CopyImageOver(piece.src, piece.dst, piece.size, Mode::Skip, nullptr, &info);
++            }
++        }
+         if (skip == IC::Done) {
+             // DS3 port (0266): over both planes, the bytes past the destination image (its stencil plane and what
+             // follows it) get what the dispatch gave them, as a buffer copy of those bytes alone.
+@@ -1190,21 +1277,24 @@ bool Rasterizer::Ds3DepthCopyBefore(const Shader::Info& cs, const AmdGpu::Comput
+             }
+             ++st.replaced;
+             st.seeded += info.seeded == 1 ? 1 : 0; // DS3 port (0263)
++            st.settled += info.seeded == 3 ? 1 : 0; // DS3 port (0268)
+             st.bytes += piece.size;
+             st.last_src = piece.src;
+             st.last_dst = piece.dst;
+             st.last = info;
+-            Ds3DepthCopyNoteFirst(info.seeded == 1 ? "in place of the dispatch, the destination's hash seeded"
+-                                                   : "in place of the dispatch",
++            Ds3DepthCopyNoteFirst(info.seeded == 1   ? "in place of the dispatch, the destination's hash seeded"
++                                  : info.seeded == 3 ? "in place of the dispatch, the destination's hash taken again "
++                                                       "(settled)"
++                                                     : "in place of the dispatch",
+                                   piece.src, piece.dst, piece.size, image_size, info);
+-            Ds3DepthCopyReport();
++            Ds3DepthCopyReport(texture_cache);
+             return true;
+         }
+         ++st.skip_kept[u32(skip)];
+         Ds3DepthCopyNoteRefusal(skip, "skip (the memory copy stays, level 1)", piece.size, info); // DS3 port (0263)
+     }
+     keep = {piece.src, piece.dst, piece.size, 1};
+-    Ds3DepthCopyReport();
++    Ds3DepthCopyReport(texture_cache);
+     return false;
+ }
+ 
+@@ -1239,7 +1329,7 @@ void Rasterizer::Ds3DepthCopyAfter(const Ds3DepthKeep& keep) {
+         ++st.left[u32(why)];
+         Ds3DepthCopyNoteRefusal(why, "keep (after the memory copy)", keep.size, info); // DS3 port (0263)
+     }
+-    Ds3DepthCopyReport();
++    Ds3DepthCopyReport(texture_cache);
+ }
+ 
+ void Rasterizer::Ds3DepthCopyDrop(const Ds3DepthKeep& keep, bool hoisted) {
+@@ -8151,6 +8241,12 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
+         if (cb == 0) {
+             ds3_direct_armed = direct; // DS3 port (0257)
+             ds3_direct_swap_rb = direct && direct_target.swap_rb; // DS3 port (0264): DrawRecord takes the twin
++            // DS3 port (0268, Fable's review F1): the game's own clear goes through the twin's B8G8R8A8 view too: its
++            // red and blue exchanged, so that red lands in byte 0 as through the old R8G8B8A8 view (the twin's export
++            // exchanges them likewise). The probe's magenta below is symmetric.
++            if (ds3_direct_swap_rb && is_clear) {
++                std::swap(attachment.clear_value[0], attachment.clear_value[2]);
++            }
+             // DS3 port (0261, DS3_DISPLAY_DIRECT_PROBE=1, a test): the frame cleared to magenta at the pass's begin
+             // instead of starting undefined, so a pixel the display pass leaves out shows (not over the game's own
+             // clear, which covers it).
+diff --git a/gpu/shadps4/video_core/texture_cache/image.h b/gpu/shadps4/video_core/texture_cache/image.h
+index 064d278..5ed9e87 100644
+--- a/gpu/shadps4/video_core/texture_cache/image.h
++++ b/gpu/shadps4/video_core/texture_cache/image.h
+@@ -185,6 +185,15 @@ public:
+     /// DS3 port (0257, DS3_DISPLAY_DIRECT): its content is in a presentation frame, not in it
+     /// (Runtime::Transit copies it back first; vk_ds3_display_direct.h).
+     bool ds3_direct_stale = false;
++    /// DS3 port (0268, DS3_DEPTH_IMAGE_COPY=2, seed mode 1): mip_hashes[0] was taken by the depth image copy in
++    /// place of a memory copy (TextureCache::Ds3CopyImageOver, Skip) while no GPU data for the image's range was
++    /// pending (read back into the game's memory first when there was): from then on the guest's bytes it describes
++    /// change only by CPU writes, so the hash guards the image exactly. Cleared by anything else that sets the hash
++    /// (RefreshImage, the copy after a memory copy) and by a GPU write into its memory (GpuDirty).
++    bool ds3_hash_settled = false;
++    /// DS3 port (0268): written by that image copy (its memory older than it) since its last upload from memory or
++    /// copy after a memory copy: a refresh that uploads it from memory for a CPU write is counted (the 5 s line).
++    bool ds3_skip_written = false;
+     VAddr track_addr = 0;
+     VAddr track_addr_end = 0;
+     VAddr guest_begin = 0; ///< info.guest_address
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index 4f0fce6..6740cea 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -353,6 +353,7 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size, bool
+         // Ensure image is reuploaded when accessed again.
+         WatchImage(image, "GPU write (marked for refresh)");
+         image.flags |= ImageFlagBits::GpuDirty;
++        image.ds3_hash_settled = false; // DS3 port (0268): GPU data for its range pending (Ds3CopyImageOver)
+         NoteWriteSource(image.info.guest_address, source);
+     });
+ }
+@@ -628,7 +629,20 @@ void Ds3Planes(const ImageInfo& s, const ImageInfo& d, VAddr src, VAddr dst,
+ // Mode 2 seeds whatever the memory tracker says, as a refresh does (a GpuDirty refresh hashes the guest's bytes while
+ // the GPU's data is in VRAM; 0260's Skip already trusts such hashes for destinations a refresh hashed): it applies
+ // sooner, and is not exact if a CPU write into the destination's pages later flushes older GPU data there. Mode 0:
+-// 0260 (no seed). A destination that has a hash (a refresh's, or Keep's below) is guarded as in 0260 in every mode.
++// 0260 (no seed).
++// Correction (0268, Fable's review D1): through 0267 a destination that had a hash was guarded by it as in 0260 in
++// every mode, whoever took it, and with the default seed the hash in use was not one this rule took: at the vista the
++// 720p pair's first Skip is refused (Unsettled), the same dispatch runs as Keep, and Keep hashes the guest's bytes
++// while the memory copy it follows is still pending (copy mode: in the arena, not yet in the game's memory); every
++// later Skip trusted that hash ("seeded 0" all through q132). Should that data be flushed over the guest's bytes later
++// (a CPU write into one of the pages, the arena giving the range back), the next CPU-write refresh would find other
++// bytes than the hash and upload them - the Keep frame's depth - over the newer image.
++// From 0268, mode 1 takes such a hash again: a Skip whose destination's hash is not settled (Image::ds3_hash_settled:
++// taken by Skip itself under this rule; cleared by Keep, by every upload from memory and by a GPU write into the range)
++// hashes the guest's bytes once no GPU data is pending over its range (BufferCache::Ds3GpuDataPending); with data
++// pending it returns ReadBack and the caller first brings that data into the game's memory (Ds3ReadBackForHash, on the
++// thread that owns the caches: one readback per image lifetime, usually the second copy after the image is made).
++// After that the guest's bytes change only by CPU writes, which is the rule. Modes 0 and 2 are as before (not exact).
+ int Ds3DepthCopySeedMode() {
+     static const int mode = [] {
+         const char* env = std::getenv("DS3_DEPTH_COPY_SEED");
+@@ -714,10 +728,27 @@ TextureCache::ImageCopy TextureCache::Ds3CopyImageOver(VAddr src, VAddr dst, u64
+     // DS3 port (0266): or a copy over both planes of a D32S8 depth buffer (texture_cache.h, ImageCopyInfo; Ds3Planes):
+     // the depth plane as above (equal guest sizes), the stencil plane at the same offset in both (or memory past a
+     // destination without stencil), up to Ds3PlanesPad bytes of gap and padding. Both ranges must not overlap.
++    // DS3 port (0268, the review's D4): a copy of n bytes from src to dst overlaps itself exactly when the two
++    // addresses lie less than n apart, so the whole copies over both planes end at that distance. 0266 tested the
++    // largest one (planes_hi, Ds3PlanesPad included) and refused the 640x360 D32S8 -> R32F pair, whose ranges lie
++    // exactly the copy's size apart (1,507,328 bytes; planes_hi 1,736,704). Every size still taken (`planes` below,
++    // ImageCopyInfo::Whole at the caller's check) keeps the two ranges apart. DS3_DEPTH_COPY_APART=0 (a test, to
++    // measure D4 alone): 0266's test.
++    static const bool apart_bound = [] {
++        const char* env = std::getenv("DS3_DEPTH_COPY_APART");
++        return !(env && env[0] == '0');
++    }();
+     Ds3Planes(s, d, src, dst, info);
+-    if (info.planes_lo != 0 && src < dst + info.planes_hi && dst < src + info.planes_hi) {
+-        info.planes_lo = info.planes_hi = 0;
+-        info.planes_why = PlanesWhy::Overlap;
++    info.apart = src > dst ? src - dst : dst - src;
++    info.planes_pad_hi = info.planes_hi;
++    if (info.planes_lo != 0) {
++        info.planes_hi = apart_bound                          ? std::min(info.planes_hi, info.apart)
++                         : info.apart < info.planes_hi ? 0 // 0266: the largest copy overlaps
++                                                       : info.planes_hi;
++        if (info.planes_hi < info.planes_lo) {
++            info.planes_lo = info.planes_hi = 0;
++            info.planes_why = PlanesWhy::Overlap;
++        }
+     }
+     const bool planes = size != 0 && info.planes_lo != 0 && size >= info.planes_lo && size <= info.planes_hi;
+     if (lo == 0 || (size != 0 && !planes &&
+@@ -778,17 +809,19 @@ TextureCache::ImageCopy TextureCache::Ds3CopyImageOver(VAddr src, VAddr dst, u64
+     }();
+     // DS3 port (0263): Keep stands in for the refresh the memory copy marked (GpuDirty, no CPU flag: checked above),
+     // and that refresh hashes a GPU-modified image's guest bytes when it has no hash yet (or BB_GPU_DIRTY_REHASH=1):
+-    // Keep does the same after its copy (0260 refused such a destination instead, Hash).
++    // Keep does the same after its copy (0260 refused such a destination instead, Hash). The memory copy's own data
++    // is then still pending (recorded, not yet in the game's memory): that hash is not settled (0268).
+     const bool keep_hashes = mode == ImageCopyMode::Keep && target_gpu && (!has_hash || rehash_gpu_dirty);
+     // Skip: the destination's memory goes stale. Only with a hash that guards it (see Ds3DepthCopySeedMode above):
+     // an image the GPU wrote before, hashed by a refresh (0260), or one seeded here.
++    const int seed_mode = Ds3DepthCopySeedMode();
+     bool seed = false;
++    bool settle = false; // DS3 port (0268): mode 1, a hash not taken under the rule: taken again
+     if (mode == ImageCopyMode::Skip) {
+         if (rehash_gpu_dirty) {
+             return R::Hash; // every refresh hashes again: no hash stays to guard the memory (0260)
+         }
+         if (!target_gpu || !has_hash) {
+-            const int seed_mode = Ds3DepthCopySeedMode();
+             if (seed_mode == 0) {
+                 return target_gpu ? R::Hash : R::NotGpu; // 0260
+             }
+@@ -796,6 +829,16 @@ TextureCache::ImageCopy TextureCache::Ds3CopyImageOver(VAddr src, VAddr dst, u64
+                 return R::Unsettled; // GPU data for the range that the guest's bytes do not have yet
+             }
+             seed = true;
++        } else if (seed_mode == 1) {
++            // DS3 port (0268): a hash that Skip did not take itself under the rule (Keep's, taken while the memory
++            // copy's data was pending; a refresh's) or GPU data written into the range since it did (copy mode:
++            // exactly the bytes a readback would write over the guest's, Ds3GpuDataPending; in place a GPU write
++            // into its memory from its start marks it GpuDirty, which clears the flag): taken again below.
++            if (target.ds3_hash_settled && !GuestInPlace() &&
++                buffer_cache.Ds3GpuDataPending(dst, d.guest_size)) {
++                target.ds3_hash_settled = false;
++            }
++            settle = !target.ds3_hash_settled;
+         }
+     }
+     if (mode == ImageCopyMode::Check) {
+@@ -807,17 +850,26 @@ TextureCache::ImageCopy TextureCache::Ds3CopyImageOver(VAddr src, VAddr dst, u64
+     if (buffer_cache.IsRegionCpuModified(dst, d.guest_size)) {
+         return R::CpuBuffer;
+     }
++    // DS3 port (0268): the hash is taken again only once no GPU data for the range is pending; with some, nothing is
++    // done here (the image stays tracked: harmless) and the caller reads that data back into the game's memory and
++    // asks again (after every other refusal, so a pair refused anyway is never read back).
++    if (settle && buffer_cache.Ds3GpuDataPending(dst, d.guest_size)) {
++        return R::ReadBack;
++    }
+     // Level 0's guest bytes, hashed as RefreshImage hashes them (one level: Layout).
+     const auto hash_guest = [&d] {
+         const auto& mip = d.mips_layout[0];
+         return XXH3_64bits(std::bit_cast<const u8*>(d.guest_address) + mip.offset, mip.size);
+     };
+-    if (seed) {
++    if (seed || settle) {
+         // DS3 port (0263): the seed. The image is tracked and not CPU-dirty (State), under this lock: a CPU write's
+         // invalidation takes it too, so a write racing with the hash marks the image after it, and the refresh that
+         // follows finds other bytes than these.
++        // DS3 port (0268): mode 1's seed (no GPU-modified page in the range) and a hash taken again (no GPU data
++        // pending over the range) are settled; mode 2's seed is not.
+         target.mip_hashes[0] = hash_guest();
+-        info.seeded = 1;
++        target.ds3_hash_settled = seed_mode == 1;
++        info.seeded = seed ? 1 : 3;
+     }
+     WatchImage(target, mode != ImageCopyMode::Skip
+                            ? "copied from an image after a memory copy, as refreshed (DS3_DEPTH_IMAGE_COPY)"
+@@ -847,6 +899,7 @@ TextureCache::ImageCopy TextureCache::Ds3CopyImageOver(VAddr src, VAddr dst, u64
+         target.flags |= ImageFlagBits::GpuModified;
+         target.gpu_write_tick = scheduler.CurrentTick();
+         target.NoteGpuWritten();
++        target.ds3_skip_written = true; // DS3 port (0268): its memory older than it (RefreshImage counts an upload)
+     } else {
+         // As RefreshImage leaves it: up to date with its memory, GPU-modified as it was.
+         if (!target_gpu) {
+@@ -856,6 +909,10 @@ TextureCache::ImageCopy TextureCache::Ds3CopyImageOver(VAddr src, VAddr dst, u64
+             target.mip_hashes[0] = hash_guest(); // DS3 port (0263): as RefreshImage would
+             info.seeded = 2;
+         }
++        // DS3 port (0268): the memory copy's data is pending over the range (a hash, Keep's or an older one, is not
++        // settled), and the image is as new as the memory the copy wrote.
++        target.ds3_hash_settled = false;
++        target.ds3_skip_written = false;
+         target.tex_home_stamp = u32(std::chrono::duration_cast<std::chrono::seconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch())
+                                         .count()) | 1u;
+@@ -1813,6 +1870,27 @@ void TextureCache::RefreshImage(Image& image) {
+         copied_bytes += mip_size;
+     }
+ 
++    // DS3 port (0268, DS3_DEPTH_IMAGE_COPY=2): a destination the depth image copy wrote in place of a memory copy
++    // (Ds3CopyImageOver, Skip), uploaded from its memory - older than it - for a CPU write: counted for the 5 s line
++    // and the first 12 named. The rule is that none is (its hash guards it; T1 checks the count stays 0). A GPU write
++    // into its memory (GpuDirty) is new data: not counted. After an upload the image is as new as its memory, and its
++    // hash is one this refresh took or kept: not settled.
++    if (!image_copies.empty()) {
++        if (image.ds3_skip_written && !is_gpu_dirty) {
++            ds3_skip_uploads.fetch_add(1, std::memory_order_relaxed);
++            static std::atomic<u32> named{0};
++            if (const u32 n = named.fetch_add(1, std::memory_order_relaxed); n < 12) {
++                std::printf("Depth image copy: a destination written in place of a memory copy uploaded from its "
++                            "memory (%u of 12): %#llx %ux%u %s guest %llu, refresh flags %#x, %llu bytes copied\n",
++                            n + 1, (unsigned long long)image.info.guest_address, image.info.size.width,
++                            image.info.size.height, vk::to_string(image.info.pixel_format).c_str(),
++                            (unsigned long long)image.info.guest_size, entry_flags,
++                            (unsigned long long)copied_bytes);
++            }
++        }
++        image.ds3_skip_written = false;
++        image.ds3_hash_settled = false;
++    }
+     NoteImageRefresh(image, entry_flags, copied_bytes, sync_log);
+     WatchImage(image, image_copies.empty() ? "refresh: nothing to copy" : "refresh: uploading");
+     if (image_copies.empty()) {
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.h b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+index 00e0a63..fa3c990 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.h
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+@@ -179,9 +179,15 @@ public:
+     /// `tail`: the stencil plane and what follows it) stay memory as before: at Keep the memory
+     /// copy moved them; at Skip the caller copies them as a buffer (Rasterizer::Ds3DepthCopyTail),
+     /// so every byte outside the destination's depth plane gets what the dispatch gave it.
++    /// DS3 port (0268): the whole copies over both planes end at the distance between the two
++    /// addresses (`planes_hi`): no such copy's two ranges overlap. Skip (seed mode 1, the default)
++    /// takes a destination's hash again when it was not taken by Skip itself with no GPU data for
++    /// the range pending (Image::ds3_hash_settled); with such data pending it says ReadBack (nothing
++    /// changed but the image tracked) and the caller brings the data into the game's memory
++    /// (BufferCache::Ds3ReadBackForHash) and asks again.
+     enum class ImageCopy : u8 {
+         Done, NoSource, SourceAlias, NoDestination, DestinationAlias, Overlap, Size, Layout, Tiling,
+-        Format, Special, State, CpuBuffer, Hash, NotGpu, Unsettled, Count
++        Format, Special, State, CpuBuffer, Hash, NotGpu, Unsettled, ReadBack, Count
+     };
+     enum class ImageCopyMode : u8 { Check, Keep, Skip };
+     /// DS3 port (0266): why a pair's copies over both planes are not taken (the refusal lines).
+@@ -205,9 +211,13 @@ public:
+         u32 width = 0, height = 0;
+         vk::Format src_format{}, dst_format{};
+         ImageCopySide src{}, dst{}; ///< 0263
+-        u8 seeded = 0;              ///< 0263: 1 Skip seeded the hash, 2 Keep set it as a refresh would
++        /// 0263: 1 Skip seeded the hash, 2 Keep set it as a refresh would; 0268: 3 Skip took it
++        /// again (settled: no GPU data for the range pending)
++        u8 seeded = 0;
+         u64 depth_lo = 0, depth_hi = 0;   ///< 0266: whole copies of the depth plane (0263's sizes)
+         u64 planes_lo = 0, planes_hi = 0; ///< 0266: whole copies of both planes (0: none)
++        u64 planes_pad_hi = 0; ///< 0268: planes_hi before the distance bound (the lines)
++        u64 apart = 0;         ///< 0268: the distance between the two addresses
+         u64 stencil_offset = 0, stencil_plane = 0; ///< 0266: the source's stencil plane
+         u64 tail_offset = 0, tail = 0; ///< 0266: Skip: the bytes past the destination for the caller
+         bool stencil = false;          ///< 0266: the stencil aspect copied too
+@@ -222,6 +232,12 @@ public:
+     static constexpr u64 Ds3PlanesPad = 256 * 1024;
+     ImageCopy Ds3CopyImageOver(VAddr src, VAddr dst, u64 size, ImageCopyMode mode,
+                                u64* image_size = nullptr, ImageCopyInfo* info = nullptr);
++    /// DS3 port (0268): refreshes since the last call that uploaded a destination Skip wrote
++    /// (Image::ds3_skip_written: its memory older than it) from its memory, not for a GPU write
++    /// into that memory (GpuDirty). The rule is that none does (DS3_DEPTH_IMAGE_COPY's 5 s line).
++    u64 Ds3TakeSkipUploads() noexcept {
++        return ds3_skip_uploads.exchange(0, std::memory_order_relaxed);
++    }
+ 
+     /// Evicts any images that overlap the unmapped range.
+     void UnmapMemory(VAddr cpu_addr, size_t size);
+@@ -595,6 +611,7 @@ private:
+     tsl::robin_map<u32, HomeRecord> homes;  ///< by ticket
+     tsl::robin_map<u32, u32> home_of_image; ///< ImageId index -> ticket
+     std::atomic<u32> homes_count{0};
++    std::atomic<u64> ds3_skip_uploads{0}; ///< DS3 port (0268): Ds3TakeSkipUploads
+     std::vector<HomeVerify> home_verifies; ///< `mutex`
+     u32 home_cursor = 0;
+     std::chrono::steady_clock::time_point home_last_scan{};

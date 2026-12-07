@@ -1,0 +1,62 @@
+diff --git a/docs/COMPILER.md b/docs/COMPILER.md
+--- a/docs/COMPILER.md
++++ b/docs/COMPILER.md
+@@ -97,6 +97,11 @@
+ walks back from a jump do not find the table base (a base kept in a register across a loop, set before it and again on the way back to its head), it is taken
+ from the definitions that reach the jump over every path of the unit, when they all are the same `lea reg, [rip+T]`; a bound counts with it only when the strict walk found it.
+ 
++The bound's `cmp idx, N` may sit up to 16 instructions before its `ja`/`jae`, with only flag-preserving instructions between them: moves, `lea`, and SSE/AVX
++instructions other than the ones that set EFLAGS ((v)(u)comis*, (v)ptest, vtestp*, (v)pcmp[ei]str*; x87 is never counted). clang schedules runs of vector
++arithmetic there (DS3 +0x89d830: ten `vmulps`/`vhaddps`/`vextractps` between `cmp rcx, 7` and `ja`); a bound missed that way left the table only scanned,
++the function granular, and its cases to the dispatcher. DS3: 72 more tables bounded (3,609 bounded + 29 scanned), 28 granular functions (was 94).
++
+ ### The runtime's image: eboot + linked modules, discovery, secondary entries
+ 
+     bb-recomp --elf out/eboot.elf --boot out/boot-linked.bin [--prx-dir <game>/sce_module] ...
+diff --git a/src/jumptable.cpp b/src/jumptable.cpp
+--- a/src/jumptable.cpp
++++ b/src/jumptable.cpp
+@@ -180,10 +180,11 @@
+       // cmp esi, N ; ja ; ... [tbl+rcx*4]`); it counts once the walk reaches that copy with X untouched in between.
+       if (!haveBound && p->kind == K::Jcc && ((!taken && (p->cc == 7 || p->cc == 3)) || (taken && (p->cc == 6 || p->cc == 2))) && at > 0) {
+         // The cmp may not sit right before the jcc: the scheduler puts flag-preserving instructions (mov, lea ...) between them
+-        // (`cmp rax, 11 ; mov rdx, [rbp-0x680] ; ja default`), as long as they do not write the compared register.
++        // (`cmp rax, 11 ; mov rdx, [rbp-0x680] ; ja default`), as long as they do not write the compared register. Up to 16 of them: DS3
++        // has 9 and 10 vector instructions between the cmp and the ja of two switches of +0x89d830 (Ins::flagSafe covers SSE/AVX).
+         const Ins* q = nullptr;
+         uint32_t between = 0;
+-        for (size_t b = at, back = 0; b > 0 && back < 8; --b, ++back) {
++        for (size_t b = at, back = 0; b > 0 && back < 16; --b, ++back) {
+           const Ins& pi = ins[b - 1];
+           if (pi.pc + pi.size != ins[b].pc) break;
+           if (pi.kind == K::Cmp) { q = &pi; break; }
+diff --git a/src/jumptable.h b/src/jumptable.h
+--- a/src/jumptable.h
++++ b/src/jumptable.h
+@@ -46,7 +46,7 @@
+   K kind = K::Other;
+   uint8_t cc = 0;           // Jcc: x86 condition code (7 = A, 3 = AE ...)
+   Op dst, src;
+-  bool flagSafe = false;    // leaves the flags alone (mov, lea, movzx, push, pop, nop ...): may sit between a cmp and its jcc
++  bool flagSafe = false;    // leaves the flags alone (mov, lea, movzx, push, pop, nop, SSE/AVX except the flag-setting compares ...): may sit between a cmp and its jcc
+   uint16_t clobber = 0xffff; // Clobber: the registers it writes (bit n: x86 register n); everything when the lifter does not know
+ };
+ 
+diff --git a/src/lifter.cpp b/src/lifter.cpp
+--- a/src/lifter.cpp
++++ b/src/lifter.cpp
+@@ -279,6 +279,14 @@
+   r.flagSafe = is("MOV") || is("LEA") || is("MOVZX") || is("MOVSXD") || starts("MOVSX") || is("PUSH") || is("POP") || is("NOP") || starts("PREFETCH") ||
+                is("CDQE") || is("CDQ") || is("CQO") || is("CBW") || is("CWDE") || is("CWD") ||
+                starts("VMOV") || starts("MOVAP") || starts("MOVUP") || starts("MOVDQ") || is("MOVSS"); // vector moves: the scheduler puts them between cmp and ja (`cmp r15d, 5 ; vmovss xmm1, [..] ; ja`)
++  // SSE/AVX arithmetic, shuffles and extracts leave EFLAGS alone too: clang schedules whole runs of them between a switch's cmp and its ja
++  // (DS3 +0x8a365f: `cmp rcx, 7`, then ten vmulps/vhaddps/vextractps, then `ja` at +0x8a3699; the bound was missed, the table only scanned,
++  // the function granular, and a case reached the dispatcher: the AOT miss +0x8a3d80). The vector instructions that do write EFLAGS are
++  // not: (v)(u)comis*, (v)ptest, vtestp*, (v)pcmp[ei]str*, and x87 (fcomi ...); nor the VEX-encoded GPR instructions of BMI that set flags.
++  if (!r.flagSafe && d.TableInfo && (d.TableInfo->Flags & X86Tables::InstFlags::FLAGS_XMM_FLAGS) && n[0] != 'F' && !strstr(n, "COMI") && !strstr(n, "PTEST") &&
++      !strstr(n, "TESTP") && !strstr(n, "PCMPESTR") && !strstr(n, "PCMPISTR") && !is("ANDN") && !starts("BLS") && !is("BZHI") && !is("BEXTR") &&
++      !is("POPCNT") && !is("LZCNT") && !is("TZCNT") && r.kind == jt::K::Other)
++    r.flagSafe = true;
+   if (r.kind == jt::K::Clobber) {
+     // The registers the instruction writes, so that a table base held in another register survives it: `cltq` between the base lea and the
+     // jump does not touch r11 (the unresolved switch of CSChrThread's +0x210eb7c). Anything not listed clobbers everything.

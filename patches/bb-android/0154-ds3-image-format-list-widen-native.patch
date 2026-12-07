@@ -1,0 +1,157 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+index c6ec873..fe93856 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+@@ -1,6 +1,9 @@
+ // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <cstdio>
++#include <memory>
++#include <vector>
+ #include <boost/container/small_vector.hpp>
+ #include "bbport_toggles.h"
+ #include "video_core/buffer_cache/buffer.h"
+@@ -826,6 +829,104 @@ void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRang
+     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+ }
+ 
++void Runtime::WidenBacking(VideoCore::Image* image, vk::Format view_format) {
++    BeforeImageAccess();
++    auto* const old = image->backing;
++    if (!old || !old->image) {
++        return;
++    }
++    // The list with this format too; a full list means any format (no list, as without the
++    // switch).
++    auto formats = old->image.view_formats;
++    if (formats.size() < formats.capacity()) {
++        formats.push_back(view_format);
++    } else {
++        formats.clear();
++    }
++    scheduler.EndRendering();
++    auto image_ci = old->image.image_ci;
++    image_ci.pNext = nullptr;
++    auto* const fresh = &image->backing_images.emplace_back(); // (a deque: `old` stays valid)
++    fresh->num_samples = old->num_samples;
++    fresh->image = VideoCore::UniqueImage{instance.GetDevice(), instance.GetAllocator()};
++    fresh->image.Create(image_ci, formats);
++
++    const bool copy = old->state.layout != vk::ImageLayout::eUndefined ||
++                      !old->subresource_states.empty();
++    if (copy) {
++        Transit(image, vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eTransfer,
++                vk::AccessFlagBits2::eTransferRead);
++    }
++    constexpr auto dst_stage = vk::PipelineStageFlagBits2::eTransfer;
++    constexpr auto dst_access = vk::AccessFlagBits2::eTransferWrite;
++    constexpr auto dst_layout = vk::ImageLayout::eTransferDstOptimal;
++    image_barriers.push_back(vk::ImageMemoryBarrier2{
++        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
++        .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
++        .dstStageMask = dst_stage,
++        .dstAccessMask = dst_access,
++        .oldLayout = vk::ImageLayout::eUndefined,
++        .newLayout = dst_layout,
++        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++        .image = fresh->image,
++        .subresourceRange{
++            .aspectMask = image->aspect_mask,
++            .baseMipLevel = 0,
++            .levelCount = image_ci.mipLevels,
++            .baseArrayLayer = 0,
++            .layerCount = image_ci.arrayLayers,
++        },
++    });
++    FlushBarriers();
++    if (copy) {
++        const vk::Image src = old->image;
++        const vk::Image dst = fresh->image;
++        for (u32 mip = 0; mip < image_ci.mipLevels; ++mip) {
++            const vk::ImageCopy region{
++                .srcSubresource = {image->aspect_mask, mip, 0, image_ci.arrayLayers},
++                .dstSubresource = {image->aspect_mask, mip, 0, image_ci.arrayLayers},
++                .extent = {std::max(image_ci.extent.width >> mip, 1u),
++                           std::max(image_ci.extent.height >> mip, 1u),
++                           std::max(image_ci.extent.depth >> mip, 1u)},
++            };
++            scheduler.Record([src, dst, region](vk::CommandBuffer cmdbuf) {
++                cmdbuf.copyImage(src, vk::ImageLayout::eTransferSrcOptimal, dst,
++                                 vk::ImageLayout::eTransferDstOptimal, region);
++            });
++        }
++    }
++    fresh->state.layout = dst_layout;
++    fresh->state.access_mask = dst_access;
++    fresh->state.pl_stage = dst_stage;
++
++    static u32 told = 0;
++    if (told++ < 32) {
++        std::printf("Image format list: the %ux%u %s image is made again to list %s too (%zu "
++                    "formats)\n",
++                    image_ci.extent.width, image_ci.extent.height,
++                    vk::to_string(image_ci.format).c_str(), vk::to_string(view_format).c_str(),
++                    formats.size());
++    }
++    // The old backing: command buffers recorded so far may still use the image and its views.
++    // Its slot stays (never chosen again), empty.
++    auto holder = std::make_shared<VideoCore::UniqueImage>(std::move(old->image));
++    scheduler.DeferOperation([holder, slots = image->slot_image_views,
++                              views = std::vector<VideoCore::ImageViewId>(
++                                  old->image_view_ids.begin(), old->image_view_ids.end())] {
++        for (const auto view_id : views) {
++            slots->erase(view_id);
++        }
++    });
++    old->image_view_ids.clear();
++    old->image_view_infos.clear();
++    old->subresource_states.clear();
++    old->state = {};
++    old->last_view = 0;
++    old->num_samples = ~0u;
++    image->backing = fresh;
++}
++
+ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool copy_backing) {
+     BeforeImageAccess();
+     auto& backing = image->backing;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h
+index 30756cc..70fb723 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h
+@@ -95,6 +95,11 @@ public:
+ 
+     void SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool copy_backing = true);
+ 
++    /// DS3 port (BB_IMAGE_FORMAT_LIST): the game views an image's memory in another data format
++    /// (an A2B10G10R10 view of an RGBA8 target). The image gets a new backing with that format
++    /// in its list too, the content copied; the old one is freed once the GPU is past it.
++    void WidenBacking(VideoCore::Image* image, vk::Format view_format);
++
+     void AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size,
+                       vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access);
+ 
+diff --git a/gpu/shadps4/video_core/texture_cache/image.cpp b/gpu/shadps4/video_core/texture_cache/image.cpp
+index b850341..7c51cfd 100644
+--- a/gpu/shadps4/video_core/texture_cache/image.cpp
++++ b/gpu/shadps4/video_core/texture_cache/image.cpp
+@@ -420,6 +420,17 @@ ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_sam
+         const auto view_id = backing->image_view_ids[backing->last_view];
+         return (*slot_image_views)[view_id];
+     }
++    // DS3 port (BB_IMAGE_FORMAT_LIST): a new view in a data format outside the image's list
++    // (the game reuses a target's memory under another 32-bit format): a new backing that
++    // lists it (Runtime::WidenBacking); the view is then made on that one.
++    if (!backing->image.view_formats.empty() && !info.props.is_depth) {
++        const vk::Format format =
++            runtime->GetInstance().GetSupportedFormat(view_info.format, format_features);
++        if (!ViewFormatListed(backing->image, format) &&
++            IsVulkanFormatCompatible(backing->image.image_ci.format, format)) {
++            runtime->WidenBacking(this, format);
++        }
++    }
+     const auto view_id = slot_image_views->insert(runtime->GetInstance(), view_info, *this);
+     backing->image_view_infos.emplace_back(view_info);
+     backing->image_view_ids.emplace_back(view_id);

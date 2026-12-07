@@ -1,0 +1,222 @@
+diff --git a/gpu/shadps4/core/libraries/videoout/driver.cpp b/gpu/shadps4/core/libraries/videoout/driver.cpp
+index a01602f..58d7e36 100644
+--- a/gpu/shadps4/core/libraries/videoout/driver.cpp
++++ b/gpu/shadps4/core/libraries/videoout/driver.cpp
+@@ -409,9 +409,34 @@ static void PrintMemory() {
+     std::printf("Vulkan buffers: %s\n", VideoCore::DescribeBufferKinds().c_str());
+ }
+ 
++/// DS3 port (0258): DS3_MEM_SPLIT_FULL=1: the memory report's full split every time (as before 0258); else only
++/// while the game loads. Read once; says which with the first call (the present thread's start).
++static bool MemSplitFullAlways() {
++    static const bool full = [] {
++        const char* env = std::getenv("DS3_MEM_SPLIT_FULL");
++        const bool on = env && env[0] == '1';
++        std::printf("Memory report: every 10 s with BB_FRAME_STATS (%s); %s\n",
++                    EmulatorSettingsImpl::Flag("BB_FRAME_STATS", false) ? "on" : "off",
++                    on ? "the full split (/proc/self/smaps_rollup, /proc/self/maps) every time (DS3_MEM_SPLIT_FULL=1)"
++                       : "the full split (/proc/self/smaps_rollup, /proc/self/maps) only while loading; in play "
++                         "/proc/self/status and the UMA mapping count, Pss, shared and private dirty n/a "
++                         "(DS3_MEM_SPLIT_FULL=1: the full split every time)");
++        std::fflush(stdout);
++        return on;
++    }();
++    return full;
++}
++
+ /// bbport: where the memory goes, every ~10 s with BB_FRAME_STATS (phase 1 of the unified memory plan):
+ /// Vulkan images, arena residency (VRAM/arena blocks), staging pool, direct memory chunks, and the
+ /// kernel's own count for the process (/proc/self/smaps_rollup: one small file, no per-mapping walk).
++/// DS3 port (0258): but smaps_rollup walks the page tables of the whole process (~2.9 GB) under its mmap_lock,
++/// and /proc/self/maps its mappings: the stutter census (out/analysis/stutter_census.md, cause 1) found a 50-92 ms
++/// frame after every report, the GPU thread's mprotect and the game's fault handlers waiting for that lock. So
++/// both are read only while the game loads (StagingBufferPool::Loading, BbStats::loading) or with
++/// DS3_MEM_SPLIT_FULL=1. In play: Rss, anon and swap from /proc/self/status (the kernel's counters, no walk), the
++/// mapping count from the UMA thread's last count and estimate (no read of its own); Pss, shared and private
++/// dirty read "n/a", and the lines say where their numbers came from.
+ static void PrintMemorySplit() {
+     using Clock = std::chrono::steady_clock;
+     static Clock::time_point last{};
+@@ -420,12 +445,15 @@ static void PrintMemorySplit() {
+         return;
+     }
+     last = now;
++    const bool full = MemSplitFullAlways() || BbStats::loading.load(std::memory_order_relaxed);
+     {
+         // bbport: the process's memory mappings against the kernel's limit (vm.max_map_count). At the
+         // limit every mmap fails: the driver's own (vkQueueSubmit -> VK_ERROR_MEMORY_MAP_FAILED, seen
+         // with unified memory on the Thor) and the game's. Page protections split mappings.
+         unsigned long long maps = 0, limit = 0;
+-        if (FILE* file = std::fopen("/proc/self/maps", "r")) {
++        if (!full) {
++            maps = BbUma::Maps::Estimate(); // DS3 port (0258): 0 when no UMA thread counts
++        } else if (FILE* file = std::fopen("/proc/self/maps", "r")) {
+             char chunk[65536];
+             size_t n;
+             while ((n = std::fread(chunk, 1, sizeof(chunk), file)) > 0) {
+@@ -441,12 +469,40 @@ static void PrintMemorySplit() {
+             uma_cap = fmt::format(", UMA arming cap {}{}", BbUma::Maps::Cap(),
+                                   BbUma::Maps::Estimate() >= BbUma::Maps::Cap() ? " (reached)" : "");
+         }
+-        std::printf("Memory mappings: %llu of %llu (vm.max_map_count)%s%s\n", maps, limit,
+-                    uma_cap.c_str(),
+-                    limit && maps * 10 > limit * 9 ? " -- NEAR THE LIMIT: mmap will start failing" : "");
++        if (full || maps != 0) {
++            std::printf("Memory mappings: %llu of %llu (vm.max_map_count)%s%s%s\n", maps, limit,
++                        uma_cap.c_str(),
++                        limit && maps * 10 > limit * 9 ? " -- NEAR THE LIMIT: mmap will start failing" : "",
++                        full ? "" : " (in play: the UMA thread's last count and estimate)");
++        } else {
++            std::printf("Memory mappings: n/a of %llu (vm.max_map_count)%s (in play: no UMA count, and "
++                        "/proc/self/maps is read only while loading or with DS3_MEM_SPLIT_FULL=1)\n",
++                        limit, uma_cap.c_str());
++        }
+     }
+     unsigned long long rss = 0, pss = 0, anon = 0, shared = 0, priv_dirty = 0, swap = 0;
+-    if (FILE* file = std::fopen("/proc/self/smaps_rollup", "r")) {
++    unsigned long long file_rss = 0, shmem = 0; // DS3 port (0258): in play only (/proc/self/status)
++    if (!full) {
++        // DS3 port (0258): the kernel's per-process counters (no walk of the page tables or mappings).
++        if (FILE* file = std::fopen("/proc/self/status", "r")) {
++            char line[160];
++            unsigned long long kib;
++            while (std::fgets(line, sizeof(line), file)) {
++                if (std::sscanf(line, "VmRSS: %llu", &kib) == 1) {
++                    rss = kib;
++                } else if (std::sscanf(line, "RssAnon: %llu", &kib) == 1) {
++                    anon = kib;
++                } else if (std::sscanf(line, "RssFile: %llu", &kib) == 1) {
++                    file_rss = kib;
++                } else if (std::sscanf(line, "RssShmem: %llu", &kib) == 1) {
++                    shmem = kib;
++                } else if (std::sscanf(line, "VmSwap: %llu", &kib) == 1) {
++                    swap = kib;
++                }
++            }
++            std::fclose(file);
++        }
++    } else if (FILE* file = std::fopen("/proc/self/smaps_rollup", "r")) {
+         char line[160];
+         unsigned long long kib;
+         while (std::fgets(line, sizeof(line), file)) {
+@@ -468,15 +524,29 @@ static void PrintMemorySplit() {
+         }
+         std::fclose(file);
+     }
+-    std::printf("Memory split: images %llu MiB, arena residency %llu MiB, staging %llu MiB, direct "
+-                "memory chunks %llu MiB%s; process Rss %llu MiB, Pss %llu MiB, anon %llu MiB, shared "
+-                "%llu MiB, private dirty %llu MiB, swap %llu MiB\n",
+-                (unsigned long long)(BbStats::vk_image_bytes.load() >> 20),
+-                (unsigned long long)(BbStats::residency_alloc_bytes.load() >> 20),
+-                (unsigned long long)(BbStats::staging_bytes.load() >> 20),
+-                (unsigned long long)(BbGuestMemory::ChunkBytes() >> 20),
+-                BbGuestMemory::Unified() ? " (unified: shared with the GPU)" : "", rss >> 10, pss >> 10,
+-                anon >> 10, shared >> 10, priv_dirty >> 10, swap >> 10);
++    if (full) {
++        std::printf("Memory split: images %llu MiB, arena residency %llu MiB, staging %llu MiB, direct "
++                    "memory chunks %llu MiB%s; process Rss %llu MiB, Pss %llu MiB, anon %llu MiB, shared "
++                    "%llu MiB, private dirty %llu MiB, swap %llu MiB\n",
++                    (unsigned long long)(BbStats::vk_image_bytes.load() >> 20),
++                    (unsigned long long)(BbStats::residency_alloc_bytes.load() >> 20),
++                    (unsigned long long)(BbStats::staging_bytes.load() >> 20),
++                    (unsigned long long)(BbGuestMemory::ChunkBytes() >> 20),
++                    BbGuestMemory::Unified() ? " (unified: shared with the GPU)" : "", rss >> 10, pss >> 10,
++                    anon >> 10, shared >> 10, priv_dirty >> 10, swap >> 10);
++    } else {
++        // DS3 port (0258): the same line and field names; what only smaps_rollup gives is "n/a".
++        std::printf("Memory split: images %llu MiB, arena residency %llu MiB, staging %llu MiB, direct "
++                    "memory chunks %llu MiB%s; process Rss %llu MiB, Pss n/a, anon %llu MiB, shared n/a, "
++                    "private dirty n/a, swap %llu MiB (in play: /proc/self/status, file %llu MiB, shmem "
++                    "%llu MiB; Pss, shared and private dirty while loading or with DS3_MEM_SPLIT_FULL=1)\n",
++                    (unsigned long long)(BbStats::vk_image_bytes.load() >> 20),
++                    (unsigned long long)(BbStats::residency_alloc_bytes.load() >> 20),
++                    (unsigned long long)(BbStats::staging_bytes.load() >> 20),
++                    (unsigned long long)(BbGuestMemory::ChunkBytes() >> 20),
++                    BbGuestMemory::Unified() ? " (unified: shared with the GPU)" : "", rss >> 10, anon >> 10,
++                    swap >> 10, file_rss >> 10, shmem >> 10);
++    }
+     {
+         const auto mib = [](const std::atomic<std::uint64_t>& v) {
+             return (unsigned long long)(v.load(std::memory_order_relaxed) >> 20);
+@@ -1271,6 +1341,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
+     };
+     std::printf("VideoOut: vblank %u Hz, frame limit %u FPS\n",
+                 EmulatorSettings.GetVblankFrequency(), frame_limit);
++    MemSplitFullAlways(); // DS3 port (0258): the memory report's mode, said once at start
+ 
+     const auto receive_request = [this] -> Request {
+         std::scoped_lock lk{mutex};
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 973f4b7..e3cebe0 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -398,26 +398,36 @@ int Ds3CopyHle2Level() {
+     return level;
+ }
+ 
+-/// DS3 port (DS3_COPY_HLE2_CLEAR, 0185, off by default; needs DS3_COPY_HLE2): a fill of
++/// DS3 port (DS3_COPY_HLE2_CLEAR, 0185; on by default since 0258; needs DS3_COPY_HLE2): a fill of
+ /// dbb5dd3e over exactly the memory of an image whose texel is its 8-byte pattern also clears
+ /// that image, at the same point, and the image counts as up to date with the memory
+ /// (TextureCache::ClearFilledImage): no re-upload and detile of it at its next use. The buffer
+ /// fill stays (anything reading the bytes sees the same values). 1: where the fill is recorded
+ /// in the stream (a fill hoisted in front of a render pass re-uploads, as before); 2: also a fill
+ /// that would clear an image is not hoisted (the pass ends there, as without DS3_HOIST_DISPATCH).
++/// 0258: unset is 1 (measured -0.44 ms at the native-720p vista; ~99% of fills cleared as images at the
++/// vista, in walks and at the High Wall, screenshots unchanged); DS3_COPY_HLE2_CLEAR=0: off, as before.
+ int Ds3FillClearMode() {
+     static const int mode = [] {
+         const char* env = std::getenv("DS3_COPY_HLE2_CLEAR");
+-        const int want = env && (env[0] == '1' || env[0] == '2') ? env[0] - '0' : 0;
++        const bool set = env && env[0];
++        const int want = !set ? 1 : ((env[0] == '1' || env[0] == '2') ? env[0] - '0' : 0);
+         if (want != 0 && Ds3CopyHle2Level() == 0) {
+-            std::printf("Copy HLE 2 clear: DS3_COPY_HLE2_CLEAR=%d needs DS3_COPY_HLE2: off\n", want);
++            if (set) {
++                std::printf("Copy HLE 2 clear: DS3_COPY_HLE2_CLEAR=%d needs DS3_COPY_HLE2: off\n", want);
++            }
+             return 0;
+         }
+         if (want != 0) {
+-            std::printf("Copy HLE 2 clear: on (DS3_COPY_HLE2_CLEAR=%d): a fill of cs dbb5dd3e over "
++            std::printf("Copy HLE 2 clear: on (DS3_COPY_HLE2_CLEAR=%d%s): a fill of cs dbb5dd3e over "
+                         "exactly one image's memory also clears the image, which is then not "
+-                        "re-uploaded%s\n",
+-                        want, want == 2 ? "; such a fill is not hoisted in front of a pass" : "");
++                        "re-uploaded%s; DS3_COPY_HLE2_CLEAR=0 turns it off\n",
++                        want, set ? "" : ", the default",
++                        want == 2 ? "; such a fill is not hoisted in front of a pass" : "");
++        } else if (Ds3CopyHle2Level() != 0) {
++            std::printf("Copy HLE 2 clear: off (DS3_COPY_HLE2_CLEAR=%s): fills of cs dbb5dd3e re-upload the image "
++                        "over their memory, as before 0258\n",
++                        env);
+         }
+         return want;
+     }();
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+index ff1bb61..a435814 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+@@ -603,6 +603,8 @@ void StagingBufferPool::TickFrame() {
+         UpdateLoadState(now);
+         LogLoadMemory(now);
+     }
++    // DS3 port (0258): the load state for other threads (the memory report's full split, videoout driver.cpp).
++    BbStats::loading.store(pace_active ? load_state_on : Loading(), std::memory_order_relaxed);
+     // DS3 port (0132): the frame's staged bytes (the throttle's budget is per frame).
+     frame_staged_peak = std::max(frame_staged_peak, frame_staged);
+     window_frame_peak = std::max(window_frame_peak, frame_staged);
+diff --git a/gpu/shim/bbport_toggles.h b/gpu/shim/bbport_toggles.h
+index 25b3b1b..b6f1328 100644
+--- a/gpu/shim/bbport_toggles.h
++++ b/gpu/shim/bbport_toggles.h
+@@ -279,6 +279,9 @@ inline std::atomic<std::uint64_t> staging_upload_blocks{0}, staging_upload_recen
+     staging_keep_blocks{0}, staging_frame{0};
+ /// Images the collector passed over (GPU-written, not evictable without memory pressure).
+ inline std::atomic<std::uint64_t> gc_kept_images{0};
++/// DS3 port (0258): StagingBufferPool::Loading as last seen by the GPU thread (the load state turned on or off),
++/// for other threads (the memory report's full split, videoout driver.cpp).
++inline std::atomic<bool> loading{false};
+ struct WaitTimer {
+     std::atomic<std::uint64_t>& total;
+     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();

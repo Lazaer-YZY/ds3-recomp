@@ -1,0 +1,102 @@
+diff --git a/src/probe.c b/src/probe.c
+index af638d1..5def414 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -760,6 +760,87 @@ static void ds3_scene_size(uint64_t image_size) {
+     printf("Scene: the game's own scene size %ux%u (its view, at +%#x); display, UI and the default "
+            "depth-stencil (+%#x) 1920x1080\n",w,h,DS3_VIEW_SIZE_SITE,DS3_DEPTH_SIZE_SITE);
+ }
++#ifndef _WIN32
++/* DS3 port (DS3_LOD_LEVEL; a measurement for the owner's detail decision, nothing without it): the game's own
++ * draw distance ladder. Its load balancer (the object at +0x4ae8060, made at start; debug labels "CPU
++ * LoadBalancer", "LOD Dist Scale", "CurrentLevel", "ForceLevel") holds a level 0..20; the LOD update (+0x15e7140)
++ * takes each draw distance scale of that level from the LoadBalancerDrawDistScaleParam table. By itself the
++ * game raises the level only with remote players in the session and under 23 fps, so offline it stays 0. A
++ * force level of 0 or more (+0x3c, -1 by default) sets the level directly, every frame (+0x17ff417).
++ * DS3_LOD_LEVEL=0..20 writes that field once the object exists (a heap object: there is nothing to write at
++ * load); DS3_LOD_LEVEL=watch writes nothing and logs the level, the remote players and the frame rate the
++ * balancer sees. The object is told by its vtable (+0x4828148), read without faulting. */
++#define DS3_LOAD_BALANCER 0x4ae8060u
++#define DS3_LOAD_BALANCER_VTABLE 0x4828148u
++static int ds3_lod_read(uint64_t address, void *out, size_t bytes) {
++    struct iovec local = {out, bytes}, remote = {(void *)(uintptr_t)address, bytes};
++    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)bytes;
++}
++static void *ds3_lod_poller(void *arg) {
++    const int force = (int)(intptr_t)arg; /* -1: watch */
++    int found = 0, last_level = -2, last_remote = -2, waited = 0;
++    for (;;) {
++        uint64_t object = 0, vtable = 0;
++        unsigned char fields[0x68];
++        memcpy(&object, image + DS3_LOAD_BALANCER, 8);
++        if (object && !(object & 7) && ds3_lod_read(object, &vtable, 8) &&
++            vtable == (uint64_t)(uintptr_t)image + DS3_LOAD_BALANCER_VTABLE &&
++            ds3_lod_read(object, fields, sizeof(fields))) {
++            float fps;
++            int32_t level, forced, remote;
++            memcpy(&fps, fields + 0x08, 4);
++            memcpy(&level, fields + 0x2c, 4);
++            memcpy(&forced, fields + 0x3c, 4);
++            memcpy(&remote, fields + 0x58, 4);
++            if (!found) {
++                found = 1;
++                printf("LOD: the game's load balancer found: level %d, force level %d, remote players %d, %.1f fps\n",
++                       level, forced, remote, fps);
++            }
++            if (force >= 0 && forced != force) {
++                __atomic_store_n((int32_t *)(uintptr_t)(object + 0x3c), (int32_t)force, __ATOMIC_RELAXED);
++                printf("LOD: level forced to %d (DS3_LOD_LEVEL; the level was %d)\n", force, level);
++            }
++            if (level != last_level || remote != last_remote) {
++                printf("LOD: level %d, remote players %d, %.1f fps\n", level, remote, fps);
++                last_level = level;
++                last_remote = remote;
++            }
++            fflush(stdout);
++        } else if (!found && ++waited == 240) {
++            puts("LOD: the game's load balancer was not found in 60 s (another build of the game?): still looking");
++            fflush(stdout);
++        }
++        struct timespec pause = {0, 250 * 1000 * 1000};
++        nanosleep(&pause, NULL);
++    }
++    return NULL;
++}
++static void ds3_lod_level(uint64_t image_size) {
++    const char *env = getenv("DS3_LOD_LEVEL");
++    if (!env || !*env) return;
++    int force = -1;
++    if (strcmp(env, "watch")) {
++        char *end;
++        const long value = strtol(env, &end, 10);
++        if (*end || value < 0 || value > 20) {
++            printf("LOD: DS3_LOD_LEVEL=%s is not watch or 0..20: not applied\n", env);
++            return;
++        }
++        force = (int)value;
++    }
++    if (image_size < DS3_LOAD_BALANCER + 8) {
++        printf("LOD: DS3_LOD_LEVEL=%s but the image is too small (%#llx): not applied\n", env, (unsigned long long)image_size);
++        return;
++    }
++    pthread_t thread;
++    if (pthread_create(&thread, NULL, ds3_lod_poller, (void *)(intptr_t)force) == 0) {
++        pthread_detach(thread);
++        if (force < 0) puts("LOD: DS3_LOD_LEVEL=watch: the game's draw distance level is logged, not changed");
++        else printf("LOD: DS3_LOD_LEVEL=%d: the game's draw distance level will be forced to %d (0: full distance, 20: the shortest)\n", force, force);
++    }
++}
++#endif
+ /* DS3 port: frame-rate unlock (DS3_FPS_UNLOCK=1; docs/design/ds3_frame_rate_unlock.md in the DS3 repo).
+  * The game's own frame pacer (SprjFlipper, image +0x17fe730) defaults Game.FlipMode and Game.IsVFRMode from
+  * sceKernelIsNeoMode: on a PS4 Pro it targets 1/60 s with measured frame time (variable step, clamped to 1/20 s,
+@@ -1130,6 +1211,9 @@ int main(int argc, char **argv) {
+     for (int i=0;i<patch_count;++i) apply_patches(patch_files[i], segments, ns, relocs, nr);
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_scene_size(size); /* DS3 port: DS3_SCENE_RES */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_fps_unlock(size); /* DS3 port: DS3_FPS_UNLOCK */
++#ifndef _WIN32
++    if (runtime_game() == RUNTIME_GAME_DS3) ds3_lod_level(size); /* DS3 port: DS3_LOD_LEVEL */
++#endif
+     if (!cpu_only) {
+         bbgpu_patch_image(image, size); /* Bloodborne's hooks and patches only (bbgpu.cpp) */
+         /* The fallback patches are Bloodborne's frame rate patch. */

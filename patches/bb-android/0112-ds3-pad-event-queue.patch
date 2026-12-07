@@ -1,0 +1,177 @@
+diff --git a/src/runtime_pad.c b/src/runtime_pad.c
+index 998656d..3fb44a3 100644
+--- a/src/runtime_pad.c
++++ b/src/runtime_pad.c
+@@ -647,6 +647,142 @@ static void touch_ids(PadData *d) {
+     else if (!since) since=d->timestamp;
+     d->touch_held_time=d->touch_count ? (uint32_t)(d->timestamp-since) : 0;
+ }
++/* DS3 port: sequenced input for scripted runs, beside the state file. BB_PAD_QUEUE=<file> (default:
++ * android-pad.queue beside BB_PAD_FILE) is appended to by the script, one event per line:
++ *   <seq> press <inputs...> <N>   the inputs for N pad reads, then 2 reads released (presses never merge)
++ *   <seq> hold <inputs...> <N>    the inputs for N pad reads, the next event follows at once
++ *   <seq> wait <N>                nothing for N pad reads
++ * <seq> is any word without spaces; inputs are the state file's tokens (button names, lx= ly= rx= ry= l2= r2=).
++ * A pad read is one scePadRead or scePadReadState call. The events run in order, each its whole count; when one
++ * ends, "<seq> done" is appended to <queue>.done, so a script can wait for it. Only complete lines are read; a
++ * file that got shorter (truncated) is read from its start again. The queue's inputs add to the state file's. */
++typedef struct { char seq[48]; const char *verb; int press; uint32_t buttons; int stick[4], triggers[2], touch_side; uint32_t reads, release; } PadEvent;
++static struct {
++    char path[512], done[520];
++    int checked;
++    uint64_t last_check;
++    off_t offset;             /* bytes consumed */
++    PadEvent events[64];      /* read, not yet run: [head, tail) */
++    unsigned head, tail;
++    PadEvent current;
++    int active;
++} pad_queue;
++static void queue_note_done(const char *seq) {
++    FILE *f=fopen(pad_queue.done,"a");
++    if (!f) return;
++    fprintf(f,"%s done\n",seq);
++    fclose(f);
++}
++/* One line into an event; 0 if it is not one (logged). */
++static int queue_parse(char *line, PadEvent *e) {
++    static const struct { const char *name; uint32_t ps; } names[]={
++        {"cross",BTN_CROSS}, {"circle",BTN_CIRCLE}, {"square",BTN_SQUARE}, {"triangle",BTN_TRIANGLE},
++        {"l1",BTN_L1}, {"r1",BTN_R1}, {"l2",BTN_L2}, {"r2",BTN_R2}, {"l3",BTN_L3}, {"r3",BTN_R3},
++        {"options",BTN_OPTIONS}, {"touchpad",BTN_TOUCHPAD},
++        {"up",BTN_UP}, {"down",BTN_DOWN}, {"left",BTN_LEFT}, {"right",BTN_RIGHT},
++    };
++    static const char *sticks[]={"lx=","ly=","rx=","ry="};
++    memset(e,0,sizeof(*e));
++    for (int i=0;i<4;++i) e->stick[i]=-1;
++    e->triggers[0]=e->triggers[1]=-1;
++    e->touch_side=-1;
++    char *save=NULL, *tokens[32];
++    int n=0;
++    for (char *t=strtok_r(line," \t\r",&save);t && n<32;t=strtok_r(NULL," \t\r",&save)) tokens[n++]=t;
++    if (n<3) return 0;
++    snprintf(e->seq,sizeof(e->seq),"%s",tokens[0]);
++    char *end=NULL;
++    const long count=strtol(tokens[n-1],&end,10);
++    if (!end || *end || count<0 || count>1000000) return 0;
++    e->reads=(uint32_t)count;
++    e->verb="wait";
++    if (!strcmp(tokens[1],"wait")) return n==3;
++    if (!strcmp(tokens[1],"press")) { e->press=1; e->release=2; e->verb="press"; }
++    else if (!strcmp(tokens[1],"hold")) e->verb="hold";
++    else return 0;
++    for (int k=2;k<n-1;++k) {
++        const char *t=tokens[k];
++        int known=0;
++        if (!strcmp(t,"touchpad_left") || !strcmp(t,"touchpad_right")) {
++            e->buttons|=BTN_TOUCHPAD; e->touch_side=!strcmp(t,"touchpad_right"); known=1;
++        }
++        for (size_t i=0;i<sizeof(names)/sizeof(*names);++i) if (!strcmp(t,names[i].name)) { e->buttons|=names[i].ps; known=1; }
++        for (int i=0;i<4;++i) if (!strncmp(t,sticks[i],3)) { int v=atoi(t+3); e->stick[i]=v<0 ? 0 : v>255 ? 255 : v; known=1; }
++        for (int i=0;i<2;++i) if (!strncmp(t,i ? "r2=" : "l2=",3)) { int v=atoi(t+3); e->triggers[i]=v<0 ? 0 : v>255 ? 255 : v; known=1; }
++        if (!known) return 0;
++    }
++    return 1;
++}
++/* The queue's and the done file's paths (once). */
++static void queue_paths(void) {
++    if (pad_queue.checked) return;
++    pad_queue.checked=1;
++    const char *env=getenv("BB_PAD_QUEUE"), *state=getenv("BB_PAD_FILE");
++    if (env && *env) snprintf(pad_queue.path,sizeof(pad_queue.path),"%s",env);
++    else if (state && *state) {
++        snprintf(pad_queue.path,sizeof(pad_queue.path),"%s",state);
++        char *slash=strrchr(pad_queue.path,'/');
++        if (slash) snprintf(slash+1,sizeof(pad_queue.path)-(size_t)(slash+1-pad_queue.path),"android-pad.queue");
++        else snprintf(pad_queue.path,sizeof(pad_queue.path),"android-pad.queue");
++    }
++    if (pad_queue.path[0]) snprintf(pad_queue.done,sizeof(pad_queue.done),"%s.done",pad_queue.path);
++}
++/* New complete lines of the queue file into events (every 20 ms at most). */
++static void queue_read(void) {
++    queue_paths();
++    if (!pad_queue.path[0]) return;
++    const uint64_t now=now_us();
++    if (now-pad_queue.last_check<20000) return;
++    pad_queue.last_check=now;
++    struct stat st;
++    if (stat(pad_queue.path,&st)!=0) return;
++    if (st.st_size<pad_queue.offset) pad_queue.offset=0; /* truncated: from the start */
++    if (st.st_size==pad_queue.offset) return;
++    FILE *f=fopen(pad_queue.path,"r");
++    if (!f) return;
++    if (fseeko(f,pad_queue.offset,SEEK_SET)) { fclose(f); return; }
++    char line[512];
++    while (fgets(line,sizeof(line),f)) {
++        const size_t len=strlen(line);
++        if (!len || line[len-1]!='\n') break; /* incomplete: next time */
++        pad_queue.offset+=(off_t)len;
++        line[len-1]=0;
++        if (!line[0]) continue;
++        char copy[512];
++        snprintf(copy,sizeof(copy),"%s",line);
++        PadEvent e;
++        if (!queue_parse(line,&e)) { printf("Runtime: pad queue: line not understood, skipped: %s\n",copy); continue; }
++        if (pad_queue.tail-pad_queue.head==sizeof(pad_queue.events)/sizeof(*pad_queue.events)) {
++            pad_queue.offset-=(off_t)len; /* full: this line again next time */
++            break;
++        }
++        pad_queue.events[pad_queue.tail++%(sizeof(pad_queue.events)/sizeof(*pad_queue.events))]=e;
++    }
++    fclose(f);
++}
++/* One pad read: the running event's inputs added to `d` (they replace the sticks and triggers they set). */
++static void queue_apply(PadData *d) {
++    queue_read();
++    while (!pad_queue.active || (!pad_queue.current.reads && !pad_queue.current.release)) {
++        if (pad_queue.active) { queue_note_done(pad_queue.current.seq); pad_queue.active=0; }
++        if (pad_queue.head==pad_queue.tail) return;
++        pad_queue.current=pad_queue.events[pad_queue.head++%(sizeof(pad_queue.events)/sizeof(*pad_queue.events))];
++        pad_queue.active=1;
++        printf("Runtime: pad queue: %s: %s for %u reads (buttons 0x%x)\n",pad_queue.current.seq,pad_queue.current.verb,
++               pad_queue.current.reads,pad_queue.current.buttons);
++    }
++    PadEvent *e=&pad_queue.current;
++    if (!e->reads) { --e->release; return; } /* released */
++    --e->reads;
++    d->buttons|=e->buttons;
++    if (e->touch_side>=0) touch_click(d,e->touch_side);
++    if (e->buttons & BTN_L2) d->l2=255;
++    if (e->buttons & BTN_R2) d->r2=255;
++    if (e->triggers[0]>=0) { d->l2=(uint8_t)e->triggers[0]; if (d->l2>30) d->buttons|=BTN_L2; }
++    if (e->triggers[1]>=0) { d->r2=(uint8_t)e->triggers[1]; if (d->r2>30) d->buttons|=BTN_R2; }
++    uint8_t *axes[4]={&d->left_x,&d->left_y,&d->right_x,&d->right_y};
++    for (int i=0;i<4;++i) if (e->stick[i]>=0) *axes[i]=(uint8_t)e->stick[i];
++}
+ static void sample(PadData *d) {
+     sample_host(d);
+     if (bbgpu_overlay_captures_input()) return;
+@@ -668,10 +804,28 @@ static void sample(PadData *d) {
+     }
+     uint8_t *axes[4]={&d->left_x,&d->left_y,&d->right_x,&d->right_y};
+     for (int i=0;i<4;++i) if (injected.stick[i]>=0) *axes[i]=(uint8_t)injected.stick[i];
++    queue_apply(d); /* DS3 port: the event queue (above) */
+     touch_ids(d);
+ }
+ 
+-static ABI int32_t pad_init(void) { pthread_mutex_lock(&lock); initialized=1; pthread_mutex_unlock(&lock); return 0; }
++static ABI int32_t pad_init(void) {
++    pthread_mutex_lock(&lock);
++    /* DS3 port: the event queue starts empty for this run (a file left by an earlier run is not replayed). */
++    if (!initialized) {
++        queue_paths();
++        if (pad_queue.path[0]) {
++            FILE *f=fopen(pad_queue.path,"w");
++            if (f) fclose(f);
++            f=fopen(pad_queue.done,"w");
++            if (f) fclose(f);
++            pad_queue.offset=0;
++            printf("Runtime: pad queue: %s (emptied; events: press, hold, wait)\n",pad_queue.path);
++        }
++    }
++    initialized=1;
++    pthread_mutex_unlock(&lock);
++    return 0;
++}
+ static ABI int32_t pad_open(int32_t user, int32_t type, int32_t index, const void *param) {
+     (void)param;
+     if (!initialized) return ERR_NOT_INITIALIZED;

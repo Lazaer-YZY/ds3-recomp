@@ -1,0 +1,273 @@
+bb-android 0455: BB_WAKE_STATS=1, wake counters (measurement, off by default): step 0 of the wake offload
+(the DS3 repo's docs/design/wake_offload.md; Fable's review docs/analysis/fable_review_wake_offload.md: counters first).
+q345t named ~1.3 ms a frame of the Thor main thread's kernel time as try_to_wake_up from futex wakes (Dantelion
+DLSemaphore and Havok semaphore signals, PthreadCondition broadcasts). With BB_WAKE_STATS=1 (needs BB_SEMA_FAST=1 for the
+semaphore part; the old semaphore path is not counted):
+- runtime_sema.c: per semaphore (its creation name, printed once: "Runtime: semaphore id=N is "name""): signals, waiters
+  finished and futex wakes made by the main thread and by all threads; the main thread's blocking waits and their time;
+  the main thread's wakes in bursts (a wake within 50 us of its previous one continues a burst): burst sizes and the gaps
+  between bursts. Every BB_WAKE_STATS_S seconds (default 30) the main thread prints "Wake stats (BB_WAKE_STATS) ..." (rates
+  per second; per frame = / fps) and up to 12 "Wake stats: semaphore ..." lines (its busiest semaphores).
+- runtime_mutex.c: scePthreadCondSignal/Broadcast that may wake (after BB_COND_FAST's nobody-waits test) report to it, with
+  the waiter count when BB_COND_FAST keeps one (else -1: one wake counted).
+- The main thread is the process's first thread (gettid() == getpid()).
+Off: one load of a static int per semaphore signal, blocking wait and cond signal/broadcast that wakes; no clock reads.
+Runtime only (libbbcpu.so / bb-probe), no AOT rebuild.
+
+--- a/src/runtime.h
++++ b/src/runtime.h
+@@ -193,6 +193,11 @@
+ uintptr_t runtime_sema_resolve(const char *name);
+ void runtime_sema_report(void);
+ unsigned runtime_sema_waiters(uint32_t id);
++/* DS3 port (0455): BB_WAKE_STATS=1 (runtime_sema.c): wake counters. runtime_wake_stats_on() is read once; while it is on,
++ * the condition variables report each signal/broadcast that may wake a thread (waiters: the BB_COND_FAST count, or -1
++ * when it is not kept). */
++int runtime_wake_stats_on(void);
++void runtime_wake_cond(int broadcast, int waiters);
+ uintptr_t runtime_time_resolve(const char *name);
+ /* DS3 port (0362): BB_PACER_NAP (runtime_pacer.c): the frame pacer's gettimeofday polls sleep to its target. */
+ extern int runtime_pacer_nap_on;
+--- a/src/runtime_mutex.c
++++ b/src/runtime_mutex.c
+@@ -291,6 +291,7 @@
+     if (e) return e;
+     COUNT_STAT(wakeups);
+     if (cond_nobody_waits(c)) return 0;
++    if (runtime_wake_stats_on()) runtime_wake_cond(0, cond_fast() ? (int)__atomic_load_n(&c->waiters, __ATOMIC_RELAXED) : -1); /* 0455 */
+     return orbis_error(pthread_cond_signal(&c->native));
+ }
+ static ABI int32_t cond_broadcast(GuestCond **cond) {
+@@ -299,6 +300,7 @@
+     if (e) return e;
+     COUNT_STAT(wakeups);
+     if (cond_nobody_waits(c)) return 0;
++    if (runtime_wake_stats_on()) runtime_wake_cond(1, cond_fast() ? (int)__atomic_load_n(&c->waiters, __ATOMIC_RELAXED) : -1); /* 0455 */
+     return orbis_error(pthread_cond_broadcast(&c->native));
+ }
+ /* PS4 struct timespec is {int64 sec, int64 nsec}, identical to Linux x86-64. */
+--- a/src/runtime_sema.c
++++ b/src/runtime_sema.c
+@@ -115,6 +115,154 @@
+ }
+ /* Waiters to wake once the semaphore's lock is released. */
+ typedef struct { FastWaiter *w[16]; unsigned n; } WakeList;
++
++/* DS3 port (0455): BB_WAKE_STATS=1 (measurement, default off; the DS3 repo's docs/design/wake_offload.md step 0 and
++ * docs/analysis/fable_review_wake_offload.md): how many threads the game's main thread wakes, by kind, and how it then
++ * waits. q345t named ~1.3 ms a frame of the Thor main thread's kernel time as try_to_wake_up from futex wakes
++ * (DLSemaphore and Havok semaphore signals, PthreadCondition broadcasts). Counted (the fast semaphore path only,
++ * BB_SEMA_FAST=1; the old path is not counted):
++ *   per semaphore (its creation name): signals, waiters finished and futex wakes made (a finished waiter that was
++ *   asleep), by the main thread and by all threads; the main thread's blocking waits on it and their time;
++ *   condition variables: the main thread's signals and broadcasts that may wake (with BB_COND_FAST: those with
++ *   waiters, and the waiters), and all threads';
++ *   the main thread's wakes in bursts (a wake within 50 us of its previous wake continues a burst): burst sizes and
++ *   the gaps between bursts.
++ * Every BB_WAKE_STATS_S seconds (default 30) the main thread prints the window's rates per second ("Wake stats:"
++ * lines; per frame = per second / fps). The main thread is the process's first thread (gettid() == getpid()).
++ * Off: one load of a static int on each signal and blocking wait, nothing else. */
++#define WS_IDS 256
++typedef struct { uint64_t signals, finished, woken, blocks, block_ns; } WsCount;
++static int ws_mode=-1;
++static char ws_names[WS_IDS][32];
++static WsCount ws_main[WS_IDS], ws_main_prev[WS_IDS];   /* the main thread's: written and read by it only */
++static uint64_t ws_all_woken[WS_IDS], ws_all_woken_prev[WS_IDS]; /* every thread's futex wakes (relaxed atomics) */
++/* condition variables, [0] signal [1] broadcast: main calls, main calls with waiters, main waiters; all threads' calls */
++static uint64_t ws_cmain[2][3], ws_cmain_prev[2][3], ws_call[2], ws_call_prev[2];
++static uint64_t ws_burst_hist[5], ws_gap_hist[5], ws_bursts;  /* main thread; sizes 1,2,3-4,5-8,9+; gaps <0.2,0.2-1,1-4,4-16,>16 ms */
++static uint64_t ws_last_wake, ws_burst_n, ws_burst_end, ws_window_start;
++static __thread int ws_is_main=-1;
++int runtime_wake_stats_on(void) {
++    int m=__atomic_load_n(&ws_mode,__ATOMIC_RELAXED);
++    if (m>=0) return m;
++    const char *e=getenv("BB_WAKE_STATS");
++    m=e && e[0]=='1';
++    int expected=-1;
++    if (__atomic_compare_exchange_n(&ws_mode,&expected,m,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
++        if (m) printf("Runtime: wake stats on (BB_WAKE_STATS=1: the main thread's futex wakes by semaphore and condition "
++                      "variable, bursts and waits, every %s s; the fast semaphore path only)\n",
++                      getenv("BB_WAKE_STATS_S") ? getenv("BB_WAKE_STATS_S") : "30");
++    } else m=expected;
++    return m;
++}
++static int ws_main_thread(void) {
++    if (ws_is_main<0) ws_is_main=gettid()==getpid();
++    return ws_is_main;
++}
++static void ws_burst_close(void) {
++    if (!ws_burst_n) return;
++    const uint64_t n=ws_burst_n;
++    ++ws_burst_hist[n<=1 ? 0 : n<=2 ? 1 : n<=4 ? 2 : n<=8 ? 3 : 4]; ++ws_bursts;
++    ws_burst_n=0; ws_burst_end=ws_last_wake;
++}
++static void ws_report(uint64_t now);
++/* The main thread made `n` futex wakes at `now`. */
++static void ws_main_wakes(uint64_t now,unsigned n) {
++    if (!n) return;
++    if (ws_burst_n && now-ws_last_wake>50000) {
++        ws_burst_close();
++    }
++    if (!ws_burst_n && ws_burst_end) {
++        const uint64_t g=now-ws_burst_end;
++        ++ws_gap_hist[g<200000 ? 0 : g<1000000 ? 1 : g<4000000 ? 2 : g<16000000 ? 3 : 4];
++    }
++    ws_burst_n+=n; ws_last_wake=now;
++}
++static void ws_maybe_report(uint64_t now) {
++    static uint64_t period;
++    if (!period) { const char *e=getenv("BB_WAKE_STATS_S"); long s=e ? atol(e) : 30; period=(uint64_t)(s>0 ? s : 30)*1000000000ull; }
++    if (!ws_window_start) { ws_window_start=now; return; }
++    if (now-ws_window_start>=period) ws_report(now);
++}
++static void ws_note_signal(uint32_t id,unsigned finished,unsigned woken) {
++    const unsigned i=id<WS_IDS ? id : 0;
++    if (woken) __atomic_fetch_add(&ws_all_woken[i],woken,__ATOMIC_RELAXED);
++    if (!ws_main_thread()) return;
++    const uint64_t now=now_ns();
++    ++ws_main[i].signals; ws_main[i].finished+=finished; ws_main[i].woken+=woken;
++    ws_main_wakes(now,woken);
++    ws_maybe_report(now);
++}
++void runtime_wake_cond(int broadcast,int waiters) {
++    const int k=broadcast ? 1 : 0;
++    __atomic_fetch_add(&ws_call[k],1,__ATOMIC_RELAXED);
++    if (!ws_main_thread()) return;
++    const uint64_t now=now_ns();
++    ++ws_cmain[k][0];
++    if (waiters>0) { ++ws_cmain[k][1]; ws_cmain[k][2]+=(uint64_t)waiters; }
++    /* a native signal/broadcast with waiters (or unknown) makes a futex wake; it wakes up to `waiters` threads */
++    ws_main_wakes(now,waiters<0 ? 1u : (unsigned)(broadcast ? waiters : (waiters>0)));
++    ws_maybe_report(now);
++}
++static void ws_note_block(uint32_t id,uint64_t ns) {
++    if (!ws_main_thread()) return;
++    const unsigned i=id<WS_IDS ? id : 0;
++    ++ws_main[i].blocks; ws_main[i].block_ns+=ns;
++    ws_maybe_report(now_ns());
++}
++static void ws_report(uint64_t now) {
++    ws_burst_close();
++    const double s=(double)(now-ws_window_start)/1e9;
++    uint64_t sig=0,fin=0,wok=0,blk=0,blkns=0,allw=0;
++    for (unsigned i=0;i<WS_IDS;++i) {
++        sig+=ws_main[i].signals-ws_main_prev[i].signals; fin+=ws_main[i].finished-ws_main_prev[i].finished;
++        wok+=ws_main[i].woken-ws_main_prev[i].woken; blk+=ws_main[i].blocks-ws_main_prev[i].blocks;
++        blkns+=ws_main[i].block_ns-ws_main_prev[i].block_ns;
++        allw+=__atomic_load_n(&ws_all_woken[i],__ATOMIC_RELAXED)-ws_all_woken_prev[i];
++    }
++    uint64_t cm[2][3],ca[2];
++    for (int k=0;k<2;++k) {
++        for (int j=0;j<3;++j) cm[k][j]=ws_cmain[k][j]-ws_cmain_prev[k][j];
++        ca[k]=__atomic_load_n(&ws_call[k],__ATOMIC_RELAXED)-ws_call_prev[k];
++    }
++    uint64_t bt=0; for (int j=0;j<5;++j) bt+=ws_burst_hist[j];
++    printf("Wake stats (BB_WAKE_STATS) %.0f s, main thread /s: semaphore signals %.0f, waiters finished %.0f, futex wakes %.0f; "
++           "cond signals %.0f (with waiters %.0f, waiters %.0f), broadcasts %.0f (with waiters %.0f, waiters %.0f); "
++           "wake bursts %.0f (sizes 1/2/3-4/5-8/9+: %llu/%llu/%llu/%llu/%llu), gaps <0.2/0.2-1/1-4/4-16/>16 ms: %llu/%llu/%llu/%llu/%llu; "
++           "blocking semaphore waits %.0f, %.2f ms/s blocked | all threads /s: semaphore futex wakes %.0f, cond signals %.0f, broadcasts %.0f\n",
++           s,sig/s,fin/s,wok/s,cm[0][0]/s,cm[0][1]/s,cm[0][2]/s,cm[1][0]/s,cm[1][1]/s,cm[1][2]/s,bt/s,
++           (unsigned long long)ws_burst_hist[0],(unsigned long long)ws_burst_hist[1],(unsigned long long)ws_burst_hist[2],
++           (unsigned long long)ws_burst_hist[3],(unsigned long long)ws_burst_hist[4],
++           (unsigned long long)ws_gap_hist[0],(unsigned long long)ws_gap_hist[1],(unsigned long long)ws_gap_hist[2],
++           (unsigned long long)ws_gap_hist[3],(unsigned long long)ws_gap_hist[4],
++           blk/s,blkns/1e6/s,allw/s,ca[0]/s,ca[1]/s);
++    /* per semaphore: the main thread's busiest (signals or blocks), at most 12 lines */
++    for (int line=0;line<12;++line) {
++        unsigned best=0; uint64_t bestv=0;
++        for (unsigned i=0;i<WS_IDS;++i) {
++            const uint64_t v=(ws_main[i].signals-ws_main_prev[i].signals)+(ws_main[i].blocks-ws_main_prev[i].blocks);
++            if (v>bestv) { bestv=v; best=i; }
++        }
++        if (!bestv) break;
++        const WsCount *c=&ws_main[best],*p=&ws_main_prev[best];
++        printf("Wake stats: semaphore %u \"%s\": main signals %.0f/s, finished %.0f/s, futex wakes %.0f/s; all threads' futex wakes %.0f/s; "
++               "main blocking waits %.0f/s, %.2f ms/s blocked\n",best,best ? ws_names[best] : "(id >= 256)",
++               (c->signals-p->signals)/s,(c->finished-p->finished)/s,(c->woken-p->woken)/s,
++               (__atomic_load_n(&ws_all_woken[best],__ATOMIC_RELAXED)-ws_all_woken_prev[best])/s,
++               (c->blocks-p->blocks)/s,(c->block_ns-p->block_ns)/1e6/s);
++        ws_main_prev[best].signals=c->signals; ws_main_prev[best].blocks=c->blocks; /* marks it printed for this window */
++    }
++    for (unsigned i=0;i<WS_IDS;++i) {
++        ws_main_prev[i]=ws_main[i];
++        ws_all_woken_prev[i]=__atomic_load_n(&ws_all_woken[i],__ATOMIC_RELAXED);
++    }
++    for (int k=0;k<2;++k) {
++        for (int j=0;j<3;++j) ws_cmain_prev[k][j]=ws_cmain[k][j];
++        ws_call_prev[k]=__atomic_load_n(&ws_call[k],__ATOMIC_RELAXED);
++    }
++    memset(ws_burst_hist,0,sizeof ws_burst_hist); memset(ws_gap_hist,0,sizeof ws_gap_hist); ws_bursts=0;
++    ws_window_start=now;
++    fflush(stdout);
++}
+ /* Under the semaphore's lock: w (already off the list) is done with `result`. Its fields are not touched after
+  * the exchange: it may return at once. A sleeping one is woken after the unlock (past 16: here). The futex word
+  * is then only an address for the kernel: woken late, a later sleeper there rechecks its own word. */
+@@ -184,6 +332,7 @@
+         pthread_mutex_unlock(&s->lock);
+         const int profile=runtime_wait_profiling();
+         const uint64_t wait_start=profile ? runtime_wait_clock() : 0;
++        const uint64_t ws_start=runtime_wake_stats_on() ? now_ns() : 0; /* 0455 */
+         const struct timespec end={.tv_sec=(time_t)(deadline/1000000000),.tv_nsec=(long)(deadline%1000000000)};
+         for (;;) {
+             uint32_t state=__atomic_load_n(&w.state,__ATOMIC_ACQUIRE);
+@@ -209,6 +358,7 @@
+             if (e && e!=EAGAIN && e!=EINTR) host_check(e);
+         }
+         if (profile) runtime_wait_note(2,runtime_wait_clock()-wait_start);
++        if (ws_start) ws_note_block(id,now_ns()-ws_start); /* 0455 */
+         result=w.result;
+         if (timeout) {
+             const uint64_t now=now_ns();
+@@ -223,6 +373,7 @@
+     FastSema *s=fast_find(id);
+     if (!s) return ERR(3);
+     WakeList wake={.n=0};
++    unsigned finished=0; /* 0455 */
+     pthread_mutex_lock(&s->lock);
+     int32_t result=0;
+     if (s->deleted) result=ERR(3);
+@@ -233,12 +384,14 @@
+         while (*p) {
+             FastWaiter *w=*p;
+             if (w->need>s->count) { p=&w->next; continue; }
+-            s->count-=w->need; *p=w->next; ++s->acquired;
++            s->count-=w->need; *p=w->next; ++s->acquired; ++finished;
+             fast_finish(w,0,&wake);
+         }
+     }
+     pthread_mutex_unlock(&s->lock);
+     fast_wake(&wake);
++    /* 0455: wakes past the WakeList's 16 were made under the lock; counted as finished, not as woken */
++    if (!result && runtime_wake_stats_on()) ws_note_signal(id,finished,wake.n);
+     return result;
+ }
+ static int32_t fast_cancel(uint32_t id,int32_t count,int32_t *waiters) {
+@@ -283,6 +436,8 @@
+ }
+ #else
+ static int fast_mode(void) { return 0; }
++int runtime_wake_stats_on(void) { return 0; }      /* 0455 */
++void runtime_wake_cond(int b,int w) { (void)b; (void)w; }
+ static int32_t fast_create(uint32_t *o,uint32_t a,int32_t i,int32_t m) { (void)o;(void)a;(void)i;(void)m; return ERR(22); }
+ static int32_t fast_wait(uint32_t i,int32_t n,uint32_t *t,int b) { (void)i;(void)n;(void)t;(void)b; return ERR(22); }
+ static int32_t fast_signal(uint32_t i,int32_t c) { (void)i;(void)c; return ERR(22); }
+@@ -295,7 +450,17 @@
+                               int32_t initial,int32_t maximum,const void *options) {
+     if (!out || !name || attr>2 || initial<0 || maximum<=0 || initial>maximum) return ERR(22);
+     if (options) { fputs("STOP: semaphore options are not implemented\n",stderr); exit(21); }
+-    if (fast_mode()) return fast_create(out,attr,initial,maximum);
++    if (fast_mode()) {
++        const int32_t r=fast_create(out,attr,initial,maximum);
++#ifdef __linux__
++        /* 0455: the name for the wake stats (IDs below WS_IDS; written before the ID can reach another thread) */
++        if (!r && *out<WS_IDS && runtime_wake_stats_on()) {
++            strncpy(ws_names[*out],name,sizeof ws_names[0]-1);
++            printf("Runtime: semaphore id=%u is \"%s\" (BB_WAKE_STATS)\n",*out,ws_names[*out]);
++        }
++#endif
++        return r;
++    }
+     Sema *s=calloc(1,sizeof(*s));
+     if (!s) return ERR(12);
+     pthread_mutex_lock(&lock);

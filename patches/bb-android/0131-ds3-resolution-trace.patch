@@ -1,0 +1,402 @@
+diff --git a/gpu/shadps4/core/libraries/videoout/video_out.cpp b/gpu/shadps4/core/libraries/videoout/video_out.cpp
+index 640f2dd..5bad52c 100644
+--- a/gpu/shadps4/core/libraries/videoout/video_out.cpp
++++ b/gpu/shadps4/core/libraries/videoout/video_out.cpp
+@@ -12,6 +12,7 @@
+ #include "core/libraries/videoout/videoout_error.h"
+ #include "core/platform.h"
+ #include "bbport_frame_rate.h"
++#include "bbport_res_trace.h"
+ #include "video_core/renderer_vulkan/vk_presenter.h"
+ 
+ extern std::unique_ptr<Vulkan::Presenter> presenter;
+@@ -37,6 +38,10 @@ void PS4_SYSV_ABI sceVideoOutSetBufferAttribute(BufferAttribute* attribute, Pixe
+     attribute->height = height;
+     attribute->pitch_in_pixel = pitchInPixel;
+     attribute->option = SCE_VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_NONE;
++    // DS3 port (BB_TRACE_RES): where the game's display size comes from.
++    BbResTrace::Call("sceVideoOutSetBufferAttribute", 8,
++                     "format %#x, tiling %u, aspect %u, %ux%u, pitch %u", u32(pixelFormat), tilingMode,
++                     aspectRatio, width, height, pitchInPixel);
+ }
+ 
+ s32 PS4_SYSV_ABI sceVideoOutAddFlipEvent(Kernel::OrbisKernelEqueue eq, s32 handle, void* udata) {
+@@ -136,7 +141,17 @@ s32 PS4_SYSV_ABI sceVideoOutRegisterBuffers(s32 handle, s32 startIndex, void* co
+         return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
+     }
+ 
+-    return driver->RegisterBuffers(port, startIndex, addresses, bufferNum, attribute);
++    const s32 result = driver->RegisterBuffers(port, startIndex, addresses, bufferNum, attribute);
++    if (BbResTrace::On()) {
++        BbResTrace::Call("sceVideoOutRegisterBuffers", 8,
++                         "handle %d, start %d, %d buffers (first %#llx), format %#x, tiling %u, %ux%u, "
++                         "pitch %u, option %#x; result %#x",
++                         handle, startIndex, bufferNum,
++                         bufferNum > 0 ? (unsigned long long)reinterpret_cast<uintptr_t>(addresses[0]) : 0ull,
++                         u32(attribute->pixel_format), u32(attribute->tiling_mode), attribute->width,
++                         attribute->height, attribute->pitch_in_pixel, u32(attribute->option), u32(result));
++    }
++    return result;
+ }
+ 
+ s32 PS4_SYSV_ABI sceVideoOutSetFlipRate(s32 handle, s32 rate) {
+@@ -295,6 +310,9 @@ s32 PS4_SYSV_ABI sceVideoOutGetResolutionStatus(s32 handle, SceVideoOutResolutio
+     }
+ 
+     *status = port->resolution;
++    BbResTrace::Call("sceVideoOutGetResolutionStatus", 4, "handle %d: full %dx%d, pane %dx%d, refresh %#llx, flags %#x",
++                     handle, status->full_width, status->full_height, status->pane_width,
++                     status->pane_height, (unsigned long long)status->refresh_rate, u32(status->flags));
+     return ORBIS_OK;
+ }
+ 
+@@ -316,6 +334,12 @@ s32 PS4_SYSV_ABI sceVideoOutOpen(Libraries::UserService::OrbisUserServiceUserId
+         return ORBIS_VIDEO_OUT_ERROR_RESOURCE_BUSY;
+     }
+ 
++    if (BbResTrace::On()) {
++        const auto* port = driver->GetPort(handle);
++        BbResTrace::Call("sceVideoOutOpen", 4, "user %d, bus %d, index %d, param %p: handle %d, reports %dx%d",
++                         userId, busType, index, param, handle,
++                         port ? port->resolution.full_width : 0, port ? port->resolution.full_height : 0);
++    }
+     return handle;
+ }
+ 
+@@ -376,6 +400,8 @@ s32 PS4_SYSV_ABI sceVideoOutGetDeviceCapabilityInfo(
+             pDeviceCapabilityInfo->capability |= ORBIS_VIDEO_OUT_DEVICE_CAPABILITY_BT2020_PQ;
+         }
+     }
++    BbResTrace::Call("sceVideoOutGetDeviceCapabilityInfo_", 4, "handle %d: capability %#llx", handle,
++                     (unsigned long long)pDeviceCapabilityInfo->capability);
+     return ORBIS_OK;
+ }
+ 
+@@ -441,6 +467,11 @@ s32 PS4_SYSV_ABI sceVideoOutConfigureOutputMode_(s32 handle, u32 reserved, const
+         return ORBIS_VIDEO_OUT_ERROR_INVALID_VALUE;
+     }
+ 
++    BbResTrace::Call("sceVideoOutConfigureOutputMode_", 4,
++                     "handle %d, mode size %u: encoding %u, range %u, colorimetry %u, depth %u, refresh %#llx, "
++                     "resolution %#llx",
++                     handle, mode->size, mode->encoding, mode->range, mode->colorimetry, mode->depth,
++                     (unsigned long long)mode->refresh_rate, (unsigned long long)mode->resolution);
+     switch (mode->colorimetry) {
+     case OrbisVideoOutColorimetry::Any:
+         port->is_hdr = false;
+@@ -469,6 +500,7 @@ s32 PS4_SYSV_ABI sceVideoOutSubmitChangeBufferAttribute(s32 handle, s32 attribut
+ 
+ s32 PS4_SYSV_ABI sceVideoOutSetWindowModeMargins(s32 handle, s32 top, s32 bottom) {
+     LOG_ERROR(Lib_VideoOut, "(STUBBED) called top = {}, bottom = {}", top, bottom);
++    BbResTrace::Call("sceVideoOutSetWindowModeMargins", 4, "handle %d, top %d, bottom %d", handle, top, bottom);
+     return ORBIS_OK;
+ }
+ 
+diff --git a/gpu/shadps4/video_core/amdgpu/liverpool.cpp b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+index e35a1fe..ce83dba 100644
+--- a/gpu/shadps4/video_core/amdgpu/liverpool.cpp
++++ b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+@@ -37,6 +37,7 @@
+ #include "bbport_write_log.h"
+ #include "bbport_free_check.h"
+ #include "bbport_gnm_hooks.h"
++#include "bbport_res_trace.h"
+ #include "video_core/amdgpu/pm4_cmds.h"
+ #include "video_core/amdgpu/pm4_selftest.h"
+ #include "cp_decoder.h"
+@@ -1476,6 +1477,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+     }
+     static const bool dcb_stats = EmulatorSettingsImpl::Flag("BB_DCB_STATS", false);
+     const int dcb_depth = g_dcb_depth;
++    if (dcb_depth == 0) {
++        BbResTrace::BeginSubmission(dcb.data()); // DS3 port (BB_TRACE_RES)
++    }
+     if (dcb_stats) {
+         ScanDcb(dcb, dcb_depth);
+     }
+@@ -2941,6 +2945,9 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb, bo
+         ccb = std::span<const u32>{copy->data.data() + copy->dcb_dwords, copy->ccb_dwords};
+     }
+ 
++    // DS3 port (BB_TRACE_RES): the submitting guest thread's callers, for the images it creates.
++    BbResTrace::NoteSubmit(dcb.data(), dcb.size());
++
+     // The copy for the draw preparation workers is made before taking the queue lock, which
+     // the GPU thread needs to pick up work.
+     auto* draw_prep = rasterizer ? &rasterizer->GetDrawPreparation() : nullptr;
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index 5a0b2ae..6d34154 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -12,6 +12,7 @@
+ #include "bbport_free_check.h"
+ #include "bbport_gc_budget.h"
+ #include "bbport_guest_memory.h"
++#include "bbport_res_trace.h"
+ #include "common/assert.h"
+ #include "common/debug.h"
+ #include "common/div_ceil.h"
+@@ -837,6 +838,16 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
+             image_id = slot_images.insert(instance, runtime, slot_image_views, info);
+         }
+         RegisterImage(image_id);
++        // DS3 port (BB_TRACE_RES): the game's large images as it describes them (the guest's size, not a
++        // reduced scene proxy's), with the submission that first used them.
++        if (BbResTrace::On()) {
++            static constexpr const char* Bindings[] = {"texture", "storage image", "render target",
++                                                       "depth target", "video out"};
++            BbResTrace::NewImage(Bindings[std::min<u32>(u32(desc.type), 4)], info.size.width,
++                                 info.size.height, info.size.depth, vk::to_string(info.pixel_format),
++                                 u32(info.tile_mode), info.guest_address, info.guest_size,
++                                 info.resources.levels, info.resources.layers, info.num_samples);
++        }
+     }
+ 
+     Image& image = slot_images[image_id];
+diff --git a/gpu/shim/bbgpu.cpp b/gpu/shim/bbgpu.cpp
+index 53eb9cd..d13253b 100644
+--- a/gpu/shim/bbgpu.cpp
++++ b/gpu/shim/bbgpu.cpp
+@@ -6,6 +6,7 @@
+ #include "bbport_guest_guards.h"
+ #include "bbport_engine_fixes.h"
+ #include "bbport_gnm_hooks.h"
++#include "bbport_res_trace.h"
+ // bbport: glue between the C loader and the vendored shadPS4 video core.
+ #include "bbport_overlay.h"
+ #include "bbport_settings.h"
+@@ -358,6 +359,8 @@ extern "C" int bbgpu_handle_fault(void* ucontext, void* address) {
+ }
+ 
+ extern "C" void bbgpu_patch_image(unsigned char* image, uint64_t size) {
++    // DS3 port: the image for BB_TRACE_RES's guest return addresses (every game; it patches nothing).
++    BbResTrace::SetImage(image, size);
+     // bbport: hooks and patches at offsets of Bloodborne 1.09's executable: for that game only (the runtime's
+     // choice, src/runtime_game.c; 1 is RUNTIME_GAME_BLOODBORNE). Another game runs without them.
+     if (runtime_game() != 1) {
+diff --git a/gpu/shim/bbport_res_trace.cpp b/gpu/shim/bbport_res_trace.cpp
+new file mode 100644
+index 0000000..167ded5
+--- /dev/null
++++ b/gpu/shim/bbport_res_trace.cpp
+@@ -0,0 +1,179 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port: BB_TRACE_RES=1, where the game decides its render sizes (bbport_res_trace.h).
++#include "bbport_res_trace.h"
++#include "../../src/guest_cpu.h"
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdarg>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <sys/uio.h>
++#include <unistd.h>
++
++namespace BbResTrace {
++namespace {
++std::uint64_t image_base = 0;
++std::uint64_t image_size = 0;
++std::mutex mutex;
++const auto start = std::chrono::steady_clock::now();
++
++double Seconds() {
++    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
++}
++
++unsigned EnvNumber(const char* name, unsigned fallback) {
++    const char* env = std::getenv(name);
++    return env && *env ? unsigned(std::strtoul(env, nullptr, 10)) : fallback;
++}
++
++// The submissions' callers, keyed by their command buffer (the guest's, or the renderer's copy).
++struct Submission {
++    const void* dcb = nullptr;
++    std::uint64_t number = 0, dwords = 0;
++    double seconds = 0;
++    std::string callers;
++};
++constexpr std::size_t RingSize = 256;
++std::array<Submission, RingSize> ring;
++std::uint64_t submitted = 0;
++Submission current; // the submission the GPU thread decodes
++std::uint32_t images_logged = 0;
++
++// An address right after a call instruction (as BbGnmHooks::IsReturnAddress: e8 rel32, ff /2 with
++// a register, [reg], [reg+d8], [reg+d32] or [rip+d32]).
++bool IsReturnAddress(std::uint64_t v) {
++    const auto* b = reinterpret_cast<const std::uint8_t*>(v);
++    if (b[-5] == 0xe8) return true;
++    if (b[-2] == 0xff && (b[-1] & 0xf8) == 0xd0) return true;
++    if (b[-3] == 0x41 && b[-2] == 0xff && (b[-1] & 0xf8) == 0xd0) return true;
++    if (b[-3] == 0xff && (b[-2] & 0xf8) == 0x50) return true;
++    if (b[-6] == 0xff && ((b[-5] & 0xf8) == 0x90 || b[-5] == 0x15)) return true;
++    if (b[-2] == 0xff && (b[-1] & 0xf8) == 0x10) return true;
++    return false;
++}
++} // namespace
++
++bool On() {
++    static const bool on = [] {
++        const char* env = std::getenv("BB_TRACE_RES");
++        return env && env[0] == '1';
++    }();
++    return on;
++}
++
++void SetImage(const unsigned char* image, std::uint64_t size) {
++    image_base = reinterpret_cast<std::uint64_t>(image);
++    image_size = size;
++    if (On()) {
++        std::printf("ResTrace: on (BB_TRACE_RES=1); guest addresses are image offsets (image at %#llx, %#llx bytes)\n",
++                    (unsigned long long)image_base, (unsigned long long)image_size);
++    }
++}
++
++// The guest stack read as BbGnmHooks::GuestBacktrace does it: [rsp] (the return address of the
++// call into the host), then the first frame-pointer chain found on the stack (the game's code keeps
++// frame pointers). process_vm_readv: a bad address fails instead of faulting.
++std::string Callers(int max) {
++    const std::uint64_t rsp = guest_cpu_stack_pointer();
++    if (!rsp || !image_base) return "-";
++    static constexpr std::size_t Words = 768;
++    std::uint64_t stack[Words];
++    std::size_t got = 0;
++    for (std::size_t chunk = 0; chunk < Words; chunk += 64) {
++        iovec local{stack + chunk, 64 * 8}, remote{reinterpret_cast<void*>(rsp + chunk * 8), 64 * 8};
++        if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != 64 * 8) break;
++        got = chunk + 64;
++    }
++    std::string out;
++    int n = 0;
++    char b[24];
++    const auto add = [&](std::uint64_t ret) {
++        std::snprintf(b, sizeof b, "%s+%#llx", out.empty() ? "" : ",", (unsigned long long)(ret - image_base));
++        out += b;
++        ++n;
++    };
++    if (got && stack[0] - image_base < image_size) add(stack[0]);
++    const auto in_window = [&](std::uint64_t fp) { return fp >= rsp && fp + 16 <= rsp + got * 8 && !(fp & 7); };
++    for (std::size_t k = 1; k + 1 < got; ++k) {
++        if (!in_window(stack[k]) || stack[k + 1] - image_base >= image_size || !IsReturnAddress(stack[k + 1])) continue;
++        std::uint64_t fp = rsp + k * 8;
++        while (n < max && in_window(fp)) {
++            const std::size_t i = (fp - rsp) / 8;
++            const std::uint64_t ret = stack[i + 1];
++            if (ret - image_base >= image_size) break;
++            add(ret);
++            if (stack[i] <= fp) break;
++            fp = stack[i];
++        }
++        break;
++    }
++    return out.empty() ? "-" : out;
++}
++
++void Call(const char* name, int limit, const char* format, ...) {
++    if (!On()) return;
++    {
++        static std::map<std::string, int> counts;
++        std::scoped_lock lock{mutex};
++        if (counts[name]++ >= limit) return;
++    }
++    char text[512];
++    va_list args;
++    va_start(args, format);
++    std::vsnprintf(text, sizeof text, format, args);
++    va_end(args);
++    const std::string callers = Callers(10);
++    std::printf("ResTrace: %.3f s %s: %s; guest callers %s\n", Seconds(), name, text, callers.c_str());
++    std::fflush(stdout);
++}
++
++void NoteSubmit(const void* dcb, std::uint64_t dwords) {
++    if (!On()) return;
++    static const std::uint32_t max_images = EnvNumber("BB_TRACE_RES_IMAGES", 40);
++    {
++        std::scoped_lock lock{mutex};
++        if (images_logged >= max_images) return; // nothing left to attribute: no stack reads
++    }
++    std::string callers = Callers(8);
++    std::scoped_lock lock{mutex};
++    Submission& s = ring[submitted % RingSize];
++    s = Submission{dcb, ++submitted, dwords, Seconds(), std::move(callers)};
++}
++
++void BeginSubmission(const void* dcb) {
++    if (!On()) return;
++    std::scoped_lock lock{mutex};
++    current = Submission{dcb, 0, 0, 0, "?"};
++    for (std::size_t i = 0; i < RingSize; ++i) {
++        const Submission& s = ring[(submitted + RingSize - 1 - i) % RingSize];
++        if (s.number && s.dcb == dcb) {
++            current = s;
++            break;
++        }
++    }
++}
++
++void NewImage(const char* binding, std::uint32_t width, std::uint32_t height, std::uint32_t depth,
++              const std::string& format, std::uint32_t tile_mode, std::uint64_t address,
++              std::uint64_t bytes, std::uint32_t levels, std::uint32_t layers, std::uint32_t samples) {
++    if (!On()) return;
++    static const std::uint32_t max_images = EnvNumber("BB_TRACE_RES_IMAGES", 40);
++    static const std::uint32_t min_width = EnvNumber("BB_TRACE_RES_MIN_W", 960);
++    if (width < min_width) return;
++    std::scoped_lock lock{mutex};
++    if (images_logged >= max_images) return;
++    ++images_logged;
++    std::printf("ResTrace: %.3f s image %u/%u: %s %ux%ux%u %s tile %u, guest %#llx (%llu KiB), %u levels, %u layers, "
++                "%u samples; submission #%llu (%llu dwords, submitted at %.3f s), guest callers %s\n",
++                Seconds(), images_logged, max_images, binding, width, height, depth, format.c_str(), tile_mode,
++                (unsigned long long)address, (unsigned long long)(bytes >> 10), levels, layers, samples,
++                (unsigned long long)current.number, (unsigned long long)current.dwords, current.seconds,
++                current.callers.c_str());
++    std::fflush(stdout);
++}
++} // namespace BbResTrace
+diff --git a/gpu/shim/bbport_res_trace.h b/gpu/shim/bbport_res_trace.h
+new file mode 100644
+index 0000000..c241bcb
+--- /dev/null
++++ b/gpu/shim/bbport_res_trace.h
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port: BB_TRACE_RES=1 (off by default) traces where the game decides its render sizes, for a
++// later patch that makes the game itself allocate a smaller 3D scene, as Bloodborne's resolution
++// patch does. Each line starts with "ResTrace:" and is printed a bounded number of times:
++//  - the game's libSceVideoOut calls (open, buffer attributes, registered buffers, output mode,
++//    device capabilities, resolution status) with their arguments, the guest return address and a
++//    short guest backtrace (image offsets, as the unit table counts them);
++//  - the first BB_TRACE_RES_IMAGES (40) images the renderer creates with a width of at least
++//    BB_TRACE_RES_MIN_W (960): binding, size, format, tile mode, guest address, and the submission
++//    that first used it with the guest backtrace of the thread that submitted it (a command
++//    buffer carries no code address of its own).
++#pragma once
++
++#include <cstdint>
++#include <string>
++
++namespace BbResTrace {
++/// BB_TRACE_RES=1.
++bool On();
++/// The guest image (bbgpu_patch_image, for every game): return addresses are given relative to it.
++void SetImage(const unsigned char* image, std::uint64_t size);
++/// The calling guest thread's return addresses ("+off,+off,..."), at most `max`; "-" if none.
++std::string Callers(int max = 8);
++/// One libSceVideoOut call: printed with the callers for the first `limit` calls of that name.
++void Call(const char* name, int limit, const char* format, ...) __attribute__((format(printf, 3, 4)));
++/// The guest thread submits a graphics command buffer (Liverpool::SubmitGfx): its callers are kept
++/// for the images that submission creates.
++void NoteSubmit(const void* dcb, std::uint64_t dwords);
++/// The GPU thread starts decoding that submission (a top-level one).
++void BeginSubmission(const void* dcb);
++/// The texture cache created an image (TextureCache::FindImage).
++void NewImage(const char* binding, std::uint32_t width, std::uint32_t height, std::uint32_t depth,
++              const std::string& format, std::uint32_t tile_mode, std::uint64_t address,
++              std::uint64_t bytes, std::uint32_t levels, std::uint32_t layers, std::uint32_t samples);
++} // namespace BbResTrace

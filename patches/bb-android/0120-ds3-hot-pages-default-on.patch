@@ -1,0 +1,71 @@
+diff --git a/gpu/shadps4/video_core/buffer_cache/region_manager.h b/gpu/shadps4/video_core/buffer_cache/region_manager.h
+index 5f4b98c..c2bd85e 100644
+--- a/gpu/shadps4/video_core/buffer_cache/region_manager.h
++++ b/gpu/shadps4/video_core/buffer_cache/region_manager.h
+@@ -7,6 +7,7 @@
+ #include <array>
+ #include <atomic>
+ #include <chrono>
++#include <cstdio>
+ #include <cstdlib>
+ #include <memory>
+ 
+@@ -48,6 +49,7 @@ public:
+         gpu.Clear();
+         writeable.Fill();
+         readable.Fill();
++        HotPagesEnabled(); // DS3 port: its setting line, here rather than in a fault handler
+     }
+     explicit RegionManager() = default;
+ 
+@@ -307,7 +309,7 @@ private:
+     // (BB_HOT_STREAK, 3) consecutive frames is promoted: its pages that are not GPU-modified stay
+     // writable (target cpu | hot) and are not trapped any more, so they are assumed modified and
+     // uploaded again at every epoch (RefreshHot) instead of at every fault. Default on
+-    // (BB_HOT_PAGES=0: off; the live toggle BbToggle::HotPages too).
++    // (BB_HOT_PAGES=0: off; the live toggle BbToggle::HotPages too; see HotPagesEnabled).
+     // The first attempt (PC, BB_HOT_PAGES=1, commit b90a781, docs/parallel_gpu.md) failed: pages
+     // became hot after 2 faults, each was uploaded again at EVERY binding (cpu |= hot on every
+     // upload), and the set was unbounded (~14k pages, 56 MB in Hunter's Nightmare; 33 FPS, then a
+@@ -322,12 +324,25 @@ private:
+     //  - the set expires after BB_HOT_PERIOD_S (10) seconds, so a scene change drops its pages, and
+     //    pages the GPU writes leave it at once (ChangeRegionState<GPU, true>).
+     // All of this state is under the region lock; the lock-free readers use HotRefreshDue.
++    // DS3 port: on by default (BB_HOT_PAGES=0: off, the write tracking of before). It was opt-in
++    // and so never ran: DS3 on the Thor took ~3700 write faults per 5 s from one store, the link a
++    // pool allocator writes into each block it frees (the blocks are per-frame GPU data: constants
++    // the draws read), one fault per page per frame, each ~60 us plus lock waits against the GPU
++    // thread and a re-protect at the next upload. Any game's per-frame GPU data written every
++    // frame is caught the same way: no game addresses are involved.
+     static bool HotPagesEnabled() {
+-        // bbport: opt-in (BB_HOT_PAGES=1) until it has been tested on a device; off is today's
+-        // write tracking.
+         static const bool enabled = [] {
+             const char* env = std::getenv("BB_HOT_PAGES");
+-            return env && env[0] == '1';
++            const bool on = !(env && env[0] == '0');
++            std::printf("Hot pages: %s (BB_HOT_PAGES=%s): a %llu KiB window with write faults in "
++                        "%u frames in a row stays writable and is uploaded again once per epoch; "
++                        "cap %llu MiB (BB_HOT_PAGES_MB), expiry %llu s (BB_HOT_PERIOD_S)\n",
++                        on ? "on" : "off", on ? "0: off" : "1 or unset: on",
++                        (unsigned long long)(FaultWindowBytesFromEnv() >> 10), unsigned(HotStreak()),
++                        (unsigned long long)(HotCapPages() / 256),
++                        (unsigned long long)HotPeriod().count());
++            std::fflush(stdout);
++            return on;
+         }();
+         return enabled && !BbToggle::Disabled(BbToggle::HotPages);
+     }
+diff --git a/src/runtime_memory.c b/src/runtime_memory.c
+index b9143ab..0675041 100644
+--- a/src/runtime_memory.c
++++ b/src/runtime_memory.c
+@@ -842,7 +842,7 @@ void *runtime_low_map(size_t size, int prot) {
+  * 4096 resource sharps read by the draw-preparation workers,
+  * 8192 prepared draws from the draw-preparation workers,
+  * 16384 small read-only buffer copies on the recording thread,
+- * 32768 hot pages (opt-in with BB_HOT_PAGES=1),
++ * 32768 hot pages (on by default; BB_HOT_PAGES=0: off),
+  * 65536 unprotect the 256 KiB window around a guest write fault (BB_FAULT_WINDOW KiB),
+  * 131072 large guest memory copies split across copy threads (BB_COPY_THREADS),
+  * 262144 with BB_ASYNC_FENCES=1: wait for guest copies at fences again,

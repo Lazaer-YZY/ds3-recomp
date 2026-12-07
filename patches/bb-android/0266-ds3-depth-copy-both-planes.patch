@@ -1,0 +1,508 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 57250ea..33547d8 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -809,6 +809,20 @@ Ds3CopyPlan Ds3PlanCopy(const Shader::Info& cs, const AmdGpu::ComputeProgram& pr
+ // without a hash gets one seeded by Skip (DS3_DEPTH_COPY_SEED, texture_cache.cpp: by default only while no GPU data
+ // in its memory is newer than the guest's bytes), and until then runs at level 1. The first 12 refusals of each
+ // reason name the pair (addresses, sizes, pitch, tile mode, format, flags, hash).
++// DS3 port (0266): on the PS4 a D32S8 depth buffer is two planes: the depth plane (the image's guest range) and the
++// stencil plane at the stencil base register, a quarter of its size. The game's copy of the 720p pair moves the
++// buffer's whole allocation (q125: 5,013,504 bytes = depth 3,932,160 + stencil 983,040 + 98,304, the size of its
++// HTILE for 8 pipes: 1536x1024 / 64 x 4 bytes), which 0263 refused (size). A copy over both planes of a D32S8 source
++// (Ds3Planes, texture_cache.cpp) is whole too: the image copy copies the depth and stencil aspects (the stencil aspect
++// alone is new: level 0 never moves stencil into the destination image, whose refresh uploads the depth aspect only);
++// level 1 keeps the memory copy of all of it; at 2 the bytes past the destination image (its stencil plane and the
++// rest) are copied as a buffer in place of the dispatch's copy of them (Ds3DepthCopyTail): every byte outside the
++// destination's depth plane gets what the dispatch gave it, so whatever reads the stencil plane or the HTILE as
++// memory sees what it saw at level 0. The refusal and first-copy lines give each side's planes (depth size, stencil
++// and HTILE offsets) and the whole copies the pair takes; a pair refused after its reason's 12 lines still gets one.
++// The 5 s line splits the dispatches "with a hoisted or unrecorded piece": hoisted; taken by the image-copy HLE
++// (IsComputeImageCopy inside BindResources, which already copies such a pair as an image: q125's 696 a 5 s, the
++// RGBA8 and RGBA16F/A2B10G10R10 colour pairs); otherwise not recorded.
+ int Ds3DepthCopyLevel() {
+     static const int level = [] {
+         const char* env = std::getenv("DS3_DEPTH_IMAGE_COPY");
+@@ -838,6 +852,14 @@ int Ds3DepthCopyLevel() {
+                     : seed == 1 ? "gets one seeded while no GPU data in its memory is newer than the guest's bytes"
+                                 : "gets one seeded as a refresh would hash it (not exact after a later flush)",
+                     seed);
++        // DS3 port (0266)
++        std::printf("Depth image copy (0266): a copy over both planes of a D32S8 depth buffer (the depth plane, the "
++                    "stencil plane at the stencil register's offset, up to %llu KiB more) is whole too: the image "
++                    "copy takes the stencil aspect as well when both have one; %s\n",
++                    (unsigned long long)(VideoCore::TextureCache::Ds3PlanesPad / 1024),
++                    want == 2 ? "in place of the dispatch the bytes past the destination image (its stencil plane "
++                                "and what follows) are copied as a buffer"
++                              : "the memory copy moves the bytes past the destination image, as before");
+         return want;
+     }();
+     return level;
+@@ -888,6 +910,9 @@ struct Ds3DepthCopyStats {
+     u64 seen = 0, replaced = 0, kept_whole = 0, kept_runs = 0, kept_pieces = 0, bytes = 0;
+     u64 not_plain = 0, runs = 0, broken = 0, hoisted = 0, unbound = 0, off_stage = 0;
+     u64 seeded = 0, keep_hashed = 0, padded = 0; ///< 0263: Skip seeds, Keep's hashes, copies of differing sizes
++    /// 0266: image copies over both planes (with the stencil aspect), Skip's buffer copies of the bytes past the
++    /// destination and their bytes, and of the unrecorded dispatches those the image-copy HLE took.
++    u64 planes = 0, planes_stencil = 0, tails = 0, tail_bytes = 0, by_hle = 0;
+     std::array<u64, u32(VideoCore::TextureCache::ImageCopy::Count)> left{};      ///< left as before, by reason
+     std::array<u64, u32(VideoCore::TextureCache::ImageCopy::Count)> skip_kept{}; ///< 2: kept as 1, by reason
+     VAddr last_src = 0, last_dst = 0;
+@@ -921,7 +946,10 @@ void Ds3DepthCopyReport() {
+                 "broken, %llu with a hoisted or unrecorded piece, %llu pieces off the recording thread; left as "
+                 "before: %s; at 2 kept as memory copies: %s; last %#llx -> %#llx %ux%u %s -> %s; 0263: hashes "
+                 "seeded by the image copy %llu (DS3_DEPTH_COPY_SEED=%d), set by the copy after the memory copy %llu, "
+-                "copies of guest sizes that differ (padding rows) %llu\n",
++                "copies of guest sizes that differ (padding rows) %llu; 0266: over both planes %llu (the stencil "
++                "aspect copied %llu), in place of a dispatch with the bytes past the destination copied as a buffer "
++                "%llu (%.1f KiB a copy); of the hoisted or unrecorded: hoisted %llu, taken by the image-copy HLE "
++                "(IsComputeImageCopy: an image copy already) %llu, otherwise not recorded %llu\n",
+                 Ds3DepthCopyLevel(), (unsigned long long)copies, double(st.bytes) / (1024.0 * 1024.0),
+                 (unsigned long long)st.replaced, (unsigned long long)(st.kept_whole + st.kept_runs),
+                 (unsigned long long)st.kept_whole, (unsigned long long)st.kept_runs,
+@@ -932,30 +960,117 @@ void Ds3DepthCopyReport() {
+                 (unsigned long long)st.last_src, (unsigned long long)st.last_dst, st.last.width, st.last.height,
+                 vk::to_string(st.last.src_format).c_str(), vk::to_string(st.last.dst_format).c_str(),
+                 (unsigned long long)st.seeded, VideoCore::Ds3DepthCopySeedMode(), (unsigned long long)st.keep_hashed,
+-                (unsigned long long)st.padded);
++                (unsigned long long)st.padded, (unsigned long long)st.planes, (unsigned long long)st.planes_stencil,
++                (unsigned long long)st.tails,
++                st.tails != 0 ? double(st.tail_bytes) / double(st.tails) / 1024.0 : 0.0,
++                (unsigned long long)st.hoisted, (unsigned long long)st.by_hle,
++                (unsigned long long)(st.unbound - std::min(st.unbound, st.by_hle)));
+     st = {};
+ }
+ 
++/// DS3 port (0266): why a pair's copies over both planes are not taken.
++const char* Ds3PlanesWhyName(VideoCore::TextureCache::PlanesWhy why) {
++    using W = VideoCore::TextureCache::PlanesWhy;
++    switch (why) {
++    case W::Taken:
++        return "taken";
++    case W::NoStencil:
++        return "the source has no stencil plane";
++    case W::Format:
++        return "the source is not a tiled D32S8";
++    case W::Sizes:
++        return "the guest sizes differ";
++    case W::Placement:
++        return "the source's stencil plane is not past its depth plane";
++    case W::Gap:
++        return "the stencil plane lies too far past the depth plane";
++    case W::DestinationStencil:
++        return "the destination's stencil plane is at another offset";
++    case W::Overlap:
++        return "the two ranges overlap";
++    default:
++        return "?";
++    }
++}
++
++/// DS3 port (0266): an address as an offset from an image's start ("none" for 0).
++std::string Ds3Offset(VAddr address, VAddr base) {
++    if (address == 0) {
++        return "none";
++    }
++    return address >= base ? fmt::format("+{:#x}", address - base) : fmt::format("-{:#x}", base - address);
++}
++
++/// DS3 port (0266): the plane layout of a pair (the refusal and first-copy lines): each side's planes, the whole
++/// copies the pair takes, and why not over both planes.
++std::string Ds3PlanesText(const VideoCore::TextureCache::ImageCopyInfo& info) {
++    if (info.depth_lo == 0) {
++        return {};
++    }
++    std::string out = fmt::format("; whole copies: {}-{} bytes (the depth plane)", info.depth_lo, info.depth_hi);
++    if (info.planes_lo != 0) {
++        out += fmt::format(", {}-{} (both planes: stencil {} bytes at +{:#x}, up to {} KiB more)", info.planes_lo,
++                           info.planes_hi, info.stencil_plane, info.stencil_offset,
++                           VideoCore::TextureCache::Ds3PlanesPad / 1024);
++    } else {
++        out += fmt::format(", not over both planes ({}{})", Ds3PlanesWhyName(info.planes_why),
++                           info.stencil_plane != 0
++                               ? fmt::format(": stencil {} bytes at +{:#x}", info.stencil_plane, info.stencil_offset)
++                               : std::string{});
++    }
++    return out;
++}
++
+ /// DS3 port (0263, Fable's re-plan Q2 step 0): the first 12 refusals of each reason, with both images as far as
+ /// they were found, so that each count of the 5 s line can be tied to its pair. `stage`: where it was refused
+ /// (check: before the dispatch; skip: at 2, the memory copy kept; keep: after the memory copy).
+ void Ds3DepthCopyNoteRefusal(VideoCore::TextureCache::ImageCopy why, const char* stage, u64 bytes,
+                              const VideoCore::TextureCache::ImageCopyInfo& info) {
+     static std::array<u32, u32(VideoCore::TextureCache::ImageCopy::Count)> lines{};
+-    if (u32(why) >= lines.size() || lines[u32(why)] >= 12) {
++    // DS3 port (0266): past 12 lines of a reason, a pair whose source image was found and that was not named yet for
++    // it still gets one (up to 64 such pairs): in q125 the 720p pair took all 12 "size" lines before the 360p pair's
++    // first copy. (The small copies without a source image change address every frame: not remembered.)
++    static std::array<std::tuple<u32, VAddr, VAddr>, 64> named{};
++    static u32 named_count = 0;
++    if (u32(why) >= lines.size()) {
++        return;
++    }
++    const auto key = std::make_tuple(u32(why), info.src.address, info.dst.address);
++    const bool remembered = info.src.guest_size != 0;
++    const bool new_pair = remembered && std::find(named.begin(), named.begin() + named_count, key) ==
++                                            named.begin() + named_count;
++    if (lines[u32(why)] >= 12 && !(new_pair && named_count < named.size())) {
+         return;
+     }
++    if (new_pair && named_count < named.size()) {
++        named[named_count++] = key;
++    }
+     ++lines[u32(why)];
+     const auto side = [](const VideoCore::TextureCache::ImageCopySide& s) {
+         if (s.guest_size == 0) {
+             return fmt::format("{:#x} (no image)", s.address);
+         }
+-        return fmt::format("{:#x} ({}{}x{} {} guest {} pitch {} tile {} flags {:#x} hash {})", s.address,
++        // DS3 port (0266): its planes (the stencil plane as the DB addresses it: a quarter of a D32 depth plane).
++        std::string planes;
++        if (s.has_stencil || s.htile_addr != 0) {
++            planes = fmt::format("; planes: depth {}", s.guest_size);
++            if (s.has_stencil) {
++                planes += fmt::format(", stencil {} at {}", s.num_bits == 32 ? s.guest_size / 4 : 0,
++                                      Ds3Offset(s.stencil_addr, s.address));
++            }
++            if (s.htile_addr != 0) {
++                planes += fmt::format(", htile at {}", Ds3Offset(s.htile_addr, s.address));
++            }
++        }
++        return fmt::format("{:#x} ({}{}x{} {} guest {} pitch {} tile {} flags {:#x} hash {}{})", s.address,
+                            s.found ? "" : "not taken: ", s.width, s.height, vk::to_string(s.format), s.guest_size,
+-                           s.pitch, s.tile_mode, s.flags, s.hashed ? "set" : "none");
++                           s.pitch, s.tile_mode, s.flags, s.hashed ? "set" : "none", planes);
+     };
+-    std::printf("Depth image copy: refused (%s, %s, %u of 12): %llu bytes from %s over %s\n", Ds3ImageCopyName(why),
+-                stage, lines[u32(why)], (unsigned long long)bytes, side(info.src).c_str(), side(info.dst).c_str());
++    const u32 n = lines[u32(why)];
++    const std::string count = n <= 12 ? fmt::format("{} of 12", n) : std::string{"a pair not named yet"};
++    std::printf("Depth image copy: refused (%s, %s, %s): %llu bytes from %s over %s%s\n", Ds3ImageCopyName(why), stage,
++                count.c_str(), (unsigned long long)bytes, side(info.src).c_str(), side(info.dst).c_str(),
++                Ds3PlanesText(info).c_str());
+ }
+ 
+ /// The first copies and pieces seen (a few lines in all): what the images are.
+@@ -966,10 +1081,18 @@ void Ds3DepthCopyNoteFirst(const char* what, VAddr src, VAddr dst, u64 bytes, u6
+         return;
+     }
+     ++lines;
+-    std::printf("Depth image copy: %s: %#llx (%ux%u %s) over %#llx (%s), %llu of %llu bytes\n", what,
++    // DS3 port (0266): over both planes: the aspects copied and the bytes copied as a buffer.
++    const std::string planes =
++        bytes > info.depth_hi && info.depth_hi != 0
++            ? fmt::format(" (both planes: {}{}){}", info.stencil ? "depth and stencil aspects" : "the depth aspect",
++                          info.tail != 0 ? fmt::format(", {} bytes past the destination copied as a buffer", info.tail)
++                                         : std::string{},
++                          Ds3PlanesText(info))
++            : std::string{};
++    std::printf("Depth image copy: %s: %#llx (%ux%u %s) over %#llx (%s), %llu of %llu bytes%s\n", what,
+                 (unsigned long long)src, info.width, info.height, vk::to_string(info.src_format).c_str(),
+                 (unsigned long long)dst, vk::to_string(info.dst_format).c_str(), (unsigned long long)bytes,
+-                (unsigned long long)image_size);
++                (unsigned long long)image_size, planes.c_str());
+ }
+ } // namespace
+ 
+@@ -1027,8 +1150,9 @@ bool Rasterizer::Ds3DepthCopyBefore(const Shader::Info& cs, const AmdGpu::Comput
+     // DS3 port (0263): `image_size` is the destination's guest size; a whole copy is any size from the smaller of
+     // the two guest sizes to the larger (padding rows: Ds3CopyImageOver), a smaller piece begins a run that ends at
+     // the destination's size.
+-    const u64 whole_min = std::min<u64>(info.src.guest_size, info.dst.guest_size);
+-    const u64 whole_max = std::max<u64>(info.src.guest_size, info.dst.guest_size);
++    // DS3 port (0266): or a copy over both planes of a D32S8 depth buffer (info.planes_lo..planes_hi, Ds3Planes in
++    // texture_cache.cpp). A run of pieces still ends at the destination's size (the depth plane).
++    const u64 whole_min = info.depth_lo;
+     if (piece.size < whole_min) {
+         // The first piece of a run (the image copy follows its last piece).
+         if (!stage_b) {
+@@ -1041,7 +1165,7 @@ bool Rasterizer::Ds3DepthCopyBefore(const Shader::Info& cs, const AmdGpu::Comput
+         Ds3DepthCopyReport();
+         return false;
+     }
+-    if (piece.size > whole_max) {
++    if (!info.Whole(piece.size)) { // DS3 port (0266): neither the depth plane nor both planes
+         ++st.left[u32(IC::Size)];
+         Ds3DepthCopyNoteRefusal(IC::Size, "check", piece.size, info); // DS3 port (0263)
+         Ds3DepthCopyReport();
+@@ -1053,6 +1177,17 @@ bool Rasterizer::Ds3DepthCopyBefore(const Shader::Info& cs, const AmdGpu::Comput
+     if (Ds3DepthCopyLevel() >= 2) {
+         const IC skip = texture_cache.Ds3CopyImageOver(piece.src, piece.dst, piece.size, Mode::Skip, nullptr, &info);
+         if (skip == IC::Done) {
++            // DS3 port (0266): over both planes, the bytes past the destination image (its stencil plane and what
++            // follows it) get what the dispatch gave them, as a buffer copy of those bytes alone.
++            if (info.tail != 0) {
++                Ds3DepthCopyTail(piece.src + info.tail_offset, piece.dst + info.tail_offset, info.tail);
++                ++st.tails;
++                st.tail_bytes += info.tail;
++            }
++            if (piece.size > info.depth_hi) {
++                ++st.planes;
++                st.planes_stencil += info.stencil ? 1 : 0;
++            }
+             ++st.replaced;
+             st.seeded += info.seeded == 1 ? 1 : 0; // DS3 port (0263)
+             st.bytes += piece.size;
+@@ -1090,6 +1225,10 @@ void Rasterizer::Ds3DepthCopyAfter(const Ds3DepthKeep& keep) {
+             ++st.kept_whole;
+         }
+         st.keep_hashed += info.seeded == 2 ? 1 : 0; // DS3 port (0263)
++        if (keep.size > info.depth_hi) { // DS3 port (0266): both planes (the memory copy moved them)
++            ++st.planes;
++            st.planes_stencil += info.stencil ? 1 : 0;
++        }
+         st.bytes += keep.size;
+         st.last_src = keep.src;
+         st.last_dst = keep.dst;
+@@ -1109,10 +1248,28 @@ void Rasterizer::Ds3DepthCopyDrop(const Ds3DepthKeep& keep, bool hoisted) {
+     auto& st = ds3_depth_stats;
+     if (keep.size != 0 || ds3_depth_run.size != 0) {
+         ++(hoisted ? st.hoisted : st.unbound);
++        // DS3 port (0266): BindResources returns false only when a compute HLE took the dispatch; for cs 12b159b3
++        // that is IsComputeImageCopy (an image copy of the pair with at most 64 KiB of tail as a buffer, no memory
++        // copy): nothing left for this one to do (q125: all 696 of these a 5 s, the three colour pairs).
++        st.by_hle += !hoisted && ds3_bind_hle == 1 ? 1 : 0;
+     }
+     ds3_depth_run = {};
+ }
+ 
++void Rasterizer::Ds3DepthCopyTail(VAddr src, VAddr dst, u64 bytes) {
++    // DS3 port (0266): as the dispatch's two bindings move these bytes. The source's are read as the buffer cache
++    // holds them (the read binding brings back only the image starting at its start, the source image, which ends
++    // before them); the destination's are written and tracked as GPU data, as the write binding does. No image is
++    // marked for refresh: the write binding marks only images starting at its start (the destination image, which
++    // the image copy brought up to date). The second lookup may merge arenas: the first one's buffer is followed to
++    // the arena that holds its range now (LiveArena).
++    const auto [src_buffer, src_offset] = buffer_cache.ObtainBuffer(src, u32(bytes), false);
++    const auto [dst_buffer, dst_offset] = buffer_cache.ObtainBuffer(dst, u32(bytes), true);
++    const auto [live_src, live_src_offset] = buffer_cache.LiveArena(src_buffer, src_offset);
++    const vk::BufferCopy copy{live_src_offset, dst_offset, bytes};
++    runtime.CopyBuffer(live_src, dst_buffer, {&copy, 1});
++}
++
+ bool Rasterizer::HonestLabels() {
+     static const bool on = [] {
+         const char* env = std::getenv("BB_HONEST_LABELS");
+@@ -5807,6 +5964,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+                 counts = {};
+             }
+         }
++        ds3_bind_hle = u8(which); // DS3 port (0266): Ds3DepthCopyDrop names the image-copy HLE
+         if (which) {
+             return false;
+         }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 53d61bd..a5452ba 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -835,6 +835,12 @@ private:
+     void Ds3DepthCopyAfter(const Ds3DepthKeep& keep);
+     /// The dispatch was hoisted in front of the open pass, or its copy not recorded: no image copy, the run ends.
+     void Ds3DepthCopyDrop(const Ds3DepthKeep& keep, bool hoisted);
++    /// DS3 port (0266): at 2, a copy over both planes of a D32S8 depth buffer: the bytes past the destination image
++    /// (its stencil plane and what follows it), copied as a buffer in place of the dispatch's copy of them.
++    void Ds3DepthCopyTail(VAddr src, VAddr dst, u64 bytes);
++    /// DS3 port (0266): which compute HLE the last BindResources took (1 image copy, 2 metadata clear, 3 image
++    /// clear; 0 none).
++    u8 ds3_bind_hle = 0;
+     /// The display-size image at `address` the GPU wrote last (Ds3StretchView), or null.
+     VideoCore::Image* Ds3DisplayImage(VAddr address, VideoCore::ImageId& id);
+     /// DMA copies and fills: one from or over the pending target's memory stretches it first.
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index 7bf6076..4f0fce6 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -555,6 +555,52 @@ void Ds3DescribeSide(TextureCache::ImageCopySide& side, const Image& image, bool
+     side.flags = u32(image.flags);
+     side.guest_size = i.guest_size;
+     side.format = i.pixel_format;
++    side.has_stencil = i.props.has_stencil; // DS3 port (0266)
++    side.num_bits = i.num_bits;
++    side.stencil_addr = i.stencil_addr;
++    side.htile_addr = i.meta_info.htile_addr;
++}
++
++/// DS3 port (0266): the whole copies over both planes of a pair (TextureCache::ImageCopyInfo): a
++/// D32S8 source whose stencil plane follows its depth plane (at most Ds3PlanesPad later), the
++/// same guest size in both, and a destination without a stencil aspect or with its stencil plane
++/// at the same offset. The stencil plane is what the DB addresses: the depth plane's tiles, one
++/// byte a texel (a quarter of the depth plane). ImageInfo::stencil_size (pitch x rows of the
++/// view) is not that size, and is not used.
++void Ds3Planes(const ImageInfo& s, const ImageInfo& d, VAddr src, VAddr dst,
++               TextureCache::ImageCopyInfo& info) {
++    using W = TextureCache::PlanesWhy;
++    info.planes_lo = info.planes_hi = 0;
++    if (!s.props.has_stencil || s.stencil_addr == 0) {
++        info.planes_why = W::NoStencil;
++        return;
++    }
++    if (s.pixel_format != vk::Format::eD32SfloatS8Uint || s.num_bits != 32 || !s.props.is_tiled ||
++        s.guest_size == 0) {
++        info.planes_why = W::Format;
++        return;
++    }
++    if (s.stencil_addr < src + s.guest_size) {
++        info.planes_why = W::Placement; // before or inside the depth plane
++        return;
++    }
++    info.stencil_offset = s.stencil_addr - src;
++    info.stencil_plane = s.guest_size / 4;
++    if (s.guest_size != d.guest_size) {
++        info.planes_why = W::Sizes;
++        return;
++    }
++    if (info.stencil_offset - s.guest_size > TextureCache::Ds3PlanesPad) {
++        info.planes_why = W::Gap;
++        return;
++    }
++    if (d.props.has_stencil && d.stencil_addr != dst + info.stencil_offset) {
++        info.planes_why = W::DestinationStencil;
++        return;
++    }
++    info.planes_lo = info.stencil_offset + info.stencil_plane;
++    info.planes_hi = s.guest_size + info.stencil_plane + TextureCache::Ds3PlanesPad;
++    info.planes_why = W::Taken;
+ }
+ } // namespace
+ 
+@@ -597,6 +643,7 @@ TextureCache::ImageCopy TextureCache::Ds3CopyImageOver(VAddr src, VAddr dst, u64
+     std::scoped_lock lock{mutex};
+     ImageCopyInfo scratch{};
+     ImageCopyInfo& info = copy_info ? *copy_info : scratch; // 0263: filled as far as the pair is found
++    info = ImageCopyInfo{}; // DS3 port (0266): nothing of an earlier call (Check, then Skip, share one)
+     info.src.address = src;
+     info.dst.address = dst;
+     if (src == dst) {
+@@ -659,13 +706,34 @@ TextureCache::ImageCopy TextureCache::Ds3CopyImageOver(VAddr src, VAddr dst, u64
+     // past it belong to something else, which the memory copy would have written.
+     const u64 lo = std::min<u64>(s.guest_size, d.guest_size);
+     const u64 hi = std::max<u64>(s.guest_size, d.guest_size);
++    info.depth_lo = lo; // DS3 port (0266)
++    info.depth_hi = hi;
+     if (src < dst + hi && dst < src + hi) {
+         return R::Overlap;
+     }
+-    if (lo == 0 ||
+-        (size != 0 && (size < lo || size > hi || (mode == ImageCopyMode::Skip && size > d.guest_size)))) {
++    // DS3 port (0266): or a copy over both planes of a D32S8 depth buffer (texture_cache.h, ImageCopyInfo; Ds3Planes):
++    // the depth plane as above (equal guest sizes), the stencil plane at the same offset in both (or memory past a
++    // destination without stencil), up to Ds3PlanesPad bytes of gap and padding. Both ranges must not overlap.
++    Ds3Planes(s, d, src, dst, info);
++    if (info.planes_lo != 0 && src < dst + info.planes_hi && dst < src + info.planes_hi) {
++        info.planes_lo = info.planes_hi = 0;
++        info.planes_why = PlanesWhy::Overlap;
++    }
++    const bool planes = size != 0 && info.planes_lo != 0 && size >= info.planes_lo && size <= info.planes_hi;
++    if (lo == 0 || (size != 0 && !planes &&
++                    (size < lo || size > hi || (mode == ImageCopyMode::Skip && size > d.guest_size)))) {
+         return R::Size;
+     }
++    if (planes) {
++        // DS3 port (0266): both aspects when both have stencil (one level and layer: Layout below). Skip: the bytes
++        // past the destination image (its stencil plane and what follows) are the caller's to copy as a buffer; the
++        // source's bytes there lie past the source image too (equal guest sizes: Ds3Planes).
++        info.stencil = s.props.has_stencil && d.props.has_stencil;
++        if (mode == ImageCopyMode::Skip) {
++            info.tail_offset = d.guest_size;
++            info.tail = size - d.guest_size;
++        }
++    }
+     if (s.type != d.type || s.props.is_volume || d.props.is_volume || s.props.is_block || d.props.is_block ||
+         s.size.width != d.size.width || s.size.height != d.size.height || s.size.depth != d.size.depth ||
+         s.pitch != d.pitch || s.resources.levels != 1 || d.resources.levels != 1 || s.resources.layers != 1 ||
+@@ -758,12 +826,22 @@ TextureCache::ImageCopy TextureCache::Ds3CopyImageOver(VAddr src, VAddr dst, u64
+     const Ds3PassAudit::CallerScope audit_caller{"Ds3CopyImageOver"};
+     // A GPU profile label of its own (BB_GPU_PROFILE), the one before it resumed after.
+     scheduler.EndRendering();
+-    const Vulkan::Runtime::TransferMark mark{runtime,
+-                                             mode == ImageCopyMode::Skip
+-                                                 ? "depth image copy (in place of the copy shader)"
+-                                                 : "depth image copy (after the copy shader)",
+-                                             target};
+-    runtime.CopyColorAndDepth(&source, &target); // depth aspect only, as the memory holds
++    const Vulkan::Runtime::TransferMark mark{
++        runtime,
++        mode == ImageCopyMode::Skip
++            ? (info.stencil ? "depth image copy, depth and stencil (in place of the copy shader)" // 0266
++                            : "depth image copy (in place of the copy shader)")
++            : (info.stencil ? "depth image copy, depth and stencil (after the copy shader)" // 0266
++                            : "depth image copy (after the copy shader)"),
++        target};
++    if (info.stencil) {
++        // DS3 port (0266): the memory held both planes: both aspects (formats equal: Format; one level and layer:
++        // Layout). The texture binding helper finishes first, as CopyImage's SetBackingSamples has it do.
++        runtime.BeforeImageAccess();
++        runtime.CopyDepthStencil(&source, &target, SubresourceRange{});
++    } else {
++        runtime.CopyColorAndDepth(&source, &target); // depth aspect only, as the memory holds
++    }
+     if (mode == ImageCopyMode::Skip) {
+         // Written by the GPU as a render target is (TextureCache::FindRenderTarget).
+         target.flags |= ImageFlagBits::GpuModified;
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.h b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+index e796c86..00e0a63 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.h
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+@@ -164,11 +164,30 @@ public:
+     /// destination's hash as the refresh it stands in for would (RefreshImage hashes the guest's
+     /// bytes when the image has no hash). Skip seeds a missing hash (DS3_DEPTH_COPY_SEED,
+     /// Ds3DepthCopySeedMode) instead of refusing; see the rule in texture_cache.cpp.
++    /// DS3 port (0266): a D32S8 depth buffer's memory is two planes, as the DB addresses them: the
++    /// depth plane (the image's guest range: SLICE_TILE_MAX + 1 tiles of 64 texels, 4 bytes each)
++    /// and the stencil plane at the stencil base register (the same tiles, 1 byte a texel: a
++    /// quarter of the depth plane), which the image's guest range leaves out. The game's copy moves
++    /// a depth buffer's whole allocation (q125, the 720p pair: 5,013,504 bytes = depth 3,932,160 +
++    /// stencil 983,040 + 98,304, its HTILE by the size). With equal guest sizes, a source with a
++    /// stencil plane after its depth plane, and a destination whose stencil plane (if it has one)
++    /// is at the same offset, a copy from the start through the stencil plane, with up to
++    /// Ds3PlanesPad more bytes (a gap before the stencil plane, padding or HTILE after it), is a
++    /// whole copy too (`planes_lo`..`planes_hi`). The image copy then copies the stencil aspect too
++    /// when both images have one (`stencil`; the memory held both planes), the depth aspect alone
++    /// into a destination without one. The bytes past the destination image (`tail_offset`,
++    /// `tail`: the stencil plane and what follows it) stay memory as before: at Keep the memory
++    /// copy moved them; at Skip the caller copies them as a buffer (Rasterizer::Ds3DepthCopyTail),
++    /// so every byte outside the destination's depth plane gets what the dispatch gave it.
+     enum class ImageCopy : u8 {
+         Done, NoSource, SourceAlias, NoDestination, DestinationAlias, Overlap, Size, Layout, Tiling,
+         Format, Special, State, CpuBuffer, Hash, NotGpu, Unsettled, Count
+     };
+     enum class ImageCopyMode : u8 { Check, Keep, Skip };
++    /// DS3 port (0266): why a pair's copies over both planes are not taken (the refusal lines).
++    enum class PlanesWhy : u8 {
++        Taken, NoStencil, Format, Sizes, Placement, Gap, DestinationStencil, Overlap, Count
++    };
+     /// DS3 port (0263): one image of a pair, as far as it was found (the refusal lines name both).
+     struct ImageCopySide {
+         VAddr address = 0;
+@@ -177,13 +196,30 @@ public:
+         u32 width = 0, height = 0, pitch = 0, tile_mode = 0, flags = 0;
+         u64 guest_size = 0;
+         vk::Format format{};
++        bool has_stencil = false; ///< 0266: a stencil aspect
++        u32 num_bits = 0;         ///< 0266
++        VAddr stencil_addr = 0;   ///< 0266: its stencil plane (the depth buffer's registers), 0: none
++        VAddr htile_addr = 0;     ///< 0266: its HTILE, as far as known (log only)
+     };
+     struct ImageCopyInfo {
+         u32 width = 0, height = 0;
+         vk::Format src_format{}, dst_format{};
+         ImageCopySide src{}, dst{}; ///< 0263
+         u8 seeded = 0;              ///< 0263: 1 Skip seeded the hash, 2 Keep set it as a refresh would
++        u64 depth_lo = 0, depth_hi = 0;   ///< 0266: whole copies of the depth plane (0263's sizes)
++        u64 planes_lo = 0, planes_hi = 0; ///< 0266: whole copies of both planes (0: none)
++        u64 stencil_offset = 0, stencil_plane = 0; ///< 0266: the source's stencil plane
++        u64 tail_offset = 0, tail = 0; ///< 0266: Skip: the bytes past the destination for the caller
++        bool stencil = false;          ///< 0266: the stencil aspect copied too
++        PlanesWhy planes_why = PlanesWhy::NoStencil; ///< 0266
++        /// 0266: whether `size` bytes are a whole copy of the pair (one of the two ranges).
++        bool Whole(u64 size) const {
++            return (size >= depth_lo && size <= depth_hi && depth_lo != 0) ||
++                   (planes_lo != 0 && size >= planes_lo && size <= planes_hi);
++        }
+     };
++    /// DS3 port (0266): the bytes a copy over both planes may hold besides them.
++    static constexpr u64 Ds3PlanesPad = 256 * 1024;
+     ImageCopy Ds3CopyImageOver(VAddr src, VAddr dst, u64 size, ImageCopyMode mode,
+                                u64* image_size = nullptr, ImageCopyInfo* info = nullptr);
+ 

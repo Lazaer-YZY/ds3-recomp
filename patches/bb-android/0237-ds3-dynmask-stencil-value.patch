@@ -1,0 +1,81 @@
+diff --git a/gpu/shadps4/video_core/host_shaders/ds3_motion.comp b/gpu/shadps4/video_core/host_shaders/ds3_motion.comp
+index e635b5b..c82b401 100644
+--- a/gpu/shadps4/video_core/host_shaders/ds3_motion.comp
++++ b/gpu/shadps4/video_core/host_shaders/ds3_motion.comp
+@@ -187,11 +187,16 @@ void main() {
+     // 0236: the dynamic mask from the stencil (3x3 dilated), or the raw stencil value for the debug view.
+     if ((pc.flags & 8u) != 0u) {
+         const uint bits = (pc.flags >> 16) & 0xffu;
++        // 0237: with flags & 32, a value test: (stencil & bits) == the value in bits 24..31 (DS3 writes a whole
++        // value per draw: 0x09 static world, 0x08 / 0x0c characters, their weapons and other moving objects).
++        const bool equal = (pc.flags & 32u) != 0u;
++        const uint want = (pc.flags >> 24) & 0xffu;
+         const ivec2 last = ivec2(pc.size) - 1;
+         bool hit = false;
+         for (int y = -1; y <= 1; ++y) {
+             for (int x = -1; x <= 1; ++x) {
+-                hit = hit || (texelFetch(stencil_tex, clamp(pixel + ivec2(x, y), ivec2(0), last), 0).r & bits) != 0u;
++                const uint s = texelFetch(stencil_tex, clamp(pixel + ivec2(x, y), ivec2(0), last), 0).r & bits;
++                hit = hit || (equal ? s == want : s != 0u);
+             }
+         }
+         dynamic = hit ? 2.0 : 1.0;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
+index 923fdfe..b343499 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
+@@ -341,18 +341,36 @@ bool Ds3Temporal::DynMask() noexcept {
+     return on;
+ }
+ 
+-u32 Ds3Temporal::DynMaskStencil() noexcept {
+-    static const u32 bits = [] {
++// 0237: DS3_TEMPORAL_DYNMASK_STENCIL=<mask hex> (a pixel is dynamic where the stencil has one of the bits) or
++// <mask>:<value> (where stencil & mask == value; DS3 writes 0x09 for the static world and 0x08 / 0x0c for characters,
++// their weapons and other moving objects, so 09:08). Returns mask | (value << 8) | (0x10000 with a value).
++static u32 DynMaskStencilSetting() noexcept {
++    static const u32 setting = [] {
+         const char* env = std::getenv("DS3_TEMPORAL_DYNMASK_STENCIL");
+-        const u32 value = env && env[0] ? u32(std::strtoul(env, nullptr, 16)) & 0xffu : 0u;
+-        if (value) {
++        if (!env || !env[0]) {
++            return 0u;
++        }
++        char* rest = nullptr;
++        const u32 mask = u32(std::strtoul(env, &rest, 16)) & 0xffu;
++        u32 result = mask;
++        if (mask && rest && *rest == ':') {
++            const u32 value = u32(std::strtoul(rest + 1, nullptr, 16)) & mask;
++            result |= (value << 8) | 0x10000u;
++            std::printf("Temporal dynmask: DS3_TEMPORAL_DYNMASK_STENCIL=%02x:%02x: the mask where the scene depth's "
++                        "stencil & 0x%02x == 0x%02x at the stretch, 3x3 dilated\n",
++                        mask, value, mask, value);
++        } else if (mask) {
+             std::printf("Temporal dynmask: DS3_TEMPORAL_DYNMASK_STENCIL=0x%02x: the mask where the scene depth's "
+                         "stencil has one of these bits at the stretch, 3x3 dilated\n",
+-                        value);
++                        mask);
+         }
+-        return value;
++        return result;
+     }();
+-    return bits;
++    return setting;
++}
++
++u32 Ds3Temporal::DynMaskStencil() noexcept {
++    return DynMaskStencilSetting() & 0xffu;
+ }
+ 
+ bool Ds3Temporal::DynMaskLog() noexcept {
+@@ -931,7 +949,9 @@ bool Ds3Temporal::RecordMotion(const Reprojection& r, vk::ImageView depth, u32 w
+     const u32 bits = DynMaskStencil();
+     const bool debug5 = DebugMode() == 5;
+     const bool dynamic = dynmask_pipeline && stencil && ((DynMask() && bits) || debug5);
+-    const u32 dynamic_flags = !dynamic ? 0u : bits ? 8u | (bits << 16) : 16u;
++    const u32 setting = DynMaskStencilSetting();
++    const u32 value_flags = (setting & 0x10000u) ? 32u | (((setting >> 8) & 0xffu) << 24) : 0u;
++    const u32 dynamic_flags = !dynamic ? 0u : bits ? 8u | (bits << 16) | value_flags : 16u;
+     if (!dynmask_said && (DynMask() || debug5)) {
+         dynmask_said = true;
+         std::printf("Temporal dynmask: %s\n",

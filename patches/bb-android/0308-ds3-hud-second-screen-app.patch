@@ -1,0 +1,1025 @@
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/HudScreen.java b/tools/android/frontend/src/com/lazaer/ds3/HudScreen.java
+new file mode 100644
+index 0000000..0221032
+--- /dev/null
++++ b/tools/android/frontend/src/com/lazaer/ds3/HudScreen.java
+@@ -0,0 +1,186 @@
++package com.lazaer.ds3;
++
++import android.app.Activity;
++import android.app.Presentation;
++import android.content.pm.ApplicationInfo;
++import android.hardware.display.DisplayManager;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.Looper;
++import android.util.Log;
++import android.view.Display;
++import android.view.View;
++import android.view.Window;
++import android.view.WindowManager;
++import java.io.File;
++
++/**
++ * DS3 port (dual screen, build step 4): the second screen of a dual-screen handheld (the AYN Thor's 1240x1080 lower
++ * screen): the game's HUD, moved, as an Android Presentation on the first presentation display other than the
++ * game's, and only while the game is on the device's own screen (DS2's issue #35: in DeX the game itself is on a
++ * presentation display). Shown in onResume, dismissed in onPause (the lower screen goes back to the launcher or a
++ * front end). On by default (the owner); the setting is bbport.ini ctrl_hud (0 turns it off; CTRL row: step 9).
++ *
++ * The window never takes focus (FLAG_NOT_FOCUSABLE): a touch there would otherwise move key focus to the lower screen
++ * and the pad would stop reaching the game (MainActivity.dispatchKeyEvent follows key focus). Ported from the DS2
++ * port's CompanionScreen. Debug launches (debuggable builds): --es DS3_HUD_DEMO hud draws made-up values;
++ * --es DS3_HUD 0|1 overrides the setting.
++ */
++final class HudScreen implements DisplayManager.DisplayListener {
++    private static final String TAG = "ds3hud";
++
++    private final Activity activity;
++    private final DisplayManager displays;
++    private final Handler handler = new Handler(Looper.getMainLooper());
++    private final File stateFile;
++    private final java.util.function.Supplier<String> gameDir;
++    private final String demo;
++    private final Boolean forced;
++    private final java.util.function.Supplier<Boolean> enabled;
++    private final java.util.function.Consumer<String> note;
++    private Presentation presentation;
++    private HudSurface surface;
++    private boolean resumed, paused;
++
++    HudScreen(Activity activity, File stateFile, java.util.function.Supplier<String> gameDir, java.util.function.Supplier<Boolean> enabled,
++              java.util.function.Consumer<String> note) {
++        this.activity = activity;
++        this.displays = (DisplayManager) activity.getSystemService(Activity.DISPLAY_SERVICE);
++        this.stateFile = stateFile;
++        this.gameDir = gameDir;
++        this.enabled = enabled;
++        this.note = note;
++        boolean debuggable = (activity.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
++        demo = debuggable ? activity.getIntent().getStringExtra("DS3_HUD_DEMO") : null;
++        String force = debuggable ? activity.getIntent().getStringExtra("DS3_HUD") : null;
++        forced = force == null ? null : !"0".equals(force);
++    }
++
++    /** A second screen the HUD can use exists (the game passes DS3_HUD_FILE then; the publisher costs ~nothing). */
++    static boolean available(Activity activity) {
++        DisplayManager dm = (DisplayManager) activity.getSystemService(Activity.DISPLAY_SERVICE);
++        return dm != null && target(activity, dm) != null;
++    }
++
++    void onResume() {
++        resumed = true;
++        if (displays != null) displays.registerDisplayListener(this, handler);
++        update();
++    }
++
++    void onPause() {
++        resumed = false;
++        if (displays != null) displays.unregisterDisplayListener(this);
++        dismiss();
++    }
++
++    /** The app holds the game (SIGSTOP): the last values stay with "Paused". */
++    void setPaused(boolean p) {
++        paused = p;
++        if (surface != null) surface.setPaused(p);
++    }
++
++    /** Applies the setting at once (the CTRL menu calls this). */
++    void update() {
++        boolean want = resumed && (forced != null ? forced : enabled.get());
++        Display display = want && displays != null ? target(activity, displays) : null;
++        if (display == null) { dismiss(); return; }
++        if (presentation != null && presentation.getDisplay().getDisplayId() == display.getDisplayId()) return;
++        dismiss();
++        show(display);
++    }
++
++    private static Display target(Activity activity, DisplayManager dm) {
++        int gameDisplay = gameDisplayId(activity);
++        if (gameDisplay != Display.DEFAULT_DISPLAY) return null;
++        for (Display d : dm.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)) {
++            if (d.getDisplayId() != Display.DEFAULT_DISPLAY && d.getDisplayId() != gameDisplay
++                    && d.getState() != Display.STATE_OFF) return d;
++        }
++        return null;
++    }
++
++    @SuppressWarnings("deprecation")
++    private static int gameDisplayId(Activity activity) {
++        Display display = null;
++        try {
++            display = android.os.Build.VERSION.SDK_INT >= 30 ? activity.getDisplay()
++                : activity.getWindowManager().getDefaultDisplay();
++        } catch (RuntimeException ignored) {
++        }
++        return display != null ? display.getDisplayId() : Display.DEFAULT_DISPLAY;
++    }
++
++    private void show(Display display) {
++        try {
++            surface = new HudSurface(activity, stateFile, gameDir.get(), demo);
++            surface.setPaused(paused);
++            presentation = new Screen(activity, display, surface);
++            presentation.show();
++            surface.start();
++            String line = "HUD: second screen shown on display " + display.getDisplayId() + " (" + display.getName() + ")";
++            Log.i(TAG, line);
++            note.accept(line);
++        } catch (WindowManager.InvalidDisplayException | IllegalStateException e) {
++            Log.w(TAG, "hud: cannot show on display " + display.getDisplayId(), e);
++            note.accept("HUD: cannot show on display " + display.getDisplayId() + ": " + e);
++            if (surface != null) surface.stop();
++            presentation = null;
++            surface = null;
++        }
++    }
++
++    private void dismiss() {
++        if (surface != null) surface.stop();
++        if (presentation != null) {
++            try { presentation.dismiss(); } catch (RuntimeException ignored) { }
++            note.accept("HUD: second screen dismissed");
++        }
++        presentation = null;
++        surface = null;
++    }
++
++    @Override public void onDisplayAdded(int displayId) { update(); }
++    @Override public void onDisplayRemoved(int displayId) { update(); }
++    @Override public void onDisplayChanged(int displayId) { update(); }
++
++    /** The Presentation window: full screen, no system bars, never focused, the panel's 60 Hz mode. */
++    private static final class Screen extends Presentation {
++        private final View content;
++
++        Screen(Activity owner, Display display, View content) {
++            super(owner, display);
++            this.content = content;
++        }
++
++        @Override protected void onCreate(Bundle savedInstanceState) {
++            super.onCreate(savedInstanceState);
++            Window window = getWindow();
++            if (window != null) {
++                window.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
++                    | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
++                    | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
++                    | WindowManager.LayoutParams.FLAG_FULLSCREEN);
++                window.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
++                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
++                    | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
++                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
++                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
++            }
++            setContentView(content);
++            Display d = getDisplay();
++            if (window != null && d != null) {
++                Display.Mode cur = d.getMode();
++                for (Display.Mode m : d.getSupportedModes()) {
++                    if (m.getPhysicalWidth() == cur.getPhysicalWidth() && m.getPhysicalHeight() == cur.getPhysicalHeight()
++                            && Math.abs(m.getRefreshRate() - 60f) < 1f) {
++                        WindowManager.LayoutParams lp = window.getAttributes();
++                        lp.preferredDisplayModeId = m.getModeId();
++                        window.setAttributes(lp);
++                        break;
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/HudState.java b/tools/android/frontend/src/com/lazaer/ds3/HudState.java
+new file mode 100644
+index 0000000..a16870a
+--- /dev/null
++++ b/tools/android/frontend/src/com/lazaer/ds3/HudState.java
+@@ -0,0 +1,149 @@
++package com.lazaer.ds3;
++
++import java.io.File;
++import java.io.RandomAccessFile;
++import java.nio.ByteOrder;
++import java.nio.MappedByteBuffer;
++import java.nio.channels.FileChannel;
++import java.nio.charset.StandardCharsets;
++import java.util.HashMap;
++import java.util.Map;
++
++/**
++ * DS3 port (dual screen, build step 4): the second screen's view of the game, read from the state file the game's
++ * HUD publisher writes (src/runtime_hud.c, bb-android 0307; DS3_HUD_FILE, normally files/bbport/hud.shm). 4096 bytes,
++ * a seqlock (an odd sequence while the game writes), then "key=value;" text (docs/design/ds3_dual_screen.md
++ * section 4). Keys this class does not know are ignored, so the game side can grow. Read on the HUD's own thread.
++ */
++final class HudState {
++    static final int MAGIC = 0x48335344; // "DS3H"
++
++    /** One slot: an item id (-1 empty), its icon id (the knowledge file number), and a count (quick items). */
++    static final class Slot {
++        final int id, icon, count;
++        Slot(int id, int icon, int count) { this.id = id; this.icon = icon; this.count = count; }
++        boolean empty() { return id <= 0; }
++        @Override public boolean equals(Object o) {
++            return o instanceof Slot && ((Slot) o).id == id && ((Slot) o).icon == icon && ((Slot) o).count == count;
++        }
++        @Override public int hashCode() { return id * 31 + icon * 7 + count; }
++    }
++
++    boolean fileOk, world, player;
++    long playerObject;
++    int serial, tick;
++    int hp, hpMax, fp, fpMax, st, stMax, level, souls, covenant;
++    long map = -1;
++    Slot[] right = new Slot[0], left = new Slot[0], quick = new Slot[0], spells = new Slot[0];
++    int activeRight, activeLeft, activeQuick, activeSpell;
++    String body = "";
++
++    Slot current(Slot[] list, int active) {
++        return active >= 0 && active < list.length ? list[active] : null;
++    }
++
++    /** What is drawn, as one string: a redraw happens only when it changes. */
++    String signature() {
++        return (player ? "P" : "-") + (world ? "W" : "-") + serial + "|" + body;
++    }
++
++    // ---- the file ----
++    private static MappedByteBuffer mapped;
++    private static File mappedFile;
++    private static long mappedAt;
++
++    /** Reads the file once (consistent: the sequence is even and unchanged across the copy). */
++    static HudState read(File file) {
++        HudState s = new HudState();
++        MappedByteBuffer m = map(file);
++        if (m == null) return s;
++        byte[] body = null;
++        int flags = 0;
++        for (int attempt = 0; attempt < 4; ++attempt) {
++            int seq = m.getInt(8);
++            if ((seq & 1) != 0) { Thread.yield(); continue; }
++            if (m.getInt(0) != MAGIC) return s;
++            s.tick = m.getInt(12);
++            flags = m.getInt(16);
++            s.playerObject = m.getLong(24);
++            s.serial = m.getInt(32);
++            int len = Math.max(0, Math.min(m.getInt(36), 4096 - 64));
++            byte[] b = new byte[len];
++            for (int i = 0; i < len; ++i) b[i] = m.get(64 + i);
++            if (m.getInt(8) == seq) { body = b; break; }
++        }
++        if (body == null) return s;
++        s.fileOk = true;
++        s.world = (flags & 1) != 0;
++        s.player = (flags & 2) != 0;
++        s.body = new String(body, StandardCharsets.UTF_8);
++        s.parse(s.body);
++        return s;
++    }
++
++    private static synchronized MappedByteBuffer map(File file) {
++        long now = System.currentTimeMillis();
++        if (mapped != null && file.equals(mappedFile)) return mapped;
++        if (now - mappedAt < 1000) return null; // retry once a second while the game has not made it yet
++        mappedAt = now;
++        if (!file.isFile() || file.length() < 4096) return null;
++        try (RandomAccessFile f = new RandomAccessFile(file, "r"); FileChannel ch = f.getChannel()) {
++            mapped = ch.map(FileChannel.MapMode.READ_ONLY, 0, 4096);
++            mapped.order(ByteOrder.LITTLE_ENDIAN);
++            mappedFile = file;
++            return mapped;
++        } catch (Exception e) {
++            return null;
++        }
++    }
++
++    // ---- the body ----
++    void parse(String text) {
++        Map<String, String> kv = new HashMap<>();
++        for (String part : text.split(";")) {
++            int eq = part.indexOf('=');
++            if (eq > 0) kv.put(part.substring(0, eq), part.substring(eq + 1));
++        }
++        hp = num(kv, "hp"); hpMax = num(kv, "hpmax");
++        fp = num(kv, "fp"); fpMax = num(kv, "fpmax");
++        st = num(kv, "st"); stMax = num(kv, "stmax");
++        level = num(kv, "lv"); souls = num(kv, "souls"); covenant = num(kv, "cov");
++        try { map = Long.parseLong(kv.getOrDefault("map", "-1"), 16); } catch (NumberFormatException e) { map = -1; }
++        right = slots(kv.get("r")); left = slots(kv.get("l")); quick = slots(kv.get("q")); spells = slots(kv.get("s"));
++        activeRight = num(kv, "ar"); activeLeft = num(kv, "al"); activeQuick = num(kv, "aq"); activeSpell = num(kv, "as");
++    }
++
++    private static int num(Map<String, String> kv, String k) {
++        try { return Integer.parseInt(kv.getOrDefault(k, "0")); } catch (NumberFormatException e) { return 0; }
++    }
++
++    private static Slot[] slots(String v) {
++        if (v == null || v.isEmpty()) return new Slot[0];
++        String[] parts = v.split(",");
++        Slot[] out = new Slot[parts.length];
++        for (int i = 0; i < parts.length; ++i) {
++            String[] f = parts[i].split(":");
++            int id = -1, icon = 0, count = 0;
++            try {
++                id = Integer.parseInt(f[0]);
++                if (f.length > 1) icon = Integer.parseInt(f[1]);
++                if (f.length > 2) count = Integer.parseInt(f[2]);
++            } catch (NumberFormatException ignored) {
++            }
++            out[i] = new Slot(id, icon, count);
++        }
++        return out;
++    }
++
++    /** Made-up values for layout checks without a game (debug launches: --es DS3_HUD_DEMO hud). */
++    static HudState demo(long ms) {
++        HudState s = new HudState();
++        s.fileOk = s.world = s.player = true;
++        s.serial = 1;
++        s.body = "hp=" + (700 + (int) (ms / 100 % 300)) + ";hpmax=1040;fp=93;fpmax=150;st=118;stmax=130;lv=54;souls=12345;"
++            + "cov=0;map=1e000000;r=2010000:0,13060000:1139,110000:0;ar=0;l=21040000:0,110000:0,110000:0;al=0;"
++            + "q=151:9:7,191:11:3,-1:0:0,-1:0:0,-1:0:0;aq=0;s=1300000:4000,1302000:4002;as=0;";
++        s.parse(s.body);
++        return s;
++    }
++}
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/HudSurface.java b/tools/android/frontend/src/com/lazaer/ds3/HudSurface.java
+new file mode 100644
+index 0000000..cfda722
+--- /dev/null
++++ b/tools/android/frontend/src/com/lazaer/ds3/HudSurface.java
+@@ -0,0 +1,199 @@
++package com.lazaer.ds3;
++
++import android.content.Context;
++import android.graphics.Canvas;
++import android.graphics.Color;
++import android.graphics.Paint;
++import android.graphics.PixelFormat;
++import android.os.Handler;
++import android.os.HandlerThread;
++import android.os.Process;
++import android.os.SystemClock;
++import android.util.Log;
++import android.view.SurfaceHolder;
++import android.view.SurfaceView;
++import java.io.File;
++
++/**
++ * DS3 port (dual screen, build step 4): the second screen's drawing, kept away from the game (the DS2 and LR ports'
++ * measured design): its own thread at normal priority, Android's hardware canvas, a poll of the state file every
++ * POLL_MS (POLL_IDLE_MS without a player), a redraw only when what is shown changed, ~30 fps only while a bar eases
++ * or a fade runs. Scene changes (no player / in game) dip through dark. Draw-time statistics go to the log every 10 s.
++ */
++final class HudSurface extends SurfaceView implements SurfaceHolder.Callback {
++    private static final String TAG = "ds3hud";
++    private static final long POLL_MS = 100, POLL_IDLE_MS = 250, FRAME_MS = 33, FADE_MS = 320;
++
++    private final HudView renderer = new HudView();
++    private final HandlerThread thread;
++    private final Handler worker;
++    private final File stateFile;
++    private final String demo;
++    private final long demoStart = SystemClock.uptimeMillis();
++    private final Object surfaceLock = new Object();
++    private boolean hasSurface; // under surfaceLock
++    private boolean running, dirty = true, animating; // worker thread only
++    private Boolean lastInGame;
++    private long fadeStart;
++    private final Paint fadePaint = new Paint();
++    private long statSince, statNanos, statMax;
++    private int statFrames;
++    private volatile boolean paused;
++
++    HudSurface(Context context, File stateFile, String gameDir, String demo) {
++        super(context);
++        this.stateFile = stateFile;
++        this.demo = demo;
++        getHolder().setFormat(PixelFormat.OPAQUE);
++        getHolder().addCallback(this);
++        thread = new HandlerThread("DS3 HUD", Process.THREAD_PRIORITY_DEFAULT);
++        thread.start();
++        worker = new Handler(thread.getLooper());
++        // The names from the player's files, once, on this thread (a few MB of text tables; under a second).
++        worker.post(() -> {
++            HudText t = HudText.load(gameDir, "engus");
++            renderer.setNames(t);
++            Log.i(TAG, "hud: item names " + (t.loaded() ? "loaded" : "not found (icons only)"));
++            dirty = true;
++        });
++    }
++
++    /** The game is held (the app's pause): the last values stay, with "Paused". */
++    void setPaused(boolean p) {
++        paused = p;
++        worker.post(() -> {
++            renderer.setPaused(p);
++            dirty = true;
++            if (running && !animating) frame.run();
++        });
++    }
++
++    private final Runnable tick = new Runnable() {
++        @Override public void run() {
++            if (!running) return;
++            HudState st = demo != null ? HudState.demo(SystemClock.uptimeMillis() - demoStart) : HudState.read(stateFile);
++            if (renderer.setState(st)) dirty = true;
++            boolean inGame = renderer.inGame();
++            if (lastInGame == null || lastInGame != inGame) {
++                if (lastInGame != null) fadeStart = SystemClock.uptimeMillis();
++                lastInGame = inGame;
++                dirty = true;
++            }
++            if (!animating) frame.run();
++            worker.postDelayed(this, st.player ? POLL_MS : POLL_IDLE_MS);
++        }
++    };
++
++    private final Runnable frame = new Runnable() {
++        @Override public void run() {
++            if (!running) { animating = false; return; }
++            long now = SystemClock.uptimeMillis();
++            boolean moving = renderer.animate(now);
++            boolean fading = fadeStart != 0 && now - fadeStart < FADE_MS;
++            if (moving || fading || dirty) present(now);
++            animating = moving || fading;
++            if (animating) worker.postDelayed(this, FRAME_MS);
++        }
++    };
++
++    void start() {
++        worker.post(() -> {
++            running = true;
++            worker.removeCallbacks(tick);
++            worker.post(tick);
++        });
++    }
++
++    /** Stops drawing and ends the thread (the Presentation is going away). */
++    void stop() {
++        worker.post(() -> running = false);
++        thread.quitSafely();
++    }
++
++    private void present(long now) {
++        if (renderer.getWidth() <= 0 || renderer.getHeight() <= 0) return;
++        float t = fadeStart == 0 ? 1f : Math.min(1f, (now - fadeStart) / (float) FADE_MS);
++        synchronized (surfaceLock) {
++            if (!hasSurface) return;
++            Canvas c = null;
++            try {
++                c = getHolder().getSurface().lockHardwareCanvas();
++                long t0 = System.nanoTime();
++                renderer.draw(c);
++                if (t < 1f) {
++                    float k = 1f - t * t * (3 - 2 * t);
++                    fadePaint.setColor(Color.argb(Math.round(230 * k), 0, 0, 0));
++                    c.drawRect(0, 0, renderer.getWidth(), renderer.getHeight(), fadePaint);
++                } else {
++                    fadeStart = 0;
++                }
++                dirty = false;
++                stat(System.nanoTime() - t0, now);
++            } catch (RuntimeException e) {
++                Log.w(TAG, "hud: draw failed", e);
++            } finally {
++                if (c != null) {
++                    try { getHolder().getSurface().unlockCanvasAndPost(c); } catch (RuntimeException ignored) { }
++                }
++            }
++        }
++    }
++
++    private void stat(long nanos, long nowMs) {
++        statNanos += nanos;
++        statMax = Math.max(statMax, nanos);
++        statFrames++;
++        if (statSince == 0) statSince = nowMs;
++        if (nowMs - statSince >= 10000) {
++            Log.i(TAG, String.format(java.util.Locale.US, "hud: %d frames in %.1f s, record avg %.2f ms, max %.2f ms (%s)",
++                statFrames, (nowMs - statSince) / 1000f, statNanos / 1e6 / statFrames, statMax / 1e6,
++                renderer.inGame() ? "game" : "idle"));
++            statSince = nowMs;
++            statNanos = statMax = 0;
++            statFrames = 0;
++        }
++    }
++
++    @Override public void surfaceCreated(SurfaceHolder holder) {
++        synchronized (surfaceLock) { hasSurface = true; }
++    }
++
++    @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
++        worker.post(() -> {
++            renderer.layout(width, height);
++            dirty = true;
++            if (!animating) frame.run();
++        });
++    }
++
++    @Override public void surfaceDestroyed(SurfaceHolder holder) {
++        synchronized (surfaceLock) { hasSurface = false; }
++    }
++
++    /** Debug (no second screen, e.g. the S10): renders the view from the live state into a PNG every 5 s on its own
++     *  thread (--es DS3_HUD_PREVIEW <path>). The same HudView code as the screen. */
++    static Thread preview(File stateFile, String gameDir, File png) {
++        Thread t = new Thread(() -> {
++            HudView v = new HudView();
++            v.setNames(HudText.load(gameDir, "engus"));
++            v.layout(1240, 1080);
++            android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(1240, 1080, android.graphics.Bitmap.Config.ARGB_8888);
++            while (!Thread.currentThread().isInterrupted()) {
++                v.setState(HudState.read(stateFile));
++                for (int i = 0; i < 40 && v.animate(SystemClock.uptimeMillis()); ++i) { }
++                v.draw(new Canvas(bmp));
++                File tmp = new File(png.getPath() + ".tmp");
++                try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
++                    bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out);
++                } catch (java.io.IOException e) {
++                    Log.w(TAG, "hud preview: " + e);
++                }
++                tmp.renameTo(png);
++                try { Thread.sleep(5000); } catch (InterruptedException e) { return; }
++            }
++        }, "DS3 HUD preview");
++        t.setPriority(Thread.MIN_PRIORITY);
++        t.start();
++        return t;
++    }
++}
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/HudText.java b/tools/android/frontend/src/com/lazaer/ds3/HudText.java
+new file mode 100644
+index 0000000..c26253d
+--- /dev/null
++++ b/tools/android/frontend/src/com/lazaer/ds3/HudText.java
+@@ -0,0 +1,136 @@
++package com.lazaer.ds3;
++
++import java.io.ByteArrayOutputStream;
++import java.io.File;
++import java.io.FileInputStream;
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.nio.charset.StandardCharsets;
++import java.util.HashMap;
++import java.util.Map;
++import java.util.zip.Inflater;
++
++/**
++ * DS3 port (dual screen): item, spell and place names for the second screen, read from the player's own game files
++ * (msg/<lang>/item_dlc2.msgbnd.dcx: a DCX (zlib) holding a BND4 of FMG text tables), never shipped with the app. The
++ * PC reference is tools/hud/ds3fmt.py. FMG ids (bnd entry ids): 10 goods, 11 weapons, 12 armour, 13 rings, 14 spells,
++ * 19 places, with +200 and +250 for the two DLCs. Loaded once, off the UI thread; a missing or unreadable file leaves
++ * every name empty (the view shows the icon alone).
++ */
++final class HudText {
++    private final Map<Integer, Map<Integer, String>> tables = new HashMap<>();
++
++    static HudText load(String gameDir, String lang) {
++        HudText t = new HudText();
++        if (gameDir == null) return t;
++        String[] roots = {gameDir, gameDir + "/dvdroot_ps4"};
++        for (String root : roots) {
++            for (String l : new String[] {lang, "engus"}) {
++                File f = new File(root + "/msg/" + l + "/item_dlc2.msgbnd.dcx");
++                if (!f.isFile()) continue;
++                try {
++                    t.read(dcx(readAll(f)));
++                    return t;
++                } catch (Exception e) {
++                    t.tables.clear();
++                }
++            }
++        }
++        return t;
++    }
++
++    /** The name of an item of a kind: 'w' weapon, 'a' armour, 'r' ring, 'g' goods, 'm' spell, 'p' place. Weapons fall
++     *  back to the row without the upgrade level (id - id % 100) and without the infusion (id - id % 10000). */
++    String name(char kind, int id) {
++        int base;
++        switch (kind) {
++            case 'g': base = 10; break;
++            case 'w': base = 11; break;
++            case 'a': base = 12; break;
++            case 'r': base = 13; break;
++            case 'm': base = 14; break;
++            case 'p': base = 19; break;
++            default: return "";
++        }
++        int[] tries = kind == 'w' ? new int[] {id, id - id % 100, id - id % 10000} : new int[] {id};
++        for (int k : tries) {
++            for (int fmg : new int[] {base, base + 200, base + 250}) {
++                Map<Integer, String> m = tables.get(fmg);
++                String s = m == null ? null : m.get(k);
++                if (s != null && !s.trim().isEmpty()) return s;
++            }
++        }
++        return "";
++    }
++
++    boolean loaded() { return !tables.isEmpty(); }
++
++    // ---- formats ----
++    private static byte[] readAll(File f) throws java.io.IOException {
++        try (FileInputStream in = new FileInputStream(f)) {
++            ByteArrayOutputStream out = new ByteArrayOutputStream((int) f.length());
++            byte[] buf = new byte[1 << 16];
++            for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
++            return out.toByteArray();
++        }
++    }
++
++    private static byte[] dcx(byte[] d) throws Exception {
++        if (!(d[0] == 'D' && d[1] == 'C' && d[2] == 'X')) return d;
++        ByteBuffer b = ByteBuffer.wrap(d).order(ByteOrder.BIG_ENDIAN);
++        int usize = b.getInt(0x1c), csize = b.getInt(0x20);
++        int dca = 0x24 + b.getInt(0x2c);
++        int start = dca + b.getInt(dca + 4);
++        Inflater inf = new Inflater();
++        inf.setInput(d, start, csize);
++        byte[] out = new byte[usize];
++        int n = 0;
++        while (n < usize && !inf.finished()) {
++            int k = inf.inflate(out, n, usize - n);
++            if (k == 0 && (inf.needsInput() || inf.needsDictionary())) break;
++            n += k;
++        }
++        inf.end();
++        if (n != usize) throw new java.io.IOException("DCX: " + n + " of " + usize + " bytes");
++        return out;
++    }
++
++    private void read(byte[] d) throws Exception {
++        if (!(d[0] == 'B' && d[1] == 'N' && d[2] == 'D' && d[3] == '4')) throw new java.io.IOException("not BND4");
++        ByteBuffer b = ByteBuffer.wrap(d).order(d[9] == 1 ? ByteOrder.BIG_ENDIAN : ByteOrder.LITTLE_ENDIAN);
++        int count = b.getInt(0x0c);
++        int fmt = d[0x31] & 0xff;
++        if (d[0x0a] == 1 || ((fmt & 1) != 0 && (fmt & 0x80) == 0)) fmt = Integer.reverse(fmt) >>> 24;
++        long entrySize = b.getLong(0x20);
++        int o = 0x40;
++        for (int i = 0; i < count; ++i, o += (int) entrySize) {
++            int p = o + 8;
++            long csize = b.getLong(p); p += 8;
++            if ((fmt & 0x20) != 0) p += 8;
++            int off = b.getInt(p); p += 4;
++            int id = (fmt & 0x02) != 0 ? b.getInt(p) : i;
++            Map<Integer, String> m = fmg(d, off, (int) csize);
++            if (m != null) tables.put(id, m);
++        }
++    }
++
++    private static Map<Integer, String> fmg(byte[] all, int off, int size) {
++        ByteBuffer b = ByteBuffer.wrap(all, off, size).slice().order(ByteOrder.LITTLE_ENDIAN);
++        if (size < 0x28 || b.get(2) != 2) return null;
++        int groups = b.getInt(0x0c);
++        long strOffs = b.getLong(0x18);
++        Map<Integer, String> m = new HashMap<>();
++        int o = 0x28;
++        for (int g = 0; g < groups; ++g, o += 16) {
++            int idx = b.getInt(o), first = b.getInt(o + 4), last = b.getInt(o + 8);
++            for (int k = 0, id = first; id <= last; ++k, ++id) {
++                long so = b.getLong((int) strOffs + 8 * (idx + k));
++                if (so <= 0 || so >= size) continue;
++                int e = (int) so;
++                while (e + 1 < size && (b.get(e) != 0 || b.get(e + 1) != 0)) e += 2;
++                m.put(id, new String(all, off + (int) so, e - (int) so, StandardCharsets.UTF_16LE));
++            }
++        }
++        return m;
++    }
++}
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/HudView.java b/tools/android/frontend/src/com/lazaer/ds3/HudView.java
+new file mode 100644
+index 0000000..c59e58f
+--- /dev/null
++++ b/tools/android/frontend/src/com/lazaer/ds3/HudView.java
+@@ -0,0 +1,265 @@
++package com.lazaer.ds3;
++
++import android.graphics.Canvas;
++import android.graphics.Color;
++import android.graphics.LinearGradient;
++import android.graphics.Paint;
++import android.graphics.Path;
++import android.graphics.RectF;
++import android.graphics.Shader;
++import android.graphics.Typeface;
++
++/**
++ * DS3 port (dual screen, build step 4): draws the second screen from a HudState, on a fixed 1240x1080 base scaled
++ * uniformly (letterboxed) to the display. This is the fallback theme (docs/design/ds3_dual_screen.md section 5: the
++ * palette, gradient bars, gold rules, a serif face); build step 5 puts the game's own art from the player's files in
++ * its place, and this theme stays for a phone without the files. Layout: section 3a's round 2 (no flask column, no
++ * area name): the level and bars on top, an ornament line, the slot cross from the game's own HUD layout (01_000_fe:
++ * Item_Top / Left / Right / Bottom, scaled 1.62), another ornament line, damage figures bottom left, souls bottom right.
++ * Not thread-safe: the HUD's drawing thread only.
++ */
++final class HudView {
++    static final float W = 1240f, H = 1080f;
++    // The design's fallback palette (section 5).
++    private static final int GROUND = 0xFF0E0D0B, PANEL = 0xD91A1814, RULE = 0xFF8C7A5B, RULE_DARK = 0xFF3A332A;
++    private static final int TEXT = 0xFFD9D0BF, MUTED = 0xFF9A8F7E, SOULS = 0xFFF2EEE4, EMBER = 0xFFE07A2A;
++    private static final int[] HP = {0xFFA0201C, 0xFFD2382E}, FP = {0xFF24489A, 0xFF3C6CD0}, ST = {0xFF2F6B2A, 0xFF4C9A3E};
++    private static final int TRAIL = 0xFFC8A030;
++
++    private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG), stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
++    private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG), shadow = new Paint(Paint.ANTI_ALIAS_FLAG);
++    private float scale = 1f, offX, offY;
++    private int width, height;
++    private HudState state = new HudState();
++    private HudText names = new HudText();
++    private String signature = "";
++    private boolean paused;
++    // Eased bar values and the damage trail (shown values, not the game's).
++    private final float[] shown = new float[3], trail = new float[3];
++    private long lastAnim;
++
++    HudView() {
++        Typeface serif = Typeface.create(Typeface.SERIF, Typeface.NORMAL);
++        text.setTypeface(serif);
++        shadow.setTypeface(serif);
++        shadow.setColor(0xC0000000);
++        stroke.setStyle(Paint.Style.STROKE);
++    }
++
++    void layout(int w, int h) {
++        width = w;
++        height = h;
++        scale = Math.min(w / W, h / H);
++        offX = (w - W * scale) / 2f;
++        offY = (h - H * scale) / 2f;
++    }
++
++    int getWidth() { return width; }
++    int getHeight() { return height; }
++    boolean inGame() { return state.player; }
++
++    void setNames(HudText t) { names = t; signature = ""; }
++
++    void setPaused(boolean p) { if (p != paused) { paused = p; signature = ""; } }
++
++    /** True when what is drawn changed. */
++    boolean setState(HudState s) {
++        state = s;
++        String sig = s.signature() + (paused ? "|paused" : "");
++        if (sig.equals(signature)) return false;
++        signature = sig;
++        return true;
++    }
++
++    /** Eases the bars toward the game's values; true while anything still moves. */
++    boolean animate(long now) {
++        float dt = lastAnim == 0 ? 1f : Math.min(1f, (now - lastAnim) / 1000f);
++        lastAnim = now;
++        int[] target = {state.hp, state.fp, state.st};
++        boolean moving = false;
++        for (int i = 0; i < 3; ++i) {
++            float t = target[i];
++            float d = t - shown[i];
++            shown[i] = Math.abs(d) < 0.5f ? t : shown[i] + d * Math.min(1f, dt * 10f);
++            // The trail waits, then follows down (the game's yellow "damage taken" part); it jumps up with a heal.
++            if (t > trail[i]) trail[i] = t;
++            else if (trail[i] > t) trail[i] = Math.max(t, trail[i] - Math.max(1f, (trail[i] - t) * dt * 2.5f));
++            moving |= shown[i] != t || trail[i] != t;
++        }
++        return moving;
++    }
++
++    void draw(Canvas c) {
++        c.drawColor(Color.BLACK);
++        c.save();
++        c.translate(offX, offY);
++        c.scale(scale, scale);
++        ground(c);
++        if (!state.player) cover(c);
++        else hud(c);
++        if (paused) label(c, "Paused", W - 44, 40, 30, EMBER, Paint.Align.RIGHT);
++        c.restore();
++    }
++
++    // ---- pieces ----
++    private void ground(Canvas c) {
++        fill.setShader(new LinearGradient(0, 0, 0, H, 0xFF1A1714, GROUND, Shader.TileMode.CLAMP));
++        c.drawRect(0, 0, W, H, fill);
++        fill.setShader(null);
++    }
++
++    private void cover(Canvas c) {
++        label(c, "DARK SOULS III", W / 2, H / 2 - 10, 72, TEXT, Paint.Align.CENTER);
++        rule(c, H / 2 + 30, 600);
++        if (!state.fileOk) label(c, "waiting for the game", W / 2, H / 2 + 90, 28, MUTED, Paint.Align.CENTER);
++    }
++
++    private void hud(Canvas c) {
++        // Level badge: an octagon in the gold rule, "Lv N" under it (step 5: the game's ember icon).
++        octagon(c, 48 + 82, 40 + 82, 78);
++        label(c, "Lv " + state.level, 48 + 82, 290 - 40, 30, MUTED, Paint.Align.CENTER);
++        // Bars: length grows with the maximum (DS2's rule, affine), capped to the screen.
++        bar(c, 0, 52, len(state.hpMax, 0.70f, 120, 820), state.hpMax, HP);
++        bar(c, 1, 104, len(state.fpMax, 3.20f, 40, 820), state.fpMax, FP);
++        bar(c, 2, 156, len(state.stMax, 4.60f, 40, 820), state.stMax, ST);
++        number(c, state.hp, state.hpMax, 52);
++        number(c, state.fp, state.fpMax, 104);
++        number(c, state.st, state.stMax, 156);
++        rule(c, 268, 910);
++        cross(c);
++        rule(c, 900, 910);
++        label(c, "Last hit —   Chain —", 60, 972, 30, MUTED, Paint.Align.LEFT);
++        label(c, "Target —", 60, 1020, 30, MUTED, Paint.Align.LEFT);
++        souls(c);
++    }
++
++    private static float len(int max, float k, float base, float cap) {
++        return Math.max(160, Math.min(cap, base + max * k));
++    }
++
++    private void bar(Canvas c, int i, float y, float length, int max, int[] colours) {
++        float x = 219, h = 30;
++        RectF r = new RectF(x, y, x + length, y + h);
++        fill.setColor(0xFF15120F);
++        c.drawRect(r, fill);
++        if (max > 0) {
++            float tw = length * Math.max(0, Math.min(1, trail[i] / max));
++            fill.setColor(TRAIL);
++            c.drawRect(x, y + 3, x + tw, y + h - 3, fill);
++            float w = length * Math.max(0, Math.min(1, shown[i] / max));
++            fill.setShader(new LinearGradient(0, y, 0, y + h, colours[1], colours[0], Shader.TileMode.CLAMP));
++            c.drawRect(x, y + 3, x + w, y + h - 3, fill);
++            fill.setShader(null);
++        }
++        stroke.setColor(RULE);
++        stroke.setStrokeWidth(2);
++        c.drawRect(r, stroke);
++    }
++
++    private void number(Canvas c, int v, int max, float y) {
++        label(c, v + " / " + max, W - 44, y + 26, 34, TEXT, Paint.Align.RIGHT);
++    }
++
++    /** The slot cross: frames at the game's own HUD positions (01_000_fe.gfx, 1080p stage px), scaled 1.62 and centred. */
++    private void cross(Canvas c) {
++        final float k = 1.62f, ox = 620 - (857 - 499) * k / 2f, oy = 300;
++        HudState.Slot spell = state.current(state.spells, state.activeSpell);
++        HudState.Slot left = state.current(state.left, state.activeLeft);
++        HudState.Slot right = state.current(state.right, state.activeRight);
++        HudState.Slot item = state.current(state.quick, state.activeQuick);
++        slot(c, ox + (-725 + 857) * k, oy + (134 - 134) * k, 112 * k, 152 * k, spell, 'm');
++        slot(c, ox + (-857 + 857) * k, oy + (210 - 134) * k, 112 * k, 152 * k, left, 'w');
++        slot(c, ox + (-611 + 857) * k, oy + (210 - 134) * k, 112 * k, 152 * k, right, 'w');
++        float bx = ox + (-733 + 857) * k, by = oy + (298 - 134) * k;
++        slot(c, bx, by, 112 * k, 152 * k, item, 'g');
++        if (item != null && !item.empty()) {
++            String n = names.name('g', item.id);
++            if (!n.isEmpty()) label(c, n, bx + 56 * k, by + 152 * k + 40, 32, TEXT, Paint.Align.CENTER);
++            label(c, String.valueOf(item.count), bx + 112 * k - 10, by + 152 * k - 14, 34, TEXT, Paint.Align.RIGHT);
++        }
++    }
++
++    private void slot(Canvas c, float x, float y, float w, float h, HudState.Slot s, char kind) {
++        fill.setColor(PANEL);
++        c.drawRect(x, y, x + w, y + h, fill);
++        stroke.setColor(RULE_DARK);
++        stroke.setStrokeWidth(3);
++        c.drawRect(x, y, x + w, y + h, stroke);
++        stroke.setColor(RULE);
++        stroke.setStrokeWidth(1.5f);
++        c.drawRect(x + 4, y + 4, x + w - 4, y + h - 4, stroke);
++        // The dish the game puts under each icon.
++        fill.setColor(0xFF5A4A34);
++        c.drawOval(x + w * 0.12f, y + h * 0.78f, x + w * 0.88f, y + h * 0.92f, fill);
++        if (s == null || s.empty()) return;
++        // Step 5 draws the icon (s.icon: the knowledge file); until then the name, wrapped, in the frame.
++        String n = names.name(kind, s.id);
++        if (n.isEmpty()) n = "#" + s.id;
++        wrapped(c, n, x + w / 2, y + h * 0.30f, w - 24, 24);
++    }
++
++    private void souls(Canvas c) {
++        float w = 360, h = 80, x = W - 40 - w, y = 945;
++        fill.setColor(PANEL);
++        c.drawRect(x, y, x + w, y + h, fill);
++        stroke.setColor(RULE);
++        stroke.setStrokeWidth(2);
++        c.drawLine(x, y, x + w, y, stroke);
++        c.drawLine(x, y + h, x + w, y + h, stroke);
++        label(c, String.format(java.util.Locale.US, "%,d", state.souls), x + w - 22, y + 60, 58, SOULS, Paint.Align.RIGHT);
++    }
++
++    private void rule(Canvas c, float y, float w) {
++        stroke.setColor(RULE);
++        stroke.setStrokeWidth(2);
++        c.drawLine(W / 2 - w / 2, y - 3, W / 2 + w / 2, y - 3, stroke);
++        c.drawLine(W / 2 - w / 2, y + 3, W / 2 + w / 2, y + 3, stroke);
++        Path d = new Path();
++        d.moveTo(W / 2, y - 10); d.lineTo(W / 2 + 10, y); d.lineTo(W / 2, y + 10); d.lineTo(W / 2 - 10, y); d.close();
++        fill.setColor(RULE);
++        c.drawPath(d, fill);
++    }
++
++    private void octagon(Canvas c, float cx, float cy, float r) {
++        Path p = new Path();
++        for (int i = 0; i < 8; ++i) {
++            double a = Math.PI / 8 + i * Math.PI / 4;
++            float px = cx + (float) (r * Math.cos(a)), py = cy + (float) (r * Math.sin(a));
++            if (i == 0) p.moveTo(px, py); else p.lineTo(px, py);
++        }
++        p.close();
++        fill.setColor(0xFF4A4236);
++        c.drawPath(p, fill);
++        stroke.setColor(RULE);
++        stroke.setStrokeWidth(4);
++        c.drawPath(p, stroke);
++    }
++
++    private void label(Canvas c, String s, float x, float y, float size, int colour, Paint.Align align) {
++        text.setTextSize(size);
++        text.setTextAlign(align);
++        text.setColor(colour);
++        shadow.setTextSize(size);
++        shadow.setTextAlign(align);
++        c.drawText(s, x + 2, y + 2, shadow);
++        c.drawText(s, x, y, text);
++    }
++
++    private void wrapped(Canvas c, String s, float cx, float y, float maxW, float size) {
++        text.setTextSize(size);
++        String[] words = s.split(" ");
++        StringBuilder line = new StringBuilder();
++        float yy = y;
++        for (String w : words) {
++            String next = line.length() == 0 ? w : line + " " + w;
++            if (text.measureText(next) > maxW && line.length() > 0) {
++                label(c, line.toString(), cx, yy, size, TEXT, Paint.Align.CENTER);
++                yy += size * 1.2f;
++                line = new StringBuilder(w);
++            } else {
++                line = new StringBuilder(next);
++            }
++        }
++        if (line.length() > 0) label(c, line.toString(), cx, yy, size, TEXT, Paint.Align.CENTER);
++    }
++}
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+index 2d84d30..c7213cc 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+@@ -39,6 +39,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
+ /** The Dark Souls III player: the game surface with the CTRL button, the touch controls and the CTRL menu over it.
+  *  DS3 port (0278): Dark Souls III only (the owner); the Bloodborne port's side menu and its Bloodborne features are gone. */
+ public final class MainActivity extends Activity {
++    private HudScreen hudScreen; // DS3 port (0308): the second screen's HUD
++    private Thread hudPreview;
+     /** The app's files directory (Context.getFilesDir(): under the application ID's data folder) and the bbport runtime inside it. */
+     private String FILES, BASE;
+     /** The game (e.g. CUSA03173, with eboot.bin) in shared storage, chosen by the player. */
+@@ -142,6 +144,12 @@ public final class MainActivity extends Activity {
+         rumble.setEnabled(vibrationEnabled()); rumble.start();
+         audio=new AudioBridge(new File(BASE,"audio.fifo")); audio.start();
+         saveWorker=new SaveSnapshots.Worker(this); // DS3 port (0190): save backups, once the player picks a folder
++        // DS3 port (0308): the second screen's HUD (HudScreen; docs/design/ds3_dual_screen.md), on by default on a
++        // device with a second screen; bbport.ini ctrl_hud=0 turns it off. A debug flag file files/bbport/hud_preview
++        // renders it to files/bbport/hud_preview.png every 5 s instead (phones without a second screen).
++        hudScreen=new HudScreen(this,new File(BASE,"hud.shm"),() -> gameDir,() -> !"0".equals(setting("ctrl_hud")),appNotes::add);
++        if (new File(BASE,"hud_preview").isFile())
++            hudPreview=HudSurface.preview(new File(BASE,"hud.shm"),gameDir,new File(BASE,"hud_preview.png"));
+         buildScreen();
+         immersive();
+     }
+@@ -292,6 +300,7 @@ public final class MainActivity extends Activity {
+         if (pad!=null) pad.reset();
+         synchronized (pauseLock) { backgrounded=true; }
+         applyPause();
++        if (hudScreen!=null) hudScreen.onPause(); // DS3 port (0308): the lower screen goes back to the launcher
+         resumed=false;
+         super.onPause();
+     }
+@@ -301,6 +310,7 @@ public final class MainActivity extends Activity {
+         main.post(buildListener);
+         synchronized (pauseLock) { backgrounded=false; }
+         applyPause();
++        if (hudScreen!=null) hudScreen.onResume(); // DS3 port (0308)
+         if (ctrlButton!=null) ctrlButton.onHostResume();
+     }
+     /** The game's activity moved to another display or its display changed. */
+@@ -351,6 +361,7 @@ public final class MainActivity extends Activity {
+             else if (!stop && stopped) android.os.Process.sendSignal(gamePid,SIGCONT);
+             stopped=stop;
+             if (rumble!=null) rumble.setPaused(hold);
++            if (hudScreen!=null) hudScreen.setPaused(hold); // DS3 port (0308): the last values with "Paused"
+             if (audio!=null) { if (hold) audio.pause(); else audio.resume(); }
+         }
+         updatePauseUi();
+@@ -471,6 +482,9 @@ public final class MainActivity extends Activity {
+                     +"Saves made now are not in your chosen folder.")
+                 .setPositiveButton("OK",null).setOnDismissListener(d -> immersive()).show(); }); }
+         }
++        // DS3 port (0308): the HUD publisher's file, with a second screen (or the preview flag); it costs ~nothing.
++        if (GameCheck.selectedIsDs3() && (HudScreen.available(this) || hudPreview!=null))
++            env.put("DS3_HUD_FILE",BASE+"/hud.shm");
+         for (String pair:extra) { int eq=pair.indexOf('='); env.put(pair.substring(0,eq),pair.substring(eq+1)); }
+         return b.start();
+     }

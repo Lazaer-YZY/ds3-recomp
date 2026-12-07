@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Tue, 01 Dec 2026 21:00:00 +0800
+Subject: [PATCH] DS3 port (0378): BB_NOSTATS_ALL=1 (lock counters, no guest sleep accounting, audio lean paths) and BB_AUDIO_LEAN=1 (bit-exact audio fast paths), both off by default; BB_LOCK_NOSTATS also covers BB_COND_FAST's skipped-wakeup counter
+
+---
+diff --git a/src/runtime.h b/src/runtime.h
+index 2d3f232..f77490c 100644
+--- a/src/runtime.h
++++ b/src/runtime.h
+@@ -42,6 +42,8 @@ uintptr_t runtime_mutex_resolve(const char *name);
+ void runtime_mutex_report(void);
+ /* DS3 port (0241): condition variable signals and broadcasts BB_COND_FAST=1 found nobody waiting for (tests). */
+ size_t runtime_cond_wakeups_skipped(void);
++/* DS3 port (0378): BB_NOSTATS_ALL=1 (default off): BB_LOCK_NOSTATS, no guest sleep accounting, and BB_AUDIO_LEAN. */
++int runtime_nostats_all(void);
+ uintptr_t runtime_memory_resolve(const char *name);
+ void runtime_memory_report(void);
+ int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
+diff --git a/src/runtime_audio.c b/src/runtime_audio.c
+index 2bd3e70..c86aaf3 100644
+--- a/src/runtime_audio.c
++++ b/src/runtime_audio.c
+@@ -64,6 +64,24 @@ static Port ports[PORTS];
+ static int initialized, sdl_ready=-1;
+ static size_t buffers_out, ports_opened;
+ 
++/* DS3 port (0378): BB_AUDIO_LEAN=1 (or BB_NOSTATS_ALL=1; default off), audit #28. The same samples, cheaper:
++ * each port's channel gains are computed once per buffer, not once per sample (a float division), and a 0 dB s16
++ * channel is copied; the rings are filled and read with one or two memcpy instead of a 64-bit modulo per byte; a
++ * mixer period in which no port has samples writes silence without the accumulate and clamp passes. Bit-exact
++ * (check with BB_AUDIO_DUMP and the FIFO). A line a minute from the mixer thread. */
++static int audio_lean_flag=-1;
++static uint64_t lean_unity_buffers, lean_scaled_buffers; /* atomics (game audio threads) */
++static int audio_lean(void) {
++    int v=__atomic_load_n(&audio_lean_flag,__ATOMIC_RELAXED);
++    if (__builtin_expect(v>=0,1)) return v;
++    const char *e=getenv("BB_AUDIO_LEAN");
++    v=e && e[0]=='1' && !e[1];
++    if (v) printf("Runtime: audio lean paths on (BB_AUDIO_LEAN=1: gains once per buffer, ring copies by memcpy, silent "
++                  "periods without the mix; bit-exact; a line a minute)\n");
++    else v=runtime_nostats_all();
++    __atomic_store_n(&audio_lean_flag,v,__ATOMIC_RELAXED);
++    return v;
++}
+ static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (uint64_t)t.tv_sec*1000000000u+(uint64_t)t.tv_nsec; }
+ static void sleep_until(uint64_t deadline) {
+     struct timespec t={(time_t)(deadline/1000000000u),(long)(deadline%1000000000u)};
+@@ -137,7 +155,45 @@ static void *mixer_thread(void *arg) {
+     int16_t out[MIX_FRAMES*2];
+     static int32_t acc[MIX_FRAMES*2];
+     unsigned char frame[8*4];
++    const int lean=audio_lean(); /* DS3 port (0378) */
++    uint64_t lean_periods=0, lean_silent=0, lean_next=now_ns()+60000000000ull;
+     for (;;) {
++        if (lean) {
++            /* DS3 port (0378): BB_AUDIO_LEAN, the loop below with memcpy reads and no mix in a silent period. */
++            int any=0;
++            pthread_mutex_lock(&table_lock);
++            for (int id=0;id<PORTS;++id) {
++                Port *p=&ports[id];
++                if (!p->used || !p->sink) continue;
++                const size_t fb=(size_t)p->channels*(size_t)p->sample_bytes;
++                pthread_mutex_lock(&p->ring_lock);
++                if (p->ring_len>=fb && !any) { memset(acc,0,sizeof acc); any=1; }
++                for (int f=0;f<MIX_FRAMES && p->ring_len>=fb;++f) {
++                    const size_t first=p->ring_cap-p->ring_head;
++                    if (first>=fb) memcpy(frame,p->ring+p->ring_head,fb);
++                    else { memcpy(frame,p->ring+p->ring_head,first); memcpy(frame+first,p->ring,fb-first); }
++                    p->ring_head+=fb; if (p->ring_head>=p->ring_cap) p->ring_head-=p->ring_cap;
++                    p->ring_len-=fb;
++                    int l, r; frame_to_stereo(p,frame,&l,&r);
++                    acc[2*f]+=l; acc[2*f+1]+=r;
++                }
++                pthread_mutex_unlock(&p->ring_lock);
++            }
++            pthread_mutex_unlock(&table_lock);
++            if (any) for (int i=0;i<MIX_FRAMES*2;++i) out[i]=(int16_t)(acc[i]>32767 ? 32767 : acc[i]<-32768 ? -32768 : acc[i]);
++            else { memset(out,0,sizeof out); ++lean_silent; }
++            ++lean_periods;
++            const uint64_t now=now_ns();
++            if (now>=lean_next) {
++                lean_next=now+60000000000ull;
++                printf("Audio (BB_AUDIO_LEAN): %llu mixer periods in 60 s, %llu silent (not mixed); %llu buffers at 0 dB, "
++                       "%llu with a gain\n",(unsigned long long)lean_periods,(unsigned long long)lean_silent,
++                       (unsigned long long)__atomic_exchange_n(&lean_unity_buffers,0,__ATOMIC_RELAXED),
++                       (unsigned long long)__atomic_exchange_n(&lean_scaled_buffers,0,__ATOMIC_RELAXED));
++                fflush(stdout);
++                lean_periods=lean_silent=0;
++            }
++        } else {
+         memset(acc,0,sizeof acc);
+         pthread_mutex_lock(&table_lock);
+         for (int id=0;id<PORTS;++id) {
+@@ -155,6 +211,7 @@ static void *mixer_thread(void *arg) {
+         }
+         pthread_mutex_unlock(&table_lock);
+         for (int i=0;i<MIX_FRAMES*2;++i) out[i]=(int16_t)(acc[i]>32767 ? 32767 : acc[i]<-32768 ? -32768 : acc[i]);
++        }
+         const unsigned char *at=(const unsigned char *)out; size_t left=sizeof out;
+         while (left) {
+             ssize_t n=write(fifo_fd,at,left);
+@@ -188,6 +245,11 @@ static void sink_put(Port *p, const void *data, int bytes) {
+     pthread_mutex_lock(&p->ring_lock);
+     if (p->ring_len+(size_t)bytes<=p->ring_cap) { /* overflow (the app is not reading): drop */
+         size_t tail=(p->ring_head+p->ring_len)%p->ring_cap;
++        if (audio_lean()) { /* DS3 port (0378): the same bytes, by one or two memcpy */
++            const size_t n=(size_t)bytes, first=p->ring_cap-tail;
++            if (first>=n) memcpy(p->ring+tail,data,n);
++            else { memcpy(p->ring+tail,data,first); memcpy(p->ring,(const unsigned char *)data+first,n-first); }
++        } else
+         for (int i=0;i<bytes;++i) p->ring[(tail+(size_t)i)%p->ring_cap]=((const unsigned char *)data)[i];
+         p->ring_len+=(size_t)bytes;
+     }
+@@ -282,6 +344,21 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
+         /* Apply per-channel volume and map PS4 8ch (L R C LFE SL SR BL BR) to SDL 7.1 order. */
+         unsigned char converted[2048*8*4];
+         static const int remap[8]={0,1,2,3,6,7,4,5};
++        if (audio_lean()) {
++            /* DS3 port (0378): BB_AUDIO_LEAN, the loop below with each channel's gain computed once (the same float),
++             * and a 0 dB s16 buffer copied (v*1.0f converts back to v exactly). */
++            float gain[8]; int unity=1;
++            for (int c=0;c<p->channels;++c) { gain[c]=(float)p->volume[c]/VOLUME_0DB; unity&=(gain[c]==1.0f); }
++            const int remapped=p->channels==8 && !p->std_layout;
++            if (unity && !p->is_float && !remapped) memcpy(converted,data,bytes);
++            else for (size_t f=0;f<(size_t)p->frames;++f) for (int c=0;c<p->channels;++c) {
++                int target=remapped ? remap[c] : c;
++                size_t from=f*(size_t)p->channels+(size_t)c, to=f*(size_t)p->channels+(size_t)target;
++                if (p->is_float) { float v; memcpy(&v,(const char *)data+from*4,4); v*=gain[c]; memcpy(converted+to*4,&v,4); }
++                else { int16_t v; memcpy(&v,(const char *)data+from*2,2); if (gain[c]!=1.0f) v=(int16_t)((float)v*gain[c]); memcpy(converted+to*2,&v,2); }
++            }
++            __atomic_fetch_add(unity ? &lean_unity_buffers : &lean_scaled_buffers,1,__ATOMIC_RELAXED);
++        } else
+         for (size_t f=0;f<(size_t)p->frames;++f) for (int c=0;c<p->channels;++c) {
+             int target=p->channels==8 && !p->std_layout ? remap[c] : c;
+             size_t from=f*(size_t)p->channels+(size_t)c, to=f*(size_t)p->channels+(size_t)target;
+diff --git a/src/runtime_kernel.c b/src/runtime_kernel.c
+index 861010d..7b092d0 100644
+--- a/src/runtime_kernel.c
++++ b/src/runtime_kernel.c
+@@ -105,6 +105,13 @@ void runtime_sleep_stats(uint64_t *calls, uint64_t *ns) {
+ }
+ static int sleep_ns(uint64_t ns) {
+     struct timespec t={.tv_sec=(time_t)(ns/1000000000),.tv_nsec=(long)(ns%1000000000)}, a, b;
++    if (__builtin_expect(runtime_nostats_all(),0) && !runtime_wait_profiling()) {
++        /* DS3 port (0378): BB_NOSTATS_ALL=1, audit #26: the same sleep without its accounting (two clock reads and
++         * two shared atomics per guest sleep, for the frame stats' line). */
++        int result=0;
++        while (nanosleep(&t,&t)) if (errno!=EINTR) { result=errno; break; }
++        return result;
++    }
+     clock_gettime(CLOCK_MONOTONIC,&a);
+     int result=0;
+     while (nanosleep(&t,&t)) if (errno!=EINTR) { result=errno; break; }
+diff --git a/src/runtime_mutex.c b/src/runtime_mutex.c
+index e079f19..2ca5eee 100644
+--- a/src/runtime_mutex.c
++++ b/src/runtime_mutex.c
+@@ -4,6 +4,21 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++/* DS3 port (0378): BB_NOSTATS_ALL=1 (default off), audit #19, #26, #28: every statistic the runtime keeps on a hot
++ * path for a report nobody reads in play: the guest lock counters (BB_LOCK_NOSTATS), the guest sleeps' two clock
++ * reads and two shared atomics per sleep (runtime_kernel.c, the frame stats' "Guest sleeps per frame"), and the
++ * audio HLE's bit-exact lean paths (BB_AUDIO_LEAN, runtime_audio.c). Read once, on its own cache line. */
++static int nostats_all_flag __attribute__((aligned(64))) = -1;
++int runtime_nostats_all(void) {
++    int v = __atomic_load_n(&nostats_all_flag, __ATOMIC_RELAXED);
++    if (__builtin_expect(v >= 0, 1)) return v;
++    const char *e = getenv("BB_NOSTATS_ALL");
++    v = e && e[0] == '1' && !e[1];
++    if (v) printf("Runtime: statistics off (BB_NOSTATS_ALL=1: guest lock counters as BB_LOCK_NOSTATS=1, no guest sleep "
++                  "accounting, audio lean paths as BB_AUDIO_LEAN=1)\n");
++    __atomic_store_n(&nostats_all_flag, v, __ATOMIC_RELAXED);
++    return v;
++}
+ #ifndef _WIN32
+ #include <pthread.h>
+ #include <errno.h>
+@@ -22,6 +37,7 @@ static int lock_nostats(void) {
+     const char *e = getenv("BB_LOCK_NOSTATS");
+     v = e && e[0] == '1' && !e[1];
+     if (v) printf("Runtime: guest lock statistics off (BB_LOCK_NOSTATS=1: no shared counter writes per lock, wait or wakeup)\n");
++    else if (runtime_nostats_all()) v = 1; /* DS3 port (0378): BB_NOSTATS_ALL=1 said it */
+     __atomic_store_n(&lock_nostats_flag, v, __ATOMIC_RELAXED);
+     return v;
+ }
+@@ -264,7 +280,7 @@ static ABI int32_t cond_timedwait(GuestCond **cond, GuestMutex **mutex, uint32_t
+ /* DS3 port (0241): with BB_COND_FAST=1, true when nobody waits on c (the signal or broadcast is then a no-op). */
+ static int cond_nobody_waits(GuestCond *c) {
+     if (!cond_fast() || __atomic_load_n(&c->waiters, __ATOMIC_SEQ_CST)) return 0;
+-    __atomic_fetch_add(&wakeups_skipped, 1, __ATOMIC_RELAXED);
++    if (!lock_nostats()) __atomic_fetch_add(&wakeups_skipped, 1, __ATOMIC_RELAXED); /* DS3 port (0378): audit #19 */
+     return 1;
+ }
+ static ABI int32_t cond_signal(GuestCond **cond) {
+@@ -343,8 +359,9 @@ void runtime_mutex_report(void) {
+     if (lock_nostats()) printf("Runtime: lock, unlock, wait and wakeup counts not kept (BB_LOCK_NOSTATS=1)\n");
+     printf("Runtime: mutexes created=%zu, locks=%zu, unlocks=%zu\n", created, locks, unlocks);
+     printf("Runtime: condition variables created=%zu, waits=%zu, wakeups=%zu", conds, waits, wakeups);
+-    if (cond_fast()) printf(", %zu of them with nobody waiting (no syscall, BB_COND_FAST=1)",
+-                            __atomic_load_n(&wakeups_skipped, __ATOMIC_RELAXED));
++    if (cond_fast() && lock_nostats()) printf(", those with nobody waiting not counted (BB_COND_FAST=1)");
++    else if (cond_fast()) printf(", %zu of them with nobody waiting (no syscall, BB_COND_FAST=1)",
++                                 __atomic_load_n(&wakeups_skipped, __ATOMIC_RELAXED));
+     printf("\n");
+ }
+ /* DS3 port (0241): signals and broadcasts BB_COND_FAST skipped so far (tests, diagnostics). */

@@ -1,0 +1,1528 @@
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index 0c92bd5..93f3e67 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -115,6 +115,8 @@ add_host_shader(ds3_fsr1.comp ds3_rcas_dn_f_comp SAMPLE_RCAS=1 USE_HALF=0 RCAS_D
+ # DS3 port (0204): the temporal upscaler's camera motion vectors (vk_ds3_temporal.cpp) and their debug view.
+ add_host_shader(ds3_motion.comp ds3_motion_comp)
+ add_host_shader(ds3_motion.comp ds3_motion_debug_comp DEBUG_VIEW=1)
++# DS3 port (0206): GSR 2's upscale pass writing an R8G8B8A8 output with the input's alpha (the view stretch).
++add_host_shader(gsr2_upscale.comp gsr2_upscale_ds3_comp DS3_OUTPUT=1)
+ add_host_shader(post_process.frag post_process_frag)
+ add_host_shader(camera_motion.comp camera_motion_comp)
+ add_host_shader(upscale_merge.comp upscale_merge_comp)
+diff --git a/gpu/shadps4/video_core/host_shaders/gsr2_upscale.comp b/gpu/shadps4/video_core/host_shaders/gsr2_upscale.comp
+index 42eb9cd..15c3a7d 100644
+--- a/gpu/shadps4/video_core/host_shaders/gsr2_upscale.comp
++++ b/gpu/shadps4/video_core/host_shaders/gsr2_upscale.comp
+@@ -14,6 +14,9 @@
+ // YCoCg fetch), alpha 1 in the output, the history read back with a Catmull-Rom filter
+ // (historyFilter 1; 0 = upstream's single bilinear fetch, which softens a little more every frame).
+ // The filter itself is upstream's.
++// DS3 port (0206): DS3_OUTPUT (Dark Souls III's view stretch, vk_ds3_temporal.h): the output is R8G8B8A8 (the
++// game's back buffer, or the input of RCAS) and keeps the colour input's alpha (binding 5: bilinear at the output
++// pixel's centre, as FSR 1's EASU keeps it); the history stays RGBA16F.
+ 
+ float FastLanczos(float base)
+ {
+@@ -40,7 +43,12 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+ layout(binding = 0) uniform sampler2D PrevHistoryOutput;
+ layout(binding = 1) uniform sampler2D MotionDepthClipAlphaBuffer;
+ layout(binding = 2) uniform usampler2D YCoCgColor;
++#ifdef DS3_OUTPUT
++layout(binding = 3, rgba8) uniform writeonly image2D SceneColorOutput;
++layout(binding = 5) uniform sampler2D InputColor;
++#else
+ layout(binding = 3, rgba16f) uniform writeonly image2D SceneColorOutput;
++#endif
+ layout(binding = 4, rgba16f) uniform writeonly image2D HistoryOutput;
+ 
+ layout(push_constant) uniform Params
+@@ -353,6 +361,12 @@ void main()
+ 
+     if (ColorMax > 4000.0f) scale = ColorMax;
+     Upsampledcw.xyz = Upsampledcw.xyz * scale;
++#ifdef DS3_OUTPUT
++    const float input_alpha =
++        textureLod(InputColor, Hruv * InputInfoViewportSize / vec2(textureSize(InputColor, 0)), 0.0).a;
++    imageStore(SceneColorOutput, ivec2(gl_GlobalInvocationID.xy), vec4(Upsampledcw.xyz, input_alpha));
++#else
+     imageStore(SceneColorOutput, ivec2(gl_GlobalInvocationID.xy), vec4(Upsampledcw.xyz, 1.0));
++#endif
+ 
+ }
+\ No newline at end of file
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
+index b6fd588..254be15 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
+@@ -13,6 +13,7 @@
+ #include "video_core/host_shaders/ds3_motion_debug_comp.h"
+ #include "video_core/renderer_vulkan/motion_history.h"
+ #include "video_core/renderer_vulkan/vk_ds3_temporal.h"
++#include "video_core/renderer_vulkan/vk_gsr2.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_platform.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+@@ -38,16 +39,6 @@ struct DebugPush {
+ };
+ static_assert(sizeof(DebugPush) == 32);
+ 
+-/// DS3_TEMPORAL_RESET_M: a camera jump (world units, metres) that is a cut, not motion.
+-float ResetDistance() {
+-    static const float distance = [] {
+-        const char* env = std::getenv("DS3_TEMPORAL_RESET_M");
+-        const float value = env && env[0] ? float(std::atof(env)) : 2.0f;
+-        return value > 0.0f ? value : 2.0f;
+-    }();
+-    return distance;
+-}
+-
+ /// Limits a kind of repeated line: the first 24, then every 64th.
+ bool Allow(u32& count) {
+     ++count;
+@@ -291,6 +282,15 @@ u32 Ds3Temporal::DebugMode() noexcept {
+     return mode;
+ }
+ 
++float Ds3Temporal::ResetDistance() noexcept {
++    static const float distance = [] {
++        const char* env = std::getenv("DS3_TEMPORAL_RESET_M");
++        const float value = env && env[0] ? float(std::atof(env)) : 2.0f;
++        return value > 0.0f ? value : 2.0f;
++    }();
++    return distance;
++}
++
+ bool Ds3Temporal::CameraLog() noexcept {
+     static const bool on = [] {
+         const char* env = std::getenv("DS3_CAMERA_LOG");
+@@ -472,6 +472,14 @@ bool Ds3Temporal::MakeMotionPipeline() {
+     if (motion_failed) {
+         return false;
+     }
++    // 0206: the vectors' format as a storage image (optional in Vulkan: shaderStorageImageExtendedFormats).
++    if (!instance.IsFormatSupported(vk::Format::eR16G16Sfloat, vk::FormatFeatureFlagBits2::eStorageImage |
++                                                                   vk::FormatFeatureFlagBits2::eSampledImage)) {
++        motion_failed = true;
++        std::printf("Temporal motion: this GPU cannot write R16G16Sfloat storage images: no motion vectors, no "
++                    "temporal upscaling this session\n");
++        return false;
++    }
+     static constexpr std::array types{vk::DescriptorType::eSampledImage, vk::DescriptorType::eStorageImage};
+     if (MakeLayouts(device, types, sizeof(MotionPush), motion_set_layout, motion_layout)) {
+         motion_pipeline = MakeCompute(device, DS3_MOTION_COMP, *motion_layout, "ds3_motion.comp");
+@@ -488,6 +496,87 @@ bool Ds3Temporal::Ready(bool debug) {
+     return MakeMotionPipeline() && (!debug || MakeDebugPipeline());
+ }
+ 
++bool Ds3Temporal::Gsr2Ready() {
++    if (!MakeMotionPipeline() || gsr2_failed) {
++        return false;
++    }
++    if (gsr2) {
++        return true;
++    }
++    // GSR 2's images: its intermediates (RGBA16F, R32UI) and history (RGBA16F, linear), the RGBA8 output.
++    const struct {
++        vk::Format format;
++        vk::FormatFeatureFlags2 features;
++    } needs[] = {
++        {vk::Format::eR16G16B16A16Sfloat, vk::FormatFeatureFlagBits2::eStorageImage |
++                                              vk::FormatFeatureFlagBits2::eSampledImage |
++                                              vk::FormatFeatureFlagBits2::eSampledImageFilterLinear},
++        {vk::Format::eR32Uint, vk::FormatFeatureFlagBits2::eStorageImage | vk::FormatFeatureFlagBits2::eSampledImage},
++        {vk::Format::eR8G8B8A8Unorm, vk::FormatFeatureFlagBits2::eStorageImage},
++    };
++    for (const auto& need : needs) {
++        if (!instance.IsFormatSupported(need.format, need.features)) {
++            gsr2_failed = true;
++            std::printf("View upscale: GSR 2 needs %s as a storage image this GPU lacks: FSR 1 instead this "
++                        "session\n",
++                        vk::to_string(need.format).c_str());
++            return false;
++        }
++    }
++    gsr2 = std::make_unique<GsrUpscaler>(instance, scheduler, true);
++    if (!gsr2->Ready()) {
++        gsr2_failed = true;
++        std::printf("View upscale: GSR 2's pipelines could not be made: FSR 1 instead this session\n");
++        return false;
++    }
++    std::printf("View upscale: GSR 2 ready (2-pass compute: convert at the view's size, upscale to the output; "
++                "RGBA8 output with the input's alpha, RGBA16F history)\n");
++    return true;
++}
++
++bool Ds3Temporal::RecordGsr2(vk::ImageView color, vk::ImageView depth, u32 w, u32 h, vk::ImageView output,
++                             vk::Image output_image, u32 ow, u32 oh, const Reprojection& r, bool reset) {
++    if (!Gsr2Ready() || !motion_image || motion_w != w || motion_h != h || !color || !depth || !output) {
++        return false;
++    }
++    if (output_image) {
++        // Rewritten whole: its last use (the previous frame's RCAS read) only has to be over.
++        scheduler.Record([output_image](vk::CommandBuffer cmd) {
++            const vk::ImageMemoryBarrier2 barrier{
++                .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
++                .srcAccessMask = vk::AccessFlagBits2::eNone,
++                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
++                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
++                .oldLayout = vk::ImageLayout::eUndefined,
++                .newLayout = vk::ImageLayout::eGeneral,
++                .image = output_image,
++                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
++            };
++            cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
++        });
++    }
++    // DS3_JITTER_SIGN=-1 (tests): the jitter with the other sign (GSR's convention is the viewport's shift).
++    static const float sign = [] {
++        const char* env = std::getenv("DS3_JITTER_SIGN");
++        return env && std::strcmp(env, "-1") == 0 ? -1.0f : 1.0f;
++    }();
++    return gsr2->RecordScheduled({
++        .cmdbuf = {},
++        .color = color,
++        .depth = depth,
++        .motion = *motion_view,
++        .output = output,
++        .render_width = w,
++        .render_height = h,
++        .output_width = ow,
++        .output_height = oh,
++        .jitter = {sign * jitter[0], sign * jitter[1]},
++        .vertical_fov = r.vertical_fov,
++        .camera_still = r.still,
++        .reset = reset,
++    });
++}
++
+ bool Ds3Temporal::MakeDebugPipeline() {
+     if (debug_pipeline) {
+         return true;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
+index ff1996c..701e012 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
+@@ -43,6 +43,17 @@
+ // particles; not shadows, the UI, full-screen passes, nor the half-size particles (another depth). The motion
+ // pass takes it out of its vectors. "Temporal jitter:" lines on each change; DS3_JITTER_LOG=1: every 300 frames
+ // the draws per frame by kind (G-buffer, blended, other jittered; full-screen and half-size not jittered).
++//
++// DS3 port (0206): GSR 2 (Qualcomm Snapdragon Game Super Resolution 2, BSD-3: vk_gsr2.h, its 2-pass compute
++// variant) at the view stretch, DS3_UPSCALER=temporal (opt-in; the CTRL menu's "Temporal (GSR 2)"): convert reads
++// the view's copy (the finished LDR frame, as Bloodborne's RunScaled gives it), the scene depth and this class's
++// motion; upscale writes the back buffer as an R8G8B8A8 storage image (gsr2_upscale.comp DS3_OUTPUT, the input's
++// alpha kept; the history stays RGBA16F), or the RCAS input when the sharpness is above 0 (0200's RCAS then writes
++// the back buffer). Its commands go through Scheduler::Record (GsrUpscaler::RecordScheduled), as FSR 1's do. The
++// rasterizer resets the history (a camera jump over DS3_TEMPORAL_RESET_M, another field of view or viewport, no
++// previous camera, a frame before without GSR 2's upscale, another view size) and falls back to FSR 1 for a
++// frame without what GSR 2 needs (the camera, the scene depth), and for the session when a pipeline or a format
++// is missing. DS3_JITTER_SIGN=-1 (tests) gives GSR 2 the jitter with the other sign.
+ 
+ #pragma once
+ 
+@@ -58,6 +69,7 @@ namespace Vulkan {
+ 
+ class Instance;
+ class Scheduler;
++class GsrUpscaler;
+ 
+ /// One frame's camera as a G-buffer vertex shader reads it (buffer 2), with its pass's viewport.
+ struct Ds3Camera {
+@@ -85,6 +97,24 @@ public:
+     /// driver refused one (said once).
+     bool Ready(bool debug);
+ 
++    /// DS3_TEMPORAL_RESET_M (2): a camera jump between two frames that is a cut, not motion (world units).
++    [[nodiscard]] static float ResetDistance() noexcept;
++
++    struct Reprojection; // below
++
++    /// 0206: the motion pass's and GSR 2's pipelines and formats (made and checked at the first call): false
++    /// when one is missing (said once); then the temporal upscaler cannot run this session (Broken).
++    bool Gsr2Ready();
++    [[nodiscard]] bool Broken() const noexcept {
++        return motion_failed || gsr2_failed;
++    }
++    /// 0206: records GSR 2 (Scheduler::Record) from `color` (the view's copy, w x h, General), `depth` (the scene
++    /// depth's depth-aspect view, General) and this frame's motion (RecordMotion before) into `output` (an ow x oh
++    /// R8G8B8A8 storage view in General: the back buffer, whose barrier the caller made, or `output_image`, which
++    /// this makes ready for the write). `reset`: the history starts over.
++    bool RecordGsr2(vk::ImageView color, vk::ImageView depth, u32 w, u32 h, vk::ImageView output,
++                    vk::Image output_image, u32 ow, u32 oh, const Reprojection& reprojection, bool reset);
++
+     /// A G-buffer draw's camera: the frame's first one is the frame's camera (DS3_CAMERA_LOG: later ones that
+     /// differ are counted).
+     void NoteCamera(const Ds3Camera& camera);
+@@ -195,6 +225,10 @@ private:
+     bool jitter_on = false;
+     std::array<float, 2> jitter{}, previous_jitter{};
+     u32 jitter_index = 0, jitter_phases = 0;
++
++    // 0206: GSR 2 (RGBA8 output with the input's alpha).
++    std::unique_ptr<GsrUpscaler> gsr2;
++    bool gsr2_failed = false;
+ };
+ 
+ } // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.cpp
+index 97995ac..0b59e69 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.cpp
+@@ -36,6 +36,31 @@ bool EnvOff(const char* name) {
+     const char* value = std::getenv(name);
+     return value && value[0] == '0';
+ }
++
++/// DS3 port (0206): one pass's descriptors and constants: `input` sampled (in `input_layout`), `output` a
++/// storage view (Record's push, shared with RecordRcas).
++void PushPass(vk::CommandBuffer cmd, vk::PipelineLayout layout, vk::Sampler sampler, vk::ImageView input,
++              vk::ImageLayout input_layout, vk::ImageView output, const Constants& constants) {
++    const vk::DescriptorImageInfo input_info{.imageView = input, .imageLayout = input_layout};
++    const vk::DescriptorImageInfo output_info{.imageView = output, .imageLayout = vk::ImageLayout::eGeneral};
++    const vk::DescriptorImageInfo sampler_info{.sampler = sampler};
++    const std::array<vk::WriteDescriptorSet, 3> writes{{
++        {.dstBinding = 0,
++         .descriptorCount = 1,
++         .descriptorType = vk::DescriptorType::eSampledImage,
++         .pImageInfo = &input_info},
++        {.dstBinding = 1,
++         .descriptorCount = 1,
++         .descriptorType = vk::DescriptorType::eStorageImage,
++         .pImageInfo = &output_info},
++        {.dstBinding = 2,
++         .descriptorCount = 1,
++         .descriptorType = vk::DescriptorType::eSampler,
++         .pImageInfo = &sampler_info},
++    }};
++    cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
++    cmd.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(Constants), &constants);
++}
+ } // namespace
+ 
+ Ds3Upscaler::Ds3Upscaler(const Instance& instance_, Scheduler& scheduler_)
+@@ -238,4 +263,36 @@ void Ds3Upscaler::Record(vk::ImageView source, u32 w, u32 h, vk::ImageView targe
+     });
+ }
+ 
++Ds3Upscaler::Output Ds3Upscaler::Intermediate(u32 width, u32 height) {
++    EnsureIntermediate(width, height);
++    return {static_cast<vk::Image>(intermediate), *intermediate_view};
++}
++
++void Ds3Upscaler::RecordRcas(vk::ImageView target, u32 ow, u32 oh, float stops) {
++    EnsureIntermediate(ow, oh);
++    Constants constants{};
++    FsrRcasCon(constants.con0.data(), std::max(stops, 0.0f));
++    constants.size = {ow, oh, ow, oh};
++    const u32 groups_x = (ow + 15) / 16, groups_y = (oh + 15) / 16;
++    scheduler.Record([rcas = *rcas, layout = *pipeline_layout, sampler = *sampler,
++                      mid = static_cast<vk::Image>(intermediate), mid_view = *intermediate_view, target,
++                      constants, groups_x, groups_y](vk::CommandBuffer cmd) {
++        // Written by GSR 2's upscale pass (General): read by RCAS.
++        const vk::ImageMemoryBarrier2 to_read{
++            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
++            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
++            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
++            .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
++            .oldLayout = vk::ImageLayout::eGeneral,
++            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
++            .image = mid,
++            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
++        };
++        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_read});
++        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, rcas);
++        PushPass(cmd, layout, sampler, mid_view, vk::ImageLayout::eShaderReadOnlyOptimal, target, constants);
++        cmd.dispatch(groups_x, groups_y, 1);
++    });
++}
++
+ } // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.h
+index 73d84cd..8a01851 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.h
+@@ -43,6 +43,16 @@ public:
+     /// for compute shader writes). `stops`: RcasStops. After it, the target was written by compute shaders.
+     void Record(vk::ImageView source, u32 w, u32 h, vk::ImageView target, u32 ow, u32 oh, float stops);
+ 
++    /// DS3 port (0206): the temporal upscaler's sharpening. The output-size RGBA8 image RCAS reads (EASU's output
++    /// otherwise), made if needed: GSR 2 writes it (General) when RCAS follows.
++    struct Output {
++        vk::Image image{};
++        vk::ImageView view{};
++    };
++    Output Intermediate(u32 width, u32 height);
++    /// RCAS alone, from the intermediate (written by compute shaders, in General) over `target` (as Record's).
++    void RecordRcas(vk::ImageView target, u32 ow, u32 oh, float stops);
++
+ private:
+     void EnsureIntermediate(u32 width, u32 height);
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp
+index b858492..6877962 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp
+@@ -7,10 +7,13 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <initializer_list>
++#include <span>
+ #include <utility>
+ 
+ #include "video_core/host_shaders/gsr2_convert_comp.h"
+ #include "video_core/host_shaders/gsr2_upscale_comp.h"
++#include "video_core/host_shaders/gsr2_upscale_ds3_comp.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_platform.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+@@ -46,6 +49,7 @@ struct GsrUpscaler::Impl {
+     const Instance& instance;
+     Scheduler& scheduler;
+     vk::Device device;
++    const bool ds3_output; ///< DS3 port (0206): RGBA8 output with the input's alpha; checked pipelines
+ 
+     vk::UniqueDescriptorSetLayout convert_layout, upscale_layout;
+     vk::UniquePipelineLayout convert_pipeline_layout, upscale_pipeline_layout;
+@@ -93,8 +97,9 @@ struct GsrUpscaler::Impl {
+     u32 samples = 0;
+     std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
+ 
+-    Impl(const Instance& instance_, Scheduler& scheduler_)
+-        : instance{instance_}, scheduler{scheduler_}, device{instance_.GetDevice()} {}
++    Impl(const Instance& instance_, Scheduler& scheduler_, bool ds3_output_)
++        : instance{instance_}, scheduler{scheduler_}, device{instance_.GetDevice()},
++          ds3_output{ds3_output_} {}
+ 
+     ~Impl() {
+         if (mdc_image || history_image[0]) {
+@@ -109,20 +114,22 @@ struct GsrUpscaler::Impl {
+         if (pipelines_failed) {
+             return false;
+         }
+-        const auto make_layout = [&](u32 samplers, u32 storages, vk::UniqueDescriptorSetLayout& layout,
++        // DS3 port (0206): the bindings' types in order (the DS3 upscale pass has a sixth, a sampler).
++        const auto make_layout = [&](std::initializer_list<vk::DescriptorType> types,
++                                     vk::UniqueDescriptorSetLayout& layout,
+                                      vk::UniquePipelineLayout& pipeline_layout) {
+-            std::array<vk::DescriptorSetLayoutBinding, 5> bindings{};
+-            for (u32 i = 0; i < samplers + storages; ++i) {
+-                bindings[i] = {.binding = i,
+-                               .descriptorType = i < samplers
+-                                                     ? vk::DescriptorType::eCombinedImageSampler
+-                                                     : vk::DescriptorType::eStorageImage,
+-                               .descriptorCount = 1,
+-                               .stageFlags = vk::ShaderStageFlagBits::eCompute};
++            std::array<vk::DescriptorSetLayoutBinding, 6> bindings{};
++            u32 count = 0;
++            for (const vk::DescriptorType type : types) {
++                bindings[count] = {.binding = count,
++                                   .descriptorType = type,
++                                   .descriptorCount = 1,
++                                   .stageFlags = vk::ShaderStageFlagBits::eCompute};
++                ++count;
+             }
+             layout = Check(device.createDescriptorSetLayoutUnique({
+                 .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+-                .bindingCount = samplers + storages,
++                .bindingCount = count,
+                 .pBindings = bindings.data(),
+             }));
+             const vk::PushConstantRange push{vk::ShaderStageFlagBits::eCompute, 0, sizeof(Params)};
+@@ -133,8 +140,17 @@ struct GsrUpscaler::Impl {
+                 .pPushConstantRanges = &push,
+             }));
+         };
+-        make_layout(3, 2, convert_layout, convert_pipeline_layout);
+-        make_layout(3, 2, upscale_layout, upscale_pipeline_layout);
++        constexpr auto sampled_type = vk::DescriptorType::eCombinedImageSampler;
++        constexpr auto storage_type = vk::DescriptorType::eStorageImage;
++        make_layout({sampled_type, sampled_type, sampled_type, storage_type, storage_type}, convert_layout,
++                    convert_pipeline_layout);
++        if (ds3_output) {
++            make_layout({sampled_type, sampled_type, sampled_type, storage_type, storage_type, sampled_type},
++                        upscale_layout, upscale_pipeline_layout);
++        } else {
++            make_layout({sampled_type, sampled_type, sampled_type, storage_type, storage_type},
++                        upscale_layout, upscale_pipeline_layout);
++        }
+         const auto sampler = [&](vk::Filter filter) {
+             return Check(device.createSamplerUnique({
+                 .magFilter = filter, .minFilter = filter,
+@@ -146,14 +162,43 @@ struct GsrUpscaler::Impl {
+         };
+         nearest = sampler(vk::Filter::eNearest);
+         linear = sampler(vk::Filter::eLinear);
+-        const auto compute = [&](const auto& code, vk::PipelineLayout layout) {
+-            const auto module = CompileSPV(code, device);
+-            auto pipeline = CreateComputePipeline(device, module, layout);
+-            device.destroyShaderModule(module);
+-            return pipeline;
++        const auto compute = [&](std::span<const u32> code, vk::PipelineLayout layout) {
++            if (!ds3_output) {
++                const auto module = CompileSPV(code, device);
++                auto pipeline = CreateComputePipeline(device, module, layout);
++                device.destroyShaderModule(module);
++                return pipeline;
++            }
++            // DS3 port (0206): a refusal falls back to FSR 1 (the caller), not a stop.
++            auto module = device.createShaderModuleUnique({
++                .codeSize = code.size() * sizeof(u32),
++                .pCode = code.data(),
++            });
++            if (module.result != vk::Result::eSuccess) {
++                return vk::UniquePipeline{};
++            }
++            auto pipeline = device.createComputePipelineUnique(
++                {}, vk::ComputePipelineCreateInfo{
++                        .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
++                                  .module = *module.value,
++                                  .pName = "main"},
++                        .layout = layout,
++                    });
++            if (pipeline.result != vk::Result::eSuccess) {
++                return vk::UniquePipeline{};
++            }
++            return std::move(pipeline.value);
+         };
+         convert_pipeline = compute(GSR2_CONVERT_COMP, *convert_pipeline_layout);
+-        upscale_pipeline = compute(GSR2_UPSCALE_COMP, *upscale_pipeline_layout);
++        upscale_pipeline = compute(ds3_output ? std::span<const u32>(GSR2_UPSCALE_DS3_COMP)
++                                              : std::span<const u32>(GSR2_UPSCALE_COMP),
++                                   *upscale_pipeline_layout);
++        if (!convert_pipeline || !upscale_pipeline) {
++            std::printf("Upscaler: GSR 2's %s pipeline could not be made\n",
++                        !convert_pipeline ? "convert" : "upscale");
++            pipelines_failed = true;
++            return false;
++        }
+         if (profile) {
+             pool = Check(device.createQueryPoolUnique({.queryType = vk::QueryType::eTimestamp,
+                                                        .queryCount = kSlices * kQueries}));
+@@ -253,24 +298,102 @@ struct GsrUpscaler::Impl {
+         }
+     }
+ 
+-    bool Record(const Frame& frame) {
++    /// DS3 port (0206): one frame's commands and everything they use, by value (RecordScheduled runs
++    /// them later, on a recording thread). Record and RecordScheduled make it the same way.
++    struct Pass {
++        vk::Pipeline convert, upscale;
++        vk::PipelineLayout convert_layout, upscale_layout;
++        vk::Sampler nearest, linear;
++        vk::Image mdc, ycocg, history_write, history_read;
++        vk::ImageView mdc_view, ycocg_view, history_write_view, history_read_view;
++        vk::ImageView color, depth, motion, output;
++        Params params;
++        u32 render_width, render_height, output_width, output_height;
++        bool clear, ds3_output;
++        vk::QueryPool pool; ///< BB_GSR2_PROFILE, else null
++        u32 query_base;
++    };
++
++    /// The frame's state on this thread (pipelines, images, the profile, the history's turn).
++    bool Prepare(const Frame& frame, Pass& pass) {
+         if (!CreatePipelines()) {
+             return false;
+         }
+         EnsureImages(frame.render_width, frame.render_height, frame.output_width,
+                      frame.output_height);
+-        const auto cmd = frame.cmdbuf;
+         const u32 slice = u32(frames % kSlices);
++        pass.pool = vk::QueryPool{};
++        pass.query_base = slice * kQueries;
+         if (profile) {
+             CollectProfile(slice);
+-            cmd.resetQueryPool(*pool, slice * kQueries, kQueries);
+-            cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *pool, slice * kQueries);
++            pass.pool = *pool;
+         }
+-        const bool clear = frame.reset || fresh;
++        pass.clear = frame.reset || fresh;
++        const auto previous = 1 - current;
++        pass.convert = *convert_pipeline;
++        pass.upscale = *upscale_pipeline;
++        pass.convert_layout = *convert_pipeline_layout;
++        pass.upscale_layout = *upscale_pipeline_layout;
++        pass.nearest = *nearest;
++        pass.linear = *linear;
++        pass.mdc = vk::Image(mdc_image);
++        pass.ycocg = vk::Image(ycocg_image);
++        pass.history_write = vk::Image(history_image[current]);
++        pass.history_read = vk::Image(history_image[previous]);
++        pass.mdc_view = *mdc_view;
++        pass.ycocg_view = *ycocg_view;
++        pass.history_write_view = *history_view[current];
++        pass.history_read_view = *history_view[previous];
++        pass.color = frame.color;
++        pass.depth = frame.depth;
++        pass.motion = frame.motion;
++        pass.output = frame.output;
++        pass.render_width = frame.render_width;
++        pass.render_height = frame.render_height;
++        pass.output_width = frame.output_width;
++        pass.output_height = frame.output_height;
++        pass.ds3_output = ds3_output;
++
++        Params& params = pass.params;
++        params = {};
++        params.render_size[0] = frame.render_width;
++        params.render_size[1] = frame.render_height;
++        params.display_size[0] = frame.output_width;
++        params.display_size[1] = frame.output_height;
++        params.render_size_rcp[0] = 1.0f / float(frame.render_width);
++        params.render_size_rcp[1] = 1.0f / float(frame.render_height);
++        params.display_size_rcp[0] = 1.0f / float(frame.output_width);
++        params.display_size_rcp[1] = 1.0f / float(frame.output_height);
++        params.jitter[0] = frame.jitter[0];
++        params.jitter[1] = frame.jitter[1];
++        params.pre_exposure = 1.0f;
++        // tan(vertical fov / 2) * width / height
++        params.camera_fov_horizontal = std::tan(frame.vertical_fov * 0.5f) *
++                                       float(frame.render_width) / float(frame.render_height);
++        params.min_lerp_contribution = min_lerp;
++        params.same_camera = frame.camera_still || force_nine_tap ? 1u : 0u;
++        params.reset = pass.clear ? 1u : 0u;
++        params.history_filter = history_catmull_rom ? 1u : 0u;
++
++        if (profile) {
++            recorded[slice] = true;
++        }
++        current = previous;
++        fresh = false;
++        ++frames;
++        return true;
++    }
++
++    /// Records a frame's commands (both passes).
++    static void Emit(vk::CommandBuffer cmd, const Pass& p) {
++        if (p.pool) {
++            cmd.resetQueryPool(p.pool, p.query_base, kQueries);
++            cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, p.pool, p.query_base);
++        }
++        const bool clear = p.clear;
+         const auto all = vk::PipelineStageFlagBits2::eAllCommands;
+         const auto compute = vk::PipelineStageFlagBits2::eComputeShader;
+         const auto range = vk::ImageSubresourceRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+-        const auto previous = 1 - current;
+ 
+         // The scene, depth and motion writes, and last frame's history use, before this frame.
+         const vk::MemoryBarrier2 inputs{
+@@ -286,18 +409,18 @@ struct GsrUpscaler::Impl {
+         barriers[0] = {.srcStageMask = all, .srcAccessMask = rw_all, .dstStageMask = compute,
+                        .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                        .oldLayout = vk::ImageLayout::eUndefined, .newLayout = vk::ImageLayout::eGeneral,
+-                       .image = vk::Image(mdc_image), .subresourceRange = range};
++                       .image = p.mdc, .subresourceRange = range};
+         barriers[1] = barriers[0];
+-        barriers[1].image = vk::Image(ycocg_image);
++        barriers[1].image = p.ycocg;
+         // The history written this frame (read two frames ago); the one read keeps its contents
+         // unless this frame starts over (then both are cleared below).
+         barriers[2] = barriers[0];
+         barriers[2].dstAccessMask = rw;
+-        barriers[2].image = vk::Image(history_image[current]);
++        barriers[2].image = p.history_write;
+         barriers[2].oldLayout = clear ? vk::ImageLayout::eUndefined : vk::ImageLayout::eGeneral;
+         barriers[3] = barriers[2];
+         barriers[3].dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead;
+-        barriers[3].image = vk::Image(history_image[previous]);
++        barriers[3].image = p.history_read;
+         if (clear) {
+             // No stale or uninitialized history (NaN would survive a zero weight).
+             for (auto* b : {&barriers[2], &barriers[3]}) {
+@@ -311,47 +434,26 @@ struct GsrUpscaler::Impl {
+                               .pImageMemoryBarriers = barriers.data()});
+         if (clear) {
+             const vk::ClearColorValue zero{std::array<float, 4>{}};
+-            for (u32 i = 0; i < 2; ++i) {
+-                cmd.clearColorImage(vk::Image(history_image[i]), vk::ImageLayout::eTransferDstOptimal,
+-                                    zero, range);
++            for (const vk::Image history : {p.history_write, p.history_read}) {
++                cmd.clearColorImage(history, vk::ImageLayout::eTransferDstOptimal, zero, range);
+             }
+             const std::array<vk::ImageMemoryBarrier2, 2> cleared{{
+                 {.srcStageMask = vk::PipelineStageFlagBits2::eClear,
+                  .srcAccessMask = vk::AccessFlagBits2::eTransferWrite, .dstStageMask = compute,
+                  .dstAccessMask = rw, .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                  .newLayout = vk::ImageLayout::eGeneral,
+-                 .image = vk::Image(history_image[current]), .subresourceRange = range},
++                 .image = p.history_write, .subresourceRange = range},
+                 {.srcStageMask = vk::PipelineStageFlagBits2::eClear,
+                  .srcAccessMask = vk::AccessFlagBits2::eTransferWrite, .dstStageMask = compute,
+                  .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
+                  .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                  .newLayout = vk::ImageLayout::eGeneral,
+-                 .image = vk::Image(history_image[previous]), .subresourceRange = range},
++                 .image = p.history_read, .subresourceRange = range},
+             }};
+             cmd.pipelineBarrier2({.imageMemoryBarrierCount = u32(cleared.size()),
+                                   .pImageMemoryBarriers = cleared.data()});
+         }
+ 
+-        Params params{};
+-        params.render_size[0] = frame.render_width;
+-        params.render_size[1] = frame.render_height;
+-        params.display_size[0] = frame.output_width;
+-        params.display_size[1] = frame.output_height;
+-        params.render_size_rcp[0] = 1.0f / float(frame.render_width);
+-        params.render_size_rcp[1] = 1.0f / float(frame.render_height);
+-        params.display_size_rcp[0] = 1.0f / float(frame.output_width);
+-        params.display_size_rcp[1] = 1.0f / float(frame.output_height);
+-        params.jitter[0] = frame.jitter[0];
+-        params.jitter[1] = frame.jitter[1];
+-        params.pre_exposure = 1.0f;
+-        // tan(vertical fov / 2) * width / height
+-        params.camera_fov_horizontal = std::tan(frame.vertical_fov * 0.5f) *
+-                                       float(frame.render_width) / float(frame.render_height);
+-        params.min_lerp_contribution = min_lerp;
+-        params.same_camera = frame.camera_still || force_nine_tap ? 1u : 0u;
+-        params.reset = clear ? 1u : 0u;
+-        params.history_filter = history_catmull_rom ? 1u : 0u;
+-
+         const auto image = [](vk::Sampler sampler, vk::ImageView view) {
+             return vk::DescriptorImageInfo{.sampler = sampler, .imageView = view,
+                                            .imageLayout = vk::ImageLayout::eGeneral};
+@@ -365,21 +467,20 @@ struct GsrUpscaler::Impl {
+ 
+         {
+             const std::array<vk::DescriptorImageInfo, 5> infos{
+-                image(*nearest, frame.color), image(*nearest, frame.depth),
+-                image(*nearest, frame.motion), image({}, *mdc_view), image({}, *ycocg_view)};
++                image(p.nearest, p.color), image(p.nearest, p.depth),
++                image(p.nearest, p.motion), image({}, p.mdc_view), image({}, p.ycocg_view)};
+             const std::array<vk::WriteDescriptorSet, 5> writes{
+                 write(0, sampled, &infos[0]), write(1, sampled, &infos[1]),
+                 write(2, sampled, &infos[2]), write(3, storage, &infos[3]),
+                 write(4, storage, &infos[4])};
+-            cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *convert_pipeline);
+-            cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *convert_pipeline_layout, 0,
+-                                     writes);
+-            cmd.pushConstants(*convert_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
+-                              sizeof(params), &params);
+-            cmd.dispatch((frame.render_width + 7) / 8, (frame.render_height + 7) / 8, 1);
++            cmd.bindPipeline(vk::PipelineBindPoint::eCompute, p.convert);
++            cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, p.convert_layout, 0, writes);
++            cmd.pushConstants(p.convert_layout, vk::ShaderStageFlagBits::eCompute, 0,
++                              sizeof(p.params), &p.params);
++            cmd.dispatch((p.render_width + 7) / 8, (p.render_height + 7) / 8, 1);
+         }
+-        if (profile) {
+-            cmd.writeTimestamp2(all, *pool, slice * kQueries + 1);
++        if (p.pool) {
++            cmd.writeTimestamp2(all, p.pool, p.query_base + 1);
+         }
+         const vk::MemoryBarrier2 converted{
+             .srcStageMask = compute,
+@@ -389,34 +490,49 @@ struct GsrUpscaler::Impl {
+         };
+         cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &converted});
+         {
+-            const std::array<vk::DescriptorImageInfo, 5> infos{
+-                image(*linear, *history_view[previous]), image(*linear, *mdc_view),
+-                image(*nearest, *ycocg_view), image({}, frame.output),
+-                image({}, *history_view[current])};
+-            const std::array<vk::WriteDescriptorSet, 5> writes{
++            // (DS3 port, 0206: binding 5, the colour input's alpha for an RGBA8 output.)
++            const std::array<vk::DescriptorImageInfo, 6> infos{
++                image(p.linear, p.history_read_view), image(p.linear, p.mdc_view),
++                image(p.nearest, p.ycocg_view), image({}, p.output),
++                image({}, p.history_write_view), image(p.linear, p.color)};
++            const std::array<vk::WriteDescriptorSet, 6> writes{
+                 write(0, sampled, &infos[0]), write(1, sampled, &infos[1]),
+                 write(2, sampled, &infos[2]), write(3, storage, &infos[3]),
+-                write(4, storage, &infos[4])};
+-            cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *upscale_pipeline);
+-            cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *upscale_pipeline_layout, 0,
+-                                     writes);
+-            cmd.pushConstants(*upscale_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
+-                              sizeof(params), &params);
+-            cmd.dispatch((frame.output_width + 7) / 8, (frame.output_height + 7) / 8, 1);
++                write(4, storage, &infos[4]), write(5, sampled, &infos[5])};
++            cmd.bindPipeline(vk::PipelineBindPoint::eCompute, p.upscale);
++            cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, p.upscale_layout, 0,
++                                     vk::ArrayProxy<const vk::WriteDescriptorSet>(
++                                         p.ds3_output ? 6u : 5u, writes.data()));
++            cmd.pushConstants(p.upscale_layout, vk::ShaderStageFlagBits::eCompute, 0,
++                              sizeof(p.params), &p.params);
++            cmd.dispatch((p.output_width + 7) / 8, (p.output_height + 7) / 8, 1);
+         }
+-        if (profile) {
+-            cmd.writeTimestamp2(all, *pool, slice * kQueries + 2);
+-            recorded[slice] = true;
++        if (p.pool) {
++            cmd.writeTimestamp2(all, p.pool, p.query_base + 2);
+         }
+-        current = previous;
+-        fresh = false;
+-        ++frames;
++    }
++
++    bool Record(const Frame& frame) {
++        Pass pass{};
++        if (!Prepare(frame, pass)) {
++            return false;
++        }
++        Emit(frame.cmdbuf, pass);
++        return true;
++    }
++
++    bool RecordScheduled(const Frame& frame) {
++        Pass pass{};
++        if (!Prepare(frame, pass)) {
++            return false;
++        }
++        scheduler.Record([pass](vk::CommandBuffer cmd) { Emit(cmd, pass); });
+         return true;
+     }
+ };
+ 
+-GsrUpscaler::GsrUpscaler(const Instance& instance, Scheduler& scheduler)
+-    : impl{std::make_unique<Impl>(instance, scheduler)} {}
++GsrUpscaler::GsrUpscaler(const Instance& instance, Scheduler& scheduler, bool ds3_output)
++    : impl{std::make_unique<Impl>(instance, scheduler, ds3_output)} {}
+ 
+ GsrUpscaler::~GsrUpscaler() = default;
+ 
+@@ -424,4 +540,12 @@ bool GsrUpscaler::Record(const Frame& frame) {
+     return impl->Record(frame);
+ }
+ 
++bool GsrUpscaler::RecordScheduled(const Frame& frame) {
++    return impl->RecordScheduled(frame);
++}
++
++bool GsrUpscaler::Ready() {
++    return impl->CreatePipelines();
++}
++
+ } // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.h b/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.h
+index 55e881e..9d98f2c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.h
+@@ -20,7 +20,10 @@ class Scheduler;
+ 
+ class GsrUpscaler {
+ public:
+-    GsrUpscaler(const Instance& instance, Scheduler& scheduler);
++    /// DS3 port (0206): `ds3_output`: Dark Souls III's view stretch (vk_ds3_temporal.h): the upscale pass writes
++    /// an R8G8B8A8 output (the game's back buffer, or RCAS's input) with the colour input's alpha
++    /// (gsr2_upscale.comp DS3_OUTPUT), and its pipelines are made with their results checked (Ready).
++    GsrUpscaler(const Instance& instance, Scheduler& scheduler, bool ds3_output = false);
+     ~GsrUpscaler();
+ 
+     struct Frame {
+@@ -37,6 +40,11 @@ public:
+     /// Records both passes into `frame.cmdbuf`; the output stays in General. False when the
+     /// pipelines cannot be made.
+     bool Record(const Frame& frame);
++    /// DS3 port (0206): as Record, the commands through Scheduler::Record (in order with the caller's
++    /// other recorded commands; frame.cmdbuf is not used).
++    bool RecordScheduled(const Frame& frame);
++    /// DS3 port (0206): makes the pipelines now; false when they cannot be made.
++    bool Ready();
+ 
+ private:
+     struct Impl;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index ba327f2..170c786 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -7829,8 +7829,12 @@ void Rasterizer::Ds3StretchView(const char* why) {
+     if (!ds3_upscale.read) {
+         Ds3UpscaleFollow(); // the start's choice (later: Ds3ViewFrameEnd)
+     }
+-    bool spatial = ds3_upscale.spatial;
+-    // (0204: also what DS3_MOTION_DEBUG's view needs, scaled by FSR 1.)
++    // DS3 port (0206): DS3_UPSCALER=temporal: GSR 2 (below; vk_ds3_temporal.h), FSR 1 for a frame it
++    // cannot do and for the session when it cannot run at all.
++    const bool temporal_wanted =
++        ds3_upscale.mode == Ds3UpscaleMode::Temporal && !ds3_temporal_broken;
++    bool spatial = ds3_upscale.mode != Ds3UpscaleMode::Off;
++    // (0204: also what DS3_MOTION_DEBUG's view needs, scaled by FSR 1; 0206: what GSR 2 writes.)
+     const bool storage_target =
+         format == vk::Format::eR8G8B8A8Unorm && (image->usage_flags & vk::ImageUsageFlagBits::eStorage) &&
+         instance.IsFormatSupported(format, vk::FormatFeatureFlagBits2::eStorageImage |
+@@ -7882,21 +7886,65 @@ void Rasterizer::Ds3StretchView(const char* why) {
+     // DS3 port (0204): DS3_MOTION_DEBUG: the motion vectors' debug view (vk_ds3_temporal.h) instead of
+     // the view, scaled by FSR 1 EASU (+ RCAS), whatever the upscaler choice; without its inputs (the
+     // camera, the scene depth) the frame is stretched as chosen.
++    // 0206: GSR 2 needs the same (and its own pipelines): without them FSR 1 does the frame.
+     Ds3MotionInputs motion{};
+-    bool debug = false;
+-    if (Ds3Temporal::DebugMode() && storage_target && temp->view) {
+-        const char* problem = Ds3PrepareMotion(w, h, motion);
++    bool debug = false, temporal = false;
++    if ((Ds3Temporal::DebugMode() || temporal_wanted) && storage_target && temp->view) {
++        const bool debug_mode = Ds3Temporal::DebugMode() != 0;
++        const char* problem = Ds3PrepareMotion(w, h, motion, temporal_wanted && !debug_mode);
++        if (!problem && temporal_wanted && !debug_mode && ds3_temporal_next == ds3_frame + 1) {
++            problem = "a second view stretch in this frame";
++        }
++        if (ds3_temporal && ds3_temporal->Broken() && temporal_wanted) {
++            ds3_temporal_broken = true;
++            std::printf("View upscale: GSR 2 cannot run here (see above): FSR 1 instead for the rest of the "
++                        "session\n");
++            BbOverlay::SetUpscalerLabel("FSR 1 (no GSR 2)");
++            Ds3TemporalAa(false);
++        }
+         static const char* last = "";
+         static u32 lines = 0;
+         if (problem != last && (++lines <= 40 || lines % 100 == 0)) {
+-            if (problem) {
+-                std::printf("Temporal motion: no debug view this frame: %s\n", problem);
++            if (debug_mode) {
++                if (problem) {
++                    std::printf("Temporal motion: no debug view this frame: %s\n", problem);
++                } else {
++                    std::printf("Temporal motion: the debug view is made%s\n", last[0] ? " again" : "");
++                }
++            } else if (problem) {
++                std::printf("View upscale: GSR 2 not this frame (%s): FSR 1 instead\n", problem);
+             } else {
+-                std::printf("Temporal motion: the debug view is made%s\n", last[0] ? " again" : "");
++                std::printf("View upscale: GSR 2 upscales%s\n", last[0] ? " again" : "");
+             }
+         }
+         last = problem;
+-        debug = !problem;
++        debug = !problem && debug_mode;
++        temporal = !problem && temporal_wanted && !debug_mode;
++        if (temporal_wanted && !temporal && !debug_mode) {
++            ++ds3_counts.temporal_fallbacks;
++        }
++    } else if (temporal_wanted) {
++        ++ds3_counts.temporal_fallbacks; // (the target or the copy: said above)
++    }
++    // 0206: GSR 2's history starts over after anything that breaks it.
++    bool reset = false;
++    if (temporal) {
++        const auto& r = motion.reprojection;
++        const char* why = !r.previous                                   ? "no previous camera"
++                          : ds3_temporal_next != ds3_frame              ? "the frame before was not upscaled by GSR 2"
++                          : ds3_temporal_size != std::array<u32, 2>{w, h} ? "another view size"
++                          : r.jump > Ds3Temporal::ResetDistance()       ? "a camera jump"
++                          : r.view_changed ? "another field of view, viewport or depth range"
++                                           : nullptr;
++        reset = why != nullptr;
++        if (reset) {
++            ++ds3_counts.temporal_resets;
++            static u32 lines = 0;
++            if (++lines <= 24 || lines % 64 == 0) {
++                std::printf("View upscale: GSR 2 history starts over: %s (camera moved %.2f; %u so far)\n", why,
++                            double(r.jump), lines);
++            }
++        }
+     }
+     if ((spatial || debug) && !ds3_upscaler) {
+         ds3_upscaler = std::make_unique<Ds3Upscaler>(instance, scheduler);
+@@ -7920,6 +7968,8 @@ void Rasterizer::Ds3StretchView(const char* why) {
+     // (Profiler labels by the string's address: one per method.)
+     const Runtime::TransferMark mark{runtime,
+                                      debug        ? "view upscale (motion debug view, FSR 1)"
++                                     : temporal   ? (stops >= 0 ? "view upscale (GSR 2 + RCAS)"
++                                                                : "view upscale (GSR 2)")
+                                      : !spatial   ? "view stretch"
+                                      : stops >= 0 ? "view upscale (FSR 1 EASU + RCAS)"
+                                                   : "view upscale (FSR 1 EASU)",
+@@ -7935,8 +7985,8 @@ void Rasterizer::Ds3StretchView(const char* why) {
+         .dstOffset = {0, 0, 0},
+         .extent = {w, h, 1},
+     };
+-    // The copy is read by the blit or by EASU (0204: by the motion debug view, in General).
+-    const vk::ImageLayout copy_layout = debug     ? vk::ImageLayout::eGeneral
++    // The copy is read by the blit or by EASU (0204: by the motion debug view, 0206: by GSR 2, in General).
++    const vk::ImageLayout copy_layout = debug || temporal ? vk::ImageLayout::eGeneral
+                                         : spatial ? vk::ImageLayout::eShaderReadOnlyOptimal
+                                                   : vk::ImageLayout::eTransferSrcOptimal;
+     const vk::PipelineStageFlags2 copy_stage = spatial || debug
+@@ -7969,37 +8019,45 @@ void Rasterizer::Ds3StretchView(const char* why) {
+         barrier.newLayout = copy_layout;
+         cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+     });
+-    vk::ImageView debug_view{};
+-    if (debug) {
+-        // 0204: the motion pass reads the scene depth; the debug view the copy and the vectors.
++    // (Not expected: Ds3PrepareMotion made the pipelines.) The copy from General back to the layout the
++    // stretch reads it in: ShaderReadOnlyOptimal for FSR 1, TransferSrcOptimal for the blit.
++    const auto copy_from_general = [&](bool sampled) {
++        scheduler.Record([copy_image, sampled](vk::CommandBuffer cmd) {
++            const vk::ImageMemoryBarrier2 barrier{
++                .srcStageMask =
++                    vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer,
++                .srcAccessMask = vk::AccessFlagBits2::eNone,
++                .dstStageMask = sampled ? vk::PipelineStageFlagBits2::eComputeShader
++                                        : vk::PipelineStageFlagBits2::eTransfer,
++                .dstAccessMask = sampled ? vk::AccessFlagBits2::eShaderSampledRead
++                                         : vk::AccessFlagBits2::eTransferRead,
++                .oldLayout = vk::ImageLayout::eGeneral,
++                .newLayout = sampled ? vk::ImageLayout::eShaderReadOnlyOptimal
++                                     : vk::ImageLayout::eTransferSrcOptimal,
++                .image = copy_image,
++                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
++            };
++            cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
++        });
++    };
++    if (debug || temporal) {
++        // 0204: the motion pass reads the scene depth (0206: for GSR 2 too).
+         runtime.Transit(motion.depth, vk::ImageLayout::eGeneral,
+                         vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
+         runtime.FlushBarriers();
+         // (0205: the jitter this frame's scene was drawn with, taken out of the vectors.)
+         ds3_temporal->RecordMotion(motion.reprojection, motion.depth_view, w, h, ds3_temporal->Jitter());
++    }
++    vk::ImageView debug_view{};
++    if (debug) {
++        // 0204: the debug view reads the copy and the vectors.
+         debug_view = ds3_temporal->RecordDebug(*temp->view, w, h, ds3_temporal->Jitter(),
+                                                ds3_temporal->PreviousJitter());
+         if (!debug_view) {
+-            // (Not expected: Ds3PrepareMotion made the pipelines.) The copy in the layout the stretch
+-            // reads it in.
+-            scheduler.Record([copy_image, spatial](vk::CommandBuffer cmd) {
+-                const vk::ImageMemoryBarrier2 barrier{
+-                    .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+-                    .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+-                    .dstStageMask = spatial ? vk::PipelineStageFlagBits2::eComputeShader
+-                                            : vk::PipelineStageFlagBits2::eTransfer,
+-                    .dstAccessMask = spatial ? vk::AccessFlagBits2::eShaderSampledRead
+-                                             : vk::AccessFlagBits2::eTransferRead,
+-                    .oldLayout = vk::ImageLayout::eGeneral,
+-                    .newLayout = spatial ? vk::ImageLayout::eShaderReadOnlyOptimal
+-                                         : vk::ImageLayout::eTransferSrcOptimal,
+-                    .image = copy_image,
+-                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+-                };
+-                cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+-            });
++            copy_from_general(spatial);
+         }
+     }
++    bool gsr_done = false;
+     if (debug_view) {
+         // Over the whole target as FSR 1 does it, from the debug view (ShaderReadOnlyOptimal).
+         runtime.Transit(image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+@@ -8007,6 +8065,34 @@ void Rasterizer::Ds3StretchView(const char* why) {
+         runtime.FlushBarriers();
+         ds3_upscaler->Record(debug_view, w, h, target_view, Ds3DisplayWidth, Ds3DisplayHeight, stops);
+         ++ds3_counts.motion_debug;
++    } else if (temporal) {
++        // 0206: GSR 2 over the whole target (a storage image): straight into it without sharpening, else
++        // into FSR 1's output-size image and RCAS from there into the target.
++        runtime.Transit(image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
++                        vk::AccessFlagBits2::eShaderStorageWrite);
++        runtime.FlushBarriers();
++        const bool sharpen = stops >= 0;
++        const Ds3Upscaler::Output mid =
++            sharpen ? ds3_upscaler->Intermediate(Ds3DisplayWidth, Ds3DisplayHeight) : Ds3Upscaler::Output{};
++        gsr_done = ds3_temporal->RecordGsr2(*temp->view, motion.depth_view, w, h,
++                                            sharpen ? mid.view : target_view, mid.image, Ds3DisplayWidth,
++                                            Ds3DisplayHeight, motion.reprojection, reset);
++        if (gsr_done) {
++            if (sharpen) {
++                ds3_upscaler->RecordRcas(target_view, Ds3DisplayWidth, Ds3DisplayHeight, stops);
++            }
++            ++ds3_counts.temporal;
++            ds3_temporal_next = ds3_frame + 1;
++            ds3_temporal_size = {w, h};
++            ds3_temporal_ran = true;
++        } else {
++            // (Not expected after Ds3PrepareMotion.) FSR 1 from the copy instead.
++            ++ds3_counts.temporal_fallbacks;
++            copy_from_general(true);
++            ds3_upscaler->Record(*temp->view, w, h, target_view, Ds3DisplayWidth, Ds3DisplayHeight,
++                                 stops);
++            ++ds3_counts.upscaled;
++        }
+     } else if (spatial) {
+         // And over the whole target: EASU (then RCAS) writes it as a storage image.
+         runtime.Transit(image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+@@ -8037,16 +8123,20 @@ void Rasterizer::Ds3StretchView(const char* why) {
+     image->NoteGpuWritten(); // bbport BB_UMA
+     ds3_stretched.push_back(pending.address);
+     ++ds3_counts.stretches;
++    const bool fsr1 = spatial && !debug_view && !gsr_done;
+     const char* method = debug_view  ? "the motion debug view by FSR 1"
++                         : gsr_done   ? (stops >= 0 ? "GSR 2 + RCAS" : "GSR 2")
+                          : !spatial   ? (linear ? "linear" : "nearest")
+                          : stops >= 0 ? "FSR 1 EASU + RCAS"
+                                       : "FSR 1 EASU";
+-    static bool said = false, said_spatial = false;
+-    if (!said || (spatial && !said_spatial)) {
+-        said_spatial |= spatial;
++    static bool said = false, said_spatial = false, said_temporal = false;
++    if (!said || (fsr1 && !said_spatial) || (gsr_done && !said_temporal)) {
++        const char* what = !said ? "first stretch" : gsr_done ? "first GSR 2 upscale" : "first FSR 1 upscale";
++        said_spatial |= fsr1;
++        said_temporal |= gsr_done;
+         std::printf("View stretch: %s: %ux%u at %u,%u of %#llx (%s) over %ux%u, %s, "
+                     "before a %s\n",
+-                    !said ? "first stretch" : "first FSR 1 upscale", w, h, pending.corner[0],
++                    what, w, h, pending.corner[0],
+                     pending.corner[1], static_cast<unsigned long long>(pending.address),
+                     vk::to_string(format).c_str(), Ds3DisplayWidth, Ds3DisplayHeight, method, why);
+         said = true;
+@@ -8074,11 +8164,34 @@ void Rasterizer::Ds3UpscaleFollow() {
+     const auto say = [&](const char* when) {
+         const ViewStretch& view = Ds3ViewStretch();
+         const float stops = Ds3Upscaler::RcasStops(u.sharpness);
+-        BbOverlay::SetUpscalerLabel(!u.spatial ? "Bilinear" : stops >= 0 ? "FSR 1" : "FSR 1 EASU");
+-        if (!u.spatial) {
++        // 0206: temporal: GSR 2 (FSR 1 when it cannot run this session).
++        const bool temporal = u.mode == Ds3UpscaleMode::Temporal;
++        BbOverlay::SetUpscalerLabel(u.mode == Ds3UpscaleMode::Off ? "Bilinear"
++                                    : temporal && ds3_temporal_broken ? "FSR 1 (no GSR 2)"
++                                    : temporal                        ? "GSR 2"
++                                    : stops >= 0                      ? "FSR 1"
++                                                                      : "FSR 1 EASU");
++        // The game's antialiasing off while GSR 2 runs (src/probe.c), back otherwise.
++        Ds3TemporalAa(temporal && !ds3_temporal_broken);
++        if (u.mode == Ds3UpscaleMode::Off) {
+             std::printf("View upscale: off, the linear stretch from %ux%u to %ux%u %s "
+-                        "(DS3_UPSCALER=spatial: FSR 1)\n",
++                        "(DS3_UPSCALER=spatial: FSR 1; temporal: GSR 2)\n",
+                         u32(view.w), u32(view.h), Ds3DisplayWidth, Ds3DisplayHeight, when);
++        } else if (temporal) {
++            char sharpening[64];
++            if (stops >= 0) {
++                std::snprintf(sharpening, sizeof(sharpening), " + RCAS (sharpness %.2f: %.2f stops)",
++                              double(u.sharpness), double(stops));
++            } else {
++                std::snprintf(sharpening, sizeof(sharpening), ", no sharpening (sharpness 0)");
++            }
++            std::printf("View upscale: GSR 2%s from %ux%u to %ux%u %s; jitter DS3_JITTER=%s; FSR 1 for a "
++                        "frame it cannot do%s\n",
++                        sharpening, u32(view.w), u32(view.h), Ds3DisplayWidth, Ds3DisplayHeight, when,
++                        Ds3Temporal::Jittering() == Ds3Temporal::JitterSetting::On    ? "1"
++                        : Ds3Temporal::Jittering() == Ds3Temporal::JitterSetting::Off ? "0"
++                                                                                      : "auto",
++                        ds3_temporal_broken ? " (GSR 2 cannot run here: FSR 1 throughout)" : "");
+         } else if (stops >= 0) {
+             std::printf("View upscale: FSR 1 EASU + RCAS (sharpness %.2f: %.2f stops) from %ux%u to "
+                         "%ux%u %s\n",
+@@ -8093,7 +8206,10 @@ void Rasterizer::Ds3UpscaleFollow() {
+     if (!u.read) {
+         u.read = true;
+         const char* mode = std::getenv("DS3_UPSCALER");
+-        u.spatial = mode && std::strcmp(mode, "spatial") == 0;
++        u.mode = !mode                                ? Ds3UpscaleMode::Off
++                 : std::strcmp(mode, "spatial") == 0  ? Ds3UpscaleMode::Spatial
++                 : std::strcmp(mode, "temporal") == 0 ? Ds3UpscaleMode::Temporal
++                                                      : Ds3UpscaleMode::Off;
+         u.start_sharpness = BbSettings::Get().sharpness.load(std::memory_order_relaxed);
+         if (const char* text = std::getenv("DS3_SHARPNESS"); text && text[0]) {
+             char* end = nullptr;
+@@ -8134,9 +8250,9 @@ void Rasterizer::Ds3UpscaleFollow() {
+     } else {
+         return;
+     }
+-    // NAME=value lines (CtrlSettings.java): DS3_UPSCALER=spatial (missing: off) and DS3_SHARPNESS=s
+-    // (missing: the start's).
+-    bool spatial = false;
++    // NAME=value lines (CtrlSettings.java): DS3_UPSCALER=spatial or temporal (0206; missing: off) and
++    // DS3_SHARPNESS=s (missing: the start's).
++    Ds3UpscaleMode mode = Ds3UpscaleMode::Off;
+     float sharpness = u.start_sharpness;
+     size_t at = 0;
+     while (at < text.size()) {
+@@ -8150,7 +8266,10 @@ void Rasterizer::Ds3UpscaleFollow() {
+             line.pop_back();
+         }
+         if (line.rfind("DS3_UPSCALER=", 0) == 0) {
+-            spatial = line.substr(13) == "spatial";
++            const std::string value = line.substr(13);
++            mode = value == "spatial"    ? Ds3UpscaleMode::Spatial
++                   : value == "temporal" ? Ds3UpscaleMode::Temporal
++                                         : Ds3UpscaleMode::Off;
+         } else if (line.rfind("DS3_SHARPNESS=", 0) == 0) {
+             char* stop = nullptr;
+             const float value = std::strtof(line.c_str() + 14, &stop);
+@@ -8159,16 +8278,57 @@ void Rasterizer::Ds3UpscaleFollow() {
+             }
+         }
+     }
+-    if (spatial != u.spatial || sharpness != u.sharpness) {
+-        u.spatial = spatial;
++    if (mode != u.mode || sharpness != u.sharpness) {
++        if (mode != u.mode && (mode == Ds3UpscaleMode::Temporal || u.mode == Ds3UpscaleMode::Temporal)) {
++            // 0206: GSR 2 starts (its history from nothing, the jitter from the frame after its first
++            // upscale) or stops (the jitter off from the next frame, Ds3ViewFrameEnd).
++            std::printf("View upscale: the CTRL menu %s GSR 2 while the game runs (takes effect at the next "
++                        "frame)\n",
++                        mode == Ds3UpscaleMode::Temporal ? "starts" : "stops");
++        }
++        u.mode = mode;
+         u.sharpness = sharpness;
+         say("(CTRL menu, while the game runs)");
+     }
+ }
+ 
++// DS3 port (0206): src/probe.c's quality poller (exported by bb-probe, -rdynamic); null in a process
++// without it.
++extern "C" __attribute__((weak)) int ds3_q_temporal_aa(int level);
++
++void Rasterizer::Ds3TemporalAa(bool off) {
++    if (off == ds3_aa_asked) {
++        return;
++    }
++    ds3_aa_asked = off;
++    static const bool keep = [] {
++        const char* env = std::getenv("DS3_TEMPORAL_AA");
++        return env && std::strcmp(env, "keep") == 0;
++    }();
++    if (keep) {
++        if (off) {
++            std::printf("View upscale: the game's antialiasing stays as chosen while GSR 2 runs "
++                        "(DS3_TEMPORAL_AA=keep)\n");
++        }
++        return;
++    }
++    if (!ds3_q_temporal_aa) {
++        std::printf("View upscale: the game's antialiasing cannot be changed (bb-probe has no "
++                    "ds3_q_temporal_aa): it stays as chosen\n");
++        return;
++    }
++    const int applied = ds3_q_temporal_aa(off ? 0 : -1);
++    std::printf("View upscale: the game's antialiasing %s%s\n",
++                off ? "asked for level 0 (Disable) while GSR 2 runs (it takes its place)"
++                    : "given back (the level chosen in the CTRL menu, or the game's own)",
++                applied ? " (src/probe.c's quality poller writes it within a second)"
++                        : ": the quality poller does not run, nothing changes");
++}
++
+ bool Rasterizer::Ds3CameraWanted() const {
+     return Ds3ViewStretch().on &&
+-           (Ds3Temporal::DebugMode() != 0 || Ds3Temporal::CameraLog() ||
++           ((ds3_upscale.mode == Ds3UpscaleMode::Temporal && !ds3_temporal_broken) ||
++            Ds3Temporal::DebugMode() != 0 || Ds3Temporal::CameraLog() ||
+             Ds3Temporal::Jittering() == Ds3Temporal::JitterSetting::On);
+ }
+ 
+@@ -8301,12 +8461,12 @@ void Rasterizer::Ds3NoteCamera(const GraphicsPipeline* pipeline, const PreparedD
+     ds3_temporal->NoteCamera(camera);
+ }
+ 
+-const char* Rasterizer::Ds3PrepareMotion(u32 w, u32 h, Ds3MotionInputs& out) {
++const char* Rasterizer::Ds3PrepareMotion(u32 w, u32 h, Ds3MotionInputs& out, bool gsr2) {
+     if (!ds3_temporal) {
+         return "no camera seen yet";
+     }
+-    if (!ds3_temporal->Ready(Ds3Temporal::DebugMode() != 0)) {
+-        return "its pipelines could not be made";
++    if (!ds3_temporal->Ready(Ds3Temporal::DebugMode() != 0) || (gsr2 && !ds3_temporal->Gsr2Ready())) {
++        return "a pipeline or format it needs is missing";
+     }
+     VideoCore::Image* depth =
+         ds3_scene_depth.id ? texture_cache.TryGetImage(ds3_scene_depth.id, ds3_scene_depth.uid)
+@@ -8365,7 +8525,8 @@ void Rasterizer::Ds3ViewFrameEnd(VAddr presented) {
+     }
+     // DS3 port (0204): this frame's camera becomes the previous one; 0205: the next frame's jitter (after
+     // the choice above: a frame after a switch away from the temporal upscaler is not jittered).
+-    const bool temporal_ran = std::exchange(ds3_temporal_ran, false);
++    const bool temporal_ran = std::exchange(ds3_temporal_ran, false) &&
++                              ds3_upscale.mode == Ds3UpscaleMode::Temporal && !ds3_temporal_broken;
+     if (ds3_temporal && view.on) {
+         ds3_temporal->EndFrame(temporal_ran, u32(view.w));
+         ds3_jitter_on = ds3_temporal->JitterOn();
+@@ -8385,10 +8546,18 @@ void Rasterizer::Ds3ViewFrameEnd(VAddr presented) {
+         ds3_jitter_counts = {};
+     }
+     if (view.on && ds3_frame % 600 == 0) {
+-        std::printf("View stretch: last 600 frames: %u stretches (%u by FSR 1, %u motion debug views), %u "
+-                    "view draws stretched in place, %u left at the view's size, %u targets gone first\n",
+-                    ds3_counts.stretches, ds3_counts.upscaled, ds3_counts.motion_debug,
+-                    ds3_counts.inplace, ds3_counts.inplace_refused, ds3_counts.gone);
++        std::printf("View stretch: last 600 frames: %u stretches (%u by FSR 1, %u by GSR 2, %u motion debug "
++                    "views), %u view draws stretched in place, %u left at the view's size, %u targets gone "
++                    "first\n",
++                    ds3_counts.stretches, ds3_counts.upscaled, ds3_counts.temporal,
++                    ds3_counts.motion_debug, ds3_counts.inplace, ds3_counts.inplace_refused,
++                    ds3_counts.gone);
++        if (ds3_upscale.mode == Ds3UpscaleMode::Temporal) {
++            std::printf("View upscale: GSR 2 in the last 600 frames: %u upscales, %u history resets, %u frames "
++                        "by FSR 1 instead; jitter %s\n",
++                        ds3_counts.temporal, ds3_counts.temporal_resets, ds3_counts.temporal_fallbacks,
++                        ds3_jitter_on ? "on" : "off");
++        }
+         ds3_counts = {};
+     }
+ }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 741f3a3..f365697 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -600,11 +600,13 @@ private:
+         vk::UniqueImageView view; ///< 0200: sampled by the spatial upscaler
+     };
+     std::deque<Ds3Temp> ds3_temps;       ///< view-size copies of the rectangle, one per format
+-    /// DS3 port (0200): the view stretch's upscaler (DS3_UPSCALER=off|spatial, the sharpness;
++    /// DS3 port (0200): the view stretch's upscaler (DS3_UPSCALER=off|spatial|temporal, the sharpness;
+     /// vk_ds3_upscale.h), followed from the CTRL menu's file while the game runs (DS3_CTRL_LIVE).
++    /// 0206: DS3_UPSCALER=temporal (GSR 2, vk_ds3_temporal.h) too.
++    enum class Ds3UpscaleMode : u8 { Off, Spatial, Temporal };
+     struct Ds3UpscaleChoice {
+         bool read = false;     ///< the start's choice taken (Ds3UpscaleFollow)
+-        bool spatial = false;  ///< FSR 1 instead of the linear blit
++        Ds3UpscaleMode mode = Ds3UpscaleMode::Off; ///< the linear blit, FSR 1 (0200), GSR 2 (0206)
+         float sharpness = 0.3f; ///< bbport.ini sharpness (0..1; 0: no RCAS)
+         float start_sharpness = 0.3f;
+         std::string live_path; ///< DS3_CTRL_LIVE
+@@ -645,8 +647,16 @@ private:
+     void Ds3NoteCamera(const GraphicsPipeline* pipeline, const PreparedDraw* prepared);
+     /// At the stretch: the scene depth, its view and this frame's reprojection (Ds3StretchView).
+     struct Ds3MotionInputs;
+-    /// Null when they are ready, else why not.
+-    const char* Ds3PrepareMotion(u32 w, u32 h, Ds3MotionInputs& out);
++    /// Null when they are ready (0206: with GSR 2's pipelines, `gsr2`), else why not.
++    const char* Ds3PrepareMotion(u32 w, u32 h, Ds3MotionInputs& out, bool gsr2);
++    /// DS3 port (0206): the temporal upscaler: GSR 2 cannot run this session (a pipeline or format missing:
++    /// FSR 1 instead); the frame its next upscale continues the history in (~0: none), its view size; the
++    /// game's antialiasing asked off (src/probe.c's quality poller, Ds3TemporalAa).
++    bool ds3_temporal_broken = false;
++    u32 ds3_temporal_next = ~0u;
++    std::array<u32, 2> ds3_temporal_size{};
++    bool ds3_aa_asked = false;
++    void Ds3TemporalAa(bool off);
+     u32 ds3_frame = 0;                   ///< frames taken by the presenter (Ds3ViewFrameEnd)
+     u32 ds3_trace_left = 0;              ///< DS3_VIEW_TRACE: lines left for this frame (0: untraced)
+     u32 ds3_traced_frames = 0;
+@@ -654,6 +664,8 @@ private:
+     struct Ds3Counts {
+         u32 stretches = 0, inplace = 0, inplace_refused = 0, gone = 0, upscaled = 0;
+         u32 motion_debug = 0; ///< 0204: DS3_MOTION_DEBUG views
++        /// 0206: GSR 2 upscales, its history resets, frames FSR 1 did instead (no camera, ...).
++        u32 temporal = 0, temporal_resets = 0, temporal_fallbacks = 0;
+     } ds3_counts{};
+     /// Every draw, first: whether it writes the view's rectangle into a target that may take a
+     /// stretch, after stretching a pending rectangle it would otherwise draw over or read.
+diff --git a/gpu/shim/bbport_overlay.h b/gpu/shim/bbport_overlay.h
+index b06a201..d62ad97 100644
+--- a/gpu/shim/bbport_overlay.h
++++ b/gpu/shim/bbport_overlay.h
+@@ -42,7 +42,8 @@ bool MenuOpen();
+ void SetTextPrompt(bool active, const std::string& prompt, const std::string& text);
+ 
+ /// DS3 port (0202): the FPS counter's upscaler label for Dark Souls III. Its view stretch has its own upscaler
+-/// (vk_rasterizer.cpp, DS3_UPSCALER: the linear blit or FSR 1), not the settings' temporal one, which never runs
++/// (vk_rasterizer.cpp, DS3_UPSCALER: the linear blit, FSR 1 or, 0206, GSR 2 "GSR 2"), not the settings' temporal one,
++/// which never runs
+ /// for it. The renderer sets a string literal when the choice changes; a DS3 run (DS3_UPSCALER set by
+ /// run-bionic.sh) shows "Native" until then (no stretch: the scene at 1920x1080).
+ void SetUpscalerLabel(const char* label);
+diff --git a/src/probe.c b/src/probe.c
+index 24a6ba0..599c22c 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -1193,6 +1193,29 @@ static const char *const ds3_q_level_names[5] = {"Disable", "Low", "Middle", "Hi
+ static int ds3_q_want[DS3_Q_COUNT]; /* -1: as the game has it, 0..4 (atomic) */
+ static int ds3_q_dof_byte = -1;     /* DS3_DOF_BYTE: -1 not used, 0 (atomic) */
+ static int ds3_q_ok;                /* the build check passed and the thread runs */
++/* DS3 port (0206): the temporal upscaler (libbbgpu, vk_ds3_temporal.h: DS3_UPSCALER=temporal) wants antialiasing
++ * level 0 while it runs: the game's FXAA-family pass moves edges a little every frame, against the upscaler's own
++ * sub-pixel jitter, and softens what it accumulates. It calls ds3_q_temporal_aa (bb-probe is linked with -rdynamic;
++ * libbbgpu declares it weak) with 0 when it starts and with -1 when it stops: the poller below then writes 0, and
++ * afterwards the level the player chose (DS3_Q_AA, the CTRL menu) or the game's own back. Returns whether the
++ * poller runs (else nothing is written). */
++#define DS3_Q_AA_INDEX 1
++static int ds3_q_aa_temporal = -1; /* -1: none; else the level the temporal upscaler wants (atomic) */
++int ds3_q_temporal_aa(int level);
++int ds3_q_temporal_aa(int level) {
++    if (level < -1 || level > 4) return 0;
++    const int before = __atomic_exchange_n(&ds3_q_aa_temporal, level, __ATOMIC_RELAXED);
++    if (before != level) {
++        if (level >= 0)
++            printf("Quality: antialiasing: the temporal upscaler asks for level %d (%s) while it runs%s\n", level,
++                   ds3_q_level_names[level], ds3_q_ok ? "" : " (the quality poller does not run: not applied)");
++        else
++            printf("Quality: antialiasing: the temporal upscaler stopped: %s\n",
++                   ds3_q_ok ? "the level chosen (DS3_Q_AA) or the game's own comes back" : "nothing was applied");
++        fflush(stdout);
++    }
++    return ds3_q_ok;
++}
+ /* What the game does with a level that is not its usual kind (said with the write). */
+ static const char *ds3_q_note(int k, int level) {
+     if (level == 4) return " (Ultra: the PC's heaviest; shadows: 8192x8192 maps, 128 MiB)";
+@@ -1298,7 +1321,15 @@ static void *ds3_q_poller(void *arg) {
+         int wrote_now = 0;
+         for (int k = 0; k < DS3_Q_COUNT; ++k) {
+             const Ds3QSetting *q = &ds3_q_settings[k];
+-            const int want = __atomic_load_n(&ds3_q_want[k], __ATOMIC_RELAXED);
++            int want = __atomic_load_n(&ds3_q_want[k], __ATOMIC_RELAXED);
++            const char *why = q->env;
++            if (k == DS3_Q_AA_INDEX) { /* 0206: the temporal upscaler's level wins while it runs */
++                const int temporal = __atomic_load_n(&ds3_q_aa_temporal, __ATOMIC_RELAXED);
++                if (temporal >= 0) {
++                    want = temporal;
++                    why = "the temporal upscaler replaces it";
++                }
++            }
+             int target;
+             if (want >= 0) target = want;
+             else if (written[k]) target = game[k];
+@@ -1313,7 +1344,7 @@ static void *ds3_q_poller(void *arg) {
+             __atomic_store_n((int32_t *)(uintptr_t)(s.renderer + DS3_Q_REQUESTED + 4u * (unsigned)k), (int32_t)target, __ATOMIC_RELAXED);
+             printf("Quality: %s: level %d (%s) -> %d (%s)%s (%s; R+%#x)\n", q->name, s.requested[k],
+                    ds3_q_level_names[s.requested[k]], target, ds3_q_level_names[target], ds3_q_note(k, target),
+-                   want >= 0 ? q->env : "the game's own level back", DS3_Q_REQUESTED + 4u * (unsigned)k);
++                   want >= 0 ? why : "the game's own level back", DS3_Q_REQUESTED + 4u * (unsigned)k);
+             written[k] = want >= 0;
+             pending[k] = target;
+             wrote_now = 1;
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlDialog.java b/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlDialog.java
+index 86fa6d1..732bd43 100644
+--- a/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlDialog.java
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlDialog.java
+@@ -28,7 +28,7 @@ import java.util.Map;
+  * collapsed and can be expanded (but expanding one collapses the others)"), Quit game at the top right.
+  *   Frame rate and performance: the recommended setting for this GPU, the FPS cap, the frame rate unlock, the render
+  *     resolution, the performance overlay (all at the next start: Apply says "Apply and restart game" then), the
+- *     upscaler and its sharpness (0200: at once);
++ *     upscaler and its sharpness (0200: at once; 0206: Temporal, GSR 2, too);
+  *   Graphics detail: level of detail, per-object and full-screen motion blur, the game's own statics and its scene
+  *     pipeline's motion blur switch, and (0201) the game's own quality levels in a Graphics quality group (all at
+  *     once, CtrlSettings);
+@@ -271,10 +271,10 @@ final class CtrlDialog {
+             + "stay at 1920 × 1080. The smaller sizes need native code built with the scene-size variants (else the game "
+             + "keeps 1920 × 1080 and its log says so).");
+         // DS3 port (0200): the upscaler from the render resolution to 1920 x 1080, and FSR 1's sharpening (bbport.ini
+-        // ds3_upscaler, sharpness), while the game runs.
++        // ds3_upscaler, sharpness), while the game runs. 0206: Temporal (GSR 2), its sharpening the same slider.
+         RadioGroup upscale = radio(rate, "Upscaler", indexOf(CtrlSettings.UPSCALER_VALUES, start.upscaler),
+             CtrlSettings.UPSCALER_NAMES, CtrlSettings.UPSCALER_HELP);
+-        header(rate, "Sharpness (Spatial)");
++        header(rate, "Sharpness (Spatial and Temporal)");
+         final SeekBar sharp = new SeekBar(activity);
+         sharp.setMax(20); // steps of 5%
+         final int sharpStart = Math.round(Math.min(1f, start.sharpness) * 20f);
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlSettings.java b/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlSettings.java
+index 11d039b..38cbeb4 100644
+--- a/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlSettings.java
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlSettings.java
+@@ -15,8 +15,10 @@ import java.util.Map;
+  *   fps_limit           30 / 45 / 60: the present thread's cap (run-bionic.sh BB_FPS_LIMIT); at the next start
+  *   ds3_scene_res       640x360 / 960x540 / 1280x720 / native (1920x1080): the game's own scene size (run-bionic.sh); next start;
+  *                       0200: shown as the render resolution, labelled by its scale to 1920x1080 (PLAN 12.5)
+- *   ds3_upscaler        off / spatial (0200): the view stretch's linear blit or FSR 1 (DS3_UPSCALER); at once
+- *   sharpness           0..1 (0200; the key Bloodborne's FSR 3.1 uses too): FSR 1's RCAS, 0 none (DS3_SHARPNESS); at once
++ *   ds3_upscaler        off / spatial (0200): the view stretch's linear blit or FSR 1 (DS3_UPSCALER); at once;
++ *                       0206: temporal, GSR 2 (the game's antialiasing off while it runs; the renderer asks probe.c)
++ *   sharpness           0..1 (0200; the key Bloodborne's FSR 3.1 uses too): FSR 1's RCAS, 0 none (DS3_SHARPNESS); at once;
++ *                       0206: also the RCAS after GSR 2
+  *   show_fps            0 / 1: the renderer's frame rate counter (libbbgpu reads bbport.ini at start)
+  *   ctrl_fps_unlock     auto / 1 / 0: DS3_FPS_UNLOCK (auto: run-bionic.sh's default, on for an Adreno 7xx); next start
+  *   ctrl_lod            0..3: Normal, Slightly lower (DS3_LOD_DIST_BIAS=-25), Lower (DS3_LOD_BIAS=1),
+@@ -41,13 +43,18 @@ final class CtrlSettings {
+     // DS3 port (0200): named by their scale to the 1920 x 1080 output, as the upscalers' presets are (PLAN 12.5).
+     static final String[] SCENE_NAMES = {"640 × 360 · Ultra Performance (3×, fastest)", "960 × 540 · Performance (2×)",
+         "1280 × 720 · Quality (1.5×)", "1920 × 1080 · Native (the game's own)"};
+-    // DS3 port (0200): the view stretch's upscaler (ds3_upscaler).
+-    static final String[] UPSCALER_VALUES = {"off", "spatial"};
+-    static final String[] UPSCALER_NAMES = {"Off (linear stretch)", "Spatial (FSR 1: edge-aware upscale and sharpening)"};
++    // DS3 port (0200): the view stretch's upscaler (ds3_upscaler). 0206: Temporal (GSR 2).
++    static final String[] UPSCALER_VALUES = {"off", "spatial", "temporal"};
++    static final String[] UPSCALER_NAMES = {"Off (linear stretch)", "Spatial (FSR 1: edge-aware upscale and sharpening)",
++        "Temporal (GSR 2: rebuilds detail from earlier frames)"};
+     static final String[] UPSCALER_HELP = {
+         "The scene is stretched to 1920 × 1080 with plain bilinear filtering.",
+         "AMD FidelityFX Super Resolution 1: edges stay sharper than with the stretch, then sharpening by the amount "
+-            + "below. The HUD stays at 1920 × 1080 either way."};
++            + "below. The HUD stays at 1920 × 1080 either way.",
++        "Qualcomm Snapdragon Game Super Resolution 2: each frame is drawn shifted by a fraction of a pixel and "
++            + "combined with the frames before it, so edges, foliage and thin lines are steadier and finer than with "
++            + "Spatial. Moving characters and effects can leave faint trails. The game's antialiasing is off while it "
++            + "runs (it takes its place). Experimental; its cost is not yet measured, so start with Spatial on slower phones."};
+     static final float SHARPNESS_DEFAULT = 0.3f; // the renderer's when bbport.ini has none (bbport_settings.h)
+     static final String[] UNLOCK_VALUES = {"auto", "1", "0"};
+     static final String[] LOD_NAMES = {"Normal (the game's own)", "Slightly lower", "Lower", "Lowest"};
+@@ -97,7 +104,8 @@ final class CtrlSettings {
+         new QualityItem(11, "Shader quality", new int[] {1, 2, 3}, new String[] {"Low", "Middle", "High (PS4)"},
+             "Middle: no tessellation. Low: also no subsurface scattering (the light through skin and wax)."),
+         new QualityItem(1, "Antialiasing", new int[] {0, 3}, new String[] {"Off", "On (PS4)"},
+-            "The game's edge smoothing: Off shows jagged, shimmering edges. It costs little."),
++            "The game's edge smoothing: Off shows jagged, shimmering edges. It costs little. With the Temporal upscaler "
++            + "it is off whatever is chosen here (Temporal replaces it); this choice returns when Temporal is turned off."),
+     };
+ 
+     String fps;          // one of FPS_VALUES, or what bbport.ini had (another menu's 40, 0)
+@@ -127,7 +135,8 @@ final class CtrlSettings {
+         s.lod = Math.max(0, Math.min(3, lod));
+         s.objectBlur = !"0".equals(value(ini, "ctrl_object_blur"));
+         s.motionBlur = "1".equals(value(ini, "ctrl_motion_blur")); // 0199: off unless chosen
+-        s.upscaler = "spatial".equals(value(ini, "ds3_upscaler")) ? "spatial" : "off";
++        String upscaler = value(ini, "ds3_upscaler");
++        s.upscaler = "spatial".equals(upscaler) || "temporal".equals(upscaler) ? upscaler : "off"; // 0206: temporal
+         s.sharpness = SHARPNESS_DEFAULT;
+         try { s.sharpness = Math.max(0f, Math.min(2f, Float.parseFloat(String.valueOf(value(ini, "sharpness"))))); }
+         catch (NumberFormatException ignored) {}
+@@ -176,6 +185,8 @@ final class CtrlSettings {
+ 
+     boolean spatial() { return "spatial".equals(upscaler); }
+ 
++    boolean temporal() { return "temporal".equals(upscaler); } // 0206
++
+     /** What takes a restart of the game: everything but the detail choices. */
+     boolean restartDiffers(CtrlSettings other) {
+         return !fps.equals(other.fps) || !scene.equals(other.scene) || !unlock.equals(other.unlock) || overlay != other.overlay;
+@@ -195,9 +206,9 @@ final class CtrlSettings {
+         if (lod == 3) v.add(new String[] {"DS3_LOD_OVERRIDE", "2"});
+         if (!objectBlur) v.add(new String[] {"DS3_MOTION_BLUR_DIST_BIAS", "-10000"});
+         v.add(new String[] {"DS3_MOTION_BLUR", motionBlur ? "1" : "0"});
+-        // 0200: the upscaler (the renderer reads these; a missing DS3_UPSCALER is off).
+-        if (spatial()) {
+-            v.add(new String[] {"DS3_UPSCALER", "spatial"});
++        // 0200: the upscaler (the renderer reads these; a missing DS3_UPSCALER is off). 0206: temporal too.
++        if (spatial() || temporal()) {
++            v.add(new String[] {"DS3_UPSCALER", upscaler});
+             v.add(new String[] {"DS3_SHARPNESS", sharpnessText()});
+         }
+         // 0201: the quality levels that differ from the PS4's (probe.c writes them; a missing one: the game's own).
+@@ -305,7 +316,7 @@ final class CtrlSettings {
+     /** One line for the app menu's CTRL row. */
+     String summary() {
+         return String.format(Locale.ROOT, "%s%s · %s FPS cap · %s detail", "native".equals(scene) ? "1920×1080" : scene.replace('x', '×'),
+-            spatial() && !"native".equals(scene) ? " FSR 1" : "",
++            "native".equals(scene) ? "" : spatial() ? " FSR 1" : temporal() ? " GSR 2" : "",
+             "0".equals(fps) ? "no" : fps, lod == 0 ? "normal" : LOD_NAMES[lod].toLowerCase(Locale.ROOT));
+     }
+ }
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 59782a0..1bc54f7 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -630,20 +630,26 @@ if [ "$game_kind" = ds3 ] && [ "${1:-game}" = game ]; then
+     # (FSR 1: EASU, then RCAS at bbport.ini's sharpness, 0..1, 0 without RCAS; vk_ds3_upscale.h). DS3_UPSCALER from
+     # the CTRL menu's ctrl-settings.sh or bionic-local.sh wins; the renderer follows the CTRL menu's changes of it
+     # and of the sharpness while the game runs (DS3_CTRL_LIVE). Nothing to upscale without the stretch.
++    # 0206: ds3_upscaler=temporal (opt-in): GSR 2 at the same place (vk_ds3_temporal.h), from the view, the scene
++    # depth and camera motion vectors, with DS3's own sub-pixel jitter (DS3_JITTER=auto: only after a frame GSR 2
++    # really upscaled; BB_JITTER stays 0) and RCAS at the sharpness; the game's antialiasing level is 0 while it
++    # runs (src/probe.c; DS3_TEMPORAL_AA=keep: the game's own); FSR 1 for a frame it cannot do (no camera, ...).
+     ds3_upscaler=${DS3_UPSCALER:-$(setting ds3_upscaler)}
+     case $ds3_upscaler in
+         ''|off) ds3_upscaler=off ;;
+-        spatial) ;;
+-        *) echo "Upscaler: ds3_upscaler=$ds3_upscaler is not off or spatial: off"; ds3_upscaler=off ;;
++        spatial|temporal) ;;
++        *) echo "Upscaler: ds3_upscaler=$ds3_upscaler is not off, spatial or temporal: off"; ds3_upscaler=off ;;
+     esac
+     export DS3_UPSCALER=$ds3_upscaler
+     if [ -n "${DS3_VIEW_STRETCH:-}" ]; then
++        ds3_sharpness=${DS3_SHARPNESS:-$(setting sharpness)}
++        [ -n "$ds3_sharpness" ] || ds3_sharpness="0.30 (none in bbport.ini: the default)"
+         if [ "$ds3_upscaler" = spatial ]; then
+-            ds3_sharpness=${DS3_SHARPNESS:-$(setting sharpness)}
+-            [ -n "$ds3_sharpness" ] || ds3_sharpness="0.30 (none in bbport.ini: the default)"
+             echo "Upscaler: spatial, FSR 1 from $DS3_VIEW_STRETCH to 1920x1080, sharpness $ds3_sharpness (ds3_upscaler, sharpness)"
++        elif [ "$ds3_upscaler" = temporal ]; then
++            echo "Upscaler: temporal, GSR 2 from $DS3_VIEW_STRETCH to 1920x1080, sharpness $ds3_sharpness, jitter ${DS3_JITTER:-auto}, the game's antialiasing $([ "${DS3_TEMPORAL_AA:-}" = keep ] && echo "kept (DS3_TEMPORAL_AA=keep)" || echo "off while it runs") (ds3_upscaler, sharpness)"
+         else
+-            echo "Upscaler: off, the linear stretch from $DS3_VIEW_STRETCH to 1920x1080 (ds3_upscaler=spatial: FSR 1)"
++            echo "Upscaler: off, the linear stretch from $DS3_VIEW_STRETCH to 1920x1080 (ds3_upscaler=spatial: FSR 1; temporal: GSR 2)"
+         fi
+     else
+         echo "Upscaler: none, the scene is not stretched (ds3_upscaler=$ds3_upscaler applies to a smaller ds3_scene_res)"

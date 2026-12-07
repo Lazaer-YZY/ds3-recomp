@@ -1,0 +1,166 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+index 3698e63..916b32b 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+@@ -28,6 +28,12 @@ namespace {
+ // in between and copies into them ran at 0.3 GB/s (stutter). Blocks now live 30 s idle, the
+ // upload ring keeps BB_STAGING_KEEP_MB (512) and is populated at startup.
+ constexpr u64 RING_IDLE_FRAMES = 3000;
++// DS3 port: while a load streams (a chunked upload or a dedicated buffer asked for in the last
++// LOAD_FRAMES frames, ~10 s at 30 FPS) ring blocks idle for LOAD_IDLE_FRAMES (~2 s) go, down to
++// what each ring keeps: a map reload on the Thor added 256 MiB of dedicated staging while the
++// rings held 320 MiB of mostly idle blocks, and the game was killed for memory pressure.
++constexpr u64 LOAD_FRAMES = 300;
++constexpr u64 LOAD_IDLE_FRAMES = 60;
+ // DS3 port: dedicated buffers (a few large ones, not the ring's blocks) go after ~10 s idle, not
+ // ~100 s: a level load left 1.2 GB of them standing on the Thor.
+ constexpr u64 LARGE_IDLE_FRAMES = 300;
+@@ -55,6 +61,13 @@ StagingBufferPool::StagingBufferPool(const Instance& instance_, Scheduler& sched
+     // bbport BB_UMA: as copy mode (512 MiB per ring): the buffers that are not shared still go
+     // through staging (BB_STAGING_KEEP_MB to change it).
+     keep_blocks = (env ? std::strtoull(env, nullptr, 10) : 512) * 1_MB / BLOCK_SIZE;
++    // DS3 port: that is the upload ring's (host-uncached, prewarmed below). The device-local ring
++    // (detiling) and the host-cached one (downloads) keep BB_STAGING_KEEP_OTHER_MB (32), at most
++    // as much: on the Thor they held 176 and 16 MiB beside the upload ring's 128.
++    const char* other_env = std::getenv("BB_STAGING_KEEP_OTHER_MB");
++    other_keep_blocks = std::min<u64>(
++        (other_env && *other_env ? std::strtoull(other_env, nullptr, 10) : 32) * 1_MB / BLOCK_SIZE,
++        keep_blocks);
+     // DS3 port: an upload over one ring block went whole into one dedicated buffer (a level
+     // load's arena upload: ~170 MB each, seven kept at once on the Thor, which then ran out of
+     // memory). It now goes in pieces of BB_STAGING_CHUNK_MB (32; 0: whole, as before).
+@@ -62,10 +75,12 @@ StagingBufferPool::StagingBufferPool(const Instance& instance_, Scheduler& sched
+     const u64 chunk_mb = chunk_env && *chunk_env ? std::strtoull(chunk_env, nullptr, 10) : 32;
+     chunk_bytes = std::min<u64>(chunk_mb, 1024) * 1_MB;
+     // DS3 port: dedicated buffers (large requests and chunk buffers) together stay under
+-    // BB_STAGING_DEDICATED_MB (256; 0: no cap): over it, idle ones are freed, then submitted
+-    // ones waited for, before another is made (MakeRoom).
++    // BB_STAGING_DEDICATED_MB (128; 0: no cap): over it, idle ones are freed, then submitted
++    // ones waited for, before another is made (MakeRoom). 128, not 256: a map reload on the Thor
++    // filled 256 MiB within ~10 s, beside the rings, just before the game was killed; four chunk
++    // buffers of 32 MiB still let a chunked upload copy while the GPU reads the pieces before.
+     const char* cap_env = std::getenv("BB_STAGING_DEDICATED_MB");
+-    dedicated_cap = (cap_env && *cap_env ? std::strtoull(cap_env, nullptr, 10) : 256) * 1_MB;
++    dedicated_cap = (cap_env && *cap_env ? std::strtoull(cap_env, nullptr, 10) : 128) * 1_MB;
+     Ring& ring = rings[u32(MemoryType::HostUncached)];
+     for (u64 i = 0; i < PREWARM_BLOCKS; ++i) {
+         auto& block = ring.blocks.emplace_back(Block{
+@@ -144,6 +159,9 @@ StagingBufferRef StagingBufferPool::RequestFromRing(Ring& ring, u64 size, u64 al
+ 
+ StagingBufferRef StagingBufferPool::RequestLarge(u64 size, MemoryType type, bool deferred) {
+     auto& cache = large_caches[u32(type)];
++    if (!deferred) {
++        last_load_frame = frame; // DS3 port: an upload over a ring block: a load streams
++    }
+     const u64 max_size = std::max(size + size / 4, RoundAllocationSize(size));
+ 
+     LargeBuffer* best{};
+@@ -237,11 +255,26 @@ void StagingBufferPool::LogDedicated() {
+             held += entry.held ? size : 0;
+         }
+     }
+-    const u64 activity = chunk_pieces + chunk_allocs + cap_freed + cap_over;
++    const u64 activity = chunk_pieces + chunk_allocs + cap_freed + cap_over + ring_blocks_freed;
+     if (bytes == 0 && activity == logged_activity) {
+         return;
+     }
+     logged_activity = activity;
++    // DS3 port: the rings beside it (MiB now, the blocks trimmed so far and of them in loads).
++    u64 ring_mib[NUM_TYPES] = {};
++    for (size_t i = 0; i < NUM_TYPES; ++i) {
++        for (const Block& block : rings[i].blocks) {
++            ring_mib[i] += block.buffer->SizeBytes() >> 20;
++        }
++    }
++    std::printf("Staging rings: device-local %llu, host-uncached %llu, host-cached %llu MiB (keep "
++                "%llu / %llu MiB); %llu blocks trimmed, %llu of them while loading\n",
++                (unsigned long long)ring_mib[u32(MemoryType::DeviceLocal)],
++                (unsigned long long)ring_mib[u32(MemoryType::HostUncached)],
++                (unsigned long long)ring_mib[u32(MemoryType::HostCached)],
++                (unsigned long long)((keep_blocks * BLOCK_SIZE) >> 20),
++                (unsigned long long)((other_keep_blocks * BLOCK_SIZE) >> 20),
++                (unsigned long long)ring_blocks_freed, (unsigned long long)ring_blocks_freed_loading);
+     const auto mib = [](u64 v) { return static_cast<unsigned long long>(v >> 20); };
+     const auto n = [](u64 v) { return static_cast<unsigned long long>(v); };
+     char cap[32] = "no cap";
+@@ -342,6 +375,7 @@ StagingBufferRef StagingBufferPool::RequestChunk(u64 size, MemoryType type) {
+     ASSERT_MSG(chunk_bytes != 0 && size <= chunk_bytes, "chunk request of {} bytes, chunks {}",
+                size, chunk_bytes);
+     auto& cache = large_caches[u32(type)];
++    last_load_frame = frame; // DS3 port: a chunked upload: a load streams
+     // The chunk buffer the GPU used the longest ago: when it is not free, none is.
+     const auto find_oldest = [&cache] {
+         LargeBuffer* oldest{};
+@@ -413,8 +447,15 @@ void StagingBufferPool::FreeDeferred(const StagingBufferRef& ref) {
+ 
+ void StagingBufferPool::TickFrame() {
+     ++frame;
+-    for (Ring& ring : rings) {
+-        TrimRing(ring);
++    // DS3 port: each ring down to its own keep; idle blocks go sooner while a load streams.
++    const bool loading = last_load_frame != 0 && frame - last_load_frame < LOAD_FRAMES;
++    const u64 idle_frames = loading ? LOAD_IDLE_FRAMES : RING_IDLE_FRAMES;
++    for (size_t i = 0; i < NUM_TYPES; ++i) {
++        const u64 freed = TrimRing(rings[i], i == u32(MemoryType::HostUncached) ? keep_blocks
++                                                                                 : other_keep_blocks,
++                                   idle_frames);
++        ring_blocks_freed += freed;
++        ring_blocks_freed_loading += loading ? freed : 0;
+     }
+     for (auto& cache : large_caches) {
+         TrimLarge(cache);
+@@ -455,15 +496,17 @@ void StagingBufferPool::TickFrame() {
+     PublishStats();
+ }
+ 
+-void StagingBufferPool::TrimRing(Ring& ring) {
++u64 StagingBufferPool::TrimRing(Ring& ring, u64 keep, u64 idle_frames) {
+     auto& blocks = ring.blocks;
++    u64 freed = 0;
+     for (size_t i = blocks.size(); i-- > 0;) {
+         const Block& block = blocks[i];
+-        if (blocks.size() <= keep_blocks || frame - block.last_used_frame < RING_IDLE_FRAMES ||
++        if (blocks.size() <= keep || frame - block.last_used_frame < idle_frames ||
+             !scheduler.IsFree(block.buffer->LastTick())) {
+             continue;
+         }
+         blocks.erase(blocks.begin() + i);
++        ++freed;
+         if (i < ring.current) {
+             --ring.current;
+         } else if (i == ring.current) {
+@@ -473,6 +516,7 @@ void StagingBufferPool::TrimRing(Ring& ring) {
+     if (ring.current >= blocks.size()) {
+         ring.current = 0;
+     }
++    return freed;
+ }
+ 
+ void StagingBufferPool::TrimLarge(std::vector<LargeBuffer>& cache) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+index 8b618e6..fad51ea 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+@@ -112,7 +112,9 @@ private:
+     template <typename Fits>
+     LargeBuffer* MakeRoom(u64 bytes, bool wait, Fits&& fits);
+ 
+-    void TrimRing(Ring& ring);
++    /// Frees blocks idle for `idle_frames` (and done on the GPU) while the ring has over `keep`.
++    /// Returns how many went.
++    u64 TrimRing(Ring& ring, u64 keep, u64 idle_frames);
+     void TrimLarge(std::vector<LargeBuffer>& cache);
+ 
+     void PublishStats() const;
+@@ -121,7 +123,10 @@ private:
+     Scheduler& scheduler;
+ 
+     std::array<Ring, NUM_TYPES> rings;
+-    u64 keep_blocks = 0; ///< bbport: ring blocks never trimmed
++    u64 keep_blocks = 0; ///< bbport: ring blocks never trimmed (DS3 port: the upload ring's)
++    u64 other_keep_blocks = 0; ///< DS3 port: the device-local and host-cached rings' (KEEP_OTHER)
++    u64 last_load_frame = 0;   ///< DS3 port: the last chunked or large upload (0: none yet)
++    u64 ring_blocks_freed = 0, ring_blocks_freed_loading = 0; ///< DS3 port: cumulative
+     std::array<std::vector<LargeBuffer>, NUM_TYPES> large_caches;
+     u64 frame = 0;
+ 

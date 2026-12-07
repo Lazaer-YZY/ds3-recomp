@@ -1,0 +1,463 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_breadcrumbs.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_breadcrumbs.cpp
+index 1287954..5f0aaa4 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_breadcrumbs.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_breadcrumbs.cpp
+@@ -31,17 +31,23 @@ constexpr u64 ArgsOffset = MaxStreams * StreamStride; // where they start in the
+ struct Entry {
+     u64 id;
+     Crumb crumb;
++    bool marked; ///< DS3 port (0254): the GPU writes its marks (false: a thinned plain draw)
+ };
+ 
+ struct Stream {
+     const char* name = nullptr;
+     std::atomic<u64> next{1};
++    std::atomic<u64> draws{0}; ///< DS3 port (0254): plain draws noted, for the one in draw_every
+     std::unique_ptr<Entry[]> ring;
+ };
+ 
+ std::array<Stream, MaxStreams> streams;
+ std::atomic<u32> num_streams{0};
+ bool enabled = false;
++/// DS3 port (0254): plain draws (Kind::Draw, DrawIndexed) the GPU marks: one in this many of each
++/// stream, BB_BREADCRUMBS_EVERY (16; 0 or 1: every draw, as before). Marks around every draw cost
++/// ~1.1-1.3 ms of GPU a frame on the Thor (native 720p, the heavy vista; ~1.3 us a draw).
++u32 draw_every = 16;
+ std::once_flag init_once;
+ vk::Buffer marker_buffer{};
+ VmaAllocation marker_allocation{};
+@@ -65,6 +71,22 @@ vk::QueryPool ts_pool{};
+ std::unique_ptr<std::atomic<u32>[]> ts_values; ///< the marker value each slot was written for
+ std::unique_ptr<u32[]> cpu_markers;            ///< markers and args (zero) in timestamp mode
+ 
++/// DS3 port (0254): the one start-up line once the breadcrumbs are on: how they mark, and how
++/// often a draw.
++void PrintMode(const char* how) {
++    if (draw_every > 1) {
++        std::printf("GPU breadcrumbs: %s; plain draws marked one in %u per stream "
++                    "(BB_BREADCRUMBS_EVERY=%u; =1 every draw, ~1.3 us of GPU a draw on the Thor), "
++                    "passes, dispatches and indirect draws every time; BB_BREADCRUMBS=0 off\n",
++                    how, draw_every, draw_every);
++    } else {
++        std::printf("GPU breadcrumbs: %s; every draw marked (BB_BREADCRUMBS_EVERY=1, as before 0254; "
++                    "default 16), passes and dispatches too; BB_BREADCRUMBS=0 off\n",
++                    how);
++    }
++    std::fflush(stdout);
++}
++
+ void InitTimestamps(const Instance& instance) {
+     const auto families = instance.GetPhysicalDevice().getQueueFamilyProperties();
+     const u32 family = instance.GetGraphicsQueueFamilyIndex();
+@@ -90,7 +112,9 @@ void InitTimestamps(const Instance& instance) {
+     markers = cpu_markers.get();
+     args = markers + ArgsOffset / sizeof(u32);
+     enabled = true;
+-    std::printf("GPU breadcrumbs: timestamp queries (no VK_AMD_buffer_marker), BB_BREADCRUMBS=1\n");
++    // DS3 port (0254): RecordCrumb thins the draws here too (a timestamp after all earlier work
++    // per mark, plus a host query reset on the recording thread).
++    PrintMode("timestamp queries (no VK_AMD_buffer_marker), BB_BREADCRUMBS=1");
+ }
+ 
+ /// The newest marker value of a stream the GPU wrote (0: none).
+@@ -125,8 +149,13 @@ u32 ReadMarker(u32 stream) {
+ void Init(const Instance& instance) {
+     const char* env = std::getenv("BB_BREADCRUMBS");
+     if (env && env[0] == '0') {
++        std::printf("GPU breadcrumbs: off (BB_BREADCRUMBS=0)\n"); // DS3 port (0254): one line each mode
+         return;
+     }
++    // DS3 port (0254): BB_BREADCRUMBS_EVERY, the plain draws marked (one in N of each stream).
++    if (const char* every = std::getenv("BB_BREADCRUMBS_EVERY"); every && *every) {
++        draw_every = u32(std::clamp<unsigned long long>(std::strtoull(every, nullptr, 10), 1, 1u << 20));
++    }
+     if (!instance.IsBufferMarkerSupported()) {
+         if (env && env[0] == '1') {
+             InitTimestamps(instance);
+@@ -162,6 +191,7 @@ void Init(const Instance& instance) {
+     }
+     args = markers + ArgsOffset / sizeof(u32);
+     enabled = true;
++    PrintMode("buffer markers (VK_AMD_buffer_marker)");
+ }
+ 
+ /// Guest memory that may be gone by now: read only where the runtime has it mapped (its direct
+@@ -255,9 +285,25 @@ void PrintEntry(const Stream& stream, u64 id, const char* label) {
+     std::printf("\n");
+ }
+ 
++/// DS3 port (0254): the shaders a report saved, each once: a hang between two marks lists up to
++/// BB_BREADCRUMBS_EVERY - 1 draws, most of them sharing a few shaders.
++struct Dumped {
++    std::array<u64, 16> hashes{};
++    u32 count = 0;
++    /// True the first time `hash` is seen, while fewer than 16 are saved.
++    bool Take(u64 hash) {
++        if (std::find(hashes.begin(), hashes.begin() + count, hash) != hashes.begin() + count ||
++            count == hashes.size()) {
++            return false;
++        }
++        hashes[count++] = hash;
++        return true;
++    }
++};
++
+ /// The guest code of the shaders of the stuck command, for disassembly (up to 64 KiB each:
+ /// the program and what follows, its OrbShdr header among it).
+-void DumpPrograms(const Stream& stream, u64 id) {
++void DumpPrograms(const Stream& stream, u64 id, Dumped& dumped) {
+     const Entry& entry = stream.ring[id & (RingSize - 1)];
+     if (entry.id != id) {
+         return;
+@@ -265,7 +311,7 @@ void DumpPrograms(const Stream& stream, u64 id) {
+     const char* dir = access("out", W_OK) == 0 ? "out/" : "";
+     for (u32 i = 0; i < 2; ++i) {
+         const u64 program = entry.crumb.program[i];
+-        if (!program) {
++        if (!program || !dumped.Take(entry.crumb.hash[i])) {
+             continue;
+         }
+         std::array<u8, 64 * 1024> code{};
+@@ -309,18 +355,32 @@ bool Enabled() noexcept {
+     return enabled;
+ }
+ 
+-u32 Note(u32 stream_index, const Crumb& crumb) {
++u32 Note(u32 stream_index, const Crumb& crumb, bool* marked) {
+     if (stream_index >= MaxStreams) {
++        if (marked) {
++            *marked = false; // Mark ignores the stream anyway
++        }
+         return 0;
+     }
+     Stream& stream = streams[stream_index];
++    // DS3 port (0254): a plain draw from RecordCrumb is marked one in draw_every of the stream (the
++    // first, then every draw_every-th); the note says which, so the report can tell an unmarked id
++    // from one the GPU did not reach.
++    const bool thinned = marked && draw_every > 1 &&
++                         (crumb.kind == Kind::Draw || crumb.kind == Kind::DrawIndexed);
++    const bool mark =
++        !thinned || stream.draws.fetch_add(1, std::memory_order_relaxed) % draw_every == 0;
+     const u64 id = stream.next.fetch_add(1, std::memory_order_relaxed);
+     Entry& entry = stream.ring[id & (RingSize - 1)];
+     entry.crumb = crumb;
++    entry.marked = mark;
+     entry.id = id;
+     if (crumb.args_slot < ArgSlots) {
+         args_notes[crumb.args_slot] = {id, stream_index, crumb.hash[0]};
+     }
++    if (marked) {
++        *marked = mark;
++    }
+     return u32(id);
+ }
+ 
+@@ -331,7 +391,9 @@ void Mark(vk::CommandBuffer cmdbuf, u32 stream, u32 id, bool after) {
+     if (ts_pool) {
+         const u32 value = id * 2 + (after ? 1 : 0);
+         const u32 slot = stream * TsPerStream + value % TsPerStream;
+-        // The slot's previous use is TsPerStream marks old: finished long ago.
++        // The slot's previous use is TsPerStream marks old: finished long ago. (DS3 port, 0254:
++        // with draws thinned, still TsPerStream / 2 commands back, marked or not; a slot whose
++        // value is now unmarked keeps its old, older timestamp, which ReadMarker passes over.)
+         ts_device.resetQueryPool(ts_pool, slot, 1);
+         ts_values[slot].store(value, std::memory_order_relaxed);
+         cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, ts_pool, slot);
+@@ -372,8 +434,43 @@ void ReportStuck(const char* where) {
+ }
+ 
+ namespace {
++/// DS3 port (0254): the first command after `id`, up to `last`, that the GPU marks (last + 1: none
++/// does). A note no longer kept ends the search too: whether it was marked is not known.
++u64 NextMarked(const Stream& stream, u64 id, u64 last) {
++    for (u64 next = id + 1; next <= last; ++next) {
++        const Entry& entry = stream.ring[next & (RingSize - 1)];
++        if (entry.id != next || entry.marked) {
++            return next;
++        }
++    }
++    return last + 1;
++}
++
++/// DS3 port (0254): the unmarked draws #first..#end-1 a hang is within: listed (at most 64, the
++/// first and last 32), then their shaders' code saved (each shader once, at most 16).
++void PrintUnmarked(const Stream& stream, u64 first, u64 end, Dumped& dumped) {
++    constexpr u64 MaxListed = 64;
++    for (u64 id = first; id < end; ++id) {
++        if (end - first > MaxListed && id == first + MaxListed / 2) {
++            std::printf("    ... %llu more\n", (unsigned long long)(end - first - MaxListed));
++            id = end - MaxListed / 2;
++        }
++        PrintEntry(stream, id, "unmarked");
++    }
++    std::fflush(stdout);
++    for (u64 id = first; id < end && dumped.count < dumped.hashes.size(); ++id) {
++        DumpPrograms(stream, id, dumped);
++    }
++}
++
+ void Report(const char* title, const char* where) {
+     std::printf("GPU breadcrumbs %s (%s): what each command stream finished\n", title, where);
++    if (draw_every > 1) {
++        // DS3 port (0254): the marks are coarse for plain draws.
++        std::printf("  (plain draws marked one in %u, BB_BREADCRUMBS_EVERY: a hang after the newest "
++                    "finished mark is within the unmarked draws up to the next mark)\n",
++                    draw_every);
++    }
+     const u32 count = std::min(num_streams.load(), MaxStreams);
+     for (u32 s = 0; s < count; ++s) {
+         const Stream& stream = streams[s];
+@@ -389,21 +486,54 @@ void Report(const char* title, const char* where) {
+             std::printf(", the GPU finished none\n");
+             continue;
+         }
+-        // The marker holds the low 32 bits of 2 * id + after.
++        // The marker holds the low 32 bits of 2 * id + after, of the newest marked command the GPU
++        // reached (DS3 port, 0254: never an unmarked draw, which writes nothing). Both marks are at
++        // the bottom of the pipe: 2n + 1 says n and everything before it (marked or not) finished;
++        // 2n says everything before n finished and n did not.
+         const u64 newest = last * 2 + 1;
+         const u64 value = newest - u32(u32(newest) - marker);
+         const u64 id = value / 2;
++        Dumped dumped;
++        u64 shown = id; // the newest command printed, for the "later" lines
+         if (value & 1) {
+             if (id == last) {
+                 std::printf(", the GPU finished all\n");
+                 continue;
+             }
+-            std::printf(", the GPU finished #%llu but did not start #%llu: stuck in the work "
+-                        "recorded between them (copies, clears, barriers) or before it\n",
+-                        (unsigned long long)id, (unsigned long long)(id + 1));
+-            PrintEntry(stream, id, "finished");
+-            PrintEntry(stream, id + 1, "next");
++            // DS3 port (0254): the unmarked draws after #id: finished or not, no mark says which.
++            const u64 next = NextMarked(stream, id, last);
++            const u64 unmarked = next - id - 1;
++            if (unmarked == 0) {
++                std::printf(", the GPU finished #%llu but did not start #%llu: stuck in the work "
++                            "recorded between them (copies, clears, barriers) or before it\n",
++                            (unsigned long long)id, (unsigned long long)(id + 1));
++                PrintEntry(stream, id, "finished");
++                PrintEntry(stream, id + 1, "next");
++                shown = id + 1;
++            } else if (next <= last) {
++                std::printf(", the GPU finished #%llu but did not start #%llu, the next mark: the "
++                            "hang is within these %llu draws, #%llu-#%llu (not marked, "
++                            "BB_BREADCRUMBS_EVERY), or the work recorded between them\n",
++                            (unsigned long long)id, (unsigned long long)next,
++                            (unsigned long long)unmarked, (unsigned long long)(id + 1),
++                            (unsigned long long)(next - 1));
++                PrintEntry(stream, id, "finished");
++                PrintUnmarked(stream, id + 1, next, dumped);
++                PrintEntry(stream, next, "next mark, not started");
++                shown = next;
++            } else {
++                std::printf(", the GPU finished #%llu; the %llu noted after it are draws not marked "
++                            "(BB_BREADCRUMBS_EVERY), finished or not: if this stream hangs, the hang "
++                            "is within these %llu draws, #%llu-#%llu\n",
++                            (unsigned long long)id, (unsigned long long)unmarked,
++                            (unsigned long long)unmarked, (unsigned long long)(id + 1),
++                            (unsigned long long)last);
++                PrintEntry(stream, id, "finished");
++                PrintUnmarked(stream, id + 1, last + 1, dumped);
++                shown = last;
++            }
+         } else {
++            // #id is a marked command (a thinned draw writes no mark): exactly the one stuck.
+             std::printf(", the GPU started #%llu and did not finish it (%llu noted after it)\n",
+                         (unsigned long long)id, (unsigned long long)(last - id));
+             if (id > 1) {
+@@ -411,10 +541,12 @@ void Report(const char* title, const char* where) {
+             }
+             PrintEntry(stream, id, "STUCK");
+             std::fflush(stdout);
+-            DumpPrograms(stream, id);
++            DumpPrograms(stream, id, dumped);
+         }
+-        for (u64 next = id + 2; next <= std::min(last, id + 4); ++next) {
+-            PrintEntry(stream, next, "later");
++        // DS3 port (0254): the three after the newest printed (before: #id + 2 on, which left out
++        // the one right after a stuck command).
++        for (u64 later = shown + 1; later <= std::min(last, shown + 3); ++later) {
++            PrintEntry(stream, later, "later");
+         }
+     }
+     std::fflush(stdout);
+@@ -437,10 +569,14 @@ void PrintProgress() {
+         const u32 marker = ReadMarker(s);
+         const u64 newest = last * 2 + 1;
+         const u64 value = marker ? newest - u32(u32(newest) - marker) : 0;
+-        // 2n + 1: n finished; 2n: n started, n - 1 finished.
++        // 2n + 1: n finished; 2n: n started, n - 1 finished. DS3 port (0254): n is always a marked
++        // command, and everything before a bottom-of-pipe mark finished, unmarked draws too: a
++        // lower bound. The unmarked draws after it may have finished: "after the newest finished".
+         finished[s] = value ? value / 2 - (value & 1 ? 0 : 1) : 0;
+-        std::printf(" stream %u (%s) %llu noted, %llu unfinished;", s, streams[s].name,
+-                    (unsigned long long)last, (unsigned long long)(last - finished[s]));
++        std::printf(draw_every > 1 ? " stream %u (%s) %llu noted, %llu after the newest finished mark;"
++                                   : " stream %u (%s) %llu noted, %llu unfinished;",
++                    s, streams[s].name, (unsigned long long)last,
++                    (unsigned long long)(last - finished[s]));
+     }
+     // The largest indirect dispatches among the last ArgSlots the GPU finished, one per shader:
+     // counts that only grow from frame to frame end in a dispatch that never finishes.
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_breadcrumbs.h b/gpu/shadps4/video_core/renderer_vulkan/vk_breadcrumbs.h
+index d3b4a4f..a4373d2 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_breadcrumbs.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_breadcrumbs.h
+@@ -5,6 +5,14 @@
+ // buffer (VK_AMD_buffer_marker at the bottom of the pipe: written once all earlier work of the
+ // queue has finished). On device lost the last value says which command never finished, and the
+ // notes kept here say what it was. BB_BREADCRUMBS=0 turns them off.
++//
++// DS3 port (0254): plain draws are marked only one in BB_BREADCRUMBS_EVERY (16) of each stream; every
++// command is still noted. On the Thor (native 720p, the heavy vista) the two BOTTOM_OF_PIPE markers
++// around every draw (Turnip: RB_DONE_TS events in the draw stream, which stop consecutive draws from
++// overlapping) cost ~1.1-1.3 ms of GPU a frame, ~1.3 us a draw (G-buffer 13.15/12.96 -> 11.87/11.80
++// ms with BB_BREADCRUMBS=0). Passes, dispatches, indirect draws and our own work stay marked every
++// time; a hang between two marks is named as the unmarked draws between them.
++// BB_BREADCRUMBS_EVERY=1 marks every draw again (as before 0254).
+ #pragma once
+ 
+ #include "common/types.h"
+@@ -32,7 +40,11 @@ struct Crumb {
+ u32 NewStream(const Instance& instance, const char* name);
+ [[nodiscard]] bool Enabled() noexcept;
+ /// Recording side, in command order: numbers the next command of `stream`.
+-u32 Note(u32 stream, const Crumb& crumb);
++/// DS3 port (0254): with `marked` (Scheduler::RecordCrumb), a plain draw (Kind::Draw, DrawIndexed)
++/// is marked only one in BB_BREADCRUMBS_EVERY of the stream: `*marked` false says the caller must
++/// not Mark this id (the note records that, for the report). Without it (callers that always Mark)
++/// and for every other kind, the command is marked.
++u32 Note(u32 stream, const Crumb& crumb, bool* marked = nullptr);
+ /// Recorded right before (`after` false) and right after the command numbered `id`.
+ void Mark(vk::CommandBuffer cmdbuf, u32 stream, u32 id, bool after);
+ /// Indirect dispatches: a slot of a host-visible buffer for the arguments the GPU reads (the
+@@ -44,7 +56,8 @@ void ReportDeviceLost(const char* where);
+ /// The same report, once, while the GPU has not finished submitted work for a long time (no
+ /// device lost yet: a reset may never come, or the waiting thread would not see it).
+ void ReportStuck(const char* where);
+-/// Frame statistics: per stream, the commands noted and how many the GPU has yet to finish.
++/// Frame statistics: per stream, the commands noted and how many the GPU has yet to finish (DS3
++/// port, 0254: with draws thinned, how many come after its newest finished mark).
+ void PrintProgress();
+ 
+ /// Breadcrumbs around what is recorded on `cmdbuf` right here (not deferred) in the scope.
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+index 8ab374b..e6b10e0 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+@@ -848,7 +848,15 @@ public:
+             Record(std::forward<Func>(func));
+             return;
+         }
+-        const u32 id = Breadcrumbs::Note(crumb_stream, crumb);
++        // DS3 port (0254): a plain draw is noted always but marked one in BB_BREADCRUMBS_EVERY (16):
++        // two BOTTOM_OF_PIPE markers around every draw cost the Thor ~1.1-1.3 ms of GPU a frame at
++        // native 720p (~1.3 us a draw; Turnip's RB_DONE_TS events stop draws overlapping).
++        bool marked = true;
++        const u32 id = Breadcrumbs::Note(crumb_stream, crumb, &marked);
++        if (!marked) {
++            Record(std::forward<Func>(func));
++            return;
++        }
+         Record([func = std::forward<Func>(func), stream = crumb_stream,
+                 id](vk::CommandBuffer cmdbuf) mutable {
+             Breadcrumbs::Mark(cmdbuf, stream, id, false);
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index 5b0a9a3..96dcf98 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -1588,7 +1588,13 @@ void TextureCache::UnregisterImage(ImageId image_id) {
+     image.flags &= ~ImageFlagBits::Registered;
+     ++registry_generation;
+     lru_cache.Free(image.lru_id);
+-    total_used_memory -= Common::AlignUp(image.info.guest_size, 1024);
++    // DS3 port (0254): saturating. The usage is the driver's (less the CPU-shared memory, clamped at 0)
++    // or, between its reads (DS3_PERDRAW_MEMINFO), an estimate; guest sizes can exceed what it holds,
++    // and after a level unload the plain subtraction wrapped to ~2^64: every collector pass then ran
++    // the emergency collection (40 evictions with downloads) until the next read (the Fable review of
++    // 0253, item 7).
++    const u64 guest_bytes = Common::AlignUp(image.info.guest_size, 1024);
++    total_used_memory -= std::min(total_used_memory, guest_bytes);
+     BbStats::live_image_bytes.fetch_sub(Common::AlignUp(image.info.guest_size, 1024),
+                                         std::memory_order_relaxed);
+     BbStats::live_images.fetch_sub(1, std::memory_order_relaxed);
+@@ -1720,13 +1726,24 @@ void TextureCache::GarbageCollectImages() {
+     if (instance.CanReportMemoryUsage()) {
+         // DS3 port (0253, DS3_PERDRAW_MEMINFO): the driver's usage at most every 250 ms. Turnip
+         // answers the budget query by opening and parsing /proc/meminfo, and this runs after every
+-        // submission: 151 samples of shadPS4:GpuComm in the q103 Thor profile. Between two reads
+-        // the usage is the running count RegisterImage and UnregisterImage keep (as within one
+-        // pass before), so evictions made since the last read are counted.
++        // submission: 151 samples of shadPS4:GpuComm in the q103 Thor profile.
++        // DS3 port (0254): the Fable review of 0253 (item 7) found the estimate between reads (0253:
++        // the running count of image guest sizes) blind to what a load grows, arena residency and
++        // staging (up to the pacer's 128 MiB burst plus ~24 MiB in 250 ms): the collector could start
++        // up to 250 ms late. Now, between reads, the usage is the last read plus how much the Vulkan
++        // memory we allocate (images and arena residency, BbStats::vk_image_bytes +
++        // residency_alloc_bytes, the staging pacer's measure of a load) grew or shrank since, at
++        // least 0; images destroyed since count when their memory goes, as in the driver's own
++        // usage. And while a load streams (StagingBufferPool::Loading: staging is not in that
++        // measure) or the system is short of memory (BbGcBudget::Short), every pass reads, as
++        // before 0253.
+         static const bool usage_limited = Ds3PerDraw::On(Ds3PerDraw::Meminfo);
+         static const u64 usage_every = BbCpu::MicrosToCycles(250000);
+         const u64 usage_now = usage_limited ? BbCpu::Cycles() : 0;
+-        const bool usage_read = !usage_limited || usage_now >= gc_usage_next;
++        const u64 grown_now = BbStats::vk_image_bytes.load(std::memory_order_relaxed) +
++                              BbStats::residency_alloc_bytes.load(std::memory_order_relaxed);
++        const bool usage_read = !usage_limited || usage_now >= gc_usage_next ||
++                                BbGcBudget::Short() || runtime.GetStagingPool().Loading();
+         if (usage_read) {
+             gc_usage_next = usage_now + usage_every;
+             total_used_memory = instance.GetDeviceMemoryUsage();
+@@ -1735,6 +1752,14 @@ void TextureCache::GarbageCollectImages() {
+             const u64 shared = BbGuestMemory::UmaSharedBytes() +
+                                (BbGuestMemory::Unified() ? BbGuestMemory::ChunkBytes() : 0);
+             total_used_memory = total_used_memory > shared ? total_used_memory - shared : 0;
++            gc_usage_read = total_used_memory;
++            gc_usage_read_grown = grown_now;
++        } else {
++            // Signed: unloads shrink it. Saturating at 0, never wrapping.
++            const s64 delta = static_cast<s64>(grown_now - gc_usage_read_grown);
++            const u64 shrunk = delta < 0 ? u64(0) - u64(delta) : 0;
++            total_used_memory = delta >= 0 ? gc_usage_read + u64(delta)
++                                           : gc_usage_read - std::min(gc_usage_read, shrunk);
+         }
+         // bbport: on integrated GPUs (Steam Deck) the usage covers system-memory heaps holding
+         // much more than images (buffers backing guest memory), and the startup budget left
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.h b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+index bb2aaa6..9ab471e 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.h
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+@@ -527,6 +527,10 @@ private:
+     std::unordered_set<ImageId> download_images;
+     u64 total_used_memory = 0;
+     u64 gc_usage_next = 0; ///< DS3 port (0253): cycle count of the next driver usage query
++    /// DS3 port (0254): the usage the last driver query gave (less the CPU-shared memory), and
++    /// BbStats::vk_image_bytes + residency_alloc_bytes then: between queries the usage is the first
++    /// plus how much the second has grown or shrunk since (GarbageCollectImages).
++    u64 gc_usage_read = 0, gc_usage_read_grown = 0;
+     u64 gc_evictions = 0, gc_downloads = 0; ///< bbport: pressure report
+     std::chrono::steady_clock::time_point gc_report_time{};
+     /// bbport: gc_tick at each of the last 64 seconds (GarbageCollectImages).
+diff --git a/gpu/shim/ds3_perdraw.h b/gpu/shim/ds3_perdraw.h
+index 80c543f..745720e 100644
+--- a/gpu/shim/ds3_perdraw.h
++++ b/gpu/shim/ds3_perdraw.h
+@@ -55,9 +55,12 @@ inline constexpr std::array<ItemInfo, Count> Items{{
+      "the GPU thread's getrusage at most every 250 ms (the us/draw line pairs it with the draw "
+      "count read with it; the stall lines' GPU-thread times are 250 ms coarse)",
+      "getrusage after every submission"},
++    // DS3 port (0254): fixed per the Fable review of 0253 (growth-based estimate, saturating, a real
++    // read while loading or short of memory); on by default (the device queues ran 0253 with =0).
+     {"DS3_PERDRAW_MEMINFO",
+      "the texture collector asks the driver for its memory usage (Turnip parses /proc/meminfo) "
+-     "at most every 250 ms, between them its own running count",
++     "at most every 250 ms, every pass while a load streams or memory is short (0254); between "
++     "reads the last read plus the growth of our images and arena residency since, at least 0",
+      "the driver query on every collector pass (every submission)"},
+     {"DS3_PERDRAW_BBSTATS",
+      "the buffer bindings' byte counters per thread (plain stores), summed for the 5 s report",

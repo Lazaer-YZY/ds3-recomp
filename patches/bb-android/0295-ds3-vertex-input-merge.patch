@@ -1,0 +1,147 @@
+From 53eb8bbb62d7e51a06a353a54de6bfc32a53b2bb Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Sun, 29 Nov 2026 21:56:50 +0800
+Subject: [PATCH] DS3 port (0295): DS3_VI_MERGE=1 gives the attributes of one
+ interleaved vertex one binding (default off; shader review)
+
+---
+ .../renderer_vulkan/vk_rasterizer.cpp         | 95 +++++++++++++++++++
+ .../renderer_vulkan/vk_rasterizer.h           |  2 +
+ 2 files changed, 97 insertions(+)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index cfac705..c3a7568 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -2,6 +2,9 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <mutex>
++#include <tuple>
++#include <atomic>
++#include <array>
+ #include <set>
+ #include <algorithm>
+ #include <cmath>
+@@ -6340,6 +6343,95 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+     return true;
+ }
+ 
++namespace {
++// DS3 port (0295, DS3_VI_MERGE=1; shader review 2026-11-29): the translator gives every fetch-shader attribute its
++// own Vulkan binding (one per GCN V#), so an interleaved vertex of five attributes is fetched as five streams of
++// the same memory. With the switch, the attributes whose V#s lie in one interleaved record (same host buffer,
++// stride, input rate and divisor, the record's start within one stride) share the binding of the lowest one, with
++// their byte distance from it as the attribute offset. Every attribute then reads the same address as before
++// (binding offset + index x stride + attribute offset), so the vertex data are unchanged; only the number of
++// fetch streams the driver programs (Turnip: VFD_FETCH entries) changes. The dynamic vertex input path only
++// (VK_EXT_vertex_input_dynamic_state). Default off until measured.
++bool Ds3ViMerge() {
++    static const bool on = [] {
++        const char* env = std::getenv("DS3_VI_MERGE");
++        const bool enabled = env && env[0] == '1';
++        std::printf("Vertex input: DS3_VI_MERGE=%s: %s\n", env && env[0] ? env : "unset",
++                    enabled ? "the attributes of one interleaved vertex share one binding"
++                            : "off (one binding per attribute)");
++        return enabled;
++    }();
++    return on;
++}
++} // namespace
++
++void Rasterizer::Ds3MergeVertexBindings() {
++    auto& v = vertex_binds;
++    const u32 n = static_cast<u32>(v.bindings.size());
++    if (n < 2 || n > 32 || v.attributes.size() != n || v.host_buffers.size() != n) {
++        return;
++    }
++    for (u32 i = 0; i < n; ++i) {
++        if (v.bindings[i].binding != i || v.attributes[i].binding != i || v.attributes[i].offset != 0) {
++            return; // not the one-binding-per-attribute layout this expects
++        }
++    }
++    std::array<u32, 32> order{};
++    for (u32 i = 0; i < n; ++i) {
++        order[i] = i;
++    }
++    const auto key_less = [&](u32 a, u32 b) {
++        const auto& ba = v.bindings[a];
++        const auto& bb = v.bindings[b];
++        const auto ka = std::make_tuple(reinterpret_cast<std::uintptr_t>(static_cast<VkBuffer>(v.host_buffers[a])),
++                                        ba.stride, u32(ba.inputRate), ba.divisor, v.host_offsets[a], a);
++        const auto kb = std::make_tuple(reinterpret_cast<std::uintptr_t>(static_cast<VkBuffer>(v.host_buffers[b])),
++                                        bb.stride, u32(bb.inputRate), bb.divisor, v.host_offsets[b], b);
++        return ka < kb;
++    };
++    std::sort(order.begin(), order.begin() + n, key_less);
++    std::array<bool, 32> dropped{};
++    u32 merged = 0;
++    for (u32 k = 0; k < n;) {
++        const u32 lead = order[k];
++        const auto& lb = v.bindings[lead];
++        u32 m = k + 1;
++        if (v.host_buffers[lead] && lb.stride > 0) {
++            while (m < n) {
++                const u32 i = order[m];
++                const auto& bi = v.bindings[i];
++                const u64 delta = v.host_offsets[i] - v.host_offsets[lead];
++                if (v.host_buffers[i] != v.host_buffers[lead] || bi.stride != lb.stride ||
++                    bi.inputRate != lb.inputRate || bi.divisor != lb.divisor || delta >= lb.stride ||
++                    delta > 2047) {
++                    break;
++                }
++                v.attributes[i].binding = lead;
++                v.attributes[i].offset = static_cast<u32>(delta);
++                dropped[i] = true;
++                ++merged;
++                ++m;
++            }
++        }
++        k = m;
++    }
++    if (!merged) {
++        return;
++    }
++    // The dropped bindings' buffers stay bound (bindVertexBuffers covers 0..n-1); no attribute reads them.
++    decltype(v.bindings) kept;
++    for (u32 i = 0; i < n; ++i) {
++        if (!dropped[i]) {
++            kept.push_back(v.bindings[i]);
++        }
++    }
++    v.bindings = kept;
++    static std::atomic<u32> logged{0};
++    if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
++        std::printf("Vertex input: %u attributes in %u bindings (DS3_VI_MERGE)\n", n, n - merged);
++    }
++}
++
+ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, const PreparedDraw* prepared) {
+     ResolveVertexBuffers(pipeline, prepared);
+     EmitVertexBuffers();
+@@ -6565,6 +6657,9 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
+     }
+ 
+     v.num_buffers = static_cast<u32>(guest_buffers.size());
++    if (instance.IsVertexInputDynamicState() && Ds3ViMerge()) {
++        Ds3MergeVertexBindings(); // DS3 port (0295)
++    }
+ }
+ 
+ void Rasterizer::BindIndexBuffer(u32 index_offset) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index f81fbd4..201bed1 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -507,6 +507,8 @@ private:
+     /// (vertex_binds, index_bind) and recording the binds.
+     void ResolveVertexBuffers(const GraphicsPipeline* pipeline, const PreparedDraw* prepared);
+     void EmitVertexBuffers();
++    /// DS3 port (0295, DS3_VI_MERGE): attributes of one interleaved vertex share one binding.
++    void Ds3MergeVertexBindings();
+     void ResolveIndexBuffer(u32 index_offset);
+     void EmitIndexBuffer();
+ 
+-- 
+2.43.0
+

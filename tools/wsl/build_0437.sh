@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# APK 0437: APK 0426's set plus bb-android 0437 (src/runtime.c: the guest memcpy/memset/memmove/memcmp call counter, an
+# atomic add on one shared cache line, only with BB_MEMORY_CALLS=1; q317t: ~0.25 ms CPU a frame on the GX workers).
+# Derived from build_0426.sh (same tree handling and checks) plus a check for 0437's string in the APK's bb-probe.
+# Output: /mnt/c/ds3/out/bb-android/ds3_apk_0437.apk (+ .sha256) and ~/ds3w/build_0437_report.txt.
+# Waits up to WAIT_MIN (120) minutes for the one-build lock.
+# Start: tools/wsl/run_detached.sh build_0437.sh; log ~/ds3w/run_build_0437.log.
+WT=${WT:-"/mnt/c/Personal Project/DS3 Recomp"}
+set -uo pipefail
+export DS3_LANE=${DS3_LANE:-thor-gpu}
+SRC=$HOME/ds3w/bb-android
+OUT=/mnt/c/ds3/out/bb-android
+REPORT=$HOME/ds3w/build_0437_report.txt
+LOCK="$WT/tools/wsl/build_lock.sh"
+P401="$WT/patches/bb-android/0401-ds3-cap-lean.patch"
+P402="$WT/patches/bb-android/0402-bb-safe-caller-of-caller.patch"
+P404="$WT/patches/bb-android/0404-ds3-cap-lean-np-set.patch"
+P405="$WT/patches/bb-android/0405-bb-dispatch-cache.patch"
+P406="$WT/patches/bb-android/0406-bb-guest-stack-sampler.patch"
+P407="$WT/patches/bb-android/0407-ds3-lod-evict-age.patch"
+P408="$WT/patches/bb-android/0408-bb-guest-prof-host-calls.patch"
+P409="$WT/patches/bb-android/0409-bb-dispatch-cache-default-on.patch"
+P410="$WT/patches/bb-android/0410-ds3-ctrl-power-saving.patch"
+P411="$WT/patches/bb-android/0411-hle-call-fast-lane.patch"
+P412="$WT/patches/bb-android/0412-ds3-copy-census.patch"
+P413="$WT/patches/bb-android/0413-ds3-foliage.patch"
+P414="$WT/patches/bb-android/0414-ds3-copy-dest-shadow.patch"
+P415="$WT/patches/bb-android/0415-ds3-game-speed-realtime.patch"
+P416="$WT/patches/bb-android/0416-ds3-6xx-defaults.patch"
+P417="$WT/patches/bb-android/0417-ds3-level-store.patch"
+P418="$WT/patches/bb-android/0418-ds3-copy-dest-review-fixes.patch"
+P419="$WT/patches/bb-android/0419-ds3-copy-dest-default-7xx.patch"
+P422="$WT/patches/bb-android/0422-ds3-ctrl-perf-presets.patch"
+P423="$WT/patches/bb-android/0423-ds3-lod-mb-256.patch"
+P424="$WT/patches/bb-android/0424-ds3-mesh-audit-depth.patch"
+P425="$WT/patches/bb-android/0425-ds3-join-audit.patch"
+P426="$WT/patches/bb-android/0426-ds3-perdraw-defaults.patch"
+P437="$WT/patches/bb-android/0437-bb-memory-calls-stats-only.patch"
+P380="$WT/patches/bb-android/0380-ds3-hud-updates.patch"
+N401=$(basename "$P401"); N402=$(basename "$P402"); N404=$(basename "$P404"); N405=$(basename "$P405"); N406=$(basename "$P406"); N407=$(basename "$P407"); N408=$(basename "$P408"); N409=$(basename "$P409"); N410=$(basename "$P410"); N411=$(basename "$P411"); N412=$(basename "$P412"); N413=$(basename "$P413"); N414=$(basename "$P414"); N415=$(basename "$P415"); N416=$(basename "$P416"); N417=$(basename "$P417"); N418=$(basename "$P418"); N419=$(basename "$P419"); N422=$(basename "$P422"); N423=$(basename "$P423"); N424=$(basename "$P424"); N425=$(basename "$P425"); N426=$(basename "$P426"); N437=$(basename "$P437"); N380=$(basename "$P380")
+deadline=$(( $(date +%s) + ${WAIT_MIN:-120} * 60 ))
+until ! pgrep -f bb_apk_rebuild.sh >/dev/null && BUILD_LOCK_PID=$$ bash "$LOCK" take build_0437 90; do
+  [ "$(date +%s)" -lt "$deadline" ] || { echo "exit 3: the build lock or a bb_apk_rebuild run stayed busy"; exit 3; }
+  sleep 60
+done
+export BUILD_LOCK_HELD=1
+cd "$SRC" || exit 1
+had380=0
+unlist() { grep -vx "$1" .ds3_patches_applied > .ds3_patches_applied.tmp; mv .ds3_patches_applied.tmp .ds3_patches_applied; }
+restore() {
+  cd "$SRC" || return
+  if grep -qx "$N437" .ds3_patches_applied; then
+    if git apply -R "$P437"; then unlist "$N437"; echo "restore: 0437 reversed"; else echo "restore: 0437 did NOT reverse"; fi
+  fi
+  if grep -qx "$N426" .ds3_patches_applied; then
+    if git apply -R "$P426"; then unlist "$N426"; echo "restore: 0426 reversed"; else echo "restore: 0426 did NOT reverse"; fi
+  fi
+  if grep -qx "$N425" .ds3_patches_applied; then
+    if git apply -R "$P425"; then unlist "$N425"; echo "restore: 0425 reversed"; else echo "restore: 0425 did NOT reverse"; fi
+  fi
+  if grep -qx "$N424" .ds3_patches_applied; then
+    if git apply -R "$P424"; then unlist "$N424"; echo "restore: 0424 reversed"; else echo "restore: 0424 did NOT reverse"; fi
+  fi
+  if grep -qx "$N423" .ds3_patches_applied; then
+    if git apply -R "$P423"; then unlist "$N423"; echo "restore: 0423 reversed"; else echo "restore: 0423 did NOT reverse"; fi
+  fi
+  if grep -qx "$N422" .ds3_patches_applied; then
+    if git apply -R "$P422"; then unlist "$N422"; echo "restore: 0422 reversed"; else echo "restore: 0422 did NOT reverse"; fi
+  fi
+  if grep -qx "$N419" .ds3_patches_applied; then
+    if git apply -R "$P419"; then unlist "$N419"; echo "restore: 0419 reversed"; else echo "restore: 0419 did NOT reverse"; fi
+  fi
+  if grep -qx "$N418" .ds3_patches_applied; then
+    if git apply -R "$P418"; then unlist "$N418"; echo "restore: 0418 reversed"; else echo "restore: 0418 did NOT reverse"; fi
+  fi
+  if grep -qx "$N417" .ds3_patches_applied; then
+    if git apply -R "$P417"; then unlist "$N417"; echo "restore: 0417 reversed"; else echo "restore: 0417 did NOT reverse"; fi
+  fi
+  if grep -qx "$N416" .ds3_patches_applied; then
+    if git apply -R "$P416"; then unlist "$N416"; echo "restore: 0416 reversed"; else echo "restore: 0416 did NOT reverse"; fi
+  fi
+  if grep -qx "$N415" .ds3_patches_applied; then
+    if git apply -R "$P415"; then unlist "$N415"; echo "restore: 0415 reversed"; else echo "restore: 0415 did NOT reverse"; fi
+  fi
+  if grep -qx "$N414" .ds3_patches_applied; then
+    if git apply -R "$P414"; then unlist "$N414"; echo "restore: 0414 reversed"; else echo "restore: 0414 did NOT reverse"; fi
+  fi
+  if grep -qx "$N413" .ds3_patches_applied; then
+    if git apply -R "$P413"; then unlist "$N413"; echo "restore: 0413 reversed"; else echo "restore: 0413 did NOT reverse"; fi
+  fi
+  if grep -qx "$N412" .ds3_patches_applied; then
+    if git apply -R "$P412"; then unlist "$N412"; echo "restore: 0412 reversed"; else echo "restore: 0412 did NOT reverse"; fi
+  fi
+  if grep -qx "$N411" .ds3_patches_applied; then
+    if git apply -R "$P411"; then unlist "$N411"; echo "restore: 0411 reversed"; else echo "restore: 0411 did NOT reverse"; fi
+  fi
+  if grep -qx "$N410" .ds3_patches_applied; then
+    if git apply -R "$P410"; then unlist "$N410"; echo "restore: 0410 reversed"; else echo "restore: 0410 did NOT reverse"; fi
+  fi
+  if grep -qx "$N409" .ds3_patches_applied; then
+    if git apply -R "$P409"; then unlist "$N409"; echo "restore: 0409 reversed"; else echo "restore: 0409 did NOT reverse"; fi
+  fi
+  if grep -qx "$N408" .ds3_patches_applied; then
+    if git apply -R "$P408"; then unlist "$N408"; echo "restore: 0408 reversed"; else echo "restore: 0408 did NOT reverse"; fi
+  fi
+  if grep -qx "$N407" .ds3_patches_applied; then
+    if git apply -R "$P407"; then unlist "$N407"; echo "restore: 0407 reversed"; else echo "restore: 0407 did NOT reverse"; fi
+  fi
+  if grep -qx "$N406" .ds3_patches_applied; then
+    if git apply -R "$P406"; then unlist "$N406"; echo "restore: 0406 reversed"; else echo "restore: 0406 did NOT reverse"; fi
+  fi
+  if grep -qx "$N405" .ds3_patches_applied; then
+    if git apply -R "$P405"; then unlist "$N405"; echo "restore: 0405 reversed"; else echo "restore: 0405 did NOT reverse"; fi
+  fi
+  if grep -qx "$N404" .ds3_patches_applied; then
+    if git apply -R "$P404"; then unlist "$N404"; echo "restore: 0404 reversed"; else echo "restore: 0404 did NOT reverse"; fi
+  fi
+  if grep -qx "$N402" .ds3_patches_applied; then
+    if git apply -R "$P402"; then unlist "$N402"; echo "restore: 0402 reversed"; else echo "restore: 0402 did NOT reverse"; fi
+  fi
+  if grep -qx "$N401" .ds3_patches_applied; then
+    if git apply -R "$P401"; then unlist "$N401"; echo "restore: 0401 reversed"; else echo "restore: 0401 did NOT reverse"; fi
+  fi
+  if [ "$had380" = 1 ] && ! grep -qx "$N380" .ds3_patches_applied; then
+    if git apply "$P380"; then echo "$N380" >> .ds3_patches_applied; echo "restore: 0380 re-applied"; else echo "restore: 0380 did NOT re-apply"; fi
+  fi
+  [ -f "$OUT/ds3_apk_0380.apk" ] && cp -f "$OUT/ds3_apk_0380.apk" "$OUT/DS3.apk" && (cd "$OUT" && sha256sum DS3.apk > DS3.apk.sha256) \
+    && echo "restore: DS3.apk is ds3_apk_0380.apk again"
+  echo "restore: tree list ends with: $(tail -3 .ds3_patches_applied | tr '\n' ' ')"
+  bash "$LOCK" release build_0437
+}
+trap restore EXIT
+grep -qx 0379-ds3-channel-order-views.patch .ds3_patches_applied || { echo "tree is not at 0379: stop"; exit 4; }
+last=$(tail -1 .ds3_patches_applied)
+case $last in
+  0379-ds3-channel-order-views.patch) ;;
+  "$N380") git apply -R --check "$P380" || { echo "0380 does not reverse cleanly: stop"; exit 4; }
+           git apply -R "$P380" && unlist "$N380" && had380=1 && echo "0380 reversed for the build" || exit 4 ;;
+  *) echo "tree has $last after 0379: not APK 0379's set, stop"; exit 4 ;;
+esac
+for n in "$N401" "$N402" "$N404" "$N405" "$N406" "$N407" "$N408" "$N409" "$N410" "$N411" "$N412" "$N413" "$N414" "$N415" "$N416" "$N417" "$N418" "$N419" "$N422" "$N423" "$N424" "$N425" "$N426" "$N437"; do grep -qx "$n" .ds3_patches_applied && { echo "$n already listed: stop"; exit 4; }; done
+grep -q BB_BUILD_CLASS tools/android/build_bionic.sh && { echo "0400 is in the tree (not listed): stop"; exit 4; }
+ST=$HOME/ds3w/stage_0437
+rm -rf "$ST"; mkdir -p "$ST/patches/bb-android"
+ln -s "$WT/tools" "$ST/tools"
+cp "$P401" "$P402" "$P404" "$P405" "$P406" "$P407" "$P408" "$P409" "$P410" "$P411" "$P412" "$P413" "$P414" "$P415" "$P416" "$P417" "$P418" "$P419" "$P422" "$P423" "$P424" "$P425" "$P426" "$P437" "$ST/patches/bb-android/"
+BUILD_MIN=90 PROJ="$ST" bash "$WT/tools/wsl/bb_apk_rebuild.sh"
+rc=$?
+if [ $rc = 0 ]; then
+  (cd "$OUT" && cp DS3.apk ds3_apk_0437.apk && sha256sum ds3_apk_0437.apk | tee ds3_apk_0437.apk.sha256)
+  # The host-side checks build_bionic.sh ends with (NEEDED, PIE, every undefined symbol provided).
+  tools/android/check_bionic_symbols.sh > "$HOME/ds3w/check_bionic_symbols_0437.log" 2>&1; crc=$?
+  chk=$HOME/ds3w/apk-check-0437
+  rm -rf "$chk"; mkdir -p "$chk"
+  unzip -q -o "$OUT/ds3_apk_0437.apk" assets/runtime.payload -d "$chk"
+  tar -xzf "$chk/assets/runtime.payload" -C "$chk" bbport/run-bionic.sh
+  rb=$chk/bbport/run-bionic.sh
+  same=no; cmp -s tools/android/run-bionic.sh "$rb" && same=yes
+  parse=fail; sh -n "$rb" && parse=ok
+  dparse=fail; dash -n "$rb" && dparse=ok
+  unzip -q -o "$OUT/ds3_apk_0437.apk" 'classes*.dex' -d "$chk"
+  dexkeys=$(cat "$chk"/classes*.dex | strings -a | grep -c 'ctrl_lod_gen_auto')
+  tbase=$HOME/ds3w/apk-check-0413b/bbport/run-bionic.sh
+  trc=9; [ -f "$tbase" ] && { bash "$WT/tools/host_tests/class_defaults_test.sh" "$rb" --base "$tbase" --sh dash > "$chk/class_defaults_test.txt" 2>&1; trc=$?; }
+  trcb=9; [ -f "$tbase" ] && { bash "$WT/tools/host_tests/class_defaults_test.sh" "$rb" --base "$tbase" --sh bash > "$chk/class_defaults_test_bash.txt" 2>&1; trcb=$?; }
+  n_class=$(grep -c 'ds3_class' "$rb"); n_more=$(grep -c 'ds3_def_cull_more' "$rb")
+  n_lodauto=$(grep -c 'ctrl_lod_gen_auto' "$rb"); n_lodgen=$(grep -c 'ds3_def_lod_gen' "$rb")
+  n_gsr2=$(grep -c 'ds3_p_gsr2=fast' "$rb"); n_scene=$(grep -c 'ds3_scene_auto' "$rb")
+  lean=$(grep -c 'Cap lean: \|BB_CAP_LEAN' "$rb")
+  npset=no; grep -q 'ds3_lean_vars="BB_DRAWPIPE_LAZY=1 ' "$rb" && ! grep -q 'ds3_lean_vars=.*BB_CPU_PLACEMENT' "$rb" && npset=yes
+  {
+    echo "APK 0437 (APK 0426's set + 0437 memory-call counter only with BB_MEMORY_CALLS=1) $(date '+%F %T')"
+    echo "BB_MEMORY_CALLS strings in the APK's bb-probe (0437, expected >0): $(tar -xzOf "$chk/assets/runtime.payload" bbport/bionic/bin/bb-probe | strings -a | grep -c BB_MEMORY_CALLS)"
+    cat "$OUT/ds3_apk_0437.apk.sha256"
+    echo "check_bionic_symbols.sh: exit $crc (log ~/ds3w/check_bionic_symbols_0437.log)"
+    echo "tree list: $(tail -3 .ds3_patches_applied | tr '\n' ' ')"
+    echo "0417: dash -n: $dparse; ds3_class lines $n_class, ds3_def_cull_more $n_more, ds3_def_lod_gen $n_lodgen, ctrl_lod_gen_auto $n_lodauto, ds3_p_gsr2=fast (0422 preset table) $n_gsr2, ds3_scene_auto $n_scene (each expected >0); ctrl_lod_gen_auto strings in classes*.dex (expected >0): $dexkeys"
+    echo "0417 class_defaults_test.sh on the APK's run-bionic.sh, base APK 0413b's: dash exit $trc ($(tail -1 "$chk/class_defaults_test.txt")); bash exit $trcb ($(tail -1 "$chk/class_defaults_test_bash.txt")) (each expected 0; 9: no base script)"
+    grep -E '^(ok|FAIL)' "$chk/class_defaults_test.txt"
+    echo "the APK's run-bionic.sh is the patched tree's: $same; sh -n: $parse; lines with the Cap lean block's names: $lean; np set only: $npset"
+    echo "lto flags in out/bionic/gpu/build.ninja (expected 0): $(grep -c -- '-flto=thin' out/bionic/gpu/build.ninja)"
+    echo "BB_DISPATCH_CACHE strings in out/bionic/lib/libbbcpu.so (expected >0): $(strings -a out/bionic/lib/libbbcpu.so | grep -c BB_DISPATCH_CACHE)"
+    echo "BB_GUEST_PROF strings in out/bionic/lib/libbbcpu.so (expected >0): $(strings -a out/bionic/lib/libbbcpu.so | grep -c BB_GUEST_PROF)"
+    echo "ctrl_cap_lean lines in the APK's run-bionic.sh (expected >0): $(grep -c ctrl_cap_lean "$rb")"
+    echo "BB_HLE_FAST strings in out/bionic/lib/libbbcpu.so (expected >0): $(strings -a out/bionic/lib/libbbcpu.so | grep -c BB_HLE_FAST)"
+    echo "DS3_COPY_CENSUS strings in out/bionic/lib/libbbgpu.so (expected >0): $(strings -a out/bionic/lib/libbbgpu.so | grep -c DS3_COPY_CENSUS)"
+    echo "DS3_FOLIAGE strings in out/bionic/lib/libbbgpu.so (expected >0): $(strings -a out/bionic/lib/libbbgpu.so | grep -c DS3_FOLIAGE)"
+    echo "ctrl_foliage lines in the APK's run-bionic.sh (expected >0): $(grep -c ctrl_foliage "$rb")"
+    echo "DS3_FOLIAGE_STATS strings in out/bionic/lib/libbbgpu.so (expected >0): $(strings -a out/bionic/lib/libbbgpu.so | grep -c DS3_FOLIAGE_STATS)"
+    echo "DS3_LOD_EVICT_AGE strings in out/bionic/lib/libbbgpu.so (expected >0): $(strings -a out/bionic/lib/libbbgpu.so | grep -c DS3_LOD_EVICT_AGE)"
+    echo "DS3_GAME_SPEED strings in the APK's bb-probe (expected >0): $(tar -xzOf "$chk/assets/runtime.payload" bbport/bionic/bin/bb-probe | strings -a | grep -c DS3_GAME_SPEED)"
+    echo "game-speed start lines in the APK's run-bionic.sh (expected 1): $(grep -c 'game speed: DS3_GAME_SPEED' "$rb")"
+    echo "DS3_COPY_DEST_IMAGE strings in out/bionic/lib/libbbgpu.so (expected >0): $(strings -a out/bionic/lib/libbbgpu.so | grep -c DS3_COPY_DEST_IMAGE)"
+    echo "Level store strings in out/bionic/lib/libbbgpu.so (expected >0): $(strings -a out/bionic/lib/libbbgpu.so | grep -c 'Level store: ')"
+    echo "SOURCE READ strings in out/bionic/lib/libbbgpu.so (0418, expected >0): $(strings -a out/bionic/lib/libbbgpu.so | grep -c 'SOURCE READ')"
+    echo "0419 default lines in the APK's run-bionic.sh (expected 1): $(grep -c 'ds3_set DS3_COPY_DEST_IMAGE 1' "$rb")"
+    echo "ctrl_perf_preset lines in the APK's run-bionic.sh (0422, expected >0): $(grep -c ctrl_perf_preset "$rb")"
+    echo "DS3_MESH_AUDIT_DEPTH strings in out/bionic/lib/libbbgpu.so (0424, expected >0): $(strings -a out/bionic/lib/libbbgpu.so | grep -c DS3_MESH_AUDIT_DEPTH)"
+    echo "BB_JOIN_AUDIT strings in the APK's bb-probe (0425, expected >0): $(tar -xzOf "$chk/assets/runtime.payload" bbport/bionic/bin/bb-probe | strings -a | grep -c BB_JOIN_AUDIT)"
+    echo "0426 lines in the APK's run-bionic.sh (expected 1): $(grep -c 'at every frame limit; 0426' "$rb")"
+    echo "0423 lines in the APK's run-bionic.sh (expected 1): $(grep -c 'standard|high) export DS3_LOD_GEN_MB=256' "$rb")"
+  } > "$REPORT" 2>&1
+  cat "$REPORT"
+  [ $crc = 0 ] && [ "$same" = yes ] && [ "$parse" = ok ] && [ "$dparse" = ok ] && [ "$n_class" -gt 0 ] && [ "$n_more" -gt 0 ] && [ "$n_lodgen" -gt 0 ] && [ "$n_lodauto" -gt 0 ] && [ "$n_gsr2" -gt 0 ] && [ "$n_scene" -gt 0 ] && [ "$dexkeys" -gt 0 ] && [ "$trc" = 0 ] && [ "$trcb" = 0 ] && [ "$lean" -gt 0 ] && [ "$npset" = yes ] && [ "$(strings -a out/bionic/lib/libbbcpu.so | grep -c BB_DISPATCH_CACHE)" -gt 0 ] && [ "$(strings -a out/bionic/lib/libbbcpu.so | grep -c BB_GUEST_PROF)" -gt 0 ] && [ "$(strings -a out/bionic/lib/libbbgpu.so | grep -c DS3_LOD_EVICT_AGE)" -gt 0 ] && [ "$(grep -c ctrl_cap_lean "$rb")" -gt 0 ] && [ "$(strings -a out/bionic/lib/libbbcpu.so | grep -c BB_HLE_FAST)" -gt 0 ] && [ "$(strings -a out/bionic/lib/libbbgpu.so | grep -c DS3_COPY_CENSUS)" -gt 0 ] && [ "$(strings -a out/bionic/lib/libbbgpu.so | grep -c DS3_FOLIAGE)" -gt 0 ] && [ "$(grep -c ctrl_foliage "$rb")" -gt 0 ] && [ "$(strings -a out/bionic/lib/libbbgpu.so | grep -c DS3_FOLIAGE_STATS)" -gt 0 ] && [ "$(strings -a out/bionic/lib/libbbgpu.so | grep -c DS3_COPY_DEST_IMAGE)" -gt 0 ] && [ "$(tar -xzOf "$chk/assets/runtime.payload" bbport/bionic/bin/bb-probe | strings -a | grep -c DS3_GAME_SPEED)" -gt 0 ] && [ "$(strings -a out/bionic/lib/libbbgpu.so | grep -c 'Level store: ')" -gt 0 ] || rc=5
+  [ "$(strings -a out/bionic/lib/libbbgpu.so | grep -c 'SOURCE READ')" -gt 0 ] && [ "$(grep -c 'ds3_set DS3_COPY_DEST_IMAGE 1' "$rb")" = 1 ] && [ "$(grep -c 'standard|high) export DS3_LOD_GEN_MB=256' "$rb")" = 1 ] || rc=5
+  [ "$(strings -a out/bionic/lib/libbbgpu.so | grep -c DS3_MESH_AUDIT_DEPTH)" -gt 0 ] || rc=5
+  [ "$(tar -xzOf "$chk/assets/runtime.payload" bbport/bionic/bin/bb-probe | strings -a | grep -c BB_JOIN_AUDIT)" -gt 0 ] || rc=5
+  [ "$(grep -c 'at every frame limit; 0426' "$rb")" = 1 ] || rc=5
+  [ "$(tar -xzOf "$chk/assets/runtime.payload" bbport/bionic/bin/bb-probe | strings -a | grep -c BB_MEMORY_CALLS)" -gt 0 ] || rc=5
+fi
+echo "build_0437 rc $rc"
+exit $rc

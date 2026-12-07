@@ -1,0 +1,246 @@
+diff --git a/src/runtime.h b/src/runtime.h
+index 82183d9..da6e11b 100644
+--- a/src/runtime.h
++++ b/src/runtime.h
+@@ -246,6 +246,9 @@ const char *runtime_game_key(void);  /* "bloodborne", "ds3", "other" */
+ const char *runtime_game_key_of(const char *app0); /* the same for a game folder, without selecting it */
+ const char *runtime_game_name(void);
+ uint32_t runtime_game_attributes(void); /* param.sfo ATTRIBUTE */
++/* param.sfo SYSTEM_VER & 0xFFF00000 (0x4700000 when absent): the firmware the game was built for, as shadPS4's
++ * libraries test it (0x4500000 = 4.50). */
++uint32_t runtime_game_firmware(void);
+ /* Import names for any game (runtime_imports.c). runtime_imports_load reads the library and module tables of
+  * the game's eboot.bin (0, or -1: names stay as bb-prepare wrote them); runtime_imports_respell then rewrites
+  * NID#L#M into the runtime's spelling (Bloodborne 1.09's numbers, or NID#library). */
+diff --git a/src/runtime_game.c b/src/runtime_game.c
+index bba7be4..1be5f91 100644
+--- a/src/runtime_game.c
++++ b/src/runtime_game.c
+@@ -9,6 +9,7 @@
+ 
+ static int game=RUNTIME_GAME_OTHER;
+ static uint32_t attributes;
++static uint32_t system_version;
+ static char serial[16];
+ 
+ /* Bloodborne: every retail release (scripts/game_check.py SUPPORTED_TITLES). */
+@@ -70,6 +71,10 @@ static const char *key(int which) {
+ }
+ void runtime_game_select(const char *app0) {
+     game=detect(app0,serial,sizeof(serial),&attributes);
++    /* The firmware the game was built for, as shadPS4 takes it (emulator.cpp: SYSTEM_VER, default 0x4700000). */
++    char path[4096];
++    snprintf(path,sizeof(path),"%s/sce_sys/param.sfo",app0 && *app0 ? app0 : ".");
++    if (!sfo_read(path,"SYSTEM_VER",NULL,0,&system_version)) system_version=0x4700000;
+     const char *forced=getenv("BB_GAME");
+     printf("Game: %s (title %s%s)\n",runtime_game_name(),serial[0] ? serial : "unknown",forced && *forced ? ", set by BB_GAME" : "");
+ }
+@@ -85,3 +90,4 @@ const char *runtime_game_name(void) {
+     return game==RUNTIME_GAME_BLOODBORNE ? "Bloodborne" : game==RUNTIME_GAME_DS3 ? "Dark Souls III" : "another game";
+ }
+ uint32_t runtime_game_attributes(void) { return attributes; }
++uint32_t runtime_game_firmware(void) { return system_version & 0xFFF00000u; }
+diff --git a/src/runtime_savedata.c b/src/runtime_savedata.c
+index e9149a0..4697ca0 100644
+--- a/src/runtime_savedata.c
++++ b/src/runtime_savedata.c
+@@ -357,9 +357,18 @@ static int32_t memory_io(void *buffer, uint64_t size, int64_t offset, int write)
+ }
+ static ABI int32_t memory_get(int32_t user, void *buffer, uint64_t size, int64_t offset) { (void)user; return memory_io(buffer,size,offset,0); }
+ static ABI int32_t memory_set(int32_t user, void *buffer, uint64_t size, int64_t offset) { (void)user; return memory_io(buffer,size,offset,1); }
+-/* SaveDataMemory, second version (shadPS4 savedata.cpp, struct layouts from there): the same single blob. The slot
+- * and data count fields exist from firmware 5.00 on; this runtime has one slot and takes one data block. Icons are
+- * not kept: a read icon has 0 bytes. */
++/* SaveDataMemory, second version: shadPS4's savedata.cpp (sceSaveDataSetupSaveDataMemory2, Get/Set...Memory2) and
++ * save_memory.cpp (SetupSaveMemory, ReadMemory, WriteMemory), struct layouts from there, on this runtime's folders.
++ * As shadPS4, by the firmware the game was built for (runtime_game_firmware): the slot and the data count are read
++ * from 5.00 on (before: slot 0, one data block), the initial parameters and icon and the setup result from 4.50 on
++ * (Dark Souls III: 4.00). Slot 0 is the first version's blob; slot N has a folder of its own:
++ *   <user>/savedata/<user id>/<title id>.memory<N>/memory.dat, param.bin, icon0.png
++ * Unlike the first version (as Bloodborne was tested), reads past the blob's end are clamped (the rest of the
++ * buffer zeroed) and writes past it grow it, as shadPS4's ReadMemory and WriteMemory. The parameters and the icon
++ * are kept beside the blob. */
++#define MEMORY_SLOTS 16
++#define FIRMWARE_450 0x4500000u
++#define FIRMWARE_500 0x5000000u
+ typedef struct { void *buffer; uint64_t size; int64_t offset; uint8_t reserved[40]; } MemoryData;
+ typedef struct { int32_t user; int32_t pad; MemoryData *data; Param *param; Icon *icon; uint32_t slot; uint8_t reserved[28]; } MemoryGet2;
+ typedef struct { int32_t user; int32_t pad; const MemoryData *data; const Param *param; const Icon *icon; uint32_t data_count, slot;
+@@ -369,44 +378,142 @@ typedef struct { uint32_t option; int32_t user; uint64_t size, icon_size; const
+ typedef struct { uint64_t existed_size; uint8_t reserved[16]; } MemorySetupResult;
+ _Static_assert(sizeof(MemoryData)==64 && sizeof(MemoryGet2)==64 && sizeof(MemorySet2)==72 && sizeof(MemorySetup2)==64,
+                "OrbisSaveDataMemory*2 layouts");
+-static void memory_dir(int32_t user, char *out, size_t size) {
++/* Slots 1..15 (slot 0: memory_path, memory_size above). */
++static struct { char path[720]; uint64_t size; } memory_slots[MEMORY_SLOTS];
++static size_t memory2_reads, memory2_writes;
++static void memory_dir(int32_t user, uint32_t slot, char *out, size_t size) {
+     char base[600];
+     root(user,NULL,base,sizeof(base));
+-    snprintf(out,size,"%s.memory",base);
++    if (slot) snprintf(out,size,"%s.memory%u",base,slot);
++    else snprintf(out,size,"%s.memory",base);
++}
++static uint32_t memory_slot(uint32_t slot) { return runtime_game_firmware()>FIRMWARE_500 ? slot : 0; }
++static uint64_t *slot_size(uint32_t slot) { return slot ? &memory_slots[slot].size : &memory_size; }
++static const char *slot_path(uint32_t slot) { return slot ? memory_slots[slot].path : memory_path; }
++/* The icon beside a slot's blob: written whole, read up to the buffer's size (the bytes read returned). */
++static int icon_write(const char *dir, const void *data, uint64_t size) {
++    char path[720]; snprintf(path,sizeof(path),"%s/icon0.png",dir);
++    return data && size ? write_atomic(path,data,(size_t)size) : 0;
++}
++static uint64_t icon_read(const char *dir, void *buffer, uint64_t size) {
++    char path[720]; snprintf(path,sizeof(path),"%s/icon0.png",dir);
++    FILE *f=fopen(path,"rb");
++    if (!f) return 0;
++    const size_t n=buffer && size ? fread(buffer,1,(size_t)size,f) : 0;
++    fclose(f);
++    return n;
++}
++/* Reads clamped to the blob (the rest zeroed), writes growing it. Under `lock`. */
++static int32_t memory2_io(uint32_t slot, void *buffer, uint64_t size, int64_t offset, int write) {
++    uint64_t *blob=slot_size(slot);
++    if (!*blob) return ERR_MEMORY_NOT_READY;
++    if (!buffer || offset<0) return ERR_PARAMETER;
++    if (!size) return 0;
++    FILE *f=fopen(slot_path(slot),"r+b");
++    if (!f) return ERR_INTERNAL;
++    int32_t r=ERR_INTERNAL;
++    if (write) {
++        if (!fseek(f,offset,SEEK_SET) && fwrite(buffer,1,size,f)==size) {
++            r=0;
++            if ((uint64_t)offset+size>*blob) *blob=(uint64_t)offset+size;
++            ++memory2_writes;
++        }
++    } else {
++        const uint64_t have=(uint64_t)offset<*blob ? *blob-(uint64_t)offset : 0;
++        const uint64_t want=size<have ? size : have;
++        if (!want || !fseek(f,offset,SEEK_SET)) {
++            void *guard=runtime_memory_io_begin((uintptr_t)buffer,size); /* the kernel reads into guest memory */
++            const size_t got=want ? fread(buffer,1,want,f) : 0;
++            if (got<size) memset((char *)buffer+got,0,size-got); /* past the file's or the blob's end */
++            runtime_memory_io_end(guard);
++            r=0;
++            ++memory2_reads;
++        }
++    }
++    fclose(f);
++    return r;
+ }
+ static ABI int32_t memory_setup2(const MemorySetup2 *setup, MemorySetupResult *result) {
+     if (!initialized) return ERR_NOT_INITIALIZED;
+-    if (!setup) return ERR_PARAMETER;
+-    char dir[640], path[700];
+-    memory_dir(setup->user,dir,sizeof(dir));
++    if (!setup || !setup->size) return ERR_PARAMETER;
++    const uint32_t slot=memory_slot(setup->slot);
++    if (slot>=MEMORY_SLOTS) return ERR_PARAMETER;
++    const int new_fields=runtime_game_firmware()>=FIRMWARE_450;
++    char dir[680], path[720];
++    memory_dir(setup->user,slot,dir,sizeof(dir));
+     snprintf(path,sizeof(path),"%s/memory.dat",dir);
+     struct stat st;
+     const uint64_t existed=stat(path,&st) ? 0 : (uint64_t)st.st_size;
+-    /* The initial parameters only for a blob that did not exist. */
+-    const int32_t r=memory_setup(setup->user,setup->size,existed ? NULL : setup->init_param);
+-    if (!r && result) result->existed_size=existed;
+-    return r;
++    int32_t r;
++    if (!slot) {
++        /* The first version's blob (its parameters: below, only for a blob that did not exist). */
++        r=memory_setup(setup->user,setup->size,NULL);
++    } else {
++        if (make_dirs(dir)) return ERR_INTERNAL;
++        pthread_mutex_lock(&lock);
++        snprintf(memory_slots[slot].path,sizeof(memory_slots[slot].path),"%s",path);
++        FILE *f=fopen(path,"r+b");
++        if (!f) f=fopen(path,"w+b");
++        r=ERR_INTERNAL;
++        if (f) {
++            if (existed>=setup->size || !ftruncate(fileno(f),(off_t)setup->size)) {
++                memory_slots[slot].size=existed>setup->size ? existed : setup->size;
++                r=0;
++            }
++            fclose(f);
++        }
++        pthread_mutex_unlock(&lock);
++    }
++    if (r) return r;
++    pthread_mutex_lock(&lock);
++    if (!existed) {
++        /* Just created: the initial parameters (or empty ones) and icon. */
++        Param empty={0};
++        write_param(dir,new_fields && setup->init_param ? setup->init_param : &empty);
++        if (new_fields && setup->init_icon) icon_write(dir,setup->init_icon->buffer,setup->init_icon->buffer_size);
++    }
++    /* Slot 0 keeps a larger blob the game wrote before (as the other slots). */
++    if (!slot && existed>memory_size) memory_size=existed;
++    pthread_mutex_unlock(&lock);
++    if (new_fields && result) result->existed_size=existed;
++    printf("Runtime: save data memory 2, slot %u: %llu bytes (%s; option %#x)\n",slot,(unsigned long long)setup->size,
++           existed ? "existing" : "created",setup->option);
++    return 0;
+ }
+ static ABI int32_t memory_get2(MemoryGet2 *get) {
+     if (!initialized) return ERR_NOT_INITIALIZED;
+     if (!get) return ERR_PARAMETER;
+-    if (get->data) {
+-        const int32_t r=memory_io(get->data->buffer,get->data->size,get->data->offset,0);
+-        if (r) return r;
+-    } else if (!memory_size) return ERR_MEMORY_NOT_READY;
+-    if (get->param) { char dir[640]; memory_dir(get->user,dir,sizeof(dir)); read_param(dir,get->param); }
+-    if (get->icon) get->icon->data_size=0;
+-    return 0;
++    const uint32_t slot=memory_slot(get->slot);
++    if (slot>=MEMORY_SLOTS) return ERR_PARAMETER;
++    pthread_mutex_lock(&lock);
++    int32_t r=*slot_size(slot) ? 0 : ERR_MEMORY_NOT_READY;
++    if (!r && get->data) r=memory2_io(slot,get->data->buffer,get->data->size,get->data->offset,0);
++    if (!r && (get->param || get->icon)) {
++        char dir[680]; memory_dir(get->user,slot,dir,sizeof(dir));
++        if (get->param) read_param(dir,get->param);
++        if (get->icon) get->icon->data_size=icon_read(dir,(void *)get->icon->buffer,get->icon->buffer_size);
++    }
++    pthread_mutex_unlock(&lock);
++    return r;
+ }
+ static ABI int32_t memory_set2(const MemorySet2 *set) {
+     if (!initialized) return ERR_NOT_INITIALIZED;
+     if (!set) return ERR_PARAMETER;
+-    if (set->data) {
+-        const int32_t r=memory_io(set->data->buffer,set->data->size,set->data->offset,1);
+-        if (r) return r;
+-    } else if (!memory_size) return ERR_MEMORY_NOT_READY;
+-    if (set->param) { char dir[640]; memory_dir(set->user,dir,sizeof(dir)); write_param(dir,set->param); }
+-    return 0;
++    const uint32_t slot=memory_slot(set->slot);
++    if (slot>=MEMORY_SLOTS) return ERR_PARAMETER;
++    const uint32_t blocks=runtime_game_firmware()>FIRMWARE_500 && set->data_count>1 ? set->data_count : 1;
++    pthread_mutex_lock(&lock);
++    int32_t r=*slot_size(slot) ? 0 : ERR_MEMORY_NOT_READY;
++    for (uint32_t i=0;!r && set->data && i<blocks;++i)
++        r=memory2_io(slot,set->data[i].buffer,set->data[i].size,set->data[i].offset,1);
++    if (!r && (set->param || set->icon)) {
++        char dir[680]; memory_dir(set->user,slot,dir,sizeof(dir));
++        if (set->param) write_param(dir,set->param);
++        if (set->icon) icon_write(dir,set->icon->buffer,set->icon->buffer_size);
++    }
++    if (!r && set->data) ++memory_writes;
++    pthread_mutex_unlock(&lock);
++    return r;
+ }
+ /* Mounting another title's save data read-only (a transfer from an earlier game): this install has none. */
+ static ABI int32_t save_transferring_mount(const void *mount, MountResult *result) {
+@@ -429,7 +536,11 @@ static const RuntimeExport exports[]={
+     {"sceSaveDataSetSaveDataMemory2",memory_set2}, {"sceSaveDataTransferringMount",save_transferring_mount},
+ };
+ uintptr_t runtime_savedata_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
+-void runtime_savedata_report(void) { printf("Runtime: save data mounts=%zu, memory writes=%zu\n",mounts_done,memory_writes); }
++void runtime_savedata_report(void) {
++    printf("Runtime: save data mounts=%zu, memory writes=%zu\n",mounts_done,memory_writes);
++    if (memory2_reads || memory2_writes)
++        printf("Runtime: save data memory 2: %zu block reads, %zu block writes\n",memory2_reads,memory2_writes);
++}
+ #else
+ void runtime_savedata_configure(const char *title) { (void)title; }
+ uintptr_t runtime_savedata_resolve(const char *name) { (void)name; return 0; }

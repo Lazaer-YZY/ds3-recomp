@@ -1,0 +1,123 @@
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index 59d0b0f..39e2a74 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -813,9 +813,19 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
+         }
+     }
+ 
++    // DS3 port (S10 memory, docs/design/s10_memory.md step 1): only shaders with direct memory
++    // access (BB_DIRECT_MEMORY_ACCESS, off by default) and the layer's memory module read the BDA
++    // page table. Without them it is never read, so a 64 KiB stand-in replaces the 512 MiB of
++    // entries (all of it allocated and cleared on a phone without sparse residency).
++    bda_table_live = EmulatorSettings.IsDirectMemoryAccessEnabled() || LayerActive();
+     const u64 bda_pagetable_size =
+-        (blocks_per_arena_page * num_arena_pages) * sizeof(vk::DeviceAddress) *
+-        (LayerActive() ? 2 : 1);
++        !bda_table_live ? u64{64} << 10
++                        : (blocks_per_arena_page * num_arena_pages) * sizeof(vk::DeviceAddress) *
++                              (LayerActive() ? 2 : 1);
++    if (!bda_table_live) {
++        std::printf("Buffer cache: BDA page table not read (no shader direct memory access): a 64 KiB "
++                    "stand-in, entries not written\n");
++    }
+     fault_manager = std::make_unique<FaultManager>(instance, scheduler, *this, block_shift,
+                                                    blocks_per_arena_page * num_arena_pages);
+     // bbport: the page table has an entry for every block of the 40-bit address space: 512 MiB,
+@@ -831,7 +841,7 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
+         sparse_env && sparse_env[0] ? sparse_env[0] != '0' : CopyQueueEnabled();
+     // bbport BB_UMA: copy mode (GuestInPlace() is false): a sparse table as there.
+     sparse_bda_table =
+-        !non_sparse_arenas && !GuestInPlace() && !LayerActive() && sparse_wanted &&
++        bda_table_live && !non_sparse_arenas && !GuestInPlace() && !LayerActive() && sparse_wanted &&
+         instance.GetPhysicalDevice().getProperties().sparseProperties.residencyNonResidentStrict;
+     bda_pagetable_buffer = std::make_unique<Buffer>(
+         instance, 0, bda_pagetable_size,
+@@ -1857,7 +1867,9 @@ void BufferCache::MigrateBackedArenas(const Buffer* merged, u64 base_block, u64
+         runtime.CopyBuffer(source, merged, copies);
+     }
+     staging.Flush();
+-    runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), table_copies);
++    if (bda_table_live) {
++        runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), table_copies);
++    }
+ 
+     // The data now in the merged arena was written there by the copy: a readback of GPU-written
+     // blocks (the readback queue) waits for the tick that records it, not only for the older GPU
+@@ -2004,10 +2016,12 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
+     }
+ 
+     staging.Flush();
+-    for (const auto& copy : copies) {
+-        EnsureBdaTablePages(copy.dstOffset, copy.size);
++    if (bda_table_live) {
++        for (const auto& copy : copies) {
++            EnsureBdaTablePages(copy.dstOffset, copy.size);
++        }
++        runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), copies);
+     }
+-    runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), copies);
+ }
+ 
+ std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes) {
+@@ -2426,7 +2440,7 @@ u64 BufferCache::ReturnCopies(std::span<const u64> blocks) {
+     // A run of blocks is one fill.
+     u64 run_start = 0, run_end = 0, returned = 0;
+     const auto clear_run = [&] {
+-        if (run_end != run_start) {
++        if (bda_table_live && run_end != run_start) {
+             runtime.FillBuffer(bda_pagetable_buffer.get(), run_start * sizeof(vk::DeviceAddress),
+                                (run_end - run_start) * sizeof(vk::DeviceAddress), 0u);
+         }
+@@ -4791,6 +4805,37 @@ void BufferCache::UnmapInPlace(VAddr addr, u64 size) {
+ 
+ void BufferCache::Maintain() {
+     maintained_epoch = packet_epoch;
++    if (non_sparse_arenas) {
++        // DS3 port (S10 memory, step 0): what the arenas own. Without sparse binding each one is a
++        // buffer with its own memory, which the report's "arena residency" (sparse residency) does
++        // not count. Live: referenced by the address space; the rest were replaced by a merge.
++        static auto last_report = std::chrono::steady_clock::now();
++        const auto now = std::chrono::steady_clock::now();
++        if (now - last_report >= std::chrono::seconds(10)) {
++            last_report = now;
++            u64 owned = 0, live_bytes = 0, live = 0;
++            for (const auto& arena : arenas) {
++                owned += arena.size_bytes;
++            }
++            std::vector<const Buffer*> seen;
++            const Buffer* previous = nullptr;
++            for (const Buffer* arena : address_space) {
++                if (arena && arena != previous &&
++                    std::find(seen.begin(), seen.end(), arena) == seen.end()) {
++                    seen.push_back(arena);
++                    live_bytes += arena->size_bytes;
++                    ++live;
++                }
++                previous = arena;
++            }
++            std::printf("Arenas: %zu owning %llu MiB; %llu live in the address space (%llu MiB), "
++                        "%llu MiB replaced by merges and kept; page %llu MiB\n",
++                        arenas.size(), (unsigned long long)(owned >> 20), (unsigned long long)live,
++                        (unsigned long long)(live_bytes >> 20),
++                        (unsigned long long)((owned - live_bytes) >> 20),
++                        (unsigned long long)(arena_page_size >> 20));
++        }
++    }
+     if (VramTrapsEnabled()) {
+         ReportVramTraps();
+     }
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.h b/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
+index c830a18..7f0b56c 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
+@@ -629,6 +629,9 @@ private:
+ 
+     std::unique_ptr<FaultManager> fault_manager;
+     std::unique_ptr<Buffer> bda_pagetable_buffer;
++    /// DS3 port: false when nothing reads the BDA page table (no shader direct memory access, no
++    /// layer memory): it is then a 64 KiB stand-in and its entries are never written.
++    bool bda_table_live = true;
+     /// bbport: the page table as a sparse buffer, its pages bound when first written (copy mode
+     /// with strict non-resident reads; see the constructor).
+     bool sparse_bda_table = false;

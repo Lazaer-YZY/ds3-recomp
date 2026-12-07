@@ -1,0 +1,172 @@
+bb-android 0406: BB_GUEST_PROF, a guest call-stack sampler for the game's own code (issue #24, game-code inefficiencies).
+
+The guest code keeps frame pointers and every unit call pushes the guest return address and stores the guest rsp in the
+state, so a sampler thread can read a game thread's guest stack from s->gregs[RSP] up to its stack top and keep the values
+that point just after a call instruction in the image (E8 rel32 or FF /2). The read goes through process_vm_readv (a bad
+racy rsp fails instead of faulting). This gives the callers of whatever runs now: inclusive time per guest function, which
+the flat simpleperf profile cannot (no call chains through game code). tools/analysis/guest_prof.py checks each chain,
+names the functions and writes folded stacks.
+- BB_GUEST_PROF=<Hz> (unset/0: off, and nothing changes); BB_GUEST_PROF_THREADS=all (default: the main thread only);
+  BB_GUEST_PROF_S=<seconds> (default 600). Output logs/guest_prof.bin; the start and end lines say "guest stack sampler".
+- With the sampler on, exited threads stay on the thread list and their guest state is not freed (test only).
+Needs 0405 (applies on top of it).
+
+--- a/cpu/guest_cpu_aot.cpp	2026-12-02 07:47:01.390296201 +0800
++++ b/cpu/guest_cpu_aot.cpp	2026-12-02 07:47:01.533401393 +0800
+@@ -138,6 +138,7 @@
+     std::vector<std::pair<uintptr_t, size_t>> ranges;
+     bool stats = false;
+     bool trace = false;
++    bool gprof = false;   // BB_GUEST_PROF: guest threads are registered for the guest stack sampler
+     const char* miss_log = "logs/aot-misses.log";   // BB_AOT_MISS_LOG overrides
+     void* (*low_map)(size_t, int) = nullptr;
+     size_t (*panic_text)(char*, size_t) = nullptr;   // guest_cpu_set_panic_text
+@@ -396,11 +397,115 @@
+     new (t->s) GuestState();
+     ResetGuestState(*t->s);
+     t->tid = pid_t(syscall(SYS_gettid));
+-    if (E.stats) RegisterThread(t);
++    if (E.stats || E.gprof) RegisterThread(t);
+     self = t;
+     return t;
+ }
+ 
++// ------------------------------------------------------------------------------------- guest stack sampler ----
++// BB_GUEST_PROF=<Hz> (issue #24: the game's own hot paths, inclusive): a thread samples the guest stacks of the game's
++// main thread (BB_GUEST_PROF_THREADS=all: every registered guest thread) and writes the return addresses it finds to
++// logs/guest_prof.bin for BB_GUEST_PROF_S seconds (default 600). Units store the guest rsp in the state before every call
++// and push the guest return address, so the stack from s->gregs[RSP] up to the thread's stack top holds the callers of
++// the code running now (not the innermost function itself: simpleperf gives that). The read is racy by design: it goes
++// through process_vm_readv (a bad address fails instead of faulting), and a value counts only if it points into the
++// image right after a call instruction (E8 rel32, or FF /2 in any addressing form). tools/analysis/guest_prof.py checks
++// the chain (a direct call must target the function of the frame inside it), names functions and folds stacks.
++// Record: uint32 tid, uint32 frame count, then that many uint32 guest vaddrs (innermost first). Once a second a mark
++// record: tid 0, count 0, then uint32 wall-clock seconds and uint32 milliseconds.
++bool IsCallBefore(uint64_t off) {
++    if (off < 8 || off >= E.size) return false;
++    const unsigned char* c = reinterpret_cast<const unsigned char*>(E.base + off);
++    if (c[-5] == 0xE8) return true;
++    for (unsigned len = 2; len <= 8; ++len) {
++        const unsigned char* q = c - len;
++        unsigned i = 0;
++        if ((q[0] & 0xF0) == 0x40) i = 1;                     // REX
++        if (q[i] != 0xFF) continue;
++        const unsigned m = q[i + 1], mod = m >> 6, rm = m & 7;
++        if (((m >> 3) & 7) != 2) continue;                    // FF /2 = call
++        unsigned n = i + 2;
++        if (mod != 3 && rm == 4) {                            // SIB
++            const unsigned base = q[i + 2] & 7;
++            n += 1;
++            if (mod == 0 && base == 5) n += 4;
++        } else if (mod == 0 && rm == 5) {
++            n += 4;                                           // rip + disp32
++        }
++        if (mod == 1) n += 1;
++        else if (mod == 2) n += 4;
++        if (n == len) return true;
++    }
++    return false;
++}
++
++void GuestProfThread(unsigned hz, bool all, unsigned seconds) {
++    pthread_setname_np(pthread_self(), "bb:guest-prof");
++    std::FILE* f = std::fopen("logs/guest_prof.bin", "wb");
++    if (!f) { std::fprintf(stderr, "AOT: guest stack sampler: cannot open logs/guest_prof.bin\n"); return; }
++    static uint64_t buf[4096];                                 // 32 KiB of guest stack per sample
++    const pid_t me = getpid();
++    const long period_ns = 1000000000L / hz;
++    timespec next;
++    clock_gettime(CLOCK_MONOTONIC, &next);
++    uint64_t samples = 0, frames = 0;
++    time_t last_mark = 0;
++    const time_t end = time(nullptr) + seconds;
++    for (;;) {
++        next.tv_nsec += period_ns;
++        while (next.tv_nsec >= 1000000000L) { next.tv_nsec -= 1000000000L; ++next.tv_sec; }
++        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr);
++        const time_t now = time(nullptr);
++        if (now >= end) break;
++        if (now != last_mark) {
++            timespec rt;
++            clock_gettime(CLOCK_REALTIME, &rt);
++            const uint32_t mark[4] = {0, 0, uint32_t(rt.tv_sec), uint32_t(rt.tv_nsec / 1000000)};
++            std::fwrite(mark, sizeof mark, 1, f);
++            std::fflush(f);
++            last_mark = now;
++        }
++        for (Thread* t = E.threads.load(); t; t = t->next_registered) {
++            if (!all && t->tid != me) continue;
++            if (!t->s || !t->stack_top) continue;
++            const uint64_t rsp = __atomic_load_n(&t->s->gregs[RSP], __ATOMIC_RELAXED);
++            if (rsp >= t->stack_top || t->stack_top - rsp > (uint64_t(64) << 20)) continue;
++            const size_t want = std::min<size_t>(sizeof buf, size_t(t->stack_top - rsp) & ~size_t(7));
++            iovec local = {buf, want}, remote = {reinterpret_cast<void*>(rsp & ~uint64_t(7)), want};
++            const ssize_t got = process_vm_readv(me, &local, 1, &remote, 1, 0);
++            if (got <= 0) continue;
++            uint32_t rec[2 + 64];
++            unsigned n = 0;
++            for (size_t i = 0; i < size_t(got) / 8 && n < 64; ++i) {
++                const uint64_t off = buf[i] - E.base;
++                if (off < E.size && IsCallBefore(off)) rec[2 + n++] = uint32_t(off);
++            }
++            rec[0] = uint32_t(t->tid);
++            rec[1] = n;
++            std::fwrite(rec, 4, 2 + n, f);
++            ++samples;
++            frames += n;
++        }
++    }
++    std::fclose(f);
++    std::fprintf(stderr, "AOT: guest stack sampler done: %llu samples, %.1f frames each\n", (unsigned long long)samples,
++                 samples ? double(frames) / double(samples) : 0.0);
++}
++
++void SetupGuestProf() {
++    const char* v = std::getenv("BB_GUEST_PROF");
++    const int hz = v ? std::atoi(v) : 0;
++    if (hz <= 0) return;
++    const char* th = std::getenv("BB_GUEST_PROF_THREADS");
++    const bool all = th && std::strcmp(th, "all") == 0;
++    const char* sec = std::getenv("BB_GUEST_PROF_S");
++    const unsigned seconds = sec && std::atoi(sec) > 0 ? unsigned(std::atoi(sec)) : 600;
++    const unsigned rate = unsigned(std::min(hz, 2000));
++    std::printf("AOT: guest stack sampler on: %u Hz, %s, %u s, logs/guest_prof.bin\n", rate, all ? "every guest thread" : "the main thread",
++                seconds);
++    std::thread(GuestProfThread, rate, all, seconds).detach();
++}
++
+ // ------------------------------------------------------------------------------------------ dispatching ----
+ inline void HostCall(GuestState* s, void* fn, Thread* t) {
+     if (E.stats) ++t->host_calls;
+@@ -812,6 +917,7 @@
+     }
+     E.stats = std::getenv("BB_AOT_STATS") != nullptr;
+     E.trace = std::getenv("BB_AOT_TRACE") != nullptr;
++    { const char* gp = std::getenv("BB_GUEST_PROF"); E.gprof = gp && std::atoi(gp) > 0; }
+     if (!BuildTable()) { std::fprintf(stderr, "AOT: cannot build the dispatch table\n"); return; }
+     SetupDispatchCache();
+     if (E.dirty_flags)  // units the tool could not lower completely start dirty
+@@ -820,6 +926,7 @@
+     LoadVariantTables(so, abi_flags ? *abi_flags : 0);
+     E.so_lo &= ~uintptr_t(0xfff);
+     E.on = true;
++    SetupGuestProf();
+     std::printf("AOT: %s: %llu units; unit entry check %s, exact unit ranges %s; %llu units with unsupported ops have no native code\n", path,
+                 (unsigned long long)E.count, E.dirty_flags ? "on" : "off (old tool: dirty units leave the table only)", E.ehashes ? "yes" : "no",
+                 (unsigned long long)E.trap_units);
+@@ -1103,10 +1210,12 @@
+     Thread* t = self;
+     if (E.on && t) {
+         self = nullptr;
+-        std::free(t->s);
+-        if (t->own_stack) munmap(reinterpret_cast<void*>(t->own_stack - t->own_stack_size), t->own_stack_size);
++        GuestState* gs = t->s;
+         t->s = nullptr;
+-        if (!E.stats) delete t;  // with statistics the thread stays on the list
++        t->stack_top = 0;
++        if (!E.gprof) std::free(gs);  // the guest stack sampler may still be reading it (a leak of one state per thread, test only)
++        if (t->own_stack) munmap(reinterpret_cast<void*>(t->own_stack - t->own_stack_size), t->own_stack_size);
++        if (!E.stats && !E.gprof) delete t;  // with statistics or the sampler the thread stays on the list
+     }
+ }
+ 

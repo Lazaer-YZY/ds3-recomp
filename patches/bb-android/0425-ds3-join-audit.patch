@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Sat, 05 Dec 2026 16:40:00 +0800
+Subject: [PATCH] DS3 port (0425): BB_JOIN_AUDIT=1 (off by default, measurement only): the waits in the spin barrier's check-in loop (+0x2133070) by caller, semaphore and N, with wait times and how the workers check in; a line every BB_JOIN_AUDIT_S (30) s
+
+---
+diff --git a/src/probe.c b/src/probe.c
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -1764,7 +1764,144 @@
+         if (!pthread_create(&thread, NULL, ds3_spin_nap_log, NULL)) pthread_detach(thread);
+     }
+ }
++/* DS3 port (0425): BB_JOIN_AUDIT=1 (default off; measurement only). Which game code waits in the spin barrier's check-in
++ * loop (image +0x2133070, the DLSemaphore join: the caller spins until the GX workers have raised the shared count at
++ * [sema+0x18] to N-1), how long, and how the workers arrive. q294t: ~17% of the Thor main thread's CPU (~4 ms a frame)
++ * at the owner's hard spot. The hook (GuestHook form, the check-in loop's slot at +0x21331cd, only) runs on every pass
++ * of the loop and changes nothing: the instruction then runs as compiled. Per thread, the first pass starts a wait;
++ * the pass that sees the count at N-1 (the loop then exits) ends it. A wait is filed under its key: the callers two
++ * and three frames up (the return addresses at [[rbp]+8] and [[[rbp]]+8]: the barrier function and 0x2132c20 keep
++ * rbp frames), the semaphore and N. Per key: waits, total and longest time, the count already reached at the first
++ * pass, and the gap between the next-to-last and the last check-in seen (one late worker or all). A line every
++ * BB_JOIN_AUDIT_S seconds (default 30; thread "bb:JoinAudit"): totals, a histogram, the top keys by time. BB_SPIN_NAP
++ * and BB_SPIN_YIELD are ignored while it is on (one hook per slot). */
++#define DS3_JA_KEYS 48
++typedef struct { uint64_t c1, c2, sema; uint32_t n; uint64_t waits, ns, max_ns, already, gap_ns, gap_waits; } Ds3JaKey;
++static Ds3JaKey ds3_ja_keys[DS3_JA_KEYS];
++static unsigned ds3_ja_nkeys;
++static uint64_t ds3_ja_lost, ds3_ja_hist_n[5], ds3_ja_hist_ns[5];
++static pthread_mutex_t ds3_ja_lock = PTHREAD_MUTEX_INITIALIZER;
++static __thread int ds3_ja_in;
++static __thread uint64_t ds3_ja_t0, ds3_ja_prev_t, ds3_ja_last_t, ds3_ja_c1, ds3_ja_c2, ds3_ja_sema;
++static __thread int32_t ds3_ja_start_count, ds3_ja_seen;
++static __thread uint32_t ds3_ja_n;
++static uint64_t ds3_ja_image_size;
++static uint64_t ds3_ja_off(uint64_t a) { /* an address in the image as an image offset, else the address itself */
++    return a >= (uintptr_t)image && a < (uintptr_t)image + ds3_ja_image_size ? a - (uintptr_t)image : a;
++}
++static uint64_t ds3_ja_read(uint64_t a) { return (a && !(a & 7) && a < (1ull << 40)) ? *(const uint64_t *)(uintptr_t)a : 0; }
++static void ds3_ja_hook(GuestRegs *regs) {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    const uint64_t now = (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
++    const uint64_t r15 = regs->gpr[GUEST_R15];
++    const int32_t target = (int32_t)regs->gpr[GUEST_R12]; /* N-1 */
++    const int32_t count = (r15 && !(r15 & 3)) ? __atomic_load_n((const int32_t *)(uintptr_t)r15, __ATOMIC_RELAXED) : target;
++    if (!ds3_ja_in) {
++        ds3_ja_in = 1;
++        ds3_ja_t0 = ds3_ja_prev_t = ds3_ja_last_t = now;
++        ds3_ja_start_count = ds3_ja_seen = count;
++        ds3_ja_n = (uint32_t)target + 1;
++        ds3_ja_sema = ds3_ja_off(regs->gpr[GUEST_RBX]);
++        const uint64_t f1 = ds3_ja_read(regs->gpr[GUEST_RBP]); /* 0x2132c20's frame */
++        ds3_ja_c1 = ds3_ja_off(ds3_ja_read(f1 + 8));
++        ds3_ja_c2 = ds3_ja_off(ds3_ja_read(ds3_ja_read(f1) + 8));
++    } else if (count != ds3_ja_seen) { /* a check-in seen */
++        ds3_ja_seen = count;
++        ds3_ja_prev_t = ds3_ja_last_t;
++        ds3_ja_last_t = now;
++    }
++    if (count < target) return; /* the loop goes on */
++    ds3_ja_in = 0;
++    const uint64_t ns = now - ds3_ja_t0;
++    const int h = ns < 50000u ? 0 : ns < 250000u ? 1 : ns < 1000000u ? 2 : ns < 4000000u ? 3 : 4;
++    pthread_mutex_lock(&ds3_ja_lock);
++    ds3_ja_hist_n[h]++; ds3_ja_hist_ns[h] += ns;
++    Ds3JaKey *k = NULL;
++    for (unsigned i = 0; i < ds3_ja_nkeys && !k; ++i)
++        if (ds3_ja_keys[i].c1 == ds3_ja_c1 && ds3_ja_keys[i].c2 == ds3_ja_c2 && ds3_ja_keys[i].sema == ds3_ja_sema) k = &ds3_ja_keys[i];
++    if (!k && ds3_ja_nkeys < DS3_JA_KEYS) {
++        k = &ds3_ja_keys[ds3_ja_nkeys++];
++        memset(k, 0, sizeof(*k));
++        k->c1 = ds3_ja_c1; k->c2 = ds3_ja_c2; k->sema = ds3_ja_sema;
++    }
++    if (k) {
++        k->n = ds3_ja_n;
++        k->waits++; k->ns += ns; if (ns > k->max_ns) k->max_ns = ns;
++        k->already += (uint64_t)(ds3_ja_start_count > 0 ? ds3_ja_start_count : 0);
++        if (ds3_ja_seen - ds3_ja_start_count >= 2) { k->gap_ns += ds3_ja_last_t - ds3_ja_prev_t; k->gap_waits++; }
++    } else ds3_ja_lost++;
++    pthread_mutex_unlock(&ds3_ja_lock);
++}
++static int ds3_ja_cmp(const void *a, const void *b) {
++    const uint64_t x = ((const Ds3JaKey *)a)->ns, y = ((const Ds3JaKey *)b)->ns;
++    return x < y ? 1 : x > y ? -1 : 0;
++}
++static unsigned ds3_ja_every_s = 30;
++static void *ds3_ja_log(void *unused) {
++    (void)unused;
++    pthread_setname_np(pthread_self(), "bb:JoinAudit");
++    static Ds3JaKey snap[DS3_JA_KEYS];
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    double last = ts.tv_sec + ts.tv_nsec / 1e9;
++    for (;;) {
++        const struct timespec period = {(time_t)ds3_ja_every_s, 0};
++        nanosleep(&period, NULL);
++        clock_gettime(CLOCK_MONOTONIC, &ts);
++        const double now = ts.tv_sec + ts.tv_nsec / 1e9, s = now - last;
++        last = now;
++        uint64_t hn[5], hns[5], lost;
++        pthread_mutex_lock(&ds3_ja_lock);
++        const unsigned nk = ds3_ja_nkeys;
++        memcpy(snap, ds3_ja_keys, sizeof(Ds3JaKey) * nk);
++        memset(ds3_ja_keys, 0, sizeof(ds3_ja_keys)); ds3_ja_nkeys = 0;
++        memcpy(hn, ds3_ja_hist_n, sizeof(hn)); memcpy(hns, ds3_ja_hist_ns, sizeof(hns));
++        memset(ds3_ja_hist_n, 0, sizeof(ds3_ja_hist_n)); memset(ds3_ja_hist_ns, 0, sizeof(ds3_ja_hist_ns));
++        lost = ds3_ja_lost; ds3_ja_lost = 0;
++        pthread_mutex_unlock(&ds3_ja_lock);
++        uint64_t waits = 0, ns = 0;
++        for (int i = 0; i < 5; ++i) { waits += hn[i]; ns += hns[i]; }
++        printf("Join audit (BB_JOIN_AUDIT): %" PRIu64 " waits in %.0f s (%.1f/s), %.2f ms/s waiting; by length <50us %" PRIu64 " (%.2f ms/s), "
++               "<250us %" PRIu64 " (%.2f), <1ms %" PRIu64 " (%.2f), <4ms %" PRIu64 " (%.2f), >=4ms %" PRIu64 " (%.2f); %u keys%s\n",
++               waits, s, waits / s, ns / (s * 1e6), hn[0], hns[0] / (s * 1e6), hn[1], hns[1] / (s * 1e6), hn[2], hns[2] / (s * 1e6),
++               hn[3], hns[3] / (s * 1e6), hn[4], hns[4] / (s * 1e6), nk, lost ? " (table full: some waits not filed)" : "");
++        qsort(snap, nk, sizeof(Ds3JaKey), ds3_ja_cmp);
++        for (unsigned i = 0; i < nk && i < 8; ++i) {
++            const Ds3JaKey *k = &snap[i];
++            printf("Join audit: #%u caller +%#" PRIx64 " <- +%#" PRIx64 " sema %#" PRIx64 " N=%u: %" PRIu64 " waits (%.1f/s), %.2f ms/s, mean %.0f us, "
++                   "longest %.0f us; already checked in at the start %.2f of %u; last check-in gap mean %.0f us (%" PRIu64 " waits)\n",
++                   i + 1, k->c1, k->c2, k->sema, k->n, k->waits, k->waits / s, k->ns / (s * 1e6), k->waits ? k->ns / 1e3 / k->waits : 0.0,
++                   k->max_ns / 1e3, k->waits ? (double)k->already / k->waits : 0.0, k->n ? k->n - 1 : 0,
++                   k->gap_waits ? k->gap_ns / 1e3 / k->gap_waits : 0.0, k->gap_waits);
++        }
++        fflush(stdout);
++    }
++    return NULL;
++}
++static int ds3_join_audit(uint64_t image_size) {
++    const char *env = getenv("BB_JOIN_AUDIT");
++    if (!env || strcmp(env, "1")) return 0;
++    ds3_ja_image_size = image_size;
++    const char *every = getenv("BB_JOIN_AUDIT_S");
++    if (every && *every) { const long v = strtol(every, NULL, 10); if (v >= 1 && v <= 3600) ds3_ja_every_s = (unsigned)v; }
++    if (getenv("BB_SPIN_NAP") || getenv("BB_SPIN_YIELD")) printf("CPU: BB_JOIN_AUDIT=1 is set: BB_SPIN_NAP and BB_SPIN_YIELD are ignored\n");
++    const uint32_t at = ds3_spin_sites[0].at;
++    int set = 0;
++    if (image_size < (uint64_t)at + ds3_spin_sites[0].code_len || memcmp(image + at, ds3_spin_sites[0].code, ds3_spin_sites[0].code_len))
++        printf("CPU: BB_JOIN_AUDIT=1: the barrier's check-in loop at +%#x is not the expected code (another build of the game?): not hooked\n", at);
++    else if (guest_cpu_hook((uintptr_t)image + at, ds3_spin_sites[0].len, ds3_ja_hook)) set = 1;
++    else printf("CPU: BB_JOIN_AUDIT=1: no native hook slot at +%#x: not hooked\n", at);
++    printf("CPU: join audit %s (BB_JOIN_AUDIT=1, measurement: the waits in the barrier's check-in loop at +0x21331cd by caller, "
++           "a line every %u s)\n", set ? "on" : "off", ds3_ja_every_s);
++    if (set) {
++        pthread_t thread;
++        if (!pthread_create(&thread, NULL, ds3_ja_log, NULL)) pthread_detach(thread);
++    }
++    return 1;
++}
+ static void ds3_spin_yield(uint64_t image_size) {
++    if (ds3_join_audit(image_size)) return; /* DS3 port (0425) */
+     const char *nap = getenv("BB_SPIN_NAP"); /* DS3 port (0363) */
+     if (nap && !strcmp(nap, "1")) { ds3_spin_nap(image_size); return; }
+     const char *env = getenv("BB_SPIN_YIELD");
+-- 
+2.43.0

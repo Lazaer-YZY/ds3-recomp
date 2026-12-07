@@ -1,0 +1,183 @@
+From 705fb59da10f12e0441fe53b99eac938e53023da Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Mon, 30 Nov 2026 11:10:22 +0800
+Subject: [PATCH] DS3 port (0321): DS3_GBUF_CLEAR=1|2 (off by default): a
+ pass's colour load-op clears as one in-pass vkCmdClearAttachments over the
+ whole render area (those attachments eDontCare); depth and stencil keep their
+ load-op clear (a depth clear in the pass turns LRZ off). Exact: the same
+ clear bits over the same pixels and layers. Turnip in sysmem fills each
+ load-op-cleared attachment with its own 2D blit and a wait for idle; the
+ clear is one draw over all of them (the G-buffer's first segment: 5 targets +
+ depth, ~0.7 ms at the vista, q160). The Adreno 740 has no generic
+ (event-blit) clear, so this is the exact clear lever there
+
+---
+ .../renderer_vulkan/vk_rasterizer.cpp         | 13 ++++
+ .../renderer_vulkan/vk_scheduler.cpp          | 77 ++++++++++++++++++-
+ .../video_core/renderer_vulkan/vk_scheduler.h |  3 +
+ 3 files changed, 92 insertions(+), 1 deletion(-)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 764efde..19ec464 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -5795,6 +5795,19 @@ void Rasterizer::PrintPassStats() {
+                 op(0), op(1), op(2), op(3), op(4), op(5), op(6), per(c.overwrite_strict),
+                 per(c.overwrite_loose));
+     pass_stats_ops = ops;
++    // DS3 port (0321): DS3_GBUF_CLEAR.
++    {
++        static u64 last_passes = 0, last_attachments = 0;
++        const u64 passes = Scheduler::gbuf_clear_passes.load(std::memory_order_relaxed);
++        const u64 attachments = Scheduler::gbuf_clear_attachments.load(std::memory_order_relaxed);
++        if (passes != last_passes) {
++            std::printf("  DS3_GBUF_CLEAR: %.1f passes cleared %.1f colour attachments in the pass "
++                        "(one clear each) instead of by load op\n",
++                        per(passes - last_passes), per(attachments - last_attachments));
++        }
++        last_passes = passes;
++        last_attachments = attachments;
++    }
+     // Who ended the passes begun again with the same state: the caller of EndRendering and its
+     // caller, as exported symbols of this library (plus the offset in it).
+     const auto where = [](const void* address) -> std::string {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+index 624429e..1a6b726 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -219,6 +219,26 @@ bool StoreNoneOn() {
+ }
+ } // namespace
+ 
++/// DS3 port (0321) DS3_GBUF_CLEAR: 0 (default) off; 1: a pass that load-op-clears two or more colour
++/// attachments clears them with one vkCmdClearAttachments over the whole render area right after
++/// it begins (those attachments load nothing, eDontCare); 2: also a pass with one colour clear.
++/// The same clear bits over the same pixels and layers, so the picture is the same. Why: in sysmem
++/// Turnip fills each load-op-cleared attachment with its own 2D blit followed by a wait for idle
++/// (tu_clear_sysmem_attachment), while a clear of the attachments is one draw writing all of them
++/// at once (tu_clear_sysmem_attachments). Depth and stencil keep their load-op clear: a depth
++/// vkCmdClearAttachments turns LRZ off for the pass.
++static u32 GbufClearMode() {
++    static const u32 mode = [] {
++        const char* env = std::getenv("DS3_GBUF_CLEAR");
++        const u32 v = env ? u32(std::clamp(std::atoi(env), 0, 2)) : 0u;
++        std::printf("Rendering: DS3_GBUF_CLEAR=%u (0321: colour load-op clears of a pass as one "
++                    "clear of its attachments; 1: passes with 2+ colour clears, 2: any)\n",
++                    v);
++        return v;
++    }();
++    return mode;
++}
++
+ bool Scheduler::BeginRendering(const RenderState& new_state, bool allow_prepass_segment) {
+     // DS3 port (stage 2): the overwrite hint is for this call only.
+     const u32 overwrite = std::exchange(pass_overwrite_hint, 0u);
+@@ -284,12 +304,38 @@ bool Scheduler::BeginRendering(const RenderState& new_state, bool allow_prepass_
+ 
+     std::array<vk::RenderingAttachmentInfo, 8> color_attachments;
+     u64 color_load = 0, color_clear = 0, color_dont_care = 0;
++    // DS3 port (0321, DS3_GBUF_CLEAR): the colour attachments cleared in the pass instead.
++    std::array<vk::ClearAttachment, 8> in_pass_clears;
++    u32 num_in_pass_clears = 0;
++    if (const u32 gbuf_clear = GbufClearMode(); gbuf_clear != 0 && !resume) {
++        u32 clears = 0;
++        for (u32 i = 0; i < render_state.num_color_attachments; ++i) {
++            const auto& cb = render_state.color_attachments[i];
++            clears += cb.is_clear && cb.image_view ? 1u : 0u;
++        }
++        if (clears >= (gbuf_clear == 1 ? 2u : 1u)) {
++            for (u32 i = 0; i < render_state.num_color_attachments; ++i) {
++                const auto& cb = render_state.color_attachments[i];
++                if (cb.is_clear && cb.image_view) {
++                    in_pass_clears[num_in_pass_clears++] = vk::ClearAttachment{
++                        .aspectMask = vk::ImageAspectFlagBits::eColor,
++                        .colorAttachment = i,
++                        .clearValue =
++                            vk::ClearValue{.color = vk::ClearColorValue{.uint32 = cb.clear_value}},
++                    };
++                }
++            }
++            gbuf_clear_passes.fetch_add(1, std::memory_order_relaxed);
++            gbuf_clear_attachments.fetch_add(num_in_pass_clears, std::memory_order_relaxed);
++        }
++    }
+     for (u32 i = 0; i < render_state.num_color_attachments; ++i) {
+         const auto& cb = render_state.color_attachments[i];
+         // DS3 port (stage 2, DS3_LOAD_DONT_CARE): an attachment the pass's first draw overwrites
+         // whole loads nothing. Not when the pass resumes after a cut (its first part stored it).
+         const vk::AttachmentLoadOp load_op =
+-            cb.is_clear && !resume                       ? vk::AttachmentLoadOp::eClear
++            cb.is_clear && !resume && num_in_pass_clears != 0 ? vk::AttachmentLoadOp::eDontCare
++            : cb.is_clear && !resume                     ? vk::AttachmentLoadOp::eClear
+             : !resume && cb.image_view && ((overwrite >> i) & 1) ? vk::AttachmentLoadOp::eDontCare
+                                                          : vk::AttachmentLoadOp::eLoad;
+         if (cb.image_view) {
+@@ -306,6 +352,8 @@ bool Scheduler::BeginRendering(const RenderState& new_state, bool allow_prepass_
+         };
+     }
+ 
++    color_dont_care -= num_in_pass_clears; // DS3 port (0321): cleared, in the pass
++    color_clear += num_in_pass_clears;
+     const auto& db = render_state.depth_stencil_attachment;
+     // DS3 port (stage 2, DS3_STORE_NONE; see StoreNoneOn): read-only aspects the pass does not
+     // clear (in any part of it: a resumed pass keeps its clear flags) are not stored.
+@@ -372,8 +420,18 @@ bool Scheduler::BeginRendering(const RenderState& new_state, bool allow_prepass_
+         RecordPassAuditBegin(audit_meta ? pass_audit_meta : Ds3PassAudit::BeginMeta{}, resume, rebegin,
+                              new_segment, overwrite);
+     }
++    // DS3 port (0321): the whole render area, every layer of it.
++    const vk::ClearRect in_pass_rect = {
++        .rect = rendering_info.renderArea,
++        .baseArrayLayer = 0,
++        .layerCount = render_state.num_layers,
++    };
+     if (workers.empty()) {
+         current_cmdbuf.beginRendering(rendering_info);
++        if (num_in_pass_clears != 0) {
++            current_cmdbuf.clearAttachments(num_in_pass_clears, in_pass_clears.data(), 1,
++                                            &in_pass_rect);
++        }
+         CarryResume(true);
+         return new_segment;
+     }
+@@ -387,6 +445,23 @@ bool Scheduler::BeginRendering(const RenderState& new_state, bool allow_prepass_
+                  render_state.num_layers},
+         .count = {render_state.width, render_state.height, render_state.num_color_attachments},
+     };
++    if (num_in_pass_clears != 0) {
++        RecordCrumb(crumb, [info = rendering_info, color_attachments, depth_attachment,
++                            stencil_attachment, in_pass_clears, num_in_pass_clears,
++                            in_pass_rect](vk::CommandBuffer cmdbuf) mutable {
++            info.pColorAttachments = color_attachments.data();
++            if (info.pDepthAttachment) {
++                info.pDepthAttachment = &depth_attachment;
++            }
++            if (info.pStencilAttachment) {
++                info.pStencilAttachment = &stencil_attachment;
++            }
++            cmdbuf.beginRendering(info);
++            cmdbuf.clearAttachments(num_in_pass_clears, in_pass_clears.data(), 1, &in_pass_rect);
++        });
++        CarryResume(true);
++        return new_segment;
++    }
+     RecordCrumb(crumb, [info = rendering_info, color_attachments, depth_attachment,
+             stencil_attachment](vk::CommandBuffer cmdbuf) mutable {
+         info.pColorAttachments = color_attachments.data();
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+index 19f35b1..1094f51 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+@@ -1100,6 +1100,9 @@ public:
+     /// cleared (eClear) or loaded nothing (eDontCare, DS3_LOAD_DONT_CARE).
+     static inline std::atomic<u64> ops_depth{0}, ops_depth_store_none{0}, ops_stencil{0},
+         ops_stencil_store_none{0}, ops_color_load{0}, ops_color_clear{0}, ops_color_dont_care{0};
++    /// DS3 port (0321, DS3_GBUF_CLEAR): passes whose colour clears were one in-pass clear, and
++    /// the attachments so cleared (always counted, whatever BB_FRAME_STATS says).
++    static inline std::atomic<u64> gbuf_clear_passes{0}, gbuf_clear_attachments{0};
+     /// DS3 port (BB_FRAME_STATS): who ended a pass that was begun again with the same state: the
+     /// caller of EndRendering and its caller, and how often since the last call (which clears).
+     struct PassBreakCaller {
+-- 
+2.43.0
+

@@ -1,0 +1,792 @@
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index b44ea54..3b52d32 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -236,11 +236,12 @@ set_source_files_properties(third_party/imgui/imgui.cpp third_party/imgui/imgui_
+     COMPILE_OPTIONS "-fvisibility=hidden;-fvisibility-inlines-hidden")
+ # DS3 port (0220a): meshoptimizer v1.3 (MIT; third_party/meshoptimizer/LICENSE.md and VENDOR.txt), its simplifier
+ # only, for DS3_LOD_GEN (vk_ds3_lod_gen.cpp); private to libbbgpu.so, as Dear ImGui.
++# 0223: and its clusterizer, for DS3_CLUSTER_CULL's meshlets.
+ target_sources(bbgpu PRIVATE third_party/meshoptimizer/src/allocator.cpp
+-    third_party/meshoptimizer/src/simplifier.cpp)
++    third_party/meshoptimizer/src/simplifier.cpp third_party/meshoptimizer/src/clusterizer.cpp)
+ target_include_directories(bbgpu PRIVATE third_party/meshoptimizer/src)
+ set_source_files_properties(third_party/meshoptimizer/src/allocator.cpp
+-    third_party/meshoptimizer/src/simplifier.cpp PROPERTIES
++    third_party/meshoptimizer/src/simplifier.cpp third_party/meshoptimizer/src/clusterizer.cpp PROPERTIES
+     COMPILE_OPTIONS "-fvisibility=hidden;-fvisibility-inlines-hidden")
+ target_compile_definitions(bbgpu PRIVATE IMGUI_IMPL_VULKAN_NO_PROTOTYPES
+     BB_FONT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/DejaVuSans.ttf")
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
+index 95c83fd..025b7ef 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
+@@ -46,9 +46,11 @@ void CullBounds::Init() {
+     const u32 skip = skip_env && (skip_env[0] == '1' || skip_env[0] == '2') ? u32(skip_env[0] - '0')
+                                                                              : 0;
+     // 0207: the geometry statistics (vk_ds3_geometry_stats.h, made first) need EvaluateCull too.
+-    // 0219: and DS3_HIDDEN_SKIP (vk_ds3_hidden.h) the boxes; 0220: and DS3_LOD_GEN (vk_ds3_lod_gen.h).
++    // 0219: and DS3_HIDDEN_SKIP (vk_ds3_hidden.h) the boxes; 0220: and DS3_LOD_GEN (vk_ds3_lod_gen.h); 0223: and
++    // DS3_CLUSTER_CULL.
+     if (!oracle && !skip && !Ds3GeometryStats::Get() &&
+-        Ds3HiddenSkip::Setting() == Ds3HiddenSkip::Mode::Off && Ds3LodGen::Setting() == Ds3LodGen::Mode::Off) {
++        Ds3HiddenSkip::Setting() == Ds3HiddenSkip::Mode::Off && Ds3LodGen::Setting() == Ds3LodGen::Mode::Off &&
++        !Ds3LodGen::ClusterSetting()) {
+         return;
+     }
+     auto* bounds = new CullBounds();
+@@ -803,11 +805,15 @@ CullResult::Status CullBounds::EvaluateInstances(const MeshInputs& in, const Vie
+ CullResult::Status CullBounds::WorldCorners(const MeshInputs& in, const ViewInputs& view,
+                                             std::span<const u32> bases, u32 frame, bool validate,
+                                             const std::function<bool(VAddr, u64)>& gpu_written,
+-                                            std::vector<std::array<double, 3>>& out, u32& per_base) {
++                                            std::vector<std::array<double, 3>>& out, u32& per_base,
++                                            std::vector<std::array<float, 12>>* matrices) {
+     // DS3 port (0219): as EvaluateInstances (the lookup and the analysis), then Evaluate's full checks when
+     // `validate`, then the corners without the camera.
+     out.clear();
+     per_base = 0;
++    if (matrices) {
++        matrices->clear();
++    }
+     std::scoped_lock lock{mutex};
+     if (frame != budget_frame) {
+         budget_frame = frame;
+@@ -912,6 +918,11 @@ CullResult::Status CullBounds::WorldCorners(const MeshInputs& in, const ViewInpu
+                 return CullResult::Unusable;
+             }
+             const float* m = view.matrices + index * 12;
++            if (matrices) {
++                std::array<float, 12> rows;
++                std::copy_n(m, 12, rows.begin());
++                matrices->push_back(rows);
++            }
+             for (u32 corner = 0; corner < 8; ++corner) {
+                 const double x = (corner & 1) ? box.high[0] : box.low[0];
+                 const double y = (corner & 2) ? box.high[1] : box.low[1];
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
+index 4e3c537..f8c998f 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
+@@ -220,10 +220,12 @@ public:
+     /// into `out`, with `per_base` = 8 x its boxes. A mesh not analysed yet is analysed (the frame's budget).
+     /// `validate`: Evaluate's full checks first (write notes, GPU-written ranges, the sample): a draw may be left
+     /// out only on an Ok from a validated call. Otherwise the mesh's status and `out` empty.
++    /// 0223: `matrices` (optional): each base's and box's object-to-world rows (3 x 4), in the corners' order.
+     CullResult::Status WorldCorners(const MeshInputs& mesh, const ViewInputs& view, std::span<const u32> bases,
+                                     u32 frame, bool validate,
+                                     const std::function<bool(VAddr, u64)>& gpu_written,
+-                                    std::vector<std::array<double, 3>>& out, u32& per_base);
++                                    std::vector<std::array<double, 3>>& out, u32& per_base,
++                                    std::vector<std::array<float, 12>>* matrices = nullptr);
+ 
+     /// A write to guest memory the renderer heard of (any thread, never blocks).
+     void NoteWrite(VAddr address, u64 size) noexcept;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
+index 56da3d0..4182adc 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
+@@ -53,6 +53,10 @@ constexpr u32 CheckFrames = 120;  ///< the source's mapping and sampled hash che
+ constexpr u32 RetryAfter = 1800;  ///< a mesh refused for a passing reason is read again after this long
+ constexpr u32 LineFrames = 600;
+ constexpr double NearW = 0.5; ///< a corner this close to the eye plane (or behind it): the original
++/// 0223: the meshlets' limits (the common 64 / 124) and the cone weight for back-face culling.
++constexpr u32 ClusterVertices = 64;
++constexpr u32 ClusterTriangles = 124;
++constexpr float ClusterConeWeight = 0.25f;
+ 
+ enum Reason : u32 {
+     Unreadable,
+@@ -125,6 +129,14 @@ Ds3LodGen::Mode Ds3LodGen::Setting() noexcept {
+     return setting;
+ }
+ 
++bool Ds3LodGen::ClusterSetting() noexcept {
++    static const bool setting = [] {
++        const char* env = std::getenv("DS3_CLUSTER_CULL");
++        return env && env[0] == '2';
++    }();
++    return setting;
++}
++
+ size_t Ds3LodGen::KeyHash::operator()(const Key& k) const noexcept {
+     static_assert(sizeof(Key) == 32 && std::has_unique_object_representations_v<Key>);
+     return size_t(XXH3_64bits(&k, sizeof(k)));
+@@ -181,6 +193,23 @@ Ds3LodGen::Ds3LodGen(const Instance& instance_, Scheduler& scheduler_, Mode mode
+                 u32(mode), mode == Mode::Draw ? "levels drawn" : "levels made and chosen, the originals drawn",
+                 min_indices, SimplifyName(simplify), double(max_px),
+                 static_cast<unsigned long long>(cap_bytes >> 20), LineFrames);
++    // 0223: DS3_CLUSTER_CULL=2 (with DS3_LOD_GEN unset: the worker makes the clusters only).
++    cluster = ClusterSetting();
++    make_levels = Setting() != Mode::Off;
++    if (cluster) {
++        cluster_every = 8;
++        if (const char* env = std::getenv("DS3_CLUSTER_CULL_EVERY")) {
++            cluster_every = u32(std::clamp<unsigned long>(std::strtoul(env, nullptr, 10), 1ul, 600ul));
++        }
++        std::printf("Cluster cull: DS3_CLUSTER_CULL=2, measure only (nothing drawn differently): meshoptimizer v1.3 "
++                    "meshlets (at most %u vertices, %u triangles, cone weight %.2f) of the meshes above%s, tested on 1 "
++                    "frame in %u (DS3_CLUSTER_CULL_EVERY), per instance: the view's planes, the back-face cone (the "
++                    "winding the GPU culls) and, with DS3_HIDDEN_SKIP on, 0219's depth tiles; a \"Cluster cull:\" "
++                    "line every %u frames\n",
++                    ClusterVertices, ClusterTriangles, double(ClusterConeWeight),
++                    make_levels ? "" : " (DS3_LOD_GEN unset: no levels made, the clusters only)", cluster_every,
++                    LineFrames);
++    }
+     cpu_set_t cores;
+     worker_cores = SlowerCores(cores); // 0222: for the line (the worker pins itself)
+     thread = std::thread([this] { Worker(); });
+@@ -447,6 +476,14 @@ void Ds3LodGen::Build(const Work& job, Result& out) const {
+         out.extent[a] = used ? hi[a] - lo[a] : 0.0f;
+         out.low[a] = used ? lo[a] : 0.0f;
+     }
++    // 0223: the clusters (DS3_CLUSTER_CULL) of a static mesh, from its original triangles.
++    if (cluster && !job.skinned) {
++        BuildClusters(indices, positions, used, out);
++    }
++    if (!make_levels) {
++        out.rejected = out.clusters.empty() ? NoReduction : NoReason;
++        return;
++    }
+     // 0221: a skinned mesh's 4 weights follow the normal and UVs (normalised by their sum, as vs 77b72e89 does).
+     const bool attributes = !job.attributes.empty() || job.skinned;
+     const u32 attr_count = AttributeCount + (job.skinned ? 4 : 0);
+@@ -500,7 +537,7 @@ void Ds3LodGen::Build(const Work& job, Result& out) const {
+     }
+     const float scale = meshopt_simplifyScale(positions.data(), used, 12);
+     if (used < 3 || indices.size() < 3 || !(scale > 0.0f) || !std::isfinite(scale)) {
+-        out.rejected = NoReduction;
++        out.rejected = out.clusters.empty() ? NoReduction : NoReason; // 0223: the clusters alone
+         return;
+     }
+     // Map pieces keep their open borders (their neighbours); the instanced objects are whole objects. 0221: a skinned
+@@ -549,21 +586,79 @@ void Ds3LodGen::Build(const Work& job, Result& out) const {
+         last = count;
+     }
+     if (out.num_levels == 0) {
+-        out.rejected = NoReduction;
++        out.rejected = out.clusters.empty() ? NoReduction : NoReason; // 0223: the clusters alone
+         return;
+     }
+     out.fits16 = u64(job.vmin) + n - 1 < 0xffffull;
+ }
+ 
+-void Ds3LodGen::Free(MeshEntry& entry) {
+-    if (!entry.allocation) {
++void Ds3LodGen::BuildClusters(const std::vector<u32>& indices, const std::vector<float>& positions, u32 used,
++                              Result& out) const {
++    // 0223: meshoptimizer's meshlets (spatially grouped; the cone weight favours tight normal cones), each with its
++    // sphere, its box and the normal cones of both windings (the reversed one: two indices of each triangle swapped).
++    const u64 begin = NowNs();
++    if (used == 0 || indices.size() < 3) {
+         return;
+     }
+-    scheduler.DeferOperation([allocator = instance.GetAllocator(), buffer = VkBuffer(entry.mesh.buffer),
+-                              allocation = entry.allocation] { vmaDestroyBuffer(allocator, buffer, allocation); });
++    std::vector<meshopt_Meshlet> meshlets(
++        meshopt_buildMeshletsBound(indices.size(), ClusterVertices, ClusterTriangles));
++    std::vector<unsigned> vertices(indices.size());
++    std::vector<unsigned char> triangles(indices.size());
++    const size_t count = meshopt_buildMeshlets(meshlets.data(), vertices.data(), triangles.data(), indices.data(),
++                                               indices.size(), positions.data(), used, 12, ClusterVertices,
++                                               ClusterTriangles, ClusterConeWeight);
++    out.clusters.resize(count);
++    std::array<unsigned char, ClusterTriangles * 3> reversed{};
++    for (size_t i = 0; i < count; ++i) {
++        const meshopt_Meshlet& m = meshlets[i];
++        const unsigned* v = &vertices[m.vertex_offset];
++        const unsigned char* t = &triangles[m.triangle_offset];
++        for (u32 k = 0; k < m.triangle_count; ++k) {
++            reversed[k * 3] = t[k * 3];
++            reversed[k * 3 + 1] = t[k * 3 + 2];
++            reversed[k * 3 + 2] = t[k * 3 + 1];
++        }
++        const meshopt_Bounds b =
++            meshopt_computeMeshletBounds(v, t, m.triangle_count, positions.data(), used, 12);
++        const meshopt_Bounds r =
++            meshopt_computeMeshletBounds(v, reversed.data(), m.triangle_count, positions.data(), used, 12);
++        Cluster& c = out.clusters[i];
++        c.radius = b.radius;
++        c.cutoff = {b.cone_cutoff, r.cone_cutoff};
++        for (u32 a = 0; a < 3; ++a) {
++            c.center[a] = b.center[a];
++            c.apex[0][a] = b.cone_apex[a];
++            c.axis[0][a] = b.cone_axis[a];
++            c.apex[1][a] = r.cone_apex[a];
++            c.axis[1][a] = r.cone_axis[a];
++            c.low[a] = std::numeric_limits<float>::max();
++            c.high[a] = -std::numeric_limits<float>::max();
++        }
++        for (u32 k = 0; k < m.vertex_count; ++k) {
++            for (u32 a = 0; a < 3; ++a) {
++                const float x = positions[size_t(v[k]) * 3 + a];
++                c.low[a] = std::min(c.low[a], x);
++                c.high[a] = std::max(c.high[a], x);
++            }
++        }
++        c.vertices = u16(m.vertex_count);
++        c.triangles = u16(m.triangle_count);
++    }
++    out.cluster_ns = NowNs() - begin;
++}
++
++void Ds3LodGen::Free(MeshEntry& entry) {
++    // 0223: a mesh with clusters only has no buffer (its bytes are its clusters').
++    if (entry.allocation) {
++        scheduler.DeferOperation([allocator = instance.GetAllocator(), buffer = VkBuffer(entry.mesh.buffer),
++                                  allocation = entry.allocation] { vmaDestroyBuffer(allocator, buffer, allocation); });
++    }
+     used_bytes -= std::min(used_bytes, entry.bytes);
++    const u64 clusters = u64(entry.mesh.clusters.size()) * sizeof(Cluster);
++    cluster_bytes -= std::min(cluster_bytes, clusters);
+     entry.allocation = nullptr;
+     entry.mesh.buffer = vk::Buffer{};
++    entry.mesh.clusters = {};
+     entry.bytes = 0;
+ }
+ 
+@@ -621,6 +716,11 @@ void Ds3LodGen::Install(Result& r, u32 at) {
+     ++window.worker_meshes;
+     window.read_ns += r.read_ns;
+     window.read_bytes += r.read_bytes;
++    if (!r.clusters.empty()) {
++        ++cluster_window.built; // 0223
++        cluster_window.made += r.clusters.size();
++        cluster_window.build_ns += r.cluster_ns;
++    }
+     const auto it = bindings.find(r.key);
+     if (it == bindings.end() || it->second.state != Binding::State::Queued ||
+         it->second.generation != r.generation) {
+@@ -674,7 +774,8 @@ void Ds3LodGen::Install(Result& r, u32 at) {
+         offsets[k] = bytes;
+         bytes = (bytes + u64(r.levels[k].size()) * index_bytes + 3) & ~u64(3);
+     }
+-    if (!MakeRoom(bytes, at)) {
++    const u64 cluster_size = u64(r.clusters.size()) * sizeof(Cluster); // 0223: CPU memory, in the same budget
++    if (!MakeRoom(bytes + cluster_size, at)) {
+         ++totals.over_cap;
+         Reject(b, at, RetryAfter, OverCap);
+         return;
+@@ -692,8 +793,9 @@ void Ds3LodGen::Install(Result& r, u32 at) {
+     VkBuffer buffer{};
+     VmaAllocation allocation{};
+     VmaAllocationInfo info{};
+-    if (vmaCreateBuffer(instance.GetAllocator(), &buffer_ci, &alloc_ci, &buffer, &allocation, &info) != VK_SUCCESS ||
+-        !info.pMappedData) {
++    if (bytes != 0 && // 0223: a mesh with clusters only has no buffer
++        (vmaCreateBuffer(instance.GetAllocator(), &buffer_ci, &alloc_ci, &buffer, &allocation, &info) != VK_SUCCESS ||
++         !info.pMappedData)) {
+         if (buffer) {
+             vmaDestroyBuffer(instance.GetAllocator(), buffer, allocation);
+         }
+@@ -713,10 +815,12 @@ void Ds3LodGen::Install(Result& r, u32 at) {
+             std::memcpy(mapped + offsets[k], level.data(), level.size() * sizeof(u32));
+         }
+     }
+-    vmaFlushAllocation(instance.GetAllocator(), allocation, 0, VK_WHOLE_SIZE);
++    if (bytes != 0) {
++        vmaFlushAllocation(instance.GetAllocator(), allocation, 0, VK_WHOLE_SIZE);
++    }
+     MeshEntry& e = meshes[r.content];
+     e.allocation = allocation;
+-    e.bytes = bytes;
++    e.bytes = bytes + cluster_size;
+     e.last_used = at;
+     e.mesh.buffer = vk::Buffer{buffer};
+     e.mesh.type = r.fits16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
+@@ -725,6 +829,8 @@ void Ds3LodGen::Install(Result& r, u32 at) {
+     e.mesh.low = r.low;
+     e.mesh.skinned = r.skinned;
+     e.mesh.bones = std::move(r.bones);
++    e.mesh.clusters = std::move(r.clusters);
++    cluster_bytes += cluster_size;
+     e.mesh.num_levels = r.num_levels;
+     for (u32 k = 0; k < r.num_levels; ++k) {
+         e.mesh.levels[k] = {u32(r.levels[k].size()), r.distinct_levels[k], r.errors[k], offsets[k]};
+@@ -735,7 +841,7 @@ void Ds3LodGen::Install(Result& r, u32 at) {
+     }
+     b.state = Binding::State::Bound;
+     b.content = r.content;
+-    used_bytes += bytes;
++    used_bytes += bytes + cluster_size;
+     ++totals.meshes;
+     totals.levels += r.num_levels;
+     if (totals.meshes <= 40 || totals.meshes % 100 == 0) {
+@@ -980,9 +1086,13 @@ void Ds3LodGen::BeginDraw(u32 new_frame) {
+         EvictIdle(frame);
+         PrintLine(frame);
+         window = {};
++        cluster_window = {};
+         window.first_frame = frame;
+         window.cpu_start = worker_cpu_ns.load(std::memory_order_relaxed);
+     }
++    if (ClusterFrame(frame)) {
++        ++cluster_window.frames; // 0223
++    }
+ }
+ 
+ void Ds3LodGen::PrintLine(u32 at) {
+@@ -1052,6 +1162,46 @@ void Ds3LodGen::PrintLine(u32 at) {
+         double(cpu) / 1e6, static_cast<unsigned long long>(totals.worker_meshes), double(totals.worker_ns) / 1e6,
+         double(totals.worker_max_ns) / 1e6, double(window.read_bytes) / double(1 << 20),
+         double(window.read_ns) / 1e6);
++    // 0223: DS3_CLUSTER_CULL, per sampled frame.
++    if (cluster_every != 0) {
++        const auto& cw = cluster_window;
++        const double n = double(std::max<u32>(cw.frames, 1));
++        const auto mega = [&](u64 v) { return double(v) / n / 1e6; };
++        const auto saved = [](u64 before, u64 after) {
++            return before ? 100.0 * (double(before) - double(after)) / double(before) : 0.0;
++        };
++        char kinds[2][768];
++        u64 before = 0, after = 0;
++        for (u32 kind = 0; kind < 2; ++kind) {
++            const auto& c = cw.kind[kind];
++            before += c.vertices_before;
++            after += c.vertices_after;
++            std::snprintf(
++                kinds[kind], sizeof(kinds[kind]),
++                "%s %.0f instances, %.0f clusters: frustum %.1f%%, back-face %.1f%% (the other winding's %.1f%%; "
++                "%.0f instances without the test), occluded %.1f%% (%.0f instances tested), culled %.1f%%; vertices "
++                "%.3f M -> %.3f M (%.1f%% saved; all clusters' own %.3f M), indices %.3f M -> %.3f M (%.1f%% saved)",
++                kind ? "props (vs fd44ce67):" : "map pieces (vs 612549bc):", double(c.instances) / n,
++                double(c.clusters) / n, percent(c.frustum, c.clusters), percent(c.backface, c.clusters),
++                percent(c.reversed, c.clusters), double(c.no_cone) / n, percent(c.occluded, c.clusters),
++                double(c.occlusion_instances) / n, percent(c.frustum + c.backface + c.occluded, c.clusters),
++                mega(c.vertices_before), mega(c.vertices_after), saved(c.vertices_before, c.vertices_after),
++                mega(c.cluster_vertices), mega(c.indices_before), mega(c.indices_after),
++                saved(c.indices_before, c.indices_after));
++        }
++        std::printf("Cluster cull: frames %u-%u, %u sampled (1 in %u), per sampled frame: %s; %s; together vertices "
++                    "%.3f M -> %.3f M = %.3f M saved (%.1f%%; about %.2f ms at 1.1 ms per M on the Thor); %.1f draws "
++                    "untested (%.3f M vertices: no clusters or several matrices); cost %.2f ms per sampled frame on "
++                    "the render thread (occlusion %.2f ms), %.3f ms per frame averaged; worker: %llu meshes clustered "
++                    "(%llu clusters) in %.1f ms; clusters in memory %.1f MB\n",
++                    window.first_frame, at, cw.frames, cluster_every, kinds[0], kinds[1], mega(before), mega(after),
++                    (double(before) - double(after)) / n / 1e6, saved(before, after),
++                    1.1 * (double(before) - double(after)) / n / 1e6, double(cw.untested) / n,
++                    mega(cw.untested_vertices), double(cw.ns) / n / 1e6, double(cw.occlusion_ns) / n / 1e6,
++                    double(cw.ns) / frames / 1e6, static_cast<unsigned long long>(cw.built),
++                    static_cast<unsigned long long>(cw.made), double(cw.build_ns) / 1e6,
++                    double(cluster_bytes) / double(1 << 20));
++    }
+ }
+ 
+ void Ds3LodGen::SayLayout(u64 vs, const std::string& text) {
+@@ -1127,4 +1277,163 @@ void Ds3LodGen::PollLive() {
+     }
+ }
+ 
++/// 0223: a 3 x 3 matrix's (rows) inverse and determinant; false when singular.
++static bool Inverse3(const std::array<double, 9>& a, std::array<double, 9>& inv, double& det) {
++    const double c00 = a[4] * a[8] - a[5] * a[7];
++    const double c01 = a[5] * a[6] - a[3] * a[8];
++    const double c02 = a[3] * a[7] - a[4] * a[6];
++    det = a[0] * c00 + a[1] * c01 + a[2] * c02;
++    if (!std::isfinite(det) || !(std::abs(det) > 1e-30)) {
++        return false;
++    }
++    const double r = 1.0 / det;
++    inv = {c00 * r, (a[2] * a[7] - a[1] * a[8]) * r, (a[1] * a[5] - a[2] * a[4]) * r,
++           c01 * r, (a[0] * a[8] - a[2] * a[6]) * r, (a[2] * a[3] - a[0] * a[5]) * r,
++           c02 * r, (a[1] * a[6] - a[0] * a[7]) * r, (a[0] * a[4] - a[1] * a[3]) * r};
++    return true;
++}
++
++void Ds3LodGen::TestClusters(const Mesh& mesh, const std::array<float, 12>& m, const ClusterView& v, u32 weight,
++                             bool map_piece, u32 indices, const Occluded* occluded) {
++    // 0223: in the mesh's object space, exact for any affine transform p = A o + t: a world plane n.p + d >= 0 (n a
++    // unit vector) is (A^T n).o + (n.t + d) >= 0 there, and a sphere of radius r is wholly outside it when its centre
++    // gives less than -r |A^T n|. A triangle's facing seen from an eye is kept by the map up to the sign of det A, so
++    // the eye is moved into object space for the cones.
++    const u64 begin = NowNs();
++    auto& c = cluster_window.kind[map_piece ? 0 : 1];
++    const u64 w = weight;
++    c.instances += w;
++    c.clusters += u64(mesh.clusters.size()) * w;
++    c.vertices_before += u64(mesh.distinct) * w;
++    c.indices_before += u64(indices) * w;
++    const std::array<double, 9> a{m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]};
++    const std::array<double, 3> t{m[3], m[7], m[11]};
++    using Row = std::array<double, 4>;
++    const auto row = [&](u32 i) { return Row{v.clip[i * 4], v.clip[i * 4 + 1], v.clip[i * 4 + 2], v.clip[i * 4 + 3]}; };
++    const auto add = [](const Row& x, const Row& y, double s) {
++        return Row{x[0] + s * y[0], x[1] + s * y[1], x[2] + s * y[2], x[3] + s * y[3]};
++    };
++    const Row rx = row(0), ry = row(1), rz = row(2), rw = row(3);
++    struct Plane {
++        double x, y, z, d, len;
++    };
++    std::array<Plane, 7> planes{};
++    u32 num_planes = 0;
++    const auto plane = [&](const Row& r) {
++        // The rows apply to p - camera.
++        const double len = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
++        if (!(len > 0.0) || !std::isfinite(len)) {
++            return;
++        }
++        const double nx = r[0] / len, ny = r[1] / len, nz = r[2] / len;
++        const double d = r[3] / len - (nx * v.camera[0] + ny * v.camera[1] + nz * v.camera[2]);
++        Plane& p = planes[num_planes++];
++        p.x = a[0] * nx + a[3] * ny + a[6] * nz;
++        p.y = a[1] * nx + a[4] * ny + a[7] * nz;
++        p.z = a[2] * nx + a[5] * ny + a[8] * nz;
++        p.d = nx * t[0] + ny * t[1] + nz * t[2] + d;
++        p.len = std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z);
++    };
++    plane(add(rw, rx, 1.0));  // x >= -w
++    plane(add(rw, rx, -1.0)); // x <= w
++    plane(add(rw, ry, 1.0));
++    plane(add(rw, ry, -1.0));
++    plane(rw); // in front of the eye
++    if (v.clips_depth) {
++        plane(v.minus_w_to_w ? add(rw, rz, 1.0) : rz);
++        plane(add(rw, rz, -1.0));
++    }
++    // The cones, for a pipeline that culls back faces only. The projection's eye e (clip x = y = w = 0) and the
++    // handedness: a triangle (p0, p1, p2) is counter-clockwise in Vulkan's framebuffer exactly when
++    // g dot(p0 - e, cross(p1 - p0, p2 - p0)) < 0, g = xscale yscale det L det A (L: the rows x, y, w; object space).
++    // Cone 0 passes when that dot is positive for every triangle (all counter-clockwise when g < 0), cone 1 when it is
++    // negative; the GPU culls the clockwise ones under a counter-clockwise front face, else the counter-clockwise.
++    std::array<double, 9> l_inv{}, a_inv{};
++    double det_l = 0.0, det_a = 0.0;
++    const std::array<double, 9> l{rx[0], rx[1], rx[2], ry[0], ry[1], ry[2], rw[0], rw[1], rw[2]};
++    bool cone = v.cull_back && !v.cull_front && Inverse3(l, l_inv, det_l) && Inverse3(a, a_inv, det_a);
++    std::array<double, 3> eye{};
++    u32 set = 0;
++    if (cone) {
++        std::array<double, 3> e{};
++        for (u32 i = 0; i < 3; ++i) {
++            e[i] = double(v.camera[i]) - (l_inv[i * 3] * rx[3] + l_inv[i * 3 + 1] * ry[3] + l_inv[i * 3 + 2] * rw[3]) -
++                   t[i];
++        }
++        for (u32 i = 0; i < 3; ++i) {
++            eye[i] = a_inv[i * 3] * e[0] + a_inv[i * 3 + 1] * e[1] + a_inv[i * 3 + 2] * e[2];
++        }
++        const double g = double(v.xscale) * double(v.yscale) * det_l * det_a;
++        cone = std::isfinite(eye[0] + eye[1] + eye[2]) && g != 0.0 && std::isfinite(g);
++        set = (g > 0.0) == v.front_ccw ? 0 : 1;
++    }
++    if (!cone) {
++        c.no_cone += w;
++    }
++    const auto away = [&](const Cluster& q, u32 s) {
++        if (!(q.cutoff[s] < 1.0f)) {
++            return false;
++        }
++        const double dx = q.apex[s][0] - eye[0], dy = q.apex[s][1] - eye[1], dz = q.apex[s][2] - eye[2];
++        const double len = std::sqrt(dx * dx + dy * dy + dz * dz);
++        return len > 0.0 && dx * q.axis[s][0] + dy * q.axis[s][1] + dz * q.axis[s][2] >= double(q.cutoff[s]) * len;
++    };
++    u64 frustum = 0, backface = 0, reversed = 0, all_vertices = 0;
++    cluster_kept.clear();
++    for (u32 i = 0; i < u32(mesh.clusters.size()); ++i) {
++        const Cluster& q = mesh.clusters[i];
++        all_vertices += q.vertices;
++        bool outside = false;
++        for (u32 p = 0; p < num_planes && !outside; ++p) {
++            const Plane& pl = planes[p];
++            outside = pl.x * q.center[0] + pl.y * q.center[1] + pl.z * q.center[2] + pl.d < -double(q.radius) * pl.len;
++        }
++        if (outside) {
++            ++frustum;
++            continue;
++        }
++        if (cone) {
++            reversed += away(q, set ^ 1) ? 1 : 0;
++            if (away(q, set)) {
++                ++backface;
++                continue;
++            }
++        }
++        cluster_kept.push_back(i);
++    }
++    const u64 middle = NowNs();
++    const bool occlusion = occluded && *occluded;
++    u64 hidden = 0, kept_vertices = 0, kept_triangles = 0;
++    for (const u32 i : cluster_kept) {
++        const Cluster& q = mesh.clusters[i];
++        if (occlusion) {
++            std::array<std::array<double, 3>, 8> corners;
++            for (u32 k = 0; k < 8; ++k) {
++                const double x = (k & 1) ? q.high[0] : q.low[0];
++                const double y = (k & 2) ? q.high[1] : q.low[1];
++                const double z = (k & 4) ? q.high[2] : q.low[2];
++                corners[k] = {a[0] * x + a[1] * y + a[2] * z + t[0], a[3] * x + a[4] * y + a[5] * z + t[1],
++                              a[6] * x + a[7] * y + a[8] * z + t[2]};
++            }
++            if ((*occluded)(corners)) {
++                ++hidden;
++                continue;
++            }
++        }
++        kept_vertices += q.vertices;
++        kept_triangles += q.triangles;
++    }
++    const u64 end = NowNs();
++    c.frustum += frustum * w;
++    c.backface += backface * w;
++    c.reversed += reversed * w;
++    c.occluded += hidden * w;
++    c.occlusion_instances += occlusion ? w : 0;
++    c.cluster_vertices += all_vertices * w;
++    c.vertices_after += kept_vertices * w;
++    c.indices_after += kept_triangles * 3 * w;
++    cluster_window.ns += end - begin;
++    cluster_window.occlusion_ns += occlusion ? end - middle : 0;
++}
++
+ } // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
+index 70491f3..3dd20f6 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
+@@ -56,6 +56,22 @@
+ // Not exact (why it is opt-in): other triangles give other silhouettes, interpolation and lightmap sampling, within
+ // the pixel error by meshoptimizer's own error measure; a switch between levels can pop. The game's other passes
+ // (shadows, the 1080p depth pass) keep the original meshes.
++//
++// 0223: DS3_CLUSTER_CULL=2 measures what a GPU cluster cull would remove from the same meshes (the DS3 repo's
++// docs/design/ds3_geometry_reduction.md, "Cluster culling"); nothing is drawn differently. The worker also splits each
++// mesh into meshoptimizer meshlets (its clusterizer: at most 64 vertices and 124 triangles, cone weight 0.25), each
++// with a bounding sphere, a box and the normal cone of either winding, kept with the levels (the same content key and
++// budget; with DS3_LOD_GEN unset only the clusters are made). On one frame in DS3_CLUSTER_CULL_EVERY (8) the render
++// thread tests every cluster of each eligible draw, per instance, in the mesh's object space with the instance's rows
++// (CullBounds::WorldCorners' matrix; meshes with one matrix only): the view's side, eye (w) and, where the pipeline
++// clips depth, depth planes against the sphere (exact for any affine transform); for a pipeline that culls back faces
++// only, the normal cone of the winding the GPU culls (its front face and the handedness of the viewport, the clip rows
++// and the transform) seen from the projection's eye; with DS3_HIDDEN_SKIP on, the box against 0219's depth tiles
++// (Ds3HiddenSkip::Test, conservative). Every 600 frames "Cluster cull:" gives, per sampled frame and for map pieces and
++// props: clusters tested and the share culled by each test, the vertex-shader invocations before (the distinct
++// vertices, 0220's estimate) and after (the kept clusters' own vertices: what per-cluster draws shade, a border vertex
++// once per cluster), indices before and after, the other winding's back-face share (a check of the convention) and
++// the cost (the tests' render-thread time, the worker's clustering).
+ #pragma once
+ 
+ #include <array>
+@@ -87,6 +103,8 @@ public:
+     enum class Simplify : u8 { Attr, Strict, Permissive };
+     /// DS3_LOD_GEN (read once).
+     [[nodiscard]] static Mode Setting() noexcept;
++    /// 0223: DS3_CLUSTER_CULL=2 (read once): clusters made and tested on sampled frames, counted only.
++    [[nodiscard]] static bool ClusterSetting() noexcept;
+ 
+     static constexpr u32 MaxLevels = 3;
+     static constexpr u32 MaxRuns = 8;
+@@ -134,6 +152,17 @@ public:
+         float error;  ///< object units
+         u64 offset;   ///< bytes into the mesh's buffer
+     };
++    /// 0223: a meshlet of a mesh, object space. Per winding w (0: as indexed, normals cross(p1 - p0, p2 - p0); 1:
++    /// reversed) its normal cone: every triangle faces away from an eye e (dot(p - e, n) > 0) when
++    /// dot(normalize(apex[w] - e), axis[w]) >= cutoff[w] (cutoff 1: never).
++    struct Cluster {
++        std::array<float, 3> center;
++        float radius;
++        std::array<float, 3> low, high;
++        std::array<std::array<float, 3>, 2> apex, axis;
++        std::array<float, 2> cutoff;
++        u16 vertices, triangles;
++    };
+     /// A mesh's levels, ready to draw.
+     struct Mesh {
+         vk::Buffer buffer;
+@@ -145,6 +174,7 @@ public:
+         std::array<float, 3> low;  ///< 0221: the used vertices' smallest coordinates (low + extent: the largest)
+         bool skinned;              ///< 0221: the bones its weighted vertices use (for a draw's bounds)
+         std::vector<u16> bones;
++        std::vector<Cluster> clusters; ///< 0223: DS3_CLUSTER_CULL (empty: none)
+     };
+ 
+     /// Every draw first, with BbStats' frame number: a new frame installs the worker's meshes, frees what is due and
+@@ -196,6 +226,35 @@ public:
+     /// The game unmapped memory (any thread): levels made from it go.
+     void NoteUnmap(VAddr address, u64 size);
+ 
++    /// 0223: whether this frame's eligible draws test their clusters (DS3_CLUSTER_CULL=2: 1 frame in
++    /// DS3_CLUSTER_CULL_EVERY).
++    [[nodiscard]] bool ClusterFrame(u32 at) const noexcept {
++        return cluster_every != 0 && at % cluster_every == 0;
++    }
++    [[nodiscard]] bool ClusterOn() const noexcept {
++        return cluster_every != 0;
++    }
++    /// 0223: a draw's view and rasterizer state for the cluster test.
++    struct ClusterView {
++        std::array<float, 3> camera;
++        std::array<float, 16> clip; ///< rows x, y, z, w applied to position - camera
++        bool minus_w_to_w;
++        bool clips_depth;
++        float xscale, yscale;
++        bool cull_front, cull_back, front_ccw;
++    };
++    using Occluded = std::function<bool(std::span<const std::array<double, 3>>)>;
++    /// 0223 (a sampled frame): one instance's clusters tested and counted (`weight` instances drawn alike), with its
++    /// object-to-world rows `m` (3 x 4) and the draw's `indices`; `occluded`: the 0219 depth-tile test of a box's 8
++    /// world-space corners, or null.
++    void TestClusters(const Mesh& mesh, const std::array<float, 12>& m, const ClusterView& view, u32 weight,
++                      bool map_piece, u32 indices, const Occluded* occluded);
++    /// 0223: an eligible draw on a sampled frame whose clusters were not tested (none made, several matrices).
++    void NoteClusterUntested(u64 vertices) noexcept {
++        ++cluster_window.untested;
++        cluster_window.untested_vertices += vertices;
++    }
++
+ private:
+     /// 0222: a binding: the addresses a draw binds a mesh at (several may bind one mesh's content).
+     struct Key {
+@@ -268,6 +327,8 @@ private:
+         VAddr index_begin = 0, index_end = 0, vertex_begin = 0, vertex_end = 0;
+         u64 index_hash = 0, vertex_hash = 0;
+         u64 ns = 0, read_ns = 0, read_bytes = 0;
++        std::vector<Cluster> clusters; ///< 0223
++        u64 cluster_ns = 0;
+     };
+     static constexpr u32 AttributeCount = 7; ///< normal x y z, UV 0 u v, UV 1 u v
+ 
+@@ -275,6 +336,9 @@ private:
+     u32 Read(const Job& job, Work& work, Result& out);
+     bool UnmappedSince(u64 epoch, VAddr begin, VAddr end) const;
+     void Build(const Work& work, Result& out) const;
++    /// 0223: the meshlets of the packed mesh (`indices` into `positions`, `used` vertices) into out.clusters.
++    void BuildClusters(const std::vector<u32>& indices, const std::vector<float>& positions, u32 used,
++                       Result& out) const;
+     void Install(Result& result, u32 frame);
+     void Free(MeshEntry& entry);
+     void EvictIdle(u32 frame);
+@@ -300,6 +364,24 @@ private:
+     std::string live_path;
+     std::array<u64, 2> live_stamp{};
+     std::unordered_set<u64> layouts_said;
++    // 0223: DS3_CLUSTER_CULL.
++    bool cluster = false;
++    bool make_levels = true;       ///< false: DS3_LOD_GEN unset (the clusters only)
++    u32 cluster_every = 0;         ///< 0: off
++    std::vector<u32> cluster_kept; ///< a test's survivors of the frustum and cone (scratch)
++    u64 cluster_bytes = 0;         ///< the clusters in memory (in used_bytes too)
++    struct ClusterCounts {
++        u64 instances = 0, clusters = 0, frustum = 0, backface = 0, occluded = 0, reversed = 0;
++        u64 no_cone = 0, occlusion_instances = 0;
++        u64 vertices_before = 0, indices_before = 0, cluster_vertices = 0, vertices_after = 0, indices_after = 0;
++    };
++    struct ClusterWindow {
++        u32 frames = 0;                      ///< sampled
++        std::array<ClusterCounts, 2> kind{}; ///< map pieces, props
++        u64 untested = 0, untested_vertices = 0;
++        u64 ns = 0, occlusion_ns = 0;
++        u64 built = 0, made = 0, build_ns = 0;
++    } cluster_window;
+ 
+     std::unordered_map<Key, Binding, KeyHash> bindings;
+     std::unordered_map<u64, MeshEntry> meshes;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index cc35c86..932b96d 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -113,9 +113,12 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
+     if (const auto hidden = Ds3HiddenSkip::Setting(); hidden != Ds3HiddenSkip::Mode::Off && CullBounds::Get()) {
+         ds3_hidden = std::make_unique<Ds3HiddenSkip>(instance, scheduler, hidden);
+     }
+-    // DS3 port (0220): DS3_LOD_GEN=1|2 (vk_ds3_lod_gen.h), on the bounds above.
+-    if (const auto lod = Ds3LodGen::Setting(); lod != Ds3LodGen::Mode::Off && CullBounds::Get()) {
+-        ds3_lod = std::make_unique<Ds3LodGen>(instance, scheduler, lod);
++    // DS3 port (0220): DS3_LOD_GEN=1|2 (vk_ds3_lod_gen.h), on the bounds above. 0223: DS3_CLUSTER_CULL=2 alone runs
++    // it as DS3_LOD_GEN=2 without levels (the clusters only; nothing drawn differently).
++    if (const auto lod = Ds3LodGen::Setting();
++        (lod != Ds3LodGen::Mode::Off || Ds3LodGen::ClusterSetting()) && CullBounds::Get()) {
++        ds3_lod = std::make_unique<Ds3LodGen>(instance, scheduler,
++                                              lod != Ds3LodGen::Mode::Off ? lod : Ds3LodGen::Mode::Measure);
+     }
+     if (DrawPipeWanted()) {
+         constant_ring = std::make_unique<ConstantRing>(instance, scheduler);
+@@ -9490,8 +9493,8 @@ void Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+     // DS3 port (0220, DS3_LOD_GEN; vk_ds3_lod_gen.h): world G-buffer draws (5 colour targets and a depth) of the
+     // static world shaders only: vs 612549bc (map pieces) and fd44ce67 (instanced objects).
+     auto& lod = *ds3_lod;
+-    if (!lod.LiveOn()) {
+-        return; // 0221: the CTRL menu turned it off while the game runs
++    if (!lod.LiveOn() && !lod.ClusterOn()) {
++        return; // 0221: the CTRL menu turned it off while the game runs (0223: DS3_CLUSTER_CULL still measures)
+     }
+     const auto& regs = Regs();
+     // 0221: the character pass (6 colour targets) too, with DS3_LOD_GEN_CHARACTERS.
+@@ -9538,7 +9541,9 @@ void Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+         return;
+     }
+     if (skinned) {
+-        Ds3LodSkinned(pipeline, prepared, index_offset, px);
++        if (lod.LiveOn()) {
++            Ds3LodSkinned(pipeline, prepared, index_offset, px);
++        }
+         return;
+     }
+     const auto begin = std::chrono::steady_clock::now();
+@@ -9605,7 +9610,8 @@ void Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+     u32 per_base = 0;
+     const u32 bases = u32(ds3_instance_bases.size());
+     if (CullBounds::Get()->WorldCorners(mesh, view, ds3_instance_bases, frame, false, gpu_written,
+-                                        ds3_lod_corners, per_base) != CullResult::Ok ||
++                                        ds3_lod_corners, per_base,
++                                        lod.ClusterFrame(frame) ? &ds3_cluster_matrices : nullptr) != CullResult::Ok ||
+         per_base == 0 || ds3_lod_corners.size() != size_t(bases) * per_base) {
+         lod.NoteSkipped(Skip::Bounds, indices);
+         return;
+@@ -9614,6 +9620,37 @@ void Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+     const auto& ctl = regs.viewport_control;
+     const float xscale = ctl.xscale_enable ? vp.xscale : 1.0f;
+     const float yscale = ctl.yscale_enable ? vp.yscale : 1.0f;
++    // DS3 port (0223, DS3_CLUSTER_CULL=2; vk_ds3_lod_gen.h): on a sampled frame each instance's clusters are tested
++    // against this frame's view, the back-face cone and (DS3_HIDDEN_SKIP on) the 0219 depth tiles, and counted only;
++    // meshes with one matrix (its rows from WorldCorners); never the character pass or a character's draw.
++    if (lod.ClusterFrame(frame) && targets == 5 && !character) {
++        if (levels->clusters.empty() || per_base != 8 || ds3_cluster_matrices.size() != bases) {
++            lod.NoteClusterUntested(u64(levels->distinct) * instances);
++        } else {
++            Ds3LodGen::ClusterView cv{};
++            cv.camera = view.camera;
++            cv.clip = view.projection;
++            cv.minus_w_to_w = view.minus_w_to_w;
++            cv.clips_depth = view.clips_depth;
++            cv.xscale = xscale;
++            cv.yscale = yscale;
++            cv.cull_front = regs.polygon_control.cull_front != 0;
++            cv.cull_back = regs.polygon_control.cull_back != 0;
++            cv.front_ccw = regs.polygon_control.front_face == AmdGpu::FrontFace::CounterClockwise;
++            Ds3LodGen::Occluded occluded;
++            if (ds3_hidden && ds3_hidden->Usable() == Ds3HiddenSkip::Doubt::None) {
++                occluded = [this, &view](std::span<const std::array<double, 3>> corners) {
++                    Ds3HiddenSkip::Doubt why{};
++                    return ds3_hidden->Test(corners, 8, view.camera, view.projection, why) ==
++                           Ds3HiddenSkip::Verdict::Hidden;
++                };
++            }
++            for (u32 b = 0; b < bases; ++b) {
++                lod.TestClusters(*levels, ds3_cluster_matrices[b], cv, map_piece ? instances : 1, map_piece,
++                                 mesh.count, occluded ? &occluded : nullptr);
++            }
++        }
++    }
+     // A level per instance (a map piece: one for all its instances), in runs of the instances' order; more runs
+     // than the plan holds: the finest level for all.
+     struct Run {
+@@ -9656,7 +9693,7 @@ void Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+             swapped += run.count;
+         }
+     }
+-    if (swapped && lod.GetMode() == Ds3LodGen::Mode::Draw) {
++    if (swapped && lod.GetMode() == Ds3LodGen::Mode::Draw && lod.LiveOn()) {
+         for (u32 r = 0; r < num_runs; ++r) {
+             const auto& run = runs[r];
+             if (run.level == 0) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index fd1bf78..7c1dd64 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -720,6 +720,7 @@ private:
+     std::array<Ds3LodRun, 8> ds3_lod_runs{};
+     u32 ds3_lod_num_runs = 0;
+     std::vector<std::array<double, 3>> ds3_lod_corners;
++    std::vector<std::array<float, 12>> ds3_cluster_matrices; ///< 0223: DS3_CLUSTER_CULL's rows per instance
+     /// Chooses a world G-buffer draw's levels (after the hidden skip, before the merge check: it reads the game's
+     /// memory) into ds3_lod_runs; DrawRecord draws them with DS3_LOD_GEN=1.
+     void Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw* prepared, u32 index_offset,

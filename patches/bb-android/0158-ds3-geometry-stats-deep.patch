@@ -1,0 +1,432 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
+index 655d307..c9e988e 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <algorithm>
+ #include <cstdlib>
++#include <cstring>
+ #include <unordered_set>
+ #include <fmt/format.h>
+ 
+@@ -35,9 +36,39 @@ GpuProfiler::GpuProfiler(const Instance& instance, Scheduler& scheduler_)
+     }
+     const char* all_env = std::getenv("BB_GPU_PROFILE_ALL");
+     all = all_env && all_env[0] == '1';
+-    if (const char* g = std::getenv("BB_GEOMETRY_STATS"); all && g && g[0] == '1') {
++    if (const char* g = std::getenv("BB_GEOMETRY_STATS"); all && g && (g[0] == '1' || g[0] == '2')) {
+         geometry = true;
+-        std::printf("GPU profile: geometry statistics on (BB_GEOMETRY_STATS=1)\n");
++        geometry_deep = g[0] == '2';
++        std::printf("GPU profile: geometry statistics on (BB_GEOMETRY_STATS=%c)\n", g[0]);
++    }
++    if (geometry_deep) {
++        // One statistics query per segment. A query cannot span command buffers: with one
++        // recording thread every command buffer ends at a mark (the submission's), with more the
++        // scheduler cuts them elsewhere too.
++        if (!instance.GetPhysicalDevice().getFeatures().pipelineStatisticsQuery) {
++            std::printf("GPU profile: no pipeline statistics queries on this device: the GPU "
++                        "counters are left out\n");
++        } else if (scheduler.RecordingThreads() > 1) {
++            std::printf("GPU profile: %u recording threads: pipeline statistics need one (a query "
++                        "cannot span command buffers): the GPU counters are left out\n",
++                        scheduler.RecordingThreads());
++        } else {
++            const vk::QueryPoolCreateInfo stat_info = {
++                .queryType = vk::QueryType::ePipelineStatistics,
++                .queryCount = NumSlices * SliceQueries,
++                .pipelineStatistics =
++                    vk::QueryPipelineStatisticFlagBits::eInputAssemblyVertices |
++                    vk::QueryPipelineStatisticFlagBits::eInputAssemblyPrimitives |
++                    vk::QueryPipelineStatisticFlagBits::eVertexShaderInvocations |
++                    vk::QueryPipelineStatisticFlagBits::eClippingInvocations |
++                    vk::QueryPipelineStatisticFlagBits::eClippingPrimitives |
++                    vk::QueryPipelineStatisticFlagBits::eFragmentShaderInvocations,
++            };
++            stat_pool = Check<"create statistics query pool">(device.createQueryPoolUnique(stat_info));
++            device.resetQueryPool(*stat_pool, 0, NumSlices * SliceQueries);
++            gpu_stats = true;
++            std::printf("GPU profile: pipeline statistics per pass on (one query per segment)\n");
++        }
+     }
+     if (const char* n = std::getenv("BB_GPU_PROFILE_FRAMES")) {
+         window_frames = u32(std::clamp(std::atol(n), 0l, 100000l));
+@@ -53,6 +84,13 @@ GpuProfiler::GpuProfiler(const Instance& instance, Scheduler& scheduler_)
+ 
+ void GpuProfiler::WriteTimestamp(u64 key) {
+     if (used[slice] + 1 >= SliceQueries) {
++        if (stat_open) { // no further marks this frame: the open query ends here
++            stat_open = false;
++            scheduler.EndRendering();
++            scheduler.Record([spool = *stat_pool, last = stat_query](vk::CommandBuffer cmdbuf) {
++                cmdbuf.endQuery(spool, last);
++            });
++        }
+         return; // the frame's slice is full: the rest of the frame goes to the last label
+     }
+     // Outside render passes: radv_CmdWriteTimestamp2 crashed inside some. Marks sit where a
+@@ -61,13 +99,33 @@ void GpuProfiler::WriteTimestamp(u64 key) {
+     const u32 query = slice * SliceQueries + used[slice]++;
+     keys[slice].push_back(key);
+     current = key;
+-    scheduler.Record([pool = *pool, query](vk::CommandBuffer cmdbuf) {
++    // BB_GEOMETRY_STATS=2: the segment's statistics query; none over a submission (IdleKey).
++    const bool end = stat_open;
++    const bool begin = gpu_stats && key != IdleKey;
++    const u32 last = stat_query;
++    stat_open = begin;
++    stat_query = query;
++    scheduler.Record([pool = *pool, spool = gpu_stats ? *stat_pool : vk::QueryPool{}, query, begin,
++                      end, last](vk::CommandBuffer cmdbuf) {
++        if (end) {
++            cmdbuf.endQuery(spool, last);
++        }
+         cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool, query);
++        if (begin) {
++            cmdbuf.beginQuery(spool, query, {});
++        }
+     });
+ }
+ 
+ void GpuProfiler::BeginFrame() {
+     // Close the frame: one more timestamp without a label.
++    if (stat_open) {
++        stat_open = false;
++        scheduler.EndRendering();
++        scheduler.Record([spool = *stat_pool, last = stat_query](vk::CommandBuffer cmdbuf) {
++            cmdbuf.endQuery(spool, last);
++        });
++    }
+     if (used[slice] > 0 && used[slice] < SliceQueries) {
+         scheduler.EndRendering();
+         const u32 query = slice * SliceQueries + used[slice]++;
+@@ -83,6 +141,9 @@ void GpuProfiler::BeginFrame() {
+     }
+     if (used[slice]) {
+         device.resetQueryPool(*pool, slice * SliceQueries, used[slice]);
++        if (gpu_stats) {
++            device.resetQueryPool(*stat_pool, slice * SliceQueries, used[slice]);
++        }
+     }
+     used[slice] = 0;
+     keys[slice].clear();
+@@ -130,6 +191,25 @@ void GpuProfiler::Collect(u32 which) {
+             }
+         }
+     }
++    if (gpu_stats && count > 1) {
++        // Seven values per query: the six counters and whether the result is there (a segment
++        // over a submission has no query).
++        std::vector<u64> results(size_t(count) * (NumStats + 1));
++        (void)device.getQueryPoolResults(
++            *stat_pool, which * SliceQueries, count, results.size() * sizeof(u64), results.data(),
++            (NumStats + 1) * sizeof(u64),
++            vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
++        for (u32 i = 0; i + 1 < count; ++i) {
++            const u64* r = &results[size_t(i) * (NumStats + 1)];
++            if (r[NumStats] == 0) {
++                continue;
++            }
++            auto& sum = stat_by_label[keys[which][i]];
++            for (u32 s = 0; s < NumStats; ++s) {
++                sum.value[s] += r[s];
++            }
++        }
++    }
+     if (geometry) {
+         for (const auto& note : geo[which]) {
+             if (note.segment + 1 >= count) {
+@@ -146,6 +226,57 @@ void GpuProfiler::Collect(u32 which) {
+     ++frames;
+ }
+ 
++void GpuProfiler::NoteIndexBuffer(u64 vs, u64 ps, u64 address, u32 count, u32 index_size,
++                                  u32 instances) {
++    if (!geometry_deep || count < 3) {
++        return;
++    }
++    const std::tuple<u64, u32, u32> key{address, count, index_size};
++    auto& use = index_uses[key];
++    ++use.uses;
++    use.instances += instances;
++    use.vs = vs;
++    use.ps = ps;
++    if (index_info.contains(key) || index_info.size() >= 4096) {
++        return;
++    }
++    // Once per buffer: distinct vertices, degenerate triangles, and the misses of a FIFO vertex
++    // cache of 16 and of 32 entries (a vertex is a hit if it entered within the last N misses).
++    std::vector<u32> indices(count);
++    u32 highest = 0;
++    for (u32 i = 0; i < count; ++i) {
++        u32 value = 0;
++        std::memcpy(&value, reinterpret_cast<const u8*>(address) + size_t(i) * index_size, index_size);
++        indices[i] = value;
++        highest = std::max(highest, value);
++    }
++    IndexInfo info;
++    if (highest < (1u << 24)) {
++        std::vector<u8> seen(size_t(highest) + 1, 0);
++        for (const u32 index : indices) {
++            info.unique += seen[index] ? 0 : 1;
++            seen[index] = 1;
++        }
++        for (u32 i = 0; i + 2 < count; i += 3) {
++            info.degenerate += indices[i] == indices[i + 1] || indices[i] == indices[i + 2] ||
++                               indices[i + 1] == indices[i + 2];
++        }
++        const auto misses = [&](s64 size) {
++            std::vector<s64> entered(size_t(highest) + 1, -(s64{1} << 40));
++            s64 clock = 0;
++            for (const u32 index : indices) {
++                if (clock - entered[index] > size) {
++                    entered[index] = ++clock;
++                }
++            }
++            return float(double(clock) / double(count / 3));
++        };
++        info.miss16 = misses(16);
++        info.miss32 = misses(32);
++    }
++    index_info.emplace(key, info);
++}
++
+ void GpuProfiler::PrintGeometry(FILE* out) {
+     const double n = double(frames);
+     GeoSum all_draws;
+@@ -230,6 +361,88 @@ void GpuProfiler::PrintGeometry(FILE* out) {
+                          described.contains(label) ? described[label].c_str() : "?");
+         }
+     }
++    if (geometry_deep) {
++        {
++            std::vector<std::pair<u64, const GeoSum*>> list;
++            for (const auto& [key, sum] : geo_by_label) {
++                list.emplace_back(key, &sum);
++            }
++            std::ranges::sort(list, [](const auto& a, const auto& b) {
++                return a.second->vertices > b.second->vertices;
++            });
++            std::fprintf(out, "# cull state by pass: vertices/frame submitted with culling off, "
++                              "front faces culled, back faces culled, both; label\n");
++            for (size_t i = 0; i < list.size() && i < 16; ++i) {
++                const auto& cull = list[i].second->cull;
++                std::fprintf(out, "  %10.0f\t%10.0f\t%10.0f\t%10.0f\t%s\n", double(cull[0]) / n,
++                             double(cull[1]) / n, double(cull[2]) / n, double(cull[3]) / n,
++                             described.contains(list[i].first) ? described[list[i].first].c_str()
++                                                               : "?");
++            }
++        }
++        if (gpu_stats) {
++            std::vector<std::pair<u64, const StatSum*>> list;
++            for (const auto& [key, sum] : stat_by_label) {
++                list.emplace_back(key, &sum);
++            }
++            std::ranges::sort(list, [](const auto& a, const auto& b) {
++                return a.second->value[2] > b.second->value[2];
++            });
++            std::fprintf(out,
++                         "# pipeline statistics by pass (GPU counters): vertices in/frame, primitives "
++                         "in/frame, vertex shader invocations/frame, invocations per vertex in, "
++                         "primitives into the clipper/frame, primitives out of the clipper/frame, "
++                         "out per in, fragment shader invocations/frame, label\n");
++            for (size_t i = 0; i < list.size() && i < 40; ++i) {
++                const auto& v = list[i].second->value;
++                std::fprintf(out, "  %10.0f\t%9.0f\t%10.0f\t%5.2f\t%9.0f\t%9.0f\t%5.2f\t%10.0f\t%s\n",
++                             double(v[0]) / n, double(v[1]) / n, double(v[2]) / n,
++                             v[0] ? double(v[2]) / double(v[0]) : 0.0, double(v[3]) / n,
++                             double(v[4]) / n, v[3] ? double(v[4]) / double(v[3]) : 0.0,
++                             double(v[5]) / n,
++                             described.contains(list[i].first) ? described[list[i].first].c_str()
++                                                               : "?");
++            }
++        }
++        {
++            using Entry = std::pair<std::tuple<u64, u32, u32>, IndexUse>;
++            std::vector<Entry> list(index_uses.begin(), index_uses.end());
++            std::ranges::sort(list, [](const Entry& a, const Entry& b) {
++                return a.second.instances * std::get<1>(a.first) >
++                       b.second.instances * std::get<1>(b.first);
++            });
++            u64 indices_sum = 0, unique_sum = 0, miss16_sum = 0, miss32_sum = 0;
++            for (const auto& [key, use] : list) {
++                const auto& info = index_info[key];
++                const u32 count = std::get<1>(key);
++                indices_sum += use.instances * count;
++                unique_sum += use.instances * info.unique;
++                miss16_sum += u64(double(use.instances) * info.miss16 * (count / 3));
++                miss32_sum += u64(double(use.instances) * info.miss32 * (count / 3));
++            }
++            std::fprintf(out,
++                         "# index buffers of draws of 30000 indices or more, per frame: %.0f indices "
++                         "x instances; %.0f distinct vertices x instances (the least any order "
++                         "shades); a FIFO cache of 16 would shade %.0f, of 32 %.0f\n",
++                         double(indices_sum) / n, double(unique_sum) / n, double(miss16_sum) / n,
++                         double(miss32_sum) / n);
++            std::fprintf(out, "# largest index buffers: draws/frame, instances/frame, indices, distinct "
++                              "vertices, degenerate triangles, cache misses per triangle (FIFO 16, "
++                              "32), index bytes, address, vs/ps\n");
++            for (size_t i = 0; i < list.size() && i < 30; ++i) {
++                const auto& [address, count, index_size] = list[i].first;
++                const auto& use = list[i].second;
++                const auto& info = index_info[list[i].first];
++                std::fprintf(out, "  %6.2f\t%7.2f\t%8u\t%8u\t%7u\t%5.2f\t%5.2f\t%u\t%#llx\t%s\n",
++                             double(use.uses) / n, double(use.instances) / n, count, info.unique,
++                             info.degenerate, info.miss16, info.miss32, index_size,
++                             static_cast<unsigned long long>(address),
++                             fmt::format("{:x}/{:x}", use.vs, use.ps).c_str());
++            }
++        }
++        stat_by_label.clear();
++        index_uses.clear();
++    }
+     geo_by_label.clear();
+     geo_by_shader.clear();
+     geo_draws.clear();
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
+index 4dae097..e0ff392 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
+@@ -98,6 +98,8 @@ public:
+         GeoIndirect = 2,      ///< draw arguments from a buffer
+         GeoIndirectCount = 4, ///< the draw count from a buffer too
+         GeoUnread = 8,        ///< arguments written by the GPU: vertices unknown (counted 0)
++        GeoCullFront = 16,    ///< the game culls front faces
++        GeoCullBack = 32,     ///< the game culls back faces
+     };
+     /// A draw in the open segment: `vertices` submitted in all (indices x instances, summed over
+     /// an indirect draw's commands), `indices` and `instances` of it (of its first command).
+@@ -107,6 +109,16 @@ public:
+         }
+         geo[slice].push_back({used[slice] - 1, vs, ps, vertices, indices, instances, flags});
+     }
++    /// DS3 port (measurement only): BB_GEOMETRY_STATS=2 adds GPU pipeline statistics per pass
++    /// (vertices against vertex shader invocations, primitives into and out of the clipper,
++    /// fragment shader invocations), the cull state of the vertices submitted, and an analysis
++    /// of the index buffer of every draw of 30000 indices or more.
++    [[nodiscard]] bool GeometryDeep() const noexcept {
++        return geometry_deep;
++    }
++    /// The index buffer of a large draw (readable guest memory), analysed once and cached.
++    void NoteIndexBuffer(u64 vs, u64 ps, u64 address, u32 count, u32 index_size, u32 instances);
++
+     /// The game's conditional rendering, counted by the command processor (any thread).
+     static inline std::atomic<u64> predication_sets{0};    ///< SET_PREDICATION packets (not clears)
+     static inline std::atomic<u64> predicated{0};          ///< draws and dispatches under one
+@@ -176,6 +188,7 @@ private:
+     struct GeoSum {
+         u64 draws = 0, vertices = 0, instanced = 0, instances = 0, indirect = 0, unread = 0;
+         u32 max_instances = 0;
++        std::array<u64, 4> cull{}; ///< vertices by cull state: off, front, back, both
+         void Add(const GeoNote& note) {
+             ++draws;
+             vertices += note.vertices;
+@@ -186,6 +199,7 @@ private:
+             indirect += (note.flags & GeoIndirect) ? 1 : 0;
+             unread += (note.flags & GeoUnread) ? 1 : 0;
+             max_instances = std::max(max_instances, note.instances);
++            cull[(note.flags >> 4) & 3] += note.vertices;
+         }
+     };
+     bool geometry = false;
+@@ -195,6 +209,30 @@ private:
+     /// (label, vs, ps, indices, instances, flags) -> {draws, vertices} in the window
+     std::map<std::tuple<u64, u64, u64, u32, u32, u8>, std::pair<u64, u64>> geo_draws;
+     void PrintGeometry(FILE* out);
++
++    // DS3 port: BB_GEOMETRY_STATS=2.
++    bool geometry_deep = false;
++    bool gpu_stats = false; ///< pipeline statistics queries, one per segment
++    vk::UniqueQueryPool stat_pool;
++    bool stat_open = false; ///< a statistics query is begun and not ended (record order)
++    u32 stat_query = 0;     ///< its index
++    static constexpr u32 NumStats = 6;
++    struct StatSum {
++        std::array<u64, NumStats> value{};
++    };
++    std::unordered_map<u64, StatSum> stat_by_label;
++    struct IndexInfo {
++        u32 unique = 0;     ///< distinct vertices referenced
++        u32 degenerate = 0; ///< triangles with a repeated index
++        float miss16 = 0;   ///< vertex cache misses per triangle, FIFO of 16
++        float miss32 = 0;   ///< ... of 32
++    };
++    std::map<std::tuple<u64, u32, u32>, IndexInfo> index_info; ///< (address, count, index size)
++    struct IndexUse {
++        u64 uses = 0, instances = 0;
++        u64 vs = 0, ps = 0;
++    };
++    std::map<std::tuple<u64, u32, u32>, IndexUse> index_uses; ///< in the window
+ };
+ 
+ } // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+index 60b8886..aa257ec 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+@@ -549,6 +549,12 @@ bool Instance::CreateDevice() {
+                 .samplerAnisotropy = features.samplerAnisotropy,
+                 // bbport: exact sample counts for the game's occlusion queries (vk_occlusion.h).
+                 .occlusionQueryPrecise = features.occlusionQueryPrecise,
++                // DS3 port (BB_GEOMETRY_STATS=2, measurement only): pipeline statistics queries
++                // (vk_gpu_profiler.h). Not enabled otherwise: the device is created as before.
++                .pipelineStatisticsQuery = features.pipelineStatisticsQuery && [] {
++                    const char* env = std::getenv("BB_GEOMETRY_STATS");
++                    return env && env[0] == '2';
++                }(),
+                 .vertexPipelineStoresAndAtomics = features.vertexPipelineStoresAndAtomics,
+                 .fragmentStoresAndAtomics = features.fragmentStoresAndAtomics,
+                 .shaderImageGatherExtended = features.shaderImageGatherExtended,
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 0584852..43cae56 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -2114,9 +2114,29 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     if (!empty_draw) {
+         ProfileDraw(pipeline, measure_skip); // DS3 port: BB_GPU_PROFILE_ALL
+         if (!measure_skip) {
++            u8 geo_flags = is_indexed ? GpuProfiler::GeoIndexed : 0;
++            if (LiverpoolToVK::IsPrimitiveCulled(regs.primitive_type)) {
++                geo_flags |= regs.polygon_control.cull_front ? GpuProfiler::GeoCullFront : 0;
++                geo_flags |= regs.polygon_control.cull_back ? GpuProfiler::GeoCullBack : 0;
++            }
+             ProfileGeometry(pipeline, u64(num_indices) * std::max<u32>(num_instances, 1),
+-                            num_indices, std::max<u32>(num_instances, 1),
+-                            is_indexed ? GpuProfiler::GeoIndexed : 0);
++                            num_indices, std::max<u32>(num_instances, 1), geo_flags);
++            // BB_GEOMETRY_STATS=2: the index buffer of a large draw, from the game's memory.
++            if (auto* profiler = GpuProfiler::Get();
++                profiler && profiler->GeometryDeep() && is_indexed && num_indices >= 30000) {
++                const u32 index_size =
++                    regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16 ? 2u : 4u;
++                const VAddr index_address =
++                    regs.index_base_address.Address<VAddr>() + u64(index_offset) * index_size;
++                const u64 index_bytes = u64(num_indices) * index_size;
++                if (index_address != 0 && memory->IsValidGpuMapping(index_address, 0) &&
++                    memory->ClampRangeSize(index_address, index_bytes) == index_bytes &&
++                    !buffer_cache.IsRegionGpuModified(index_address, index_bytes)) {
++                    profiler->NoteIndexBuffer(vs_info.pgm_hash, ps_info ? ps_info->pgm_hash : 0,
++                                              index_address, num_indices, index_size,
++                                              std::max<u32>(num_instances, 1));
++                }
++            }
+         }
+     }
+     if (FrameCapture::Active()) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+index 5293431..d17e2e5 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+@@ -873,6 +873,11 @@ public:
+         return crumb_stream;
+     }
+ 
++    /// DS3 port: the number of recording threads (0: recording on the calling thread).
++    [[nodiscard]] u32 RecordingThreads() const noexcept {
++        return static_cast<u32>(workers.size());
++    }
++
+     /// True when Record() defers commands (and RecordData() copies into chunks).
+     [[nodiscard]] bool IsRecordingDeferred() const noexcept {
+         return !workers.empty() && !direct_mode &&

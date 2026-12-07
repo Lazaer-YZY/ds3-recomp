@@ -1,0 +1,808 @@
+From 3957b25788548646b90b8b9a7bf24d7ea7f19514 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Sun, 29 Nov 2026 18:08:39 +0800
+Subject: [PATCH] DS3 port (0277): the DS2 port touch controls (layout, look,
+ layout editor) for Dark Souls III, PlayStation names and symbols, through
+ PadBridge; Bloodborne keeps its overlay (PadOverlay)
+
+---
+ .../ducvd89/bloodborne/Ds3TouchControls.java  | 529 ++++++++++++++++++
+ .../ducvd89/bloodborne/Ds3TouchLayout.java    | 139 +++++
+ .../com/ducvd89/bloodborne/MainActivity.java  |   7 +-
+ .../com/ducvd89/bloodborne/PadOverlay.java    |  15 +
+ .../bloodborne/TouchControllerOverlay.java    |  16 +-
+ 5 files changed, 695 insertions(+), 11 deletions(-)
+ create mode 100644 tools/android/frontend/src/com/ducvd89/bloodborne/Ds3TouchControls.java
+ create mode 100644 tools/android/frontend/src/com/ducvd89/bloodborne/Ds3TouchLayout.java
+ create mode 100644 tools/android/frontend/src/com/ducvd89/bloodborne/PadOverlay.java
+
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/Ds3TouchControls.java b/tools/android/frontend/src/com/ducvd89/bloodborne/Ds3TouchControls.java
+new file mode 100644
+index 0000000..d380611
+--- /dev/null
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/Ds3TouchControls.java
+@@ -0,0 +1,529 @@
++// Adapted from Lost Odyssey Recomp (GPL-3.0).
++package com.ducvd89.bloodborne;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++import android.graphics.Canvas;
++import android.graphics.Color;
++import android.graphics.Paint;
++import android.graphics.Path;
++import android.util.SparseArray;
++import android.view.InputDevice;
++import android.view.MotionEvent;
++import android.view.View;
++import java.util.LinkedHashSet;
++import java.util.Set;
++
++/**
++ * DS3 port (0277): the DS2 port's touch controls (TouchControlsView: its look, its default layout, its layout editor)
++ * for Dark Souls III, in place of the Bloodborne port's overlay (the owner: "use the DS2 implementation and standard
++ * layouts"). The pad state goes to PadBridge.virtual, as the Bloodborne overlay's does; the buttons carry PlayStation
++ * names and symbols. CTRL is CtrlButtonView, its settings the CTRL menu (On-screen controller, Edit controller layout);
++ * DS2's drag-to-look and its own settings dialog are not carried over.
++ */
++final class Ds3TouchControls extends View implements PadOverlay {
++    private static final String[] NAMES = {
++        "LEFT STICK", "RIGHT STICK", "D-PAD", "CROSS", "CIRCLE", "SQUARE", "TRIANGLE",
++        "L3", "R3", "L1", "L2", "TOUCHPAD", "OPTIONS", "R2", "R1"
++    };
++    /** The PadBridge name of each control (the sticks and the d-pad are handled apart). */
++    private static final String[] PAD = {
++        null, null, null, "cross", "circle", "square", "triangle",
++        "l3", "r3", "l1", "l2", "touchpad", "options", "r2", "r1"
++    };
++
++    private static final class Pointer {
++        final int element;
++        float x, y;
++        Pointer(int element, float x, float y) { this.element = element; this.x = x; this.y = y; }
++    }
++
++    private final PadBridge pad;
++    private final SharedPreferences preferences;
++    private final SparseArray<Pointer> pointers = new SparseArray<>();
++    private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
++    private final Path path = new Path();
++    private Ds3TouchLayout layout, draft;
++    private boolean editing, customLayout;
++    private Runnable onEditDone;
++    private int dragPointer = -1, toolbarPointer = -1, selected = -1, toolbarPressed = -1;
++    private float dragOffsetX, dragOffsetY, baseUnit;
++    // What publish() sent, for drawing: pressed controls, stick deflections (-1..1, y down) and the d-pad.
++    private final boolean[] shown = new boolean[Ds3TouchLayout.COUNT];
++    private float shownLx, shownLy, shownRx, shownRy;
++    private boolean dpadUp, dpadDown, dpadLeft, dpadRight;
++
++    Ds3TouchControls(Context context, PadBridge pad) {
++        super(context);
++        this.pad = pad;
++        preferences = context.getSharedPreferences("ds3_touch", Context.MODE_PRIVATE);
++        customLayout = preferences.getInt("layout_version", 0) == 1;
++        setContentDescription("Touch controller");
++    }
++
++    private static float bounded(float value, float minimum, float maximum, float fallback) {
++        return Float.isFinite(value) ? Math.max(minimum, Math.min(maximum, value)) : fallback;
++    }
++
++    @Override
++    protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
++        super.onSizeChanged(width, height, oldWidth, oldHeight);
++        if (width <= 0 || height <= 0) return;
++        baseUnit = Math.min(width * .0715f, height * .1625f); // as CtrlButtonView's
++        float size = bounded(preferences.getFloat("size", 1f), Ds3TouchLayout.MIN_SIZE, Ds3TouchLayout.MAX_SIZE, 1f);
++        float opacity = bounded(preferences.getFloat("opacity", 1f), .25f, 1f, 1f);
++        Ds3TouchLayout fresh = Ds3TouchLayout.defaults(width, height, baseUnit * size);
++        fresh.size = size;
++        fresh.opacity = opacity;
++        if (customLayout) {
++            for (int id = 0; id < Ds3TouchLayout.COUNT; ++id) {
++                float storedX = preferences.getFloat("x_" + id, fresh.x[id]);
++                float storedY = preferences.getFloat("y_" + id, fresh.y[id]);
++                if (Float.isFinite(storedX)) fresh.x[id] = storedX;
++                if (Float.isFinite(storedY)) fresh.y[id] = storedY;
++                fresh.scale[id] = Ds3TouchLayout.clampScale(preferences.getFloat("scale_" + id, 1f));
++                fresh.visible[id] = preferences.getBoolean("visible_" + id, true);
++            }
++        }
++        layout = fresh;
++        layout.clampAll(width, height, baseUnit * layout.size);
++        if (draft != null) draft.clampAll(width, height, baseUnit * draft.size);
++        release();
++    }
++
++    // ---- PadOverlay ----
++
++    @Override public void release() { pointers.clear(); dragPointer = toolbarPointer = toolbarPressed = -1; publish(); }
++
++    @Override public void edit(Runnable done) {
++        if (layout == null) return;
++        release();
++        onEditDone = done;
++        draft = layout.copy();
++        draft.clampAll(getWidth(), getHeight(), baseUnit * draft.size);
++        editing = true;
++        selected = -1;
++        invalidate();
++    }
++
++    @Override public boolean isEditing() { return editing; }
++    // Hunter's Atlas' mini map is Bloodborne's: nothing to place here.
++    @Override public void setMiniListener(TouchControllerOverlay.MiniListener listener) {}
++    @Override public void setMiniMap(boolean on) {}
++    @Override public int miniPercent() { return 0; }
++    @Override public void setMiniPercent(int percent) {}
++
++    // ---- geometry ----
++
++    private Ds3TouchLayout active() { return editing ? draft : layout; }
++    private float unit() { return baseUnit * active().size; }
++    private float px(int id) { return active().pixelX(id, getWidth()); }
++    private float py(int id) { return active().pixelY(id, getHeight()); }
++    private float elementUnit(int id) { return unit() * active().scale[id]; }
++
++    /** How far (x, y) is into control {@code id}'s touch area: below 1 inside, 0 at its centre. */
++    private float hitDistance(int id, float x, float y) {
++        float unit = elementUnit(id);
++        float dx = (x - px(id)) / (Ds3TouchLayout.hitHalfWidth(id) * unit);
++        float dy = (y - py(id)) / (Ds3TouchLayout.hitHalfHeight(id) * unit);
++        if (Ds3TouchLayout.isRect(id)) { float edge = Math.max(Math.abs(dx), Math.abs(dy)); return edge * edge; }
++        return dx * dx + dy * dy;
++    }
++
++    private boolean hit(int id, float x, float y) { return hitDistance(id, x, y) <= 1f; }
++
++    private int elementAt(float x, float y, boolean includeHidden) {
++        int best = -1;
++        float bestDistance = Float.POSITIVE_INFINITY;
++        for (int id = 0; id < Ds3TouchLayout.COUNT; ++id) {
++            if (!includeHidden && !active().visible[id]) continue;
++            float distance = hitDistance(id, x, y);
++            if (distance <= 1f && distance < bestDistance) { best = id; bestDistance = distance; }
++        }
++        return best;
++    }
++
++    // ---- the pad state ----
++
++    /** -1..1 (a small dead zone, as DS2's) to PadBridge's 0..255 with 128 at rest. */
++    private static int axis(float v) {
++        if (Math.abs(v) < .12f) return 128;
++        return Math.max(0, Math.min(255, Math.round((Math.max(-1f, Math.min(1f, v)) + 1f) * 127.5f)));
++    }
++
++    private void publish() {
++        if (pad == null) return; // a View call from the super constructor
++        Set<String> buttons = new LinkedHashSet<>();
++        java.util.Arrays.fill(shown, false);
++        float lx = 0, ly = 0, rx = 0, ry = 0;
++        boolean left = false, right = false;
++        int l2 = 0, r2 = 0;
++        dpadUp = dpadDown = dpadLeft = dpadRight = false;
++        if (!editing && layout != null && baseUnit > 0f && getVisibility() == VISIBLE) {
++            for (int i = 0; i < pointers.size(); ++i) {
++                Pointer pointer = pointers.valueAt(i);
++                int id = pointer.element;
++                if (!layout.visible[id]) continue;
++                float unit = elementUnit(id);
++                if ((id == Ds3TouchLayout.LEFT_STICK && !left) || (id == Ds3TouchLayout.RIGHT_STICK && !right)) {
++                    float dx = (pointer.x - px(id)) / unit, dy = (pointer.y - py(id)) / unit;
++                    float length = (float) Math.hypot(dx, dy);
++                    if (length > 1f) { dx /= length; dy /= length; }
++                    if (id == Ds3TouchLayout.LEFT_STICK) { lx = dx; ly = dy; left = true; }
++                    else { rx = dx; ry = dy; right = true; }
++                } else if (id == Ds3TouchLayout.DPAD) {
++                    // One direction at a time, the one the finger is furthest towards (DS2: a press between two
++                    // squares must not cycle two item slots).
++                    float dx = (pointer.x - px(id)) / unit, dy = (pointer.y - py(id)) / unit;
++                    if (Math.max(Math.abs(dx), Math.abs(dy)) >= .25f) {
++                        if (Math.abs(dx) > Math.abs(dy)) { if (dx < 0f) dpadLeft = true; else dpadRight = true; }
++                        else if (dy < 0f) dpadUp = true; else dpadDown = true;
++                    }
++                } else if (hit(id, pointer.x, pointer.y)) {
++                    shown[id] = true;
++                    if (id == Ds3TouchLayout.L2) l2 = 255;
++                    else if (id == Ds3TouchLayout.R2) r2 = 255;
++                    else buttons.add(PAD[id]);
++                }
++            }
++        }
++        if (dpadUp) buttons.add("up"); if (dpadDown) buttons.add("down");
++        if (dpadLeft) buttons.add("left"); if (dpadRight) buttons.add("right");
++        shownLx = lx; shownLy = ly; shownRx = rx; shownRy = ry;
++        pad.virtual(buttons, axis(lx), axis(ly), axis(rx), axis(ry), left, right, l2, r2);
++        invalidate();
++    }
++
++    @Override public void setVisibility(int visibility) {
++        super.setVisibility(visibility);
++        if (visibility != VISIBLE && pointers.size() > 0) release();
++    }
++
++    // ---- touches ----
++
++    @Override
++    public boolean onTouchEvent(MotionEvent event) {
++        if (!event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) && !event.isFromSource(InputDevice.SOURCE_STYLUS)) return false;
++        if (layout == null) return false;
++        int action = event.getActionMasked(), index = event.getActionIndex(), id = event.getPointerId(index);
++        if (editing) return onEditorTouch(event, action, index, id);
++        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
++            float x = event.getX(index), y = event.getY(index);
++            int element = elementAt(x, y, false);
++            if (element < 0) return action == MotionEvent.ACTION_POINTER_DOWN;
++            pointers.put(id, new Pointer(element, x, y));
++            publish();
++            return true;
++        }
++        if (action == MotionEvent.ACTION_MOVE) {
++            for (int i = 0; i < event.getPointerCount(); ++i) {
++                Pointer pointer = pointers.get(event.getPointerId(i));
++                if (pointer != null) { pointer.x = event.getX(i); pointer.y = event.getY(i); }
++            }
++            publish();
++            return true;
++        }
++        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
++            pointers.remove(id);
++            publish();
++            return true;
++        }
++        if (action == MotionEvent.ACTION_CANCEL) { release(); return true; }
++        return super.onTouchEvent(event);
++    }
++
++    // ---- the layout editor (DS2's: drag a control, tap to select; SAVE, CANCEL, RESET, HIDE / SHOW, SIZE - / +) ----
++
++    private static final float TOOLBAR_Y = .47f, TOOLBAR_LABEL_Y = .385f;
++    private static final int TOOLBAR_BUTTONS = 6;
++    private static float toolbarCenter(int i) { return .28f + i * .088f; }
++
++    private int toolbarAt(float x, float y) {
++        if (Math.abs(y - getHeight() * TOOLBAR_Y) > getHeight() * .052f) return -1;
++        for (int i = 0; i < TOOLBAR_BUTTONS; ++i)
++            if (Math.abs(x - getWidth() * toolbarCenter(i)) <= getWidth() * .041f) return i;
++        return -1;
++    }
++
++    private void leaveEditor(boolean save) {
++        if (save) {
++            layout = draft.copy();
++            layout.clampAll(getWidth(), getHeight(), baseUnit * layout.size);
++            SharedPreferences.Editor editor = preferences.edit().putInt("layout_version", 1);
++            for (int id = 0; id < Ds3TouchLayout.COUNT; ++id) {
++                editor.putFloat("x_" + id, layout.x[id]).putFloat("y_" + id, layout.y[id])
++                    .putFloat("scale_" + id, layout.scale[id]).putBoolean("visible_" + id, layout.visible[id]);
++            }
++            editor.apply();
++            customLayout = true;
++        }
++        editing = false;
++        draft = null;
++        selected = -1;
++        release();
++        Runnable done = onEditDone;
++        onEditDone = null;
++        if (done != null) done.run();
++    }
++
++    private void resetDraft() {
++        dragPointer = -1;
++        float size = draft.size, opacity = draft.opacity;
++        draft = Ds3TouchLayout.defaults(getWidth(), getHeight(), baseUnit * size);
++        draft.size = size;
++        draft.opacity = opacity;
++        selected = -1;
++        invalidate();
++    }
++
++    private void scaleSelected(int direction) {
++        if (selected < 0) return;
++        float next = Math.round((draft.scale[selected] + direction * Ds3TouchLayout.SCALE_STEP) * 10f) / 10f;
++        draft.scale[selected] = Ds3TouchLayout.clampScale(next);
++        draft.move(selected, px(selected), py(selected), getWidth(), getHeight(), unit());
++        invalidate();
++    }
++
++    private boolean onEditorTouch(MotionEvent event, int action, int index, int id) {
++        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
++            float x = event.getX(index), y = event.getY(index);
++            int toolbar = toolbarAt(x, y);
++            if (toolbar >= 0) {
++                if (toolbarPointer == -1) { toolbarPointer = id; toolbarPressed = toolbar; }
++            } else if (dragPointer == -1) {
++                int element = elementAt(x, y, true);
++                selected = element;
++                if (element >= 0) { dragPointer = id; dragOffsetX = px(element) - x; dragOffsetY = py(element) - y; }
++            }
++            invalidate();
++            return true;
++        }
++        if (action == MotionEvent.ACTION_MOVE) {
++            if (dragPointer != -1) {
++                for (int i = 0; i < event.getPointerCount(); ++i) {
++                    if (event.getPointerId(i) != dragPointer) continue;
++                    draft.move(selected, event.getX(i) + dragOffsetX, event.getY(i) + dragOffsetY, getWidth(), getHeight(), unit());
++                    invalidate();
++                    break;
++                }
++            }
++            return true;
++        }
++        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
++            if (id == dragPointer) dragPointer = -1;
++            if (id == toolbarPointer) {
++                int pressed = toolbarPressed;
++                toolbarPointer = toolbarPressed = -1;
++                if (pressed == toolbarAt(event.getX(index), event.getY(index))) {
++                    if (pressed == 0) leaveEditor(true);
++                    else if (pressed == 1) leaveEditor(false);
++                    else if (pressed == 2) resetDraft();
++                    else if (pressed == 3 && selected >= 0) { dragPointer = -1; draft.visible[selected] = !draft.visible[selected]; }
++                    else if (pressed == 4) scaleSelected(-1);
++                    else if (pressed == 5) scaleSelected(1);
++                }
++                invalidate();
++            }
++            return true;
++        }
++        if (action == MotionEvent.ACTION_CANCEL) { dragPointer = toolbarPointer = toolbarPressed = -1; return true; }
++        return true;
++    }
++
++    // ---- drawing (DS2's look) ----
++
++    private static final int FILL_IDLE = Color.argb(90, 0, 0, 0);
++    private static final int FILL_ACTIVE = Color.argb(190, 70, 159, 214);
++    private static final int OUTLINE = Color.argb(210, 222, 239, 249);
++
++    /** The PlayStation face symbols' colours, a little softened so they read on the dark fill. */
++    private static int symbolColor(int id) {
++        switch (id) {
++            case Ds3TouchLayout.CROSS: return Color.rgb(125, 175, 240);
++            case Ds3TouchLayout.CIRCLE: return Color.rgb(240, 100, 95);
++            case Ds3TouchLayout.SQUARE: return Color.rgb(230, 135, 210);
++            case Ds3TouchLayout.TRIANGLE: return Color.rgb(85, 205, 175);
++            default: return Color.WHITE;
++        }
++    }
++
++    private void color(int value, float opacity) {
++        paint.setColor(Color.argb(Math.round(Color.alpha(value) * opacity), Color.red(value), Color.green(value), Color.blue(value)));
++    }
++
++    private void drawLabel(Canvas canvas, float x, float y, String label, float textSize, float opacity) {
++        paint.setStyle(Paint.Style.FILL);
++        paint.setTextAlign(Paint.Align.CENTER);
++        paint.setTextSize(textSize);
++        paint.setFakeBoldText(true);
++        color(Color.WHITE, opacity);
++        canvas.drawText(label, x, y - (paint.ascent() + paint.descent()) * .5f, paint);
++        paint.setFakeBoldText(false);
++    }
++
++    private void disc(Canvas canvas, float x, float y, float radius, boolean active, float opacity) {
++        paint.setStyle(Paint.Style.FILL);
++        color(active ? FILL_ACTIVE : FILL_IDLE, opacity);
++        canvas.drawCircle(x, y, radius, paint);
++        paint.setStyle(Paint.Style.STROKE);
++        paint.setStrokeWidth(Math.max(2f, unit() * .015f));
++        color(OUTLINE, opacity);
++        canvas.drawCircle(x, y, radius, paint);
++    }
++
++    /** A face button: the disc and its PlayStation symbol drawn as lines (no font needed). */
++    private void drawFace(Canvas canvas, int id, float x, float y, float radius, boolean active, float opacity) {
++        disc(canvas, x, y, radius, active, opacity);
++        float s = radius * .42f;
++        paint.setStyle(Paint.Style.STROKE);
++        paint.setStrokeWidth(Math.max(3f, radius * .11f));
++        paint.setStrokeCap(Paint.Cap.ROUND);
++        paint.setStrokeJoin(Paint.Join.ROUND);
++        color(active ? Color.WHITE : symbolColor(id), opacity);
++        switch (id) {
++            case Ds3TouchLayout.CROSS:
++                canvas.drawLine(x - s, y - s, x + s, y + s, paint);
++                canvas.drawLine(x - s, y + s, x + s, y - s, paint);
++                break;
++            case Ds3TouchLayout.CIRCLE: canvas.drawCircle(x, y, s * 1.05f, paint); break;
++            case Ds3TouchLayout.SQUARE: canvas.drawRect(x - s * .9f, y - s * .9f, x + s * .9f, y + s * .9f, paint); break;
++            default: // triangle
++                path.reset();
++                path.moveTo(x, y - s * 1.05f);
++                path.lineTo(x + s * 1.05f, y + s * .75f);
++                path.lineTo(x - s * 1.05f, y + s * .75f);
++                path.close();
++                canvas.drawPath(path, paint);
++        }
++        paint.setStrokeCap(Paint.Cap.BUTT);
++    }
++
++    private void drawRoundRect(Canvas canvas, float x, float y, float halfWidth, float halfHeight, float corner,
++                               String label, float textSize, boolean active, float opacity) {
++        paint.setStyle(Paint.Style.FILL);
++        color(active ? FILL_ACTIVE : FILL_IDLE, opacity);
++        canvas.drawRoundRect(x - halfWidth, y - halfHeight, x + halfWidth, y + halfHeight, corner, corner, paint);
++        paint.setStyle(Paint.Style.STROKE);
++        paint.setStrokeWidth(Math.max(2f, unit() * .015f));
++        color(OUTLINE, opacity);
++        canvas.drawRoundRect(x - halfWidth, y - halfHeight, x + halfWidth, y + halfHeight, corner, corner, paint);
++        if (!label.isEmpty()) drawLabel(canvas, x, y, label, textSize, opacity);
++    }
++
++    /** One d-pad square with a triangle pointing away from the centre (dirX, dirY: -1, 0 or 1). */
++    private void drawDpadSquare(Canvas canvas, float x, float y, float half, int dirX, int dirY, boolean active, float opacity) {
++        drawRoundRect(canvas, x, y, half, half, half * .3f, "", 1f, active, opacity);
++        float size = half * .48f;
++        path.reset();
++        path.moveTo(x + dirX * size, y + dirY * size);
++        path.lineTo(x - dirX * size * .6f + dirY * size, y - dirY * size * .6f + dirX * size);
++        path.lineTo(x - dirX * size * .6f - dirY * size, y - dirY * size * .6f - dirX * size);
++        path.close();
++        paint.setStyle(Paint.Style.FILL);
++        color(Color.WHITE, opacity);
++        canvas.drawPath(path, paint);
++    }
++
++    private void drawStick(Canvas canvas, float x, float y, float unit, float axisX, float axisY, float opacity) {
++        paint.setStyle(Paint.Style.FILL);
++        color(Color.argb(72, 0, 0, 0), opacity);
++        canvas.drawCircle(x, y, unit, paint);
++        paint.setStyle(Paint.Style.STROKE);
++        paint.setStrokeWidth(Math.max(2f, unit * .015f));
++        color(OUTLINE, opacity);
++        canvas.drawCircle(x, y, unit, paint);
++        color(Color.argb(92, 222, 239, 249), opacity);
++        canvas.drawCircle(x, y, unit * .68f, paint);
++        paint.setStyle(Paint.Style.FILL);
++        boolean moved = Math.abs(axisX) >= .12f || Math.abs(axisY) >= .12f;
++        color(moved ? Color.argb(220, 70, 159, 214) : Color.argb(180, 175, 185, 191), opacity);
++        canvas.drawCircle(x + axisX * unit * .55f, y + axisY * unit * .55f, unit * .40f, paint);
++    }
++
++    private void drawElement(Canvas canvas, int id) {
++        Ds3TouchLayout controls = active();
++        if (!editing && !controls.visible[id]) return;
++        float opacity = editing ? (controls.visible[id] ? Math.max(.70f, controls.opacity) : .40f) : controls.opacity;
++        float x = px(id), y = py(id), unit = elementUnit(id);
++        switch (id) {
++            case Ds3TouchLayout.LEFT_STICK: drawStick(canvas, x, y, unit, shownLx, shownLy, opacity); break;
++            case Ds3TouchLayout.RIGHT_STICK: drawStick(canvas, x, y, unit, shownRx, shownRy, opacity); break;
++            case Ds3TouchLayout.DPAD: {
++                float spread = Ds3TouchLayout.DPAD_SPREAD * unit, half = Ds3TouchLayout.DPAD_HALF * unit;
++                drawDpadSquare(canvas, x, y - spread, half, 0, -1, dpadUp, opacity);
++                drawDpadSquare(canvas, x, y + spread, half, 0, 1, dpadDown, opacity);
++                drawDpadSquare(canvas, x - spread, y, half, -1, 0, dpadLeft, opacity);
++                drawDpadSquare(canvas, x + spread, y, half, 1, 0, dpadRight, opacity);
++                break;
++            }
++            case Ds3TouchLayout.TOUCHPAD:
++            case Ds3TouchLayout.OPTIONS:
++                drawRoundRect(canvas, x, y, unit * .42f, unit * .22f, unit * .22f,
++                    id == Ds3TouchLayout.TOUCHPAD ? "TOUCH" : "OPTIONS", unit * .15f, shown[id], opacity);
++                break;
++            case Ds3TouchLayout.L1: case Ds3TouchLayout.L2: case Ds3TouchLayout.R1: case Ds3TouchLayout.R2:
++                drawRoundRect(canvas, x, y, unit * .76f, unit * .34f, unit * .16f, NAMES[id], unit * .30f, shown[id], opacity);
++                break;
++            case Ds3TouchLayout.L3: case Ds3TouchLayout.R3:
++                disc(canvas, x, y, unit * .38f, shown[id], opacity);
++                drawLabel(canvas, x, y, NAMES[id], unit * .22f, opacity);
++                break;
++            default: drawFace(canvas, id, x, y, unit * .45f, shown[id], opacity);
++        }
++        if (editing && id == selected) {
++            paint.setStyle(Paint.Style.STROKE);
++            paint.setStrokeWidth(Math.max(3f, unit * .025f));
++            color(Color.argb(230, 255, 195, 67), 1f);
++            if (Ds3TouchLayout.isRect(id)) {
++                float halfWidth = Ds3TouchLayout.hitHalfWidth(id) * unit * 1.08f, halfHeight = Ds3TouchLayout.hitHalfHeight(id) * unit * 1.15f;
++                canvas.drawRoundRect(x - halfWidth, y - halfHeight, x + halfWidth, y + halfHeight, unit * .2f, unit * .2f, paint);
++            } else {
++                canvas.drawCircle(x, y, Ds3TouchLayout.hitRadius(id) * unit * 1.08f, paint);
++            }
++        }
++    }
++
++    private void drawEditorToolbar(Canvas canvas) {
++        String description = selected < 0 ? "Drag a control · tap to select"
++            : NAMES[selected] + (draft.visible[selected] ? " · visible" : " · hidden")
++                + " · size " + Math.round(draft.scale[selected] * 100f) + "%";
++        paint.setStyle(Paint.Style.FILL);
++        paint.setTextAlign(Paint.Align.CENTER);
++        paint.setTextSize(Math.max(18f, unit() * .16f));
++        paint.setFakeBoldText(true);
++        color(Color.argb(240, 255, 255, 255), 1f);
++        canvas.drawText(description, getWidth() * .5f, getHeight() * TOOLBAR_LABEL_Y, paint);
++        for (int i = 0; i < TOOLBAR_BUTTONS; ++i) {
++            float x = getWidth() * toolbarCenter(i), y = getHeight() * TOOLBAR_Y;
++            float halfWidth = getWidth() * .041f, halfHeight = getHeight() * .045f;
++            paint.setStyle(Paint.Style.FILL);
++            color(Color.argb(i == toolbarPressed ? 220 : 185, 22, 33, 43), 1f);
++            canvas.drawRoundRect(x - halfWidth, y - halfHeight, x + halfWidth, y + halfHeight, halfHeight * .45f, halfHeight * .45f, paint);
++            paint.setStyle(Paint.Style.STROKE);
++            paint.setStrokeWidth(Math.max(2f, unit() * .012f));
++            color(Color.argb(220, 222, 239, 249), 1f);
++            canvas.drawRoundRect(x - halfWidth, y - halfHeight, x + halfWidth, y + halfHeight, halfHeight * .45f, halfHeight * .45f, paint);
++            paint.setStyle(Paint.Style.FILL);
++            paint.setTextSize(Math.max(11f * getResources().getDisplayMetrics().density, Math.min(unit() * .18f, getWidth() * .019f)));
++            color(Color.WHITE, i >= 3 && selected < 0 ? .45f : 1f);
++            String label = i == 0 ? "SAVE" : i == 1 ? "CANCEL" : i == 2 ? "RESET" : i == 4 ? "SIZE −" : i == 5 ? "SIZE +"
++                : selected >= 0 && !draft.visible[selected] ? "SHOW" : "HIDE";
++            canvas.drawText(label, x, y - (paint.ascent() + paint.descent()) * .5f, paint);
++        }
++        paint.setFakeBoldText(false);
++    }
++
++    @Override
++    protected void onDraw(Canvas canvas) {
++        super.onDraw(canvas);
++        if (baseUnit <= 0f || active() == null) return;
++        for (int id = 0; id < Ds3TouchLayout.COUNT; ++id) drawElement(canvas, id);
++        if (editing) drawEditorToolbar(canvas);
++    }
++
++    @Override
++    protected void onDetachedFromWindow() {
++        release();
++        super.onDetachedFromWindow();
++    }
++}
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/Ds3TouchLayout.java b/tools/android/frontend/src/com/ducvd89/bloodborne/Ds3TouchLayout.java
+new file mode 100644
+index 0000000..7202170
+--- /dev/null
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/Ds3TouchLayout.java
+@@ -0,0 +1,139 @@
++// Adapted from Lost Odyssey Recomp (GPL-3.0).
++package com.ducvd89.bloodborne;
++
++/**
++ * DS3 port (0277): the DS2 port's touch layout (TouchControlLayout), screen-relative positions for the fifteen movable
++ * parts of the virtual pad, with PlayStation names (the owner: "use the DS2 implementation and standard layouts").
++ * CTRL is its own view here (CtrlButtonView, top centre); the layout only keeps the controls clear of it.
++ */
++final class Ds3TouchLayout {
++    static final int LEFT_STICK = 0, RIGHT_STICK = 1, DPAD = 2;
++    static final int CROSS = 3, CIRCLE = 4, SQUARE = 5, TRIANGLE = 6, L3 = 7, R3 = 8;
++    static final int L1 = 9, L2 = 10, TOUCHPAD = 11, OPTIONS = 12, R2 = 13, R1 = 14;
++    static final int COUNT = 15;
++    static final float MIN_SIZE = 0.60f, MAX_SIZE = 1.40f;
++    /** Per-control size (Edit layout's - / +), on top of the overall size. */
++    static final float MIN_SCALE = 0.60f, MAX_SCALE = 1.60f, SCALE_STEP = 0.10f;
++    /** CTRL's centre (CtrlButtonView) and the room kept around it, in units. */
++    static final float CTRL_X = .5f, CTRL_Y = .085f, CTRL_CLEAR = .52f;
++    /** Top strip kept clear. */
++    static final float TOP_SAFE = .06f;
++    /** Face buttons' distance from the diamond's centre, in units. */
++    static final float FACE_SPREAD = .91f;
++    /** D-pad: the four squares' distance from its centre and their half side, in units. */
++    static final float DPAD_SPREAD = .62f, DPAD_HALF = .28f;
++
++    final float[] x = new float[COUNT];
++    final float[] y = new float[COUNT];
++    final float[] scale = new float[COUNT];
++    final boolean[] visible = new boolean[COUNT];
++    float size = 1.0f;
++    float opacity = 1.0f;
++
++    /**
++     * The default layout, the DS2 port's (a phone-native port's): left stick bottom-left with L3 under it and the d-pad
++     * as four buttons beside it, the face buttons as a diamond bottom-right with R3 (lock-on) and the right stick beside
++     * them, wide shoulder buttons in the top corners (triggers above bumpers), Touchpad and Options at the top centre
++     * around CTRL. Distances are in units (the stick's radius) from the screen edges, so the layout keeps its shape on
++     * 16:9 and wider screens.
++     */
++    static Ds3TouchLayout defaults(int width, int height, float unit) {
++        Ds3TouchLayout result = new Ds3TouchLayout();
++        float w = Math.max(1, width), h = Math.max(1, height);
++        float topRow = height * TOP_SAFE + .45f * unit;
++        float secondRow = topRow + .95f * unit;
++        result.set(L2, 1.06f * unit / w, topRow / h);
++        result.set(L1, 1.06f * unit / w, secondRow / h);
++        result.set(R2, 1 - 1.06f * unit / w, topRow / h);
++        result.set(R1, 1 - 1.06f * unit / w, secondRow / h);
++        result.set(TOUCHPAD, .5f - 1.15f * unit / w, topRow / h);
++        result.set(OPTIONS, .5f + 1.15f * unit / w, topRow / h);
++        result.set(LEFT_STICK, 1.80f * unit / w, 1 - 1.85f * unit / h);
++        result.set(L3, 3.00f * unit / w, 1 - .55f * unit / h);
++        result.set(DPAD, 4.40f * unit / w, 1 - 1.25f * unit / h);
++        float faceX = 1 - 1.90f * unit / w, faceY = 1 - 1.90f * unit / h;
++        float dx = FACE_SPREAD * unit / w, dy = FACE_SPREAD * unit / h;
++        result.set(CROSS, faceX, faceY + dy);
++        result.set(CIRCLE, faceX + dx, faceY);
++        result.set(SQUARE, faceX - dx, faceY);
++        result.set(TRIANGLE, faceX, faceY - dy);
++        result.set(R3, 1 - 3.00f * unit / w, 1 - .55f * unit / h);
++        result.set(RIGHT_STICK, 1 - 4.60f * unit / w, 1 - 1.30f * unit / h);
++        result.clampAll(width, height, unit);
++        return result;
++    }
++
++    private void set(int id, float px, float py) {
++        x[id] = px;
++        y[id] = py;
++        scale[id] = 1f;
++        visible[id] = true;
++    }
++
++    Ds3TouchLayout copy() {
++        Ds3TouchLayout result = new Ds3TouchLayout();
++        System.arraycopy(x, 0, result.x, 0, COUNT);
++        System.arraycopy(y, 0, result.y, 0, COUNT);
++        System.arraycopy(scale, 0, result.scale, 0, COUNT);
++        System.arraycopy(visible, 0, result.visible, 0, COUNT);
++        result.size = size;
++        result.opacity = opacity;
++        return result;
++    }
++
++    float pixelX(int id, int width) { return x[id] * width; }
++    float pixelY(int id, int height) { return y[id] * height; }
++
++    static float clampScale(float value) {
++        return Float.isFinite(value) ? Math.max(MIN_SCALE, Math.min(MAX_SCALE, value)) : 1f;
++    }
++
++    /** Shoulder buttons are wide rounded rectangles; everything else is round. */
++    static boolean isRect(int id) { return id == L1 || id == L2 || id == R1 || id == R2; }
++
++    /** Keeps the entire touch target on screen, below the top strip and clear of CTRL. */
++    void move(int id, float px, float py, int width, int height, float unit) {
++        float elementUnit = unit * scale[id];
++        float marginX = Math.min(hitHalfWidth(id) * elementUnit, width * .45f);
++        float marginY = Math.min(hitHalfHeight(id) * elementUnit, height * .45f);
++        float maxY = Math.max(marginY, height - marginY);
++        px = Math.max(marginX, Math.min(width - marginX, px));
++        float minY = Math.min(maxY, marginY + height * TOP_SAFE);
++        py = Math.max(minY, Math.min(maxY, py));
++        // CTRL stays reachable: a control dragged into it takes the nearest free spot beside, below or above it.
++        float settingsX = CTRL_X * width, settingsY = Math.max(CTRL_Y * height, unit * .45f * 1.2f);
++        float clearanceX = marginX + unit * CTRL_CLEAR, clearanceY = marginY + unit * CTRL_CLEAR;
++        float dx = px - settingsX, dy = py - settingsY;
++        if ((dx * dx) / (clearanceX * clearanceX) + (dy * dy) / (clearanceY * clearanceY) < 1f) {
++            float below = settingsY + clearanceY, above = settingsY - clearanceY;
++            float side = settingsX + (dx < 0f ? -clearanceX : clearanceX);
++            float best = Float.POSITIVE_INFINITY, bestX = px, bestY = Math.min(maxY, below);
++            if (below <= maxY) { best = Math.abs(below - py); bestY = below; }
++            if (side >= marginX && side <= width - marginX && Math.abs(side - px) < best) {
++                best = Math.abs(side - px); bestX = side; bestY = py;
++            }
++            if (above >= minY && Math.abs(above - py) < best) { bestX = px; bestY = above; }
++            px = Math.max(marginX, Math.min(width - marginX, bestX));
++            py = bestY;
++        }
++        x[id] = px / width;
++        y[id] = py / height;
++    }
++
++    void clampAll(int width, int height, float unit) {
++        for (int id = 0; id < COUNT; ++id) move(id, pixelX(id, width), pixelY(id, height), width, height, unit);
++    }
++
++    /** Touch radius of a round control, in units (before its scale). */
++    static float hitRadius(int id) {
++        if (id == LEFT_STICK || id == RIGHT_STICK) return 1.04f;
++        if (id == DPAD) return DPAD_SPREAD + DPAD_HALF + .12f;
++        if (id == TOUCHPAD || id == OPTIONS) return .49f;
++        if (id == L3 || id == R3) return .44f;
++        return .50f;
++    }
++
++    /** Half the touch box of a control, in units (round controls: their radius). */
++    static float hitHalfWidth(int id) { return isRect(id) ? .82f : hitRadius(id); }
++    static float hitHalfHeight(int id) { return isRect(id) ? .40f : hitRadius(id); }
++}
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/MainActivity.java b/tools/android/frontend/src/com/ducvd89/bloodborne/MainActivity.java
+index 9fe0d09..28cbcb6 100644
+--- a/tools/android/frontend/src/com/ducvd89/bloodborne/MainActivity.java
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/MainActivity.java
+@@ -57,7 +57,8 @@ public final class MainActivity extends Activity {
+     private LinearLayout pauseItem;
+     private TextView pausedChip;
+     private LinearLayout vibrationItem, gameSettingsItem, cheatsItem, modsItem, graphicsItem, frameGenItem, driverItem, controllerItem, remapItem, folderItem, saveLocationItem;
+-    private TouchControllerOverlay controllerOverlay;
++    /** DS3 port (0277): Dark Souls III gets the DS2 port's controls (Ds3TouchControls), Bloodborne its own overlay. */
++    private PadOverlay controllerOverlay;
+     /** DS3 port (0190): the CTRL button over the game (CtrlButtonView), the CTRL menu's row in this menu, the save
+      *  backups' thread (SaveSnapshots) and the request code of its folder picker. */
+     private CtrlButtonView ctrlButton;
+@@ -257,7 +258,7 @@ public final class MainActivity extends Activity {
+         screen.addView(status,frame(-1,-1,Gravity.CENTER));
+         status.setClickable(false);
+ 
+-        controllerOverlay=new TouchControllerOverlay(this,pad);
++        controllerOverlay=GameCheck.selectedIsDs3() ? new Ds3TouchControls(this,pad) : new TouchControllerOverlay(this,pad);
+         // The overlay is INVISIBLE, not GONE, when hidden: it keeps its size, which places the floating mini map, and an
+         // invisible view takes no touch.
+         controllerOverlay.setVisibility(controllerEnabled() ? View.VISIBLE : View.INVISIBLE);
+@@ -265,7 +266,7 @@ public final class MainActivity extends Activity {
+         // notices, the scrim and the drawer. It is not clickable (AtlasView mini), so touches go to what is under it.
+         atlasMini=atlas.createMini(this);
+         screen.addView(atlasMini,frame(dp(120),dp(120),Gravity.TOP|Gravity.LEFT));
+-        screen.addView(controllerOverlay,frame(-1,-1,Gravity.CENTER));
++        screen.addView((View)controllerOverlay,frame(-1,-1,Gravity.CENTER));
+         // The full-screen map: above the controller and the mini map, below the notices, the scrim and the drawer.
+         atlasFull=atlas.createFull(this);
+         atlasFull.setCloseHandler(this::closeFullMap);
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/PadOverlay.java b/tools/android/frontend/src/com/ducvd89/bloodborne/PadOverlay.java
+new file mode 100644
+index 0000000..53cfc55
+--- /dev/null
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/PadOverlay.java
+@@ -0,0 +1,15 @@
++package com.ducvd89.bloodborne;
++
++/** DS3 port (0277): what MainActivity needs of an on-screen controller: Bloodborne's TouchControllerOverlay or
++ *  Dark Souls III's Ds3TouchControls (the DS2 port's controls). Both are Views. */
++interface PadOverlay {
++    void release();
++    void edit(Runnable done);
++    boolean isEditing();
++    void setVisibility(int visibility);
++    int getVisibility();
++    void setMiniListener(TouchControllerOverlay.MiniListener listener);
++    void setMiniMap(boolean on);
++    int miniPercent();
++    void setMiniPercent(int percent);
++}
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/TouchControllerOverlay.java b/tools/android/frontend/src/com/ducvd89/bloodborne/TouchControllerOverlay.java
+index 7dacb3b..e806d76 100644
+--- a/tools/android/frontend/src/com/ducvd89/bloodborne/TouchControllerOverlay.java
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/TouchControllerOverlay.java
+@@ -26,7 +26,7 @@ import java.util.Set;
+  *  shorter side, 18% to 70%). Not edited, it sits in the top right corner (12 dp from the top and right edges, past a
+  *  display cutout). MiniListener gets its rect in this view's pixels (the view fills the game's FrameLayout) at every
+  *  change of size or placement, so MainActivity can lay the map out there. */
+-final class TouchControllerOverlay extends View {
++final class TouchControllerOverlay extends View implements PadOverlay {
+     private static final String[] NAMES={
+         "l2","l1","touchpad","options","r1","r2",
+         "up","left","right","down","triangle","circle","cross","square",
+@@ -262,12 +262,12 @@ final class TouchControllerOverlay extends View {
+         pad.virtual(pressed,lx,ly,rx,ry,left,right,l2,r2);
+         invalidate();
+     }
+-    void release() { controls.clear(); positions.clear(); cameraPointer=-1; publish(); }
+-    void edit(Runnable done) {
++    @Override public void release() { controls.clear(); positions.clear(); cameraPointer=-1; publish(); }
++    @Override public void edit(Runnable done) {
+         release(); editing=true; selected=null; onEditDone=done; invalidate();
+         if (miniListener!=null) miniListener.editing(true);
+     }
+-    boolean isEditing() { return editing; }
++    @Override public boolean isEditing() { return editing; }
+     private void finishEdit() {
+         editPointer=pinchPointer=-1; dragged=selected=null; editing=false; invalidate();
+         notifyMini(false);
+@@ -489,20 +489,20 @@ final class TouchControllerOverlay extends View {
+ 
+     // ---- the mini map ----
+ 
+-    void setMiniListener(MiniListener l) { miniListener=l; miniLeft=-1; notifyMini(true); }
++    @Override public void setMiniListener(MiniListener l) { miniListener=l; miniLeft=-1; notifyMini(true); }
+     /** The floating map is on: the editor offers its place. */
+-    void setMiniMap(boolean on) { if (miniOn!=on) { miniOn=on; if (!on && MINI.equals(selected)) selected=null; invalidate(); } }
++    @Override public void setMiniMap(boolean on) { if (miniOn!=on) { miniOn=on; if (!on && MINI.equals(selected)) selected=null; invalidate(); } }
+ 
+     /** The mini map's side as a percentage of the screen's shorter side (18 to 70; 32 by default), for the Hunter's Atlas
+      *  menu's Size slider. The overlay's own size, so the editor and the slider show and save the same value. */
+-    int miniPercent() {
++    @Override public int miniPercent() {
+         if (!miniRect(miniPx)) return Math.round(MINI_BASE*100*size(MINI));
+         return Math.round(miniPx.width()*100f/Math.min(getWidth(),getHeight()));
+     }
+     /** Sets the mini map's side (percent of the shorter side, clamped to 18 to 70). The corner or edge it is anchored to
+      *  stays where it is (a top right map grows down and left), it stays on the screen, the layout is saved as the editor
+      *  saves it, and the listener moves the floating map at once. */
+-    void setMiniPercent(int percent) {
++    @Override public void setMiniPercent(int percent) {
+         float factor=clampSize(MINI,percent/100f/MINI_BASE);
+         if (miniDefault || !miniRect(miniPx)) sizes.put(MINI,factor); // the default is the top right corner whatever the size
+         else {
+-- 
+2.43.0
+

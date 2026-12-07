@@ -1,0 +1,1179 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_display_direct.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_display_direct.h
+new file mode 100644
+index 0000000..de2266c
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_display_direct.h
+@@ -0,0 +1,136 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0257): DS3_DISPLAY_DIRECT=1 (default off): the game's display pass (vs dada75a2 / ps e87c9e42: the back
++// buffer through a 3-layer LUT into the 1920x1080 sRGB display buffer) draws straight into the presentation frame,
++// and the presenter's pass (the display buffer through the post process shader into that frame) is left out, when
++// that pass would copy the picture unchanged:
++//   - the frame's size is the display buffer's (no scaling: the FSR pass only runs when they differ);
++//   - the display buffer is 8-bit sRGB (A8R8G8B8Srgb or A8B8G8R8Srgb: the post process decodes and encodes again,
++//     an identity up to one 8-bit rounding), with gamma 1 and no HDR, and the frames hold its channel order;
++//   - no upscaler draws or replaces it, no pre-rotation (BB_PRESENT_PREROTATE), no frame generation, no capture.
++// The frames then hold the display buffer's bytes as they are: in DS3's channel order (its A8R8G8B8 buffer is read as
++// B8G8R8A8), so with the switch on the presentation frames are B8G8R8A8Unorm (vkCmdBlitImage into the R8G8B8A8
++// presentation buffer converts) and the post process, for the frames it still draws, writes that format too. The
++// display pass draws through a view of the frame in its own target's format (the same pipeline): the same bytes the
++// display buffer would get. The overlay, the CTRL menu and the pre-rotation draw come after, from the frame, as before.
++//
++// The display buffer is not drawn then: its content is in the frame (Image::ds3_direct_stale). Anything that reads or
++// writes it later goes through Runtime::Transit first, which copies the frame back into it (the presenter's hook); so
++// does the presenter when the frame is taken again while it still holds the content, and when it is not shown after
++// all. Nothing waits for a frame: the display pass takes the oldest free one only when its presentation is complete
++// (else the presenter's pass, as before).
++//
++// Log: one start-up line ("Display direct: on|off"), and every 5 s while on a count line: flips drawn straight,
++// flips through the presenter's pass by reason, copies back by cause.
++//
++// Included by vk_presenter.h, vk_rasterizer.h. Never names a person.
++#pragma once
++
++#include <cstdlib>
++
++#include "common/types.h"
++#include "video_core/renderer_vulkan/vk_common.h"
++#include "video_core/texture_cache/types.h"
++
++namespace VideoCore {
++struct Image;
++}
++
++namespace Vulkan::Ds3DisplayDirect {
++
++inline constexpr u64 DisplayPs = 0xe87c9e42ull; ///< the game's display pass (as Ds3Depth1080::FinalPs)
++
++/// What happened to a flip (None: drawn straight); the presenter counts one per flip.
++enum class Reason : u8 {
++    None = 0,
++    NoDisplayPass,    ///< no display pass (ps e87c9e42) drew into a display buffer since the last flip
++    NotDisplayBuffer, ///< the display pass drew into a buffer the video out does not show
++    Shape,            ///< not a plain full-screen overwrite of one target (blend, logic op, mask, depth, discard,
++                      ///< coverage, a feedback loop, MSAA, a mip or layer)
++    Upscaler,         ///< an upscaler draws the display pass elsewhere or shows its own image
++    Size,             ///< the presentation frame's size is not the display buffer's (the presenter's pass scales)
++    Format,           ///< format or colour handling: not 8-bit sRGB, channel order, gamma, HDR
++    Rotation,         ///< pre-rotated presentation buffers (BB_PRESENT_PREROTATE)
++    FrameGen,         ///< frame generation runs (Lossless Scaling)
++    NoFrame,          ///< no presentation frame free without waiting
++    Twice,            ///< a second display pass before the flip
++    Capture,          ///< a frame capture, or a present dump that wants the display buffer
++    OtherBuffer,      ///< another buffer was flipped than the one drawn straight
++    ReadAgain,        ///< the display buffer was read or drawn again before its flip (copied back)
++    Skipped,          ///< the display pass's draw was not recorded
++    Count,
++};
++
++inline const char* ReasonName(Reason reason) {
++    switch (reason) {
++    case Reason::None:
++        return "drawn straight";
++    case Reason::NoDisplayPass:
++        return "no display pass";
++    case Reason::NotDisplayBuffer:
++        return "not a display buffer";
++    case Reason::Shape:
++        return "pass shape";
++    case Reason::Upscaler:
++        return "upscaler";
++    case Reason::Size:
++        return "size";
++    case Reason::Format:
++        return "format";
++    case Reason::Rotation:
++        return "pre-rotation";
++    case Reason::FrameGen:
++        return "frame generation";
++    case Reason::NoFrame:
++        return "no free frame";
++    case Reason::Twice:
++        return "two display passes";
++    case Reason::Capture:
++        return "capture or dump";
++    case Reason::OtherBuffer:
++        return "another buffer flipped";
++    case Reason::ReadAgain:
++        return "read again before the flip";
++    case Reason::Skipped:
++        return "draw not recorded";
++    default:
++        return "?";
++    }
++}
++
++/// Why the frame's content went back into its display buffer.
++enum class Copy : u8 {
++    ReadAgain, ///< the display buffer was read or written (Runtime::Transit)
++    Taken,     ///< the frame was taken again while it held the content
++    NotShown,  ///< the frame was not shown (the flip went through the presenter's pass)
++    Count,
++};
++
++/// DS3_DISPLAY_DIRECT=1, read once.
++inline bool On() {
++    static const bool on = [] {
++        const char* value = std::getenv("DS3_DISPLAY_DIRECT");
++        return value && value[0] == '1';
++    }();
++    return on;
++}
++
++/// The presenter, as the rasterizer sees it (set only while DS3_DISPLAY_DIRECT=1).
++class Host {
++public:
++    struct Target {
++        vk::Image image;    ///< the presentation frame (Undefined: the caller's barrier makes it a colour attachment)
++        vk::ImageView view; ///< a view of it in the display pass's target format
++    };
++    /// A presentation frame for the display pass drawing into `image` (taken without waiting): None and `target`
++    /// filled, the display buffer marked as held by the frame; or why not.
++    virtual Reason Take(VideoCore::ImageId id, VideoCore::Image& image, vk::Format view_format, Target& target) = 0;
++    /// The display pass did not draw straight (counted at the flip).
++    virtual void Refuse(Reason why) = 0;
++    /// The frame Take gave is not drawn after all (the draw was not recorded): back, the display buffer as it was.
++    virtual void Cancel() = 0;
++
++protected:
++    ~Host() = default;
++};
++
++} // namespace Vulkan::Ds3DisplayDirect
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+index 59640b3..68ae648 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+@@ -178,8 +178,22 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
+         static_cast<float>(EmulatorSettings.GetRcasAttenuation() / 1000.f);
+ 
+     fsr_pass.Create(device, instance.GetAllocator(), num_images);
+-    pp_pass.Create(device, swapchain.GetSurfaceFormat().format);
++    pp_pass.Create(device, FrameFormat()); // DS3 port (0257): the frames' format (the swapchain's when off)
+     BbOverlay::Init(instance, swapchain.GetSurfaceFormat().format, num_images);
++    // DS3 port (0257): DS3_DISPLAY_DIRECT=1 (vk_ds3_display_direct.h).
++    if (direct.on) {
++        rasterizer->SetDisplayDirectHost(this);
++        runtime.SetStaleImageHook(&Presenter::DirectStaleHook, this);
++        std::printf("Display direct: on (DS3_DISPLAY_DIRECT=1): the game's display pass (ps %08llx) draws straight "
++                    "into the presentation frame (%s) when the presenter's pass would copy it unchanged; a count "
++                    "line every 5 s\n",
++                    static_cast<unsigned long long>(Ds3DisplayDirect::DisplayPs),
++                    vk::to_string(FrameFormat()).c_str());
++    } else {
++        std::printf("Display direct: off (DS3_DISPLAY_DIRECT=1: the display pass draws straight into the "
++                    "presentation frame)\n");
++    }
++    std::fflush(stdout);
+ }
+ 
+ Presenter::~Presenter() {
+@@ -195,6 +209,7 @@ Presenter::~Presenter() {
+     for (auto& frame : present_frames) {
+         vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
+         device.destroyImageView(frame.image_view);
++        device.destroyImageView(frame.direct_view); // DS3 port (0257): null unless DS3_DISPLAY_DIRECT drew into it
+         device.destroyFence(frame.present_done);
+     }
+ }
+@@ -205,6 +220,26 @@ bool Presenter::IsVideoOutSurface(const AmdGpu::ColorBuffer& color_buffer) const
+ 
+ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
+     const vk::Device device = instance.GetDevice();
++    if (direct.on) {
++        // DS3 port (0257, DS3_DISPLAY_DIRECT): the display pass and the copies back into display buffers are draw
++        // scheduler work that present_done does not cover: the old image goes once the GPU is past them.
++        draw_scheduler.DeferOperation([device, allocator = instance.GetAllocator(), image = frame->image,
++                                       allocation = frame->allocation, view = frame->image_view,
++                                       direct_view = frame->direct_view] {
++            if (view) {
++                device.destroyImageView(view);
++            }
++            if (direct_view) {
++                device.destroyImageView(direct_view);
++            }
++            if (image) {
++                vmaDestroyImage(allocator, image, allocation);
++            }
++        });
++        frame->image_view = vk::ImageView{};
++        frame->direct_view = vk::ImageView{};
++        frame->image = vk::Image{};
++    }
+     if (frame->image_view) {
+         device.destroyImageView(frame->image_view);
+     }
+@@ -212,7 +247,7 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
+         vmaDestroyImage(instance.GetAllocator(), frame->image, frame->allocation);
+     }
+ 
+-    const vk::Format format = swapchain.GetSurfaceFormat().format;
++    const vk::Format format = FrameFormat(); // DS3 port (0257): the swapchain's unless DS3_DISPLAY_DIRECT=1
+     const vk::ImageCreateInfo image_info = {
+         .flags = vk::ImageCreateFlagBits::eMutableFormat,
+         .imageType = vk::ImageType::e2D,
+@@ -355,6 +390,40 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
+     TemporalUpscaler::Display generated{};
+     const bool has_generated =
+         upscaled && rasterizer->GetUpscaler().RecordFrameGeneration(display, generated);
++    // DS3 port (0257, DS3_DISPLAY_DIRECT=1; vk_ds3_display_direct.h): the display pass drew straight into a
++    // presentation frame: shown as it is, without the presenter's pass; else (DirectAtFlip copied the frame back
++    // into the display buffer) the usual way below.
++    bool dump_known = false, dump_due = false;
++    if (direct.on) {
++        if (Frame* frame = DirectAtFlip(cpu_address, attribute, upscaled, dump_known, dump_due)) {
++            draw_scheduler.EndRendering();
++            expected_ratio = static_cast<float>(attribute.attrib.width) / static_cast<float>(attribute.attrib.height);
++            pp_settings.srgb_input = 0; // an 8-bit sRGB buffer (DirectAtFlip)
++            // As the post process leaves its frame: general, for the presentation's reads.
++            draw_scheduler.Record([image = frame->image](vk::CommandBuffer cmdbuf) {
++                const vk::ImageMemoryBarrier2 drawn{
++                    .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
++                    .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
++                    .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
++                    .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead,
++                    .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
++                    .newLayout = vk::ImageLayout::eGeneral,
++                    .image = image,
++                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
++                };
++                cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &drawn});
++            });
++            BbStats::frame_number.fetch_add(1, std::memory_order_relaxed); // bbport: game frames shown
++            BbStats::hot_epoch.fetch_add(1, std::memory_order_relaxed);    // bbport: hot pages (RegionManager)
++            frame->ready_semaphore = draw_scheduler.GetWorkSemaphore()->Handle();
++            frame->ready_tick = draw_scheduler.CurrentTick();
++            SubmitInfo info{};
++            draw_scheduler.Flush(info);
++            BbTimeline::Note(BbTimeline::PipeTask, 5, frame->ready_tick);
++            BoundFramesAhead(frame);
++            return frame;
++        }
++    }
+     VideoCore::ImageId image_id{};
+     if (!upscaled) {
+         auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
+@@ -362,7 +431,12 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
+         texture_cache.UpdateImage(image_id);
+     }
+ 
+-    Frame* frame = GetRenderFrame(true);
++    // DS3 port (0257): a frame the display pass drew into but that is not shown as it is (DirectAtFlip) takes
++    // this flip's post process: never presented, its present_done does not cover its draw (DirectSpare).
++    Frame* frame = direct.on ? DirectSpare() : nullptr;
++    if (!frame) {
++        frame = GetRenderFrame(true);
++    }
+ 
+     const auto frame_subresources = vk::ImageSubresourceRange{
+         .aspectMask = vk::ImageAspectFlagBits::eColor,
+@@ -413,8 +487,9 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
+         auto& image = texture_cache.GetImage(image_id);
+         image_view = *image.FindView(view_info).image_view;
+         image_size = vk::Extent2D{image.info.size.width, image.info.size.height};
+-        // bbport: BB_PRESENT_DUMP_TRIGGER for the game's own display buffer too.
+-        if (auto& upscaler = rasterizer->GetUpscaler(); upscaler.PresentDumpDue()) {
++        // bbport: BB_PRESENT_DUMP_TRIGGER for the game's own display buffer too (DS3 port 0257: DirectAtFlip may
++        // have asked already).
++        if (auto& upscaler = rasterizer->GetUpscaler(); dump_known ? dump_due : upscaler.PresentDumpDue()) {
+             runtime.Transit(&image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eTransfer,
+                             vk::AccessFlagBits2::eTransferRead);
+             runtime.FlushBarriers();
+@@ -546,7 +621,11 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
+     }
+     render_frame(frame, image_view, image_size);
+     BbTimeline::Note(BbTimeline::PipeTask, 5, frame->ready_tick);
++    BoundFramesAhead(frame);
++    return frame;
++}
+ 
++void Presenter::BoundFramesAhead(const Frame* frame) {
+     // bbport: the GPU command thread runs at most BB_FRAMES_AHEAD (default 1) guest frames
+     // ahead of the GPU: it waits here for the frame that many flips back. When the GPU is the
+     // bottleneck it finishes frames at an even rate; without this bound the command thread ran
+@@ -567,12 +646,11 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
+             }
+         }
+     }
+-    return frame;
+ }
+ 
+ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
+     // Request a free presentation frame.
+-    Frame* frame = GetRenderFrame();
++    Frame* frame = GetRenderFrame(false, !present_thread); // DS3 port (0257): see GetRenderFrame
+ 
+     auto& scheduler = present_thread ? present_scheduler : draw_scheduler;
+     scheduler.EndRendering();
+@@ -769,6 +847,11 @@ bool Presenter::SubmitToSwapchain(const PresentSource& source) {
+     // skip frame because of slow swapchain recreation. If a frame skip occurs, we skip signal
+     // the frame's present fence and future GetRenderFrame() call will hang waiting for this frame.
+     PresentTrace("acquired");
++#ifdef __ANDROID__
++    if (direct.on) { // DS3 port (0257): DS3_DISPLAY_DIRECT leaves pre-rotated buffers to the presenter's pass
++        direct.rotation.store(swapchain.Rotation(), std::memory_order_relaxed);
++    }
++#endif
+     Frame* const frame = source.frame;
+     const vk::Fence done = frame ? frame->present_done : source.done;
+     if (done) { // bbport: a generated frame of chained frame generation has none (vk_lsfg.h)
+@@ -783,7 +866,7 @@ bool Presenter::SubmitToSwapchain(const PresentSource& source) {
+     const auto cmdbuf = scheduler.CommandBuffer();
+     if (frame) {
+         DumpFinalFrameIfDue(instance, scheduler, cmdbuf, frame->image, frame->width, frame->height,
+-                            swapchain.GetSurfaceFormat().format);
++                            FrameFormat()); // DS3 port (0257): the frames' format (the swapchain's when off)
+     }
+ 
+     if (EmulatorSettings.IsVkHostMarkersEnabled()) {
+@@ -1297,7 +1380,7 @@ bool Presenter::PresentWithLsfg(Frame* frame, u64 latency_id) {
+ #endif
+ 
+ 
+-Frame* Presenter::GetRenderFrame(bool capped) {
++Frame* Presenter::GetRenderFrame(bool capped, bool draw_side) {
+     // Wait for free presentation frames
+     Frame* frame;
+     {
+@@ -1336,14 +1419,375 @@ Frame* Presenter::GetRenderFrame(bool capped) {
+         }
+     }
+ 
++    const bool recreate = frame->width != expected_frame_width || frame->height != expected_frame_height ||
++                          frame->is_hdr != swapchain.GetHDR();
++    if (direct.on) {
++        // DS3 port (0257, DS3_DISPLAY_DIRECT): a display buffer's content still in this frame goes back into it
++        // first (not on the present thread: that content is lost).
++        std::scoped_lock lock{direct.mutex};
++        DirectRecycle(frame, draw_side);
++    }
++    if (recreate) {
++        RecreateFrame(frame, expected_frame_width, expected_frame_height);
++    }
++
++    return frame;
++}
++
++vk::Format Presenter::FrameFormat() const {
++    const vk::Format format = swapchain.GetSurfaceFormat().format;
++    // DS3 port (0257, DS3_DISPLAY_DIRECT=1; vk_ds3_display_direct.h): the frames hold the display buffer's bytes as
++    // they are, in DS3's channel order (its A8R8G8B8 buffer read as B8G8R8A8); the blits into the presentation
++    // buffer and the frame generation's convert.
++    if (direct.on && format == vk::Format::eR8G8B8A8Unorm) {
++        return vk::Format::eB8G8R8A8Unorm;
++    }
++    return format;
++}
++
++Frame* Presenter::DirectSpare() {
++    // DS3 port (0257): a frame the display pass drew into that was not shown (DirectAtFlip, Cancel). It never went
++    // to the free frames: its draw is draw scheduler work its present_done does not cover, and on the present
++    // thread a blank frame could be written before that. Here and in Take it is written next in the same queue.
++    Frame* frame = nullptr;
++    {
++        std::scoped_lock lock{direct.mutex};
++        if (direct.spares.empty()) {
++            return nullptr;
++        }
++        frame = direct.spares.back();
++        direct.spares.pop_back();
++        DirectRecycle(frame, true);
++    }
+     if (frame->width != expected_frame_width || frame->height != expected_frame_height ||
+         frame->is_hdr != swapchain.GetHDR()) {
+         RecreateFrame(frame, expected_frame_width, expected_frame_height);
+     }
+-
+     return frame;
+ }
+ 
++namespace {
++bool Bgra(vk::Format format) {
++    return format == vk::Format::eB8G8R8A8Unorm || format == vk::Format::eB8G8R8A8Srgb;
++}
++/// A format the display pass can draw through into a frame: the 32-bit RGBA8 class.
++bool Rgba8Class(vk::Format format) {
++    return format == vk::Format::eR8G8B8A8Unorm || format == vk::Format::eR8G8B8A8Srgb ||
++           format == vk::Format::eB8G8R8A8Unorm || format == vk::Format::eB8G8R8A8Srgb;
++}
++/// The video out format as the presenter reads an 8-bit sRGB buffer (GetFrameViewFormat), else undefined: the
++/// presenter's pass is an identity only for these (it decodes and encodes again).
++vk::Format DirectShownFormat(Libraries::VideoOut::PixelFormat format) {
++    switch (format) {
++    case Libraries::VideoOut::PixelFormat::A8B8G8R8Srgb:
++        return vk::Format::eR8G8B8A8Srgb;
++    case Libraries::VideoOut::PixelFormat::A8R8G8B8Srgb:
++        return vk::Format::eB8G8R8A8Srgb;
++    default:
++        return vk::Format::eUndefined;
++    }
++}
++} // namespace
++
++Ds3DisplayDirect::Reason Presenter::Take(VideoCore::ImageId id, VideoCore::Image& image, vk::Format view_format,
++                                         Target& target) {
++    // DS3 port (0257, DS3_DISPLAY_DIRECT; vk_ds3_display_direct.h): the rasterizer's thread, in the display pass's
++    // BeginRendering. Nothing here waits: the oldest free frame is taken only when its presentation is complete.
++    using Reason = Ds3DisplayDirect::Reason;
++    const VAddr address = image.info.guest_address;
++    Libraries::VideoOut::PixelFormat pixel_format{};
++    {
++        std::scoped_lock lock{direct.mutex};
++        if (direct.pending.frame) {
++            return Reason::Twice;
++        }
++        bool found = false;
++        for (auto it = direct.buffers.rbegin(); it != direct.buffers.rend(); ++it) {
++            if (it->first == address) {
++                pixel_format = it->second;
++                found = true;
++                break;
++            }
++        }
++        if (!found) {
++            return Reason::NotDisplayBuffer;
++        }
++    }
++    const vk::Format shown = DirectShownFormat(pixel_format);
++    if (shown == vk::Format::eUndefined || Bgra(shown) != Bgra(FrameFormat()) || !Rgba8Class(FrameFormat()) ||
++        !Rgba8Class(view_format) || pp_settings.gamma != 1.0f || pp_settings.hdr) {
++        return Reason::Format;
++    }
++    if (direct.rotation.load(std::memory_order_relaxed) != 0) {
++        return Reason::Rotation;
++    }
++    if (frames_cap.load(std::memory_order_relaxed) != 0) {
++        return Reason::FrameGen;
++    }
++    const u32 width = expected_frame_width, height = expected_frame_height;
++    if (image.info.size.width != width || image.info.size.height != height) {
++        return Reason::Size;
++    }
++    const vk::Device device = instance.GetDevice();
++    runtime.BeforeImageAccess(); // the texture binding helper reads ds3_direct_stale
++    // A frame not shown before (DirectSpare's), else the oldest free one if its presentation is complete.
++    Frame* frame = DirectSpare();
++    if (!frame) {
++        {
++            std::scoped_lock fl{free_mutex};
++            if (free_queue.empty() ||
++                device.getFenceStatus(free_queue.front()->present_done) != vk::Result::eSuccess) {
++                return Reason::NoFrame;
++            }
++            frame = free_queue.front();
++            free_queue.pop();
++        }
++        {
++            std::scoped_lock lock{direct.mutex};
++            DirectRecycle(frame, true);
++        }
++        if (frame->width != width || frame->height != height || frame->is_hdr != swapchain.GetHDR()) {
++            RecreateFrame(frame, width, height);
++        }
++    }
++    if (!frame->direct_view || frame->direct_view_format != view_format) {
++        if (const vk::ImageView old = frame->direct_view) {
++            draw_scheduler.DeferOperation([device, old] { device.destroyImageView(old); });
++        }
++        frame->direct_view = Check<"create direct frame view">(device.createImageView({
++            .image = frame->image,
++            .viewType = vk::ImageViewType::e2D,
++            .format = view_format,
++            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
++        }));
++        frame->direct_view_format = view_format;
++    }
++    {
++        std::scoped_lock lock{direct.mutex};
++        // The buffer's earlier holder is superseded (back if the draw is not recorded after all).
++        direct.superseded = {};
++        for (auto it = direct.held.begin(); it != direct.held.end(); ++it) {
++            if (it->image_uid == image.image_uid) {
++                direct.superseded = *it;
++                direct.held.erase(it);
++                break;
++            }
++        }
++        direct.pending = {.address = address,
++                          .image_id = id,
++                          .image_uid = image.image_uid,
++                          .frame = frame,
++                          .uses = frame->uses,
++                          .layout = vk::ImageLayout::eColorAttachmentOptimal,
++                          .was_stale = image.ds3_direct_stale};
++        image.ds3_direct_stale = true;
++    }
++    target = {.image = frame->image, .view = frame->direct_view};
++    return Reason::None;
++}
++
++void Presenter::Refuse(Ds3DisplayDirect::Reason why) {
++    std::scoped_lock lock{direct.mutex};
++    direct.note = why;
++}
++
++void Presenter::Cancel() {
++    std::scoped_lock lock{direct.mutex};
++    if (!direct.pending.frame) {
++        return;
++    }
++    if (auto* image = texture_cache.TryGetImage(direct.pending.image_id, direct.pending.image_uid)) {
++        image->ds3_direct_stale = direct.pending.was_stale;
++    }
++    if (direct.superseded.frame) {
++        direct.held.push_back(direct.superseded);
++    }
++    direct.superseded = {};
++    direct.spares.push_back(std::exchange(direct.pending, {}).frame); // its barrier is recorded (DirectSpare)
++    direct.note = Ds3DisplayDirect::Reason::Skipped;
++}
++
++void Presenter::DirectStaleHook(void* context, VideoCore::Image& image) {
++    // DS3 port (0257): Runtime::Transit, on the thread recording the access, before its barrier.
++    auto& self = *static_cast<Presenter*>(context);
++    std::scoped_lock lock{self.direct.mutex};
++    auto& pending = self.direct.pending;
++    if (pending.frame && pending.image_uid == image.image_uid && !pending.repaired) {
++        self.DirectRepair(pending, Ds3DisplayDirect::Copy::ReadAgain);
++        pending.repaired = true; // its flip goes through the presenter's pass
++        self.direct.superseded = {};
++        return;
++    }
++    auto& held = self.direct.held;
++    for (auto it = held.begin(); it != held.end(); ++it) {
++        if (it->image_uid == image.image_uid) {
++            self.DirectRepair(*it, Ds3DisplayDirect::Copy::ReadAgain);
++            held.erase(it);
++            return;
++        }
++    }
++    // No frame holds it any more: its frame was taken on the present thread (counted lost there).
++    image.ds3_direct_stale = false;
++}
++
++void Presenter::DirectRecycle(Frame* frame, bool can_copy) {
++    // DS3 port (0257): direct.mutex held. A frame taken again: the content it still holds goes back first.
++    auto& held = direct.held;
++    for (auto it = held.begin(); it != held.end();) {
++        if (it->frame != frame) {
++            ++it;
++            continue;
++        }
++        if (it->uses == frame->uses) {
++            if (can_copy) {
++                DirectRepair(*it, Ds3DisplayDirect::Copy::Taken);
++            } else {
++                // The present thread (no draw scheduler, no texture cache here): the content is lost; the
++                // buffer's next Transit finds no holder and leaves it as it is.
++                ++direct.lost;
++            }
++        }
++        it = held.erase(it);
++    }
++    ++frame->uses;
++}
++
++void Presenter::DirectRepair(DirectHolder& holder, Ds3DisplayDirect::Copy why) {
++    // DS3 port (0257): direct.mutex held; where the draw scheduler records (the rasterizer's threads, PrepareFrame).
++    VideoCore::Image* image = texture_cache.TryGetImage(holder.image_id, holder.image_uid);
++    if (!image || !image->ds3_direct_stale) {
++        return; // gone, or written whole since
++    }
++    image->ds3_direct_stale = false; // before its Transit below (no second call)
++    if (holder.frame->uses != holder.uses) {
++        ++direct.lost; // the frame was taken again meanwhile (cannot happen here)
++        return;
++    }
++    runtime.Transit(image, vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eCopy,
++                    vk::AccessFlagBits2::eTransferWrite);
++    runtime.FlushBarriers();
++    draw_scheduler.EndRendering();
++    const u32 width = std::min(holder.frame->width, image->info.size.width);
++    const u32 height = std::min(holder.frame->height, image->info.size.height);
++    draw_scheduler.Record([src = holder.frame->image, layout = holder.layout, dst = image->GetImage(), width,
++                           height](vk::CommandBuffer cmdbuf) {
++        const vk::ImageMemoryBarrier2 to_copy{
++            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
++            .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
++            .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
++            .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
++            .oldLayout = layout,
++            .newLayout = vk::ImageLayout::eGeneral,
++            .image = src,
++            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
++        };
++        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_copy});
++        // The same bytes: the frame was drawn through a view in the buffer's own format (vkCmdCopyImage between
++        // the RGBA8 formats copies them as they are).
++        const vk::ImageCopy region{
++            .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
++            .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
++            .extent = {width, height, 1},
++        };
++        cmdbuf.copyImage(src, vk::ImageLayout::eGeneral, dst, vk::ImageLayout::eTransferDstOptimal, region);
++        // Whatever writes the frame next (the next display pass, the post process) waits for this read.
++        const vk::MemoryBarrier2 read_done{
++            .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
++            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
++        };
++        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &read_done});
++    });
++    holder.layout = vk::ImageLayout::eGeneral;
++    ++direct.copies[size_t(why)];
++}
++
++Frame* Presenter::DirectAtFlip(VAddr address, const Libraries::VideoOut::BufferAttributeGroup& attribute,
++                               bool upscaled, bool& dump_known, bool& dump_due) {
++    // DS3 port (0257, DS3_DISPLAY_DIRECT; vk_ds3_display_direct.h): PrepareFrame, the GPU command thread (the
++    // rasterizer's threads are idle: flips run as commands after a drain).
++    using Reason = Ds3DisplayDirect::Reason;
++    Frame* shown = nullptr;
++    std::scoped_lock lock{direct.mutex};
++    DirectHolder pending = std::exchange(direct.pending, {});
++    direct.superseded = {}; // the pending frame holds newer content, or was copied back
++    Reason outcome = std::exchange(direct.note, Reason::None);
++    const vk::Format view = DirectShownFormat(attribute.attrib.pixel_format);
++    if (!pending.frame) {
++        outcome = outcome != Reason::None ? outcome : Reason::NoDisplayPass;
++    } else if (pending.repaired) {
++        outcome = Reason::ReadAgain;
++    } else if (pending.address != address) {
++        outcome = Reason::OtherBuffer;
++    } else if (upscaled) {
++        outcome = Reason::Upscaler;
++    } else if (view == vk::Format::eUndefined || Bgra(view) != Bgra(FrameFormat()) || pp_settings.gamma != 1.0f ||
++               pp_settings.hdr) {
++        outcome = Reason::Format;
++    } else if (pending.frame->width != attribute.attrib.width ||
++               pending.frame->height != attribute.attrib.height) {
++        outcome = Reason::Size;
++    } else {
++        dump_known = true;
++        dump_due = rasterizer->GetUpscaler().PresentDumpDue();
++        outcome = dump_due ? Reason::Capture : Reason::None;
++    }
++    if (pending.frame) {
++        if (outcome == Reason::None) {
++            shown = pending.frame;
++            pending.layout = vk::ImageLayout::eGeneral; // PrepareFrame's barrier, next
++            pending.was_stale = pending.repaired = false;
++            direct.held.push_back(pending);
++            if (!direct.told_first) {
++                direct.told_first = true;
++                std::printf("Display direct: first frame drawn straight: display buffer %#llx %ux%u (shown as %s), "
++                            "drawn through %s into a %s frame\n",
++                            static_cast<unsigned long long>(address), attribute.attrib.width,
++                            attribute.attrib.height, vk::to_string(view).c_str(),
++                            vk::to_string(pending.frame->direct_view_format).c_str(),
++                            vk::to_string(FrameFormat()).c_str());
++            }
++        } else {
++            if (!pending.repaired) {
++                DirectRepair(pending, Ds3DisplayDirect::Copy::NotShown);
++            }
++            direct.spares.push_back(pending.frame); // this flip's post process draws into it (DirectSpare)
++        }
++    }
++    ++direct.outcomes[size_t(outcome)];
++    const auto now = std::chrono::steady_clock::now();
++    if (direct.window == std::chrono::steady_clock::time_point{}) {
++        direct.window = now;
++    } else if (now - direct.window >= std::chrono::seconds(5)) {
++        const double seconds = std::chrono::duration<double>(now - direct.window).count();
++        u64 flips = 0;
++        for (const u64 n : direct.outcomes) {
++            flips += n;
++        }
++        const u64 straight = direct.outcomes[size_t(Reason::None)];
++        std::string reasons;
++        for (size_t r = 1; r < direct.outcomes.size(); ++r) {
++            reasons += std::string{r > 1 ? ", " : ""} + Ds3DisplayDirect::ReasonName(Reason(r)) + " " +
++                       std::to_string(direct.outcomes[r]);
++        }
++        const auto& c = direct.copies;
++        std::printf("Display direct: %.1f s, %llu flips: %llu drawn straight, %llu through the presenter's pass (%s); "
++                    "copied back to the display buffer: read again %llu, frame taken again %llu, not shown %llu; "
++                    "lost %llu\n",
++                    seconds, static_cast<unsigned long long>(flips), static_cast<unsigned long long>(straight),
++                    static_cast<unsigned long long>(flips - straight), reasons.c_str(),
++                    static_cast<unsigned long long>(c[size_t(Ds3DisplayDirect::Copy::ReadAgain)]),
++                    static_cast<unsigned long long>(c[size_t(Ds3DisplayDirect::Copy::Taken)]),
++                    static_cast<unsigned long long>(c[size_t(Ds3DisplayDirect::Copy::NotShown)]),
++                    static_cast<unsigned long long>(direct.lost));
++        std::fflush(stdout);
++        direct.outcomes = {};
++        direct.copies = {};
++        direct.lost = 0;
++        direct.window = now;
++    }
++    return shown;
++}
++
+ void Presenter::SetExpectedGameSize(s32 width, s32 height) {
+     if (width <= 0 || height <= 0) {
+         return; // minimised: keep the last size (a 0x0 frame image cannot be made, issue #31)
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h
+index 134e8c0..8eb7183 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h
+@@ -3,8 +3,11 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <atomic>
+ #include <deque>
++#include <utility>
++#include <vector>
+ 
+ #include <chrono>
+ #include <condition_variable>
+@@ -13,6 +16,7 @@
+ #include "core/libraries/videoout/buffer.h"
+ #include "video_core/renderer_vulkan/host_passes/fsr_pass.h"
+ #include "video_core/renderer_vulkan/host_passes/pp_pass.h"
++#include "video_core/renderer_vulkan/vk_ds3_display_direct.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #ifdef __ANDROID__
+ #include "video_core/renderer_vulkan/vk_ds3_prerotate.h"
+@@ -45,6 +49,12 @@ struct Frame {
+     bool is_hdr{false};
+     u8 id{};
+     u64 latency_id{}; ///< bbport: BB_LSFG_LATENCY record of the game frame (vk_frame_latency.h), 0: none
++    /// DS3 port (0257, DS3_DISPLAY_DIRECT): a view of the image in the display pass's target format (it draws
++    /// into it), and how often the frame was taken (a frame holding a display buffer's content holds it until
++    /// it is taken again).
++    vk::ImageView direct_view{};
++    vk::Format direct_view_format{};
++    u32 uses{};
+ };
+ 
+ enum SchedulerType {
+@@ -55,7 +65,7 @@ enum SchedulerType {
+ 
+ class Rasterizer;
+ 
+-class Presenter {
++class Presenter final : public Ds3DisplayDirect::Host {
+ public:
+     Presenter(Frontend::WindowSDL& window, AmdGpu::Liverpool* liverpool);
+     ~Presenter();
+@@ -91,6 +101,10 @@ public:
+     VideoCore::Image& RegisterVideoOutSurface(
+         const Libraries::VideoOut::BufferAttributeGroup& attribute, VAddr cpu_address) {
+         vo_buffers_addr.emplace_back(cpu_address);
++        if (direct.on) { // DS3 port (0257): the buffer's pixel format, for DS3_DISPLAY_DIRECT
++            std::scoped_lock lock{direct.mutex};
++            direct.buffers.emplace_back(cpu_address, attribute.attrib.pixel_format);
++        }
+         auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
+         const auto image_id = texture_cache.FindImage(desc);
+         auto& image = texture_cache.GetImage(image_id);
+@@ -117,6 +131,12 @@ public:
+         return frame;
+     }
+ 
++    /// DS3 port (0257, DS3_DISPLAY_DIRECT=1; vk_ds3_display_direct.h): the rasterizer's display pass.
++    Ds3DisplayDirect::Reason Take(VideoCore::ImageId id, VideoCore::Image& image, vk::Format view_format,
++                                  Target& target) override;
++    void Refuse(Ds3DisplayDirect::Reason why) override;
++    void Cancel() override;
++
+ private:
+     /// What a presentation submission blits into the swapchain image: a game frame (`frame`: waits
+     /// for its rendering, signals its present_done), or a generated frame (`external`: an
+@@ -159,13 +179,46 @@ private:
+     void RecordPrerotated(vk::CommandBuffer cmdbuf, const PresentSource& source, u32 rotation);
+ #endif
+     /// `capped`: a game frame (PrepareFrame, the GPU command thread): with frame generation on it also
+-    /// waits while frames_cap frames are out (taken, not yet presented).
+-    Frame* GetRenderFrame(bool capped = false);
++    /// waits while frames_cap frames are out (taken, not yet presented). `draw_side`: called where the
++    /// draw scheduler records (not the present thread): DS3_DISPLAY_DIRECT may copy back there.
++    Frame* GetRenderFrame(bool capped = false, bool draw_side = true);
+ 
+     void RecreateFrame(Frame* frame, u32 width, u32 height);
+ 
+     void SetExpectedGameSize(s32 width, s32 height);
+ 
++    /// bbport: the GPU command thread runs at most BB_FRAMES_AHEAD guest frames ahead (PrepareFrame).
++    void BoundFramesAhead(const Frame* frame);
++
++    /// DS3 port (0257): the presentation frames' format: the swapchain's, or with DS3_DISPLAY_DIRECT=1 its
++    /// B8G8R8A8 twin (the frames hold DS3's display buffer bytes as they are; the blit converts).
++    vk::Format FrameFormat() const;
++
++    /// DS3 port (0257, DS3_DISPLAY_DIRECT; vk_ds3_display_direct.h): a display buffer whose content is in a
++    /// presentation frame, and that frame.
++    struct DirectHolder {
++        VAddr address{};
++        VideoCore::ImageId image_id{};
++        u64 image_uid{};
++        Frame* frame{};   ///< null: none
++        u32 uses{};       ///< frame->uses when it took the content (another value: taken again since)
++        vk::ImageLayout layout{vk::ImageLayout::eColorAttachmentOptimal}; ///< the frame's layout now
++        bool was_stale{}; ///< (pending) the buffer's content was in another frame already
++        bool repaired{};  ///< (pending) copied back before its flip
++    };
++    /// PrepareFrame: the frame the display pass drew into, when it is shown as it is; else null (the pending
++    /// frame, if any, copied back and freed). `dump_due`: a present dump this flip (asked once here).
++    Frame* DirectAtFlip(VAddr address, const Libraries::VideoOut::BufferAttributeGroup& attribute, bool upscaled,
++                        bool& dump_known, bool& dump_due);
++    /// The frame's content back into its display buffer (draw scheduler; direct.mutex held).
++    void DirectRepair(DirectHolder& holder, Ds3DisplayDirect::Copy why);
++    /// Runtime::Transit's hook: `image` is read or written while its content is in a frame.
++    static void DirectStaleHook(void* context, VideoCore::Image& image);
++    /// A frame taken again (GetRenderFrame, Take): what it held goes back first (direct.mutex held).
++    void DirectRecycle(Frame* frame, bool can_copy);
++    /// A frame the display pass drew into but that was not shown (made again when the size changed), or null.
++    Frame* DirectSpare();
++
+ private:
+     float expected_ratio{1920.0 / 1080.0f};
+     u32 expected_frame_width{1920};
+@@ -209,6 +262,25 @@ private:
+     /// bbport: with Lossless Scaling frame generation, the most game frames out at once (taken by
+     /// PrepareFrame, not yet presented); 0: no bound but the pool (BB_LSFG_FRAMES, Lsfg::FramesCap).
+     std::atomic<u32> frames_cap{0};
++    /// DS3 port (0257): DS3_DISPLAY_DIRECT=1 (vk_ds3_display_direct.h). The holders are touched where the
++    /// draw scheduler records (the rasterizer's threads, PrepareFrame); never with free_mutex held.
++    struct {
++        const bool on = Ds3DisplayDirect::On();
++        std::mutex mutex;
++        std::vector<std::pair<VAddr, Libraries::VideoOut::PixelFormat>> buffers; ///< registered display buffers
++        DirectHolder pending{};    ///< the display pass of the frame being drawn (Take), until its flip
++        DirectHolder superseded{}; ///< the holder of the same buffer before it (back on a Cancel)
++        std::vector<DirectHolder> held; ///< flipped frames still holding their buffer's content
++        std::vector<Frame*> spares;     ///< drawn into, not shown: the next PrepareFrame or Take uses them
++        Ds3DisplayDirect::Reason note{}; ///< the display pass's refusal since the last flip
++        std::atomic<u32> rotation{0};    ///< the presentation buffers' pre-rotation (present thread)
++        // The count line, every 5 s.
++        std::array<u64, size_t(Ds3DisplayDirect::Reason::Count)> outcomes{};
++        std::array<u64, size_t(Ds3DisplayDirect::Copy::Count)> copies{};
++        u64 lost = 0; ///< content no copy could bring back (its frame was taken on the present thread or made again)
++        std::chrono::steady_clock::time_point window{};
++        bool told_first = false;
++    } direct;
+ #ifdef __ANDROID__
+     /// DS3 port (0249): the pre-rotation draw, made with the first pre-rotated frame (none while
+     /// BB_PRESENT_PREROTATE is off). Last: destroyed first, after the destructor's Finish().
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 594c72c..973f4b7 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -3376,7 +3376,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     if (!bound) {
+         return;
+     }
++    ds3_direct_allowed = ds3_direct_host != nullptr; // DS3 port (0257): DS3_DISPLAY_DIRECT, direct draws only
+     const auto state = BeginRendering(pipeline);
++    ds3_direct_allowed = false;
+     Ds3NoteDraw(pipeline, state, ds3_view_draw, false); // DS3 port: the view stretch
+     // DS3 port (DS3_SKIP_EMPTY_PASS): a draw without effect is not recorded (below), and it begins
+     // no render pass either: an open one stays open. The rest of it is kept (its bindings and
+@@ -3638,6 +3640,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+         }
+     }
+     UpdateDynamicState(pipeline, is_indexed);
++    if (ds3_direct_armed && no_pass) [[unlikely]] {
++        // DS3 port (0257): the display pass is not recorded: its presentation frame back (DS3_DISPLAY_DIRECT).
++        ds3_direct_host->Cancel();
++        ds3_direct_armed = false;
++    }
+     if (no_pass) {
+         if (!measure_skip && !cull.skip && !depth1080_skip) {
+             ++pass_counts.empty_skipped;
+@@ -5188,8 +5195,10 @@ bool Rasterizer::TexturesBindableOnHelper(const Shader::Info& stage,
+             image_id = depth_image_id;
+             image = &texture_cache.GetImage(image_id);
+         }
++        // DS3 port (0257): a display buffer whose content is in a presentation frame is copied back by its
++        // Transit (DS3_DISPLAY_DIRECT): on this thread only.
+         if (image->binding.needs_rebind || !texture_cache.IsUpToDate(image_id) ||
+-            scene_targets->Tracks(image->image_uid) ||
++            scene_targets->Tracks(image->image_uid) || image->ds3_direct_stale ||
+             (upscaler->Enabled() && upscaler->RedirectsSampled(image_id))) {
+             return false;
+         }
+@@ -7145,6 +7154,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
+ 
+ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+     BB_SECTION(BeginRendering);
++    ds3_direct_armed = false; // DS3 port (0257): BeginRenderingFull sets it
+     // bbport: RenderStateMemo (see BeginMemo).
+     const bool memo_on = !BbToggle::Disabled(BbToggle::RenderStateMemo) && !FrameCapture::Active();
+     if (BbStats::enabled && ((begin_memo_hits + begin_memo_misses) & 0x3FFFF) == 0x3FFFF) {
+@@ -7193,7 +7203,8 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+     begin_memo.valid = false;
+     RenderState state = BeginRenderingFull(pipeline);
+     pass_extent = {state.width, state.height};
+-    if (memo_on && !attachment_feedback_loop) {
++    // DS3 port (0257): a pass into a presentation frame is never reused (DS3_DISPLAY_DIRECT).
++    if (memo_on && !attachment_feedback_loop && !ds3_direct_armed) {
+         // (is_clear of the depth attachment shares its bytes with has_depth.)
+         bool clears = state.depth_stencil_attachment.depth_clear ||
+                       state.depth_stencil_attachment.stencil_clear;
+@@ -7287,6 +7298,10 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
+     state.height = instance.GetMaxFramebufferHeight();
+     state.num_layers = std::numeric_limits<u16>::max();
+     state.num_color_attachments = std::bit_width(key.mrt_mask);
++    // DS3 port (0257, DS3_DISPLAY_DIRECT=1): the game's display pass (ps e87c9e42), in a direct draw.
++    const auto* ds3_fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++    const bool ds3_display_pass = ds3_direct_allowed && ds3_direct_host && ds3_fs &&
++                                  ds3_fs->pgm_hash == Ds3DisplayDirect::DisplayPs;
+     for (auto cb = 0u; cb < state.num_color_attachments; ++cb) {
+         auto& [image_id, desc] = cb_descs[cb];
+         if (!image_id) {
+@@ -7309,8 +7324,42 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
+         const bool is_clear = texture_cache.IsMetaCleared(col_buf.CmaskAddress(), slice);
+         texture_cache.TouchMeta(col_buf.CmaskAddress(), slice, false);
+ 
++        // DS3 port (0257, DS3_DISPLAY_DIRECT=1; vk_ds3_display_direct.h): the game's display pass draws straight
++        // into a presentation frame when the presenter's pass would copy it unchanged. The display buffer is not
++        // touched then: its content is in the frame (until the frame is shown, or the buffer is read again).
++        Ds3DisplayDirect::Host::Target direct_target{};
++        bool direct = false;
++        if (cb == 0 && ds3_display_pass) {
++            using Reason = Ds3DisplayDirect::Reason;
++            Reason why = upscaler->Enabled() && upscaler->RedirectsColor(image_id)
++                             ? Reason::Upscaler
++                         : reduced ? Reason::Shape
++                                   : Ds3DirectShape(pipeline, *image, image_view.info, is_clear);
++            if (why == Reason::None) {
++                why = ds3_direct_host->Take(image_id, *image, image_view.info.format, direct_target);
++            }
++            direct = why == Reason::None;
++            if (!direct) {
++                ds3_direct_host->Refuse(why);
++            }
++        }
++
+         if (reduced) {
+             // The native image is resolved lazily when a shader/copy actually reads it.
++        } else if (direct) {
++            // DS3 port (0257): the frame from Undefined (nothing of it is kept) to a colour attachment.
++            runtime.AddImageBarrier(vk::ImageMemoryBarrier2{
++                .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
++                .srcAccessMask = vk::AccessFlagBits2::eNone,
++                .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
++                .dstAccessMask =
++                    vk::AccessFlagBits2::eColorAttachmentWrite | vk::AccessFlagBits2::eColorAttachmentRead,
++                .oldLayout = vk::ImageLayout::eUndefined,
++                .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
++                .image = direct_target.image,
++                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
++            });
++            needs_barrier = true;
+         } else if (image->binding.is_bound) {
+             ASSERT_MSG(!image->binding.force_general,
+                        "Having image both as storage and render target is unsupported");
+@@ -7339,8 +7388,9 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
+         const auto clear_value =
+             is_clear ? LiverpoolToVK::ColorBufferClearValue(col_buf) : vk::ClearValue{};
+         auto& attachment = state.color_attachments[cb];
+-        attachment.image_view = *image_view.image_view;
+-        attachment.image_layout = image->backing->state.layout;
++        attachment.image_view = direct ? direct_target.view : *image_view.image_view;
++        attachment.image_layout =
++            direct ? vk::ImageLayout::eColorAttachmentOptimal : image->backing->state.layout;
+         attachment.clear_value = clear_value.color.uint32;
+         attachment.is_clear = is_clear;
+ 
+@@ -7355,6 +7405,19 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
+         image->NoteGpuWritten(); // bbport BB_UMA
+         if (cb == 0 && upscaler->Enabled()) {
+             color_redirected = upscaler->RedirectColor(image_id, desc.view_info, redirect);
++            if (color_redirected && direct) [[unlikely]] {
++                // DS3 port (0257): RedirectsColor said no: the frame back, the display buffer as before.
++                ds3_direct_host->Cancel();
++                ds3_direct_host->Refuse(Ds3DisplayDirect::Reason::Upscaler);
++                direct = false;
++                needs_barrier |= runtime.Transit(image, vk::ImageLayout::eColorAttachmentOptimal,
++                                                 vk::PipelineStageFlagBits2::eColorAttachmentOutput,
++                                                 vk::AccessFlagBits2::eColorAttachmentWrite |
++                                                     vk::AccessFlagBits2::eColorAttachmentRead,
++                                                 desc.view_info.range);
++                attachment.image_view = *image_view.image_view;
++                attachment.image_layout = image->backing->state.layout;
++            }
+             if (color_redirected) {
+                 guest_extent = {image->info.size.width, image->info.size.height};
+                 original_color = {attachment.image_view, attachment.image_layout};
+@@ -7362,6 +7425,9 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
+                 attachment.image_layout = redirect.layout;
+             }
+         }
++        if (cb == 0) {
++            ds3_direct_armed = direct; // DS3 port (0257)
++        }
+     }
+     for (u32 cb = state.num_color_attachments; cb < state.color_attachments.size(); ++cb) {
+         state.color_attachments[cb] = {};
+@@ -8550,6 +8616,54 @@ static std::string Ds3Depth1080Image(const VideoCore::Image& image) {
+     return text;
+ }
+ 
++Ds3DisplayDirect::Reason Rasterizer::Ds3DirectShape(const GraphicsPipeline* pipeline, const VideoCore::Image& image,
++                                                    const VideoCore::ImageViewInfo& view, bool is_clear) const {
++    // DS3 port (0257, DS3_DISPLAY_DIRECT; vk_ds3_display_direct.h): the presentation frame starts undefined, so the
++    // pass must give every pixel of the target its value without reading it: one target and nothing else, no
++    // blending, logic op or discard, red, green and blue written, a full-screen primitive (or a clear first).
++    using Reason = Ds3DisplayDirect::Reason;
++    if (FrameCapture::Active()) {
++        return Reason::Capture;
++    }
++    const auto& key = pipeline->GetGraphicsKey();
++    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++    using Bits = vk::ColorComponentFlagBits;
++    const vk::ColorComponentFlags rgb = Bits::eR | Bits::eG | Bits::eB;
++    if (key.mrt_mask != 1 || db_desc.first || key.num_samples > 1 || image.info.num_samples > 1 ||
++        image.binding.is_bound || image.binding.needs_rebind || view.range.base.level != 0 ||
++        view.range.base.layer != 0 || key.blend_controls[0].enable ||
++        key.logic_op != AmdGpu::ColorControl::LogicOp::Copy || (key.write_masks[0] & rgb) != rgb || !ps ||
++        ps->has_discard) {
++        return Reason::Shape;
++    }
++    if (is_clear) {
++        return Reason::None; // the pass clears it whole first
++    }
++    const auto& regs = Regs();
++    using AmdGpu::PrimitiveType;
++    const auto prim = regs.primitive_type;
++    if ((prim != PrimitiveType::RectList && prim != PrimitiveType::TriangleList &&
++         prim != PrimitiveType::TriangleStrip && prim != PrimitiveType::TriangleFan &&
++         prim != PrimitiveType::QuadList) ||
++        regs.num_indices < 3 || regs.num_indices > 6 || regs.num_instances.NumInstances() != 1 ||
++        regs.polygon_control.cull_front || regs.polygon_control.cull_back) {
++        return Reason::Shape;
++    }
++    const s32 width = s32(image.info.size.width), height = s32(image.info.size.height);
++    const auto scissor = CombinedScissor(regs);
++    if (scissor[0] > 0 || scissor[1] > 0 || scissor[2] < width || scissor[3] < height) {
++        return Reason::Shape;
++    }
++    if (!regs.IsClipDisabled()) {
++        std::array<float, 4> vp{};
++        if (!ViewportRect(regs, vp) || vp[0] > 0.0f || vp[1] > 0.0f || vp[0] + vp[2] < float(width) ||
++            vp[1] + vp[3] < float(height)) {
++            return Reason::Shape;
++        }
++    }
++    return Reason::None;
++}
++
+ u8 Rasterizer::Ds3Depth1080Draw(const GraphicsPipeline* pipeline, const RenderState& state, bool indirect) {
+     const auto& config = Ds3Depth1080::Get();
+     if (!config.Any()) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 44af303..18a7c14 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -18,6 +18,7 @@
+ #include "video_core/renderer_vulkan/vk_camera_motion.h"
+ #include "video_core/renderer_vulkan/vk_constant_ring.h"
+ #include "video_core/renderer_vulkan/vk_cull_bounds.h"
++#include "video_core/renderer_vulkan/vk_ds3_display_direct.h"
+ #include "video_core/renderer_vulkan/vk_scene_resolution.h"
+ #include "video_core/renderer_vulkan/vk_object_motion.h"
+ #include "video_core/renderer_vulkan/vk_draw_pipe.h"
+@@ -286,6 +287,12 @@ public:
+     /// begins (DS3_VIEW_STRETCH, vk_rasterizer.cpp).
+     void Ds3ViewFrameEnd(VAddr presented);
+ 
++    /// DS3 port (0257, DS3_DISPLAY_DIRECT=1; vk_ds3_display_direct.h): the presenter, which gives the display
++    /// pass a presentation frame to draw into (null: off).
++    void SetDisplayDirectHost(Ds3DisplayDirect::Host* host) {
++        ds3_direct_host = host;
++    }
++
+     PipelineCache& GetPipelineCache() {
+         return pipeline_cache;
+     }
+@@ -308,6 +315,13 @@ private:
+     void PrepareRenderState(const GraphicsPipeline* pipeline);
+     RenderState BeginRendering(const GraphicsPipeline* pipeline);
+     RenderState BeginRenderingFull(const GraphicsPipeline* pipeline);
++    /// DS3 port (0257, DS3_DISPLAY_DIRECT): whether the display pass's draw into `image` is a plain overwrite of
++    /// all of it (one target, no blending, logic op or discard, full coverage), else why not.
++    Ds3DisplayDirect::Reason Ds3DirectShape(const GraphicsPipeline* pipeline, const VideoCore::Image& image,
++                                            const VideoCore::ImageViewInfo& view, bool is_clear) const;
++    Ds3DisplayDirect::Host* ds3_direct_host = nullptr; ///< DS3 port (0257): SetDisplayDirectHost
++    bool ds3_direct_allowed = false; ///< DS3 port (0257): BeginRendering of a direct draw (DrawRecord)
++    bool ds3_direct_armed = false;   ///< DS3 port (0257): this draw's pass draws into a presentation frame
+     /// bbport: a draw continuing the open render pass with the same inputs gets the same render
+     /// state (RenderStateMemo); nothing can have broken the pass in between (barriers, copies and
+     /// dispatches end it).
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+index 967de9c..93b5ac8 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+@@ -309,6 +309,10 @@ bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
+                       vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access,
+                       std::optional<VideoCore::SubresourceRange> subres_range) {
+     BeforeImageAccess();
++    // DS3 port (0257, DS3_DISPLAY_DIRECT): its content is in a presentation frame: copied back first.
++    if (image->ds3_direct_stale && stale_image_hook) [[unlikely]] {
++        stale_image_hook(stale_image_context, *image);
++    }
+     if (scene_targets) scene_targets->NativeAccess(*image, dst_access);
+     const size_t prev_num_barriers = static_cast<size_t>(image_barriers.size());
+     image->GetBarriers(image_barriers, dst_layout, dst_access, dst_stage, subres_range);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h
+index e0ebe1c..37478c3 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h
+@@ -144,9 +144,24 @@ public:
+         }
+     }
+ 
++    /// DS3 port (0257, DS3_DISPLAY_DIRECT; vk_ds3_display_direct.h): Transit calls it first for an image whose
++    /// content is in a presentation frame (Image::ds3_direct_stale): the presenter copies it back.
++    void SetStaleImageHook(void (*hook)(void*, VideoCore::Image&), void* context) {
++        stale_image_hook = hook;
++        stale_image_context = context;
++    }
++    /// DS3 port (0257): a barrier of an image the texture cache does not track (a presentation frame the display
++    /// pass draws into), recorded with the next FlushBarriers.
++    void AddImageBarrier(const vk::ImageMemoryBarrier2& barrier) {
++        BeforeImageAccess();
++        image_barriers.push_back(barrier);
++    }
++
+ private:
+     void (*image_access_hook)(void*) = nullptr;
+     void* image_access_context = nullptr;
++    void (*stale_image_hook)(void*, VideoCore::Image&) = nullptr; ///< DS3 port (0257)
++    void* stale_image_context = nullptr;
+     const Instance& instance;
+     Scheduler& scheduler;
+     std::unique_ptr<VideoCore::BlitHelper> blit_helper;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.h b/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.h
+index d291848..27a7998 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.h
+@@ -119,6 +119,11 @@ public:
+     bool RedirectColor(VideoCore::ImageId color, const VideoCore::ImageViewInfo& view,
+                        Target& target);
+     bool RedirectDepth(VideoCore::ImageId depth, Target& target);
++    /// DS3 port (0257, DS3_DISPLAY_DIRECT): whether RedirectColor may draw `color` elsewhere (no state changes;
++    /// true for any display buffer while an upscaled frame's display pass is due).
++    [[nodiscard]] bool RedirectsColor(VideoCore::ImageId color) const noexcept {
++        return (ui_phase && color == ui_color) || display_redirect;
++    }
+     /// A sampled image replaced by the upscaled frame (the display pass).
+     bool RedirectSampled(VideoCore::ImageId image, const VideoCore::ImageViewInfo& info,
+                          vk::ImageView& view, vk::ImageLayout& layout);
+diff --git a/gpu/shadps4/video_core/texture_cache/image.h b/gpu/shadps4/video_core/texture_cache/image.h
+index a14f002..064d278 100644
+--- a/gpu/shadps4/video_core/texture_cache/image.h
++++ b/gpu/shadps4/video_core/texture_cache/image.h
+@@ -182,6 +182,9 @@ public:
+         u32 vo_surface : 1;
+     } usage{};
+     bool scene_proxy = false; ///< bbport: SceneTargets holds a reduced-size proxy of it
++    /// DS3 port (0257, DS3_DISPLAY_DIRECT): its content is in a presentation frame, not in it
++    /// (Runtime::Transit copies it back first; vk_ds3_display_direct.h).
++    bool ds3_direct_stale = false;
+     VAddr track_addr = 0;
+     VAddr track_addr_end = 0;
+     VAddr guest_begin = 0; ///< info.guest_address

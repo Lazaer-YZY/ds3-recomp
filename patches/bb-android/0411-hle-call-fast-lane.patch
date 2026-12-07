@@ -1,0 +1,123 @@
+bb-android 0411: BB_HLE_FAST, the HLE call path fast lane (issue #24; docs/perf/lanes/game-code.md item 2). Off by default.
+
+An import's PLT stub is a unit (all 758 of DS3's are, in aot_ds3_o2_pgo): unit entry check, load of its GOT slot into rip,
+tail call of bbr_dispatch_tail. The dispatcher then sees the host function's stub (outside the image) and goes Slow ->
+Current (TLS) -> the BB_GUEST_PROF test -> StubFunction (two divisions by the run-time stride) -> HostCall (the trace, stats
+and sampler bookkeeping, three accesses of the thread-local guest rsp note) -> CallHostFn -> bbcpu_host_call.
+With BB_HLE_FAST=1, bbr_dispatch and bbr_dispatch_tail check the stub region themselves (on the out-of-image branch only)
+and tail-call HostCallFast: the return address, CallHostFn, rsp += 8, rip = return address. Exact: nothing is cached (the
+PLT unit reads its GOT slot on every call, the stub table is read as StubFunction reads it), and the guest rsp note is only
+ever read to be put back. Not with BB_AOT_TRACE or BB_GUEST_PROF (their bookkeeping is in Slow/HostCall); with
+BB_AOT_STATS the lane runs HostCall and the stats line counts the calls of each lane. The in-image dispatch code is the
+same instructions as before; when off, the out-of-image branch costs one load and test of the flag (and Slow one BB_AOT_STATS test).
+The lighter integer-only thunk (backlog row b) is not part of it: host functions are bound by name to a bare void*
+(src/probe.c runtime_resolve -> guest_cpu_host_function), so there is no signature to know an import takes no vector
+arguments and returns none.
+- BB_HLE_FAST: unset or anything but 1 = off (as before 0411); 1 = on. One start line says which.
+- Needs 0405-0409 (applies after 0410). Runtime only (libbbcpu.so), no AOT rebuild.
+
+diff --git a/cpu/guest_cpu_aot.cpp b/cpu/guest_cpu_aot.cpp
+--- a/cpu/guest_cpu_aot.cpp
++++ b/cpu/guest_cpu_aot.cpp
+@@ -135,6 +135,10 @@ struct Engine {
+     size_t stub_bytes = 0;
+     size_t stub_stride = 16;
+     void* const* stub_fns = nullptr;
++    // BB_HLE_FAST=1 (0411, issue #24): bbr_dispatch and bbr_dispatch_tail run a host function whose stub they are given straight
++    // away (HostCallFast) instead of through Slow. Set once in guest_cpu_init, before any guest code; off with BB_AOT_TRACE or
++    // BB_GUEST_PROF (their bookkeeping lives in Slow and HostCall).
++    bool hle_fast = false;
+     // Code the guest may run besides the image (guest_cpu_code ranges).
+     std::vector<std::pair<uintptr_t, size_t>> ranges;
+     bool stats = false;
+@@ -183,6 +187,7 @@ std::atomic<uint64_t> plt_hops {0};
+ std::atomic<uint64_t> unaligned_atomics {0};
+ std::atomic<uint64_t> unwound_runs {0};
+ std::atomic<uint64_t> dcache_fills {0};   // BB_AOT_STATS only (hits = unit entries via the dispatcher - fills)
++std::atomic<uint64_t> hle_fast_calls {0}, hle_slow_calls {0};   // BB_AOT_STATS only (0411): host function calls by lane
+ 
+ void RegisterThread(Thread* t) {
+     Thread* head = E.threads.load();
+@@ -203,6 +208,8 @@ void Report(const char* why) {
+     if (E.dcache)
+         std::fprintf(stderr, "  dispatch cache: %u entries, %llu fills from the table\n", 1u << (32 - E.dshift),
+                      (unsigned long long)dcache_fills.load());
++    std::fprintf(stderr, "  HLE fast lane %s: %llu host function calls on it, %llu through Slow\n", E.hle_fast ? "on" : "off",
++                 (unsigned long long)hle_fast_calls.load(), (unsigned long long)hle_slow_calls.load());
+     static uint64_t last = 0;
+     const uint64_t now = Ticks();
+     const double window = last ? double(now - last) : 0;
+@@ -539,6 +546,32 @@ void* StubFunction(uint64_t target) {
+     return nullptr;
+ }
+ 
++// BB_HLE_FAST=1 (0411): a guest call of a host function straight from bbr_dispatch / bbr_dispatch_tail. An import's PLT stub is
++// a unit that loads its GOT slot (every call: a slot rebound at run time is seen at once) into rip and tail-calls
++// bbr_dispatch_tail, which sees the host function's stub, an address outside the image. The stub table is read exactly as
++// StubFunction reads it (16-byte slots, fixed since bbnative::InitStubs); nothing is cached. HostCall's work without the parts
++// that only BB_AOT_TRACE, BB_GUEST_PROF (both turn this lane off) and BB_AOT_STATS use, and without the guest rsp note:
++// guest_rsp_at_host_call is only ever read to be put back, so leaving it as it was is the same as noting and restoring it.
++// Out of line, called in tail position, so the dispatchers keep their frame.
++[[gnu::noinline]] void HostCallFast(GuestState* s, void* fn) {
++    if (E.stats) {   // statistics: HostCall keeps counting host calls and host time per thread
++        hle_fast_calls.fetch_add(1, std::memory_order_relaxed);
++        HostCall(s, fn, Current());
++        return;
++    }
++    const uint64_t sp = s->gregs[RSP];
++    const uint64_t ret = *reinterpret_cast<const uint64_t*>(sp);
++    CallHostFn(s, fn);
++    s->gregs[RSP] = sp + 8;
++    s->rip = ret;
++}
++// The stub's host function when `target` is a host-function stub, else null (then Slow decides, as without the lane).
++[[gnu::always_inline]] inline void* FastStub(uint64_t target) {
++    const uint64_t offset = target - E.stub_base;
++    if (offset >= E.stub_bytes || (offset & 15)) return nullptr;
++    return E.stub_fns[offset >> 4];
++}
++
+ // -------------------------------------------------------------------------- granular entries, misses, strict mode ----
+ // Granular entries (docs/RECOMP_ABI.md): the units of a function marked in bbr_func_granular[] can be entered at any instruction boundary they
+ // hold: a unit called with the resume flag set (GuestState::_pad1 = 1) and rip at the wanted address continues there and clears the flag, or
+@@ -729,6 +762,7 @@ bool IsUnitEntry(uint64_t offset) {
+     }
+     for (unsigned hops = 0;; ++hops) {
+         if (void* fn = StubFunction(target)) {
++            if (E.stats) hle_slow_calls.fetch_add(1, std::memory_order_relaxed);
+             HostCall(s, fn, t);
+             return;
+         }
+@@ -960,6 +994,8 @@ BBR_EXPORT void bbr_dispatch(GuestState* s, uint64_t target) {
+             fn(s);
+             return;
+         }
++    } else if (E.hle_fast) {   // 0411: a host function's stub (an import called through a pointer)
++        if (void* host = FastStub(target)) return HostCallFast(s, host);
+     }
+     Slow(s, target, false);
+ }
+@@ -995,6 +1031,8 @@ BBR_EXPORT void bbr_dispatch_tail(GuestState* s) {
+             fn(s);
+             return;
+         }
++    } else if (E.hle_fast) {   // 0411: a host function's stub (an import's PLT stub jumped through its GOT slot)
++        if (void* host = FastStub(target)) return HostCallFast(s, host);
+     }
+     Slow(s, target, true);
+ }
+@@ -1126,6 +1164,14 @@ void guest_cpu_init(void* (*map)(size_t size, int prot)) {
+     }
+     E.stub_fns = bbnative::Stubs(&E.stub_base, &E.stub_bytes);
+     E.stub_stride = 16;
++    {   // 0411: BB_HLE_FAST=1 turns the HLE fast lane on (off by default until measured)
++        const char* hf = std::getenv("BB_HLE_FAST");
++        const bool want = hf && std::strcmp(hf, "1") == 0;
++        const bool can = E.stub_fns && E.stub_bytes && !E.trace && !E.gprof;
++        E.hle_fast = want && can;
++        std::printf("AOT: HLE fast lane %s\n", E.hle_fast ? "on (BB_HLE_FAST=1)"
++                    : want ? "off: BB_AOT_TRACE or BB_GUEST_PROF is set (or no host-function stubs)" : "off (BB_HLE_FAST=1 turns it on)");
++    }
+     if (E.stats) {
+         std::atexit([] { Report("exit"); });
+         std::thread(StatsThread).detach();

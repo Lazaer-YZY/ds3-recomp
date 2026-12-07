@@ -1,0 +1,1150 @@
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index 626c8d9..796a385 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -104,6 +104,14 @@ add_host_shader(fault_buffer_process.comp fault_buffer_process_comp)
+ add_host_shader(fs_tri.vert fs_tri_vert)
+ add_host_shader(fsr.comp fsr_easu_comp SAMPLE_EASU=1)
+ add_host_shader(fsr.comp fsr_rcas_comp SAMPLE_RCAS=1)
++# DS3 port (0200): FSR 1 for the view stretch (vk_ds3_upscale.cpp): float16 and 32-bit variants, RCAS with and
++# without its noise limiter.
++add_host_shader(ds3_fsr1.comp ds3_easu_h_comp SAMPLE_EASU=1 USE_HALF=1)
++add_host_shader(ds3_fsr1.comp ds3_easu_f_comp SAMPLE_EASU=1 USE_HALF=0)
++add_host_shader(ds3_fsr1.comp ds3_rcas_h_comp SAMPLE_RCAS=1 USE_HALF=1)
++add_host_shader(ds3_fsr1.comp ds3_rcas_f_comp SAMPLE_RCAS=1 USE_HALF=0)
++add_host_shader(ds3_fsr1.comp ds3_rcas_dn_h_comp SAMPLE_RCAS=1 USE_HALF=1 RCAS_DENOISE=1)
++add_host_shader(ds3_fsr1.comp ds3_rcas_dn_f_comp SAMPLE_RCAS=1 USE_HALF=0 RCAS_DENOISE=1)
+ add_host_shader(post_process.frag post_process_frag)
+ add_host_shader(camera_motion.comp camera_motion_comp)
+ add_host_shader(upscale_merge.comp upscale_merge_comp)
+diff --git a/gpu/shadps4/video_core/host_shaders/ds3_fsr1.comp b/gpu/shadps4/video_core/host_shaders/ds3_fsr1.comp
+new file mode 100644
+index 0000000..35b2341
+--- /dev/null
++++ b/gpu/shadps4/video_core/host_shaders/ds3_fsr1.comp
+@@ -0,0 +1,133 @@
++// SPDX-FileCopyrightText: Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
++// SPDX-License-Identifier: MIT
++
++// DS3 port (0200): FSR 1 (EASU, then RCAS) for Dark Souls III's view stretch (vk_ds3_upscale.cpp), made from
++// fsr.comp, AMD's FidelityFX Super Resolution sample as shadPS4 has it. Changes: an 8-bit output (the game's
++// R8G8B8A8 back buffer, or the EASU result before RCAS); pixels outside the output are left alone; the input's
++// alpha is kept (EASU: bilinear at the pixel's centre; RCAS: its centre tap); RCAS loads are clamped to the
++// image; a 32-bit variant (USE_HALF=0) for GPUs without float16; RCAS_DENOISE=1 for FSR_RCAS_DENOISE.
++
++#version 450
++#extension GL_GOOGLE_include_directive : require
++#extension GL_ARB_separate_shader_objects: enable
++#extension GL_ARB_shading_language_420pack: enable
++
++// FidelityFX Super Resolution Sample
++//
++// Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files(the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and / or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions :
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++// THE SOFTWARE.
++
++layout (push_constant) uniform const_buffer
++{
++    uvec4 Const0;
++    uvec4 Const1;
++    uvec4 Const2;
++    uvec4 Const3;
++    uvec4 Size; // xy: the output's size; zw: the input's
++};
++
++#define A_GPU 1
++#define A_GLSL 1
++
++#if USE_HALF
++#define A_HALF
++#endif
++#include "fsr/ffx_a.h"
++
++layout (set = 0, binding = 0) uniform texture2D InputTexture;
++layout (set = 0, binding = 1, rgba8) uniform writeonly image2D OutputTexture;
++layout (set = 0, binding = 2) uniform sampler InputSampler;
++
++#if SAMPLE_EASU
++#if USE_HALF
++#define FSR_EASU_H 1
++AH4 FsrEasuRH(AF2 p) { return AH4(textureGather(sampler2D(InputTexture, InputSampler), p, 0)); }
++AH4 FsrEasuGH(AF2 p) { return AH4(textureGather(sampler2D(InputTexture, InputSampler), p, 1)); }
++AH4 FsrEasuBH(AF2 p) { return AH4(textureGather(sampler2D(InputTexture, InputSampler), p, 2)); }
++#else
++#define FSR_EASU_F 1
++AF4 FsrEasuRF(AF2 p) { return textureGather(sampler2D(InputTexture, InputSampler), p, 0); }
++AF4 FsrEasuGF(AF2 p) { return textureGather(sampler2D(InputTexture, InputSampler), p, 1); }
++AF4 FsrEasuBF(AF2 p) { return textureGather(sampler2D(InputTexture, InputSampler), p, 2); }
++#endif
++#endif // SAMPLE_EASU
++
++#if SAMPLE_RCAS
++#define FSR_RCAS_PASSTHROUGH_ALPHA 1
++#if RCAS_DENOISE
++#define FSR_RCAS_DENOISE 1
++#endif
++vec4 RcasLoad(ivec2 p) {
++    return texelFetch(sampler2D(InputTexture, InputSampler),
++                      clamp(p, ivec2(0), ivec2(Size.zw) - ivec2(1)), 0);
++}
++#if USE_HALF
++#define FSR_RCAS_H 1
++AH4 FsrRcasLoadH(ASW2 p) { return AH4(RcasLoad(ivec2(p))); }
++void FsrRcasInputH(inout AH1 r, inout AH1 g, inout AH1 b) { }
++#else
++#define FSR_RCAS_F 1
++AF4 FsrRcasLoadF(ASU2 p) { return RcasLoad(ivec2(p)); }
++void FsrRcasInputF(inout AF1 r, inout AF1 g, inout AF1 b) { }
++#endif
++#endif // SAMPLE_RCAS
++
++#include "fsr/ffx_fsr1.h"
++
++void CurrFilter(AU2 pos)
++{
++    if (pos.x >= Size.x || pos.y >= Size.y) {
++        return;
++    }
++#if SAMPLE_EASU
++#if USE_HALF
++    AH3 c;
++    FsrEasuH(c, pos, Const0, Const1, Const2, Const3);
++#else
++    AF3 c;
++    FsrEasuF(c, pos, Const0, Const1, Const2, Const3);
++#endif
++    // EASU filters colour only: the alpha is the input's, bilinear at the pixel's centre.
++    const float a = textureLod(sampler2D(InputTexture, InputSampler),
++                               (vec2(pos) + vec2(0.5)) / vec2(Size.xy), 0.0).a;
++    imageStore(OutputTexture, ivec2(pos), vec4(vec3(c), a));
++#endif // SAMPLE_EASU
++#if SAMPLE_RCAS
++#if USE_HALF
++    AH1 r, g, b, a;
++    FsrRcasH(r, g, b, a, pos, Const0);
++#else
++    AF1 r, g, b, a;
++    FsrRcasF(r, g, b, a, pos, Const0);
++#endif
++    imageStore(OutputTexture, ivec2(pos), vec4(float(r), float(g), float(b), float(a)));
++#endif // SAMPLE_RCAS
++}
++
++layout (local_size_x = 64) in;
++void main()
++{
++    // Do remapping of local xy in workgroup for a more PS-like swizzle pattern.
++    AU2 gxy = ARmp8x8(gl_LocalInvocationID.x) + AU2(gl_WorkGroupID.x << 4u, gl_WorkGroupID.y << 4u);
++    CurrFilter(gxy);
++    gxy.x += 8u;
++    CurrFilter(gxy);
++    gxy.y += 8u;
++    CurrFilter(gxy);
++    gxy.x -= 8u;
++    CurrFilter(gxy);
++}
+diff --git a/gpu/shadps4/video_core/host_shaders/fsr/LICENSE.txt b/gpu/shadps4/video_core/host_shaders/fsr/LICENSE.txt
+new file mode 100644
+index 0000000..c0d9fc9
+--- /dev/null
++++ b/gpu/shadps4/video_core/host_shaders/fsr/LICENSE.txt
+@@ -0,0 +1,21 @@
++AMD FidelityFX Super Resolution 1 (FSR 1): ffx_a.h and ffx_fsr1.h in this folder, and the shaders built on them
++(../fsr.comp, ../ds3_fsr1.comp). The notice below is AMD's, as it stands in those files.
++
++FidelityFX Super Resolution Sample
++
++Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files(the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and / or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions :
++The above copyright notice and this permission notice shall be included in
++all copies or substantial portions of the Software.
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++THE SOFTWARE.
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.cpp
+new file mode 100644
+index 0000000..97995ac
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.cpp
+@@ -0,0 +1,241 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0200): the spatial upscaler of Dark Souls III's view stretch (vk_ds3_upscale.h).
++
++#include <algorithm>
++#include <array>
++#include <cstdio>
++#include <cstdlib>
++
++#include "video_core/host_shaders/ds3_easu_f_comp.h"
++#include "video_core/host_shaders/ds3_easu_h_comp.h"
++#include "video_core/host_shaders/ds3_rcas_dn_f_comp.h"
++#include "video_core/host_shaders/ds3_rcas_dn_h_comp.h"
++#include "video_core/host_shaders/ds3_rcas_f_comp.h"
++#include "video_core/host_shaders/ds3_rcas_h_comp.h"
++#include "video_core/renderer_vulkan/vk_ds3_upscale.h"
++#include "video_core/renderer_vulkan/vk_instance.h"
++#include "video_core/renderer_vulkan/vk_platform.h"
++#include "video_core/renderer_vulkan/vk_scheduler.h"
++#include "video_core/renderer_vulkan/vk_shader_util.h"
++
++#define A_CPU
++#include "video_core/host_shaders/fsr/ffx_a.h"
++#include "video_core/host_shaders/fsr/ffx_fsr1.h"
++
++namespace Vulkan {
++
++namespace {
++/// The push constants of ds3_fsr1.comp: FSR 1's four constants, then the output's and the input's size.
++struct Constants {
++    std::array<u32, 4> con0, con1, con2, con3;
++    std::array<u32, 4> size;
++};
++static_assert(sizeof(Constants) == 80);
++
++bool EnvOff(const char* name) {
++    const char* value = std::getenv(name);
++    return value && value[0] == '0';
++}
++} // namespace
++
++Ds3Upscaler::Ds3Upscaler(const Instance& instance_, Scheduler& scheduler_)
++    : instance{instance_}, scheduler{scheduler_} {
++    const vk::Device device = instance.GetDevice();
++    half = instance.IsShaderFloat16Supported() && instance.IsShaderInt16Supported() &&
++           !EnvOff("DS3_UPSCALE_FP16");
++    denoise = !EnvOff("DS3_RCAS_DENOISE");
++
++    // EASU takes bilinear gathers of the view-size copy; RCAS loads texels (clamped in the shader).
++    sampler = Check<"create the DS3 upscaler's sampler">(device.createSamplerUnique({
++        .magFilter = vk::Filter::eLinear,
++        .minFilter = vk::Filter::eLinear,
++        .mipmapMode = vk::SamplerMipmapMode::eNearest,
++        .addressModeU = vk::SamplerAddressMode::eClampToEdge,
++        .addressModeV = vk::SamplerAddressMode::eClampToEdge,
++        .addressModeW = vk::SamplerAddressMode::eClampToEdge,
++        .maxAnisotropy = 1.0f,
++        .minLod = 0.0f,
++        .maxLod = 0.0f,
++    }));
++    const std::array<vk::DescriptorSetLayoutBinding, 3> bindings{{
++        {.binding = 0,
++         .descriptorType = vk::DescriptorType::eSampledImage,
++         .descriptorCount = 1,
++         .stageFlags = vk::ShaderStageFlagBits::eCompute},
++        {.binding = 1,
++         .descriptorType = vk::DescriptorType::eStorageImage,
++         .descriptorCount = 1,
++         .stageFlags = vk::ShaderStageFlagBits::eCompute},
++        {.binding = 2,
++         .descriptorType = vk::DescriptorType::eSampler,
++         .descriptorCount = 1,
++         .stageFlags = vk::ShaderStageFlagBits::eCompute,
++         .pImmutableSamplers = &*sampler},
++    }};
++    set_layout = Check<"create the DS3 upscaler's descriptor set layout">(
++        device.createDescriptorSetLayoutUnique({
++            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
++            .bindingCount = static_cast<u32>(bindings.size()),
++            .pBindings = bindings.data(),
++        }));
++    const vk::PushConstantRange range{
++        .stageFlags = vk::ShaderStageFlagBits::eCompute,
++        .offset = 0,
++        .size = sizeof(Constants),
++    };
++    pipeline_layout = Check<"create the DS3 upscaler's pipeline layout">(
++        device.createPipelineLayoutUnique({
++            .setLayoutCount = 1,
++            .pSetLayouts = &*set_layout,
++            .pushConstantRangeCount = 1,
++            .pPushConstantRanges = &range,
++        }));
++    const auto make = [&](std::span<const u32> code, const char* name) {
++        const vk::ShaderModule module = CompileSPV(code, device);
++        SetObjectName(device, module, "{}", name);
++        vk::UniquePipeline pipeline = CreateComputePipeline(device, module, *pipeline_layout);
++        SetObjectName(device, *pipeline, "{}", name);
++        device.destroyShaderModule(module);
++        return pipeline;
++    };
++    easu = half ? make(DS3_EASU_H_COMP, "ds3_fsr1.comp [EASU, float16]")
++                : make(DS3_EASU_F_COMP, "ds3_fsr1.comp [EASU, 32-bit]");
++    if (denoise) {
++        rcas = half ? make(DS3_RCAS_DN_H_COMP, "ds3_fsr1.comp [RCAS denoise, float16]")
++                    : make(DS3_RCAS_DN_F_COMP, "ds3_fsr1.comp [RCAS denoise, 32-bit]");
++    } else {
++        rcas = half ? make(DS3_RCAS_H_COMP, "ds3_fsr1.comp [RCAS, float16]")
++                    : make(DS3_RCAS_F_COMP, "ds3_fsr1.comp [RCAS, 32-bit]");
++    }
++}
++
++Ds3Upscaler::~Ds3Upscaler() = default;
++
++float Ds3Upscaler::RcasStops(float sharpness) noexcept {
++    if (!(sharpness > 0.0f)) {
++        return -1.0f;
++    }
++    return 2.0f * (1.0f - std::min(sharpness, 1.0f));
++}
++
++void Ds3Upscaler::EnsureIntermediate(u32 width, u32 height) {
++    if (intermediate && width == intermediate_width && height == intermediate_height) {
++        return;
++    }
++    // The output size is the game's display (1920x1080): made once. Another size waits for the
++    // GPU to finish with the old image first.
++    if (intermediate) {
++        scheduler.Finish();
++    }
++    intermediate_view.reset();
++    intermediate = VideoCore::UniqueImage(instance.GetDevice(), instance.GetAllocator());
++    intermediate.Create(vk::ImageCreateInfo{
++        .imageType = vk::ImageType::e2D,
++        .format = vk::Format::eR8G8B8A8Unorm,
++        .extent = {width, height, 1},
++        .mipLevels = 1,
++        .arrayLayers = 1,
++        .samples = vk::SampleCountFlagBits::e1,
++        .tiling = vk::ImageTiling::eOptimal,
++        .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
++        .initialLayout = vk::ImageLayout::eUndefined,
++    });
++    SetObjectName(instance.GetDevice(), static_cast<vk::Image>(intermediate),
++                  "DS3 upscaler EASU output {}x{}", width, height);
++    intermediate_view = Check<"create the DS3 upscaler's image view">(
++        instance.GetDevice().createImageViewUnique({
++            .image = intermediate,
++            .viewType = vk::ImageViewType::e2D,
++            .format = vk::Format::eR8G8B8A8Unorm,
++            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
++        }));
++    intermediate_width = width;
++    intermediate_height = height;
++}
++
++void Ds3Upscaler::Record(vk::ImageView source, u32 w, u32 h, vk::ImageView target, u32 ow, u32 oh,
++                         float stops) {
++    const bool sharpen = stops >= 0.0f;
++    if (sharpen) {
++        EnsureIntermediate(ow, oh);
++    }
++    Constants easu_constants{};
++    FsrEasuCon(easu_constants.con0.data(), easu_constants.con1.data(), easu_constants.con2.data(),
++               easu_constants.con3.data(), AF1(w), AF1(h), AF1(w), AF1(h), AF1(ow), AF1(oh));
++    easu_constants.size = {ow, oh, w, h};
++    Constants rcas_constants{};
++    if (sharpen) {
++        FsrRcasCon(rcas_constants.con0.data(), stops);
++        rcas_constants.size = {ow, oh, ow, oh};
++    }
++    const vk::Image mid = sharpen ? static_cast<vk::Image>(intermediate) : vk::Image{};
++    const vk::ImageView mid_view = sharpen ? *intermediate_view : vk::ImageView{};
++    const vk::ImageView easu_output = sharpen ? mid_view : target;
++    // Groups of 64 threads, a 16x16 tile each (fsr.comp).
++    const u32 groups_x = (ow + 15) / 16, groups_y = (oh + 15) / 16;
++    scheduler.Record([easu = *easu, rcas = *rcas, layout = *pipeline_layout, sampler = *sampler,
++                      source, target, mid, mid_view, easu_output, easu_constants, rcas_constants,
++                      sharpen, groups_x, groups_y](vk::CommandBuffer cmd) {
++        const auto push = [&](vk::ImageView input, vk::ImageView output, const Constants& constants) {
++            const vk::DescriptorImageInfo input_info{.imageView = input,
++                                                     .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
++            const vk::DescriptorImageInfo output_info{.imageView = output,
++                                                      .imageLayout = vk::ImageLayout::eGeneral};
++            const vk::DescriptorImageInfo sampler_info{.sampler = sampler};
++            const std::array<vk::WriteDescriptorSet, 3> writes{{
++                {.dstBinding = 0,
++                 .descriptorCount = 1,
++                 .descriptorType = vk::DescriptorType::eSampledImage,
++                 .pImageInfo = &input_info},
++                {.dstBinding = 1,
++                 .descriptorCount = 1,
++                 .descriptorType = vk::DescriptorType::eStorageImage,
++                 .pImageInfo = &output_info},
++                {.dstBinding = 2,
++                 .descriptorCount = 1,
++                 .descriptorType = vk::DescriptorType::eSampler,
++                 .pImageInfo = &sampler_info},
++            }};
++            cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
++            cmd.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(Constants),
++                              &constants);
++        };
++        const vk::ImageSubresourceRange color{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
++        if (sharpen) {
++            // The EASU output: its last use was the previous frame's RCAS (a read); its content goes.
++            const vk::ImageMemoryBarrier2 to_write{
++                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
++                .srcAccessMask = vk::AccessFlagBits2::eNone,
++                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
++                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
++                .oldLayout = vk::ImageLayout::eUndefined,
++                .newLayout = vk::ImageLayout::eGeneral,
++                .image = mid,
++                .subresourceRange = color,
++            };
++            cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_write});
++        }
++        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, easu);
++        push(source, easu_output, easu_constants);
++        cmd.dispatch(groups_x, groups_y, 1);
++        if (!sharpen) {
++            return;
++        }
++        const vk::ImageMemoryBarrier2 to_read{
++            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
++            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
++            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
++            .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
++            .oldLayout = vk::ImageLayout::eGeneral,
++            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
++            .image = mid,
++            .subresourceRange = color,
++        };
++        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_read});
++        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, rcas);
++        push(mid_view, target, rcas_constants);
++        cmd.dispatch(groups_x, groups_y, 1);
++    });
++}
++
++} // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.h
+new file mode 100644
+index 0000000..73d84cd
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_upscale.h
+@@ -0,0 +1,64 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0200): the spatial upscaler of Dark Souls III's view stretch (DS3_UPSCALER=spatial; vk_rasterizer.cpp,
++// "View stretch"). The game's scene (its view, WxH: 640x360, 960x540 or 1280x720) is copied out of its 1920x1080
++// back buffer by the stretch; instead of the linear blit, FSR 1 (AMD FidelityFX Super Resolution 1, MIT:
++// host_shaders/fsr/) scales that copy over the whole back buffer: EASU (edge-adaptive spatial upsampling) into an
++// output-size RGBA8 image, then RCAS (robust contrast-adaptive sharpening) from it into the back buffer, as a
++// storage image. Sharpness 0 leaves RCAS out (EASU writes the back buffer). The HUD is drawn afterwards, at its own
++// 1920x1080, as with the blit. Shaders: host_shaders/ds3_fsr1.comp (float16 where the GPU has float16 and int16).
++
++#pragma once
++
++#include "common/types.h"
++#include "video_core/renderer_vulkan/vk_common.h"
++#include "video_core/texture_cache/image.h"
++
++namespace Vulkan {
++
++class Instance;
++class Scheduler;
++
++class Ds3Upscaler {
++public:
++    Ds3Upscaler(const Instance& instance, Scheduler& scheduler);
++    ~Ds3Upscaler();
++    Ds3Upscaler(const Ds3Upscaler&) = delete;
++    Ds3Upscaler& operator=(const Ds3Upscaler&) = delete;
++
++    /// float16 shaders (DS3_UPSCALE_FP16=0: the 32-bit ones).
++    [[nodiscard]] bool Half() const noexcept {
++        return half;
++    }
++    /// RCAS with its noise limiter (DS3_RCAS_DENOISE=0: without).
++    [[nodiscard]] bool Denoise() const noexcept {
++        return denoise;
++    }
++
++    /// RCAS strength from bbport.ini's sharpness (0..1, as for FSR 3.1: 1 the sharpest): 2 * (1 - s) stops;
++    /// a negative value when RCAS is left out (sharpness 0).
++    [[nodiscard]] static float RcasStops(float sharpness) noexcept;
++
++    /// Records the upscale of `source` (a w x h image, sampled in ShaderReadOnlyOptimal after the caller's
++    /// barrier) over `target` (a storage view of an ow x oh R8G8B8A8 image, in General, the caller's barrier made
++    /// for compute shader writes). `stops`: RcasStops. After it, the target was written by compute shaders.
++    void Record(vk::ImageView source, u32 w, u32 h, vk::ImageView target, u32 ow, u32 oh, float stops);
++
++private:
++    void EnsureIntermediate(u32 width, u32 height);
++
++    const Instance& instance;
++    Scheduler& scheduler;
++    bool half = false;
++    bool denoise = true;
++    vk::UniqueSampler sampler;
++    vk::UniqueDescriptorSetLayout set_layout;
++    vk::UniquePipelineLayout pipeline_layout;
++    vk::UniquePipeline easu;
++    vk::UniquePipeline rcas;
++    /// EASU's output when RCAS follows (output size, RGBA8).
++    VideoCore::UniqueImage intermediate;
++    vk::UniqueImageView intermediate_view;
++    u32 intermediate_width = 0, intermediate_height = 0;
++};
++
++} // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 41667e8..c4c8e81 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -45,6 +45,9 @@
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+ #include "video_core/renderer_vulkan/vk_shader_hle.h"
+ #include "video_core/renderer_vulkan/vk_copy_filter.h"
++#include "video_core/renderer_vulkan/vk_ds3_upscale.h"
++#include "bbport_settings.h"
++#include <sys/stat.h>
+ #include "video_core/texture_cache/gpu_write_source.h"
+ 
+ #include <vulkan/vulkan_format_traits.hpp>
+@@ -7356,7 +7359,8 @@ namespace {
+ /// - the first operation after them (a draw writing colour elsewhere or with another rectangle, a
+ ///   dispatch or DMA copy or fill touching the target, the flip) stretches it first: the
+ ///   rectangle is copied to a WxH image and blitted over the whole target, filtered linearly
+-///   (Ds3StretchView);
++///   (Ds3StretchView); with DS3_UPSCALER=spatial (0200) FSR 1 scales that copy over the target
++///   instead (EASU, then RCAS at bbport.ini's sharpness; vk_ds3_upscale.h);
+ /// - view draws into a target already stretched in this frame are stretched where they draw:
+ ///   viewport and scissor scaled about the rectangle's corner (UpdateViewportScissorState), when
+ ///   clipping is on and their pixel shader does not read its pixel position.
+@@ -7781,6 +7785,31 @@ void Rasterizer::Ds3StretchView(const char* why) {
+     const bool linear =
+         instance.IsFormatSupported(format, vk::FormatFeatureFlagBits2::eSampledImageFilterLinear);
+     const u32 w = u32(view.w), h = u32(view.h);
++    // DS3 port (0200): FSR 1 instead of the blit (DS3_UPSCALER=spatial): it writes the target as an
++    // R8G8B8A8 storage image (the game's back buffer is one: its last scene pass, a compute shader,
++    // writes it so) and samples the view-size copy.
++    if (!ds3_upscale.read) {
++        Ds3UpscaleFollow(); // the start's choice (later: Ds3ViewFrameEnd)
++    }
++    bool spatial = ds3_upscale.spatial;
++    if (spatial &&
++        (format != vk::Format::eR8G8B8A8Unorm ||
++         !(image->usage_flags & vk::ImageUsageFlagBits::eStorage) ||
++         !instance.IsFormatSupported(format, vk::FormatFeatureFlagBits2::eStorageImage |
++                                                 vk::FormatFeatureFlagBits2::eSampledImage |
++                                                 vk::FormatFeatureFlagBits2::eSampledImageFilterLinear))) {
++        static bool said = false;
++        if (!said) {
++            said = true;
++            std::printf("View upscale: the target is %s%s: the linear stretch instead of FSR 1\n",
++                        vk::to_string(format).c_str(),
++                        (image->usage_flags & vk::ImageUsageFlagBits::eStorage)
++                            ? ""
++                            : " without storage usage");
++        }
++        spatial = false;
++    }
++    const bool sampled_copy = instance.IsFormatSupported(format, vk::FormatFeatureFlagBits2::eSampledImage);
+     auto temp = std::find_if(ds3_temps.begin(), ds3_temps.end(),
+                              [&](const Ds3Temp& t) { return t.format == format; });
+     if (temp == ds3_temps.end()) {
+@@ -7795,15 +7824,47 @@ void Rasterizer::Ds3StretchView(const char* why) {
+             .arrayLayers = 1,
+             .samples = vk::SampleCountFlagBits::e1,
+             .tiling = vk::ImageTiling::eOptimal,
+-            .usage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst,
++            .usage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst |
++                     (sampled_copy ? vk::ImageUsageFlagBits::eSampled : vk::ImageUsageFlags{}),
+             .initialLayout = vk::ImageLayout::eUndefined,
+         });
++        if (sampled_copy) {
++            made.view = Check<"create the view stretch's image view">(
++                instance.GetDevice().createImageViewUnique({
++                    .image = made.image,
++                    .viewType = vk::ImageViewType::e2D,
++                    .format = format,
++                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
++                }));
++        }
+         temp = std::prev(ds3_temps.end());
+     }
++    spatial = spatial && temp->view;
++    if (spatial && !ds3_upscaler) {
++        ds3_upscaler = std::make_unique<Ds3Upscaler>(instance, scheduler);
++        std::printf("View upscale: FSR 1 ready: %s shaders, RCAS %s its noise limiter "
++                    "(DS3_UPSCALE_FP16=0: 32-bit; DS3_RCAS_DENOISE=0: without the limiter)\n",
++                    ds3_upscaler->Half() ? "float16" : "32-bit",
++                    ds3_upscaler->Denoise() ? "with" : "without");
++    }
++    const float stops = Ds3Upscaler::RcasStops(ds3_upscale.sharpness);
++    // The storage view first: making a view may give the image a new backing (another format list).
++    vk::ImageView target_view{};
++    if (spatial) {
++        VideoCore::ImageViewInfo info{};
++        info.format = format;
++        info.is_storage = true;
++        target_view = *image->FindView(info, false).image_view;
++    }
+     const vk::Image copy_image = temp->image;
+     const vk::Image target = image->GetImage();
+     scheduler.EndRendering();
+-    const Runtime::TransferMark mark{runtime, "view stretch", *image};
++    // (Profiler labels by the string's address: one per method.)
++    const Runtime::TransferMark mark{runtime,
++                                     !spatial     ? "view stretch"
++                                     : stops >= 0 ? "view upscale (FSR 1 EASU + RCAS)"
++                                                  : "view upscale (FSR 1 EASU)",
++                                     *image};
+     // The rectangle into the view-size image.
+     runtime.Transit(image, vk::ImageLayout::eTransferSrcOptimal,
+                     vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
+@@ -7815,11 +7876,20 @@ void Rasterizer::Ds3StretchView(const char* why) {
+         .dstOffset = {0, 0, 0},
+         .extent = {w, h, 1},
+     };
+-    scheduler.Record([target, copy_image, copy](vk::CommandBuffer cmd) {
+-        // (Its last use was the previous stretch's blit, a transfer read.)
++    // The copy is read by the blit or by EASU.
++    const vk::ImageLayout copy_layout =
++        spatial ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::eTransferSrcOptimal;
++    const vk::PipelineStageFlags2 copy_stage =
++        spatial ? vk::PipelineStageFlagBits2::eComputeShader : vk::PipelineStageFlagBits2::eTransfer;
++    const vk::AccessFlags2 copy_access =
++        spatial ? vk::AccessFlagBits2::eShaderSampledRead : vk::AccessFlagBits2::eTransferRead;
++    scheduler.Record([target, copy_image, copy, copy_layout, copy_stage,
++                      copy_access](vk::CommandBuffer cmd) {
++        // (Its last use was the previous stretch's read: the blit, or EASU.)
+         vk::ImageMemoryBarrier2 barrier{
+-            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+-            .srcAccessMask = vk::AccessFlagBits2::eTransferRead,
++            .srcStageMask =
++                vk::PipelineStageFlagBits2::eTransfer | vk::PipelineStageFlagBits2::eComputeShader,
++            .srcAccessMask = vk::AccessFlagBits2::eNone,
+             .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+             .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+             .oldLayout = vk::ImageLayout::eUndefined,
+@@ -7830,47 +7900,168 @@ void Rasterizer::Ds3StretchView(const char* why) {
+         cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+         cmd.copyImage(target, vk::ImageLayout::eTransferSrcOptimal, copy_image,
+                       vk::ImageLayout::eTransferDstOptimal, copy);
++        barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
+         barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+-        barrier.dstAccessMask = vk::AccessFlagBits2::eTransferRead;
++        barrier.dstStageMask = copy_stage;
++        barrier.dstAccessMask = copy_access;
+         barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
+-        barrier.newLayout = vk::ImageLayout::eTransferSrcOptimal;
++        barrier.newLayout = copy_layout;
+         cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+     });
+-    // And over the whole target.
+-    runtime.Transit(image, vk::ImageLayout::eTransferDstOptimal,
+-                    vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite);
+-    runtime.FlushBarriers();
+-    const vk::ImageBlit blit{
+-        .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+-        .srcOffsets = std::array{vk::Offset3D{0, 0, 0}, vk::Offset3D{s32(w), s32(h), 1}},
+-        .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+-        .dstOffsets = std::array{vk::Offset3D{0, 0, 0},
+-                                 vk::Offset3D{s32(Ds3DisplayWidth), s32(Ds3DisplayHeight), 1}},
+-    };
+-    const vk::Filter filter = linear ? vk::Filter::eLinear : vk::Filter::eNearest;
+-    scheduler.Record([target, copy_image, blit, filter](vk::CommandBuffer cmd) {
+-        cmd.blitImage(copy_image, vk::ImageLayout::eTransferSrcOptimal, target,
+-                      vk::ImageLayout::eTransferDstOptimal, blit, filter);
+-    });
++    if (spatial) {
++        // And over the whole target: EASU (then RCAS) writes it as a storage image.
++        runtime.Transit(image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
++                        vk::AccessFlagBits2::eShaderStorageWrite);
++        runtime.FlushBarriers();
++        ds3_upscaler->Record(*temp->view, w, h, target_view, Ds3DisplayWidth, Ds3DisplayHeight,
++                             stops);
++        ++ds3_counts.upscaled;
++    } else {
++        // And over the whole target.
++        runtime.Transit(image, vk::ImageLayout::eTransferDstOptimal,
++                        vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite);
++        runtime.FlushBarriers();
++        const vk::ImageBlit blit{
++            .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
++            .srcOffsets = std::array{vk::Offset3D{0, 0, 0}, vk::Offset3D{s32(w), s32(h), 1}},
++            .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
++            .dstOffsets = std::array{vk::Offset3D{0, 0, 0},
++                                     vk::Offset3D{s32(Ds3DisplayWidth), s32(Ds3DisplayHeight), 1}},
++        };
++        const vk::Filter filter = linear ? vk::Filter::eLinear : vk::Filter::eNearest;
++        scheduler.Record([target, copy_image, blit, filter](vk::CommandBuffer cmd) {
++            cmd.blitImage(copy_image, vk::ImageLayout::eTransferSrcOptimal, target,
++                          vk::ImageLayout::eTransferDstOptimal, blit, filter);
++        });
++    }
+     image->flags |= VideoCore::ImageFlagBits::GpuModified;
+     image->NoteGpuWritten(); // bbport BB_UMA
+     ds3_stretched.push_back(pending.address);
+     ++ds3_counts.stretches;
+-    static bool said = false;
+-    if (!said) {
+-        said = true;
+-        std::printf("View stretch: first stretch: %ux%u at %u,%u of %#llx (%s) over %ux%u, %s, "
++    const char* method = !spatial ? (linear ? "linear" : "nearest")
++                         : stops >= 0 ? "FSR 1 EASU + RCAS"
++                                      : "FSR 1 EASU";
++    static bool said = false, said_spatial = false;
++    if (!said || (spatial && !said_spatial)) {
++        said_spatial |= spatial;
++        std::printf("View stretch: %s: %ux%u at %u,%u of %#llx (%s) over %ux%u, %s, "
+                     "before a %s\n",
+-                    w, h, pending.corner[0], pending.corner[1],
+-                    static_cast<unsigned long long>(pending.address), vk::to_string(format).c_str(),
+-                    Ds3DisplayWidth, Ds3DisplayHeight, linear ? "linear" : "nearest", why);
++                    !said ? "first stretch" : "first FSR 1 upscale", w, h, pending.corner[0],
++                    pending.corner[1], static_cast<unsigned long long>(pending.address),
++                    vk::to_string(format).c_str(), Ds3DisplayWidth, Ds3DisplayHeight, method, why);
++        said = true;
+     }
+     if (Ds3TraceLine()) {
+         std::printf("ViewTrace: f%u #%u stretch of %#llx: %ux%u at %u,%u over %ux%u (%s), before a "
+                     "%s\n",
+                     ds3_frame, ds3_draw_index, static_cast<unsigned long long>(pending.address), w,
+                     h, pending.corner[0], pending.corner[1], Ds3DisplayWidth, Ds3DisplayHeight,
+-                    linear ? "linear" : "nearest", why);
++                    method, why);
++    }
++}
++
++void Rasterizer::Ds3UpscaleFollow() {
++    auto& u = ds3_upscale;
++    const auto stamp = [](const std::string& path, std::array<u64, 4>& out) {
++        struct stat st{};
++        if (path.empty() || ::stat(path.c_str(), &st) != 0) {
++            out = {};
++            return false;
++        }
++        out = {u64(st.st_ino), u64(st.st_size), u64(st.st_mtim.tv_sec), u64(st.st_mtim.tv_nsec)};
++        return true;
++    };
++    const auto say = [&](const char* when) {
++        const ViewStretch& view = Ds3ViewStretch();
++        const float stops = Ds3Upscaler::RcasStops(u.sharpness);
++        if (!u.spatial) {
++            std::printf("View upscale: off, the linear stretch from %ux%u to %ux%u %s "
++                        "(DS3_UPSCALER=spatial: FSR 1)\n",
++                        u32(view.w), u32(view.h), Ds3DisplayWidth, Ds3DisplayHeight, when);
++        } else if (stops >= 0) {
++            std::printf("View upscale: FSR 1 EASU + RCAS (sharpness %.2f: %.2f stops) from %ux%u to "
++                        "%ux%u %s\n",
++                        double(u.sharpness), double(stops), u32(view.w), u32(view.h),
++                        Ds3DisplayWidth, Ds3DisplayHeight, when);
++        } else {
++            std::printf("View upscale: FSR 1 EASU, no sharpening (sharpness 0) from %ux%u to %ux%u "
++                        "%s\n",
++                        u32(view.w), u32(view.h), Ds3DisplayWidth, Ds3DisplayHeight, when);
++        }
++    };
++    if (!u.read) {
++        u.read = true;
++        const char* mode = std::getenv("DS3_UPSCALER");
++        u.spatial = mode && std::strcmp(mode, "spatial") == 0;
++        u.start_sharpness = BbSettings::Get().sharpness.load(std::memory_order_relaxed);
++        if (const char* text = std::getenv("DS3_SHARPNESS"); text && text[0]) {
++            char* end = nullptr;
++            const float value = std::strtof(text, &end);
++            if (end != text) {
++                u.start_sharpness = std::clamp(value, 0.0f, 2.0f);
++            }
++        }
++        u.sharpness = u.start_sharpness;
++        if (const char* live = std::getenv("DS3_CTRL_LIVE"); live && live[0]) {
++            u.live_path = live;
++            stamp(u.live_path, u.live_stamp); // the start's content: applied already
++        }
++        say(u.live_path.empty() ? "(at start)" : "(at start; the CTRL menu changes it while the game runs)");
++        // 0198: the temporal upscaler's sub-pixel jitter moves DS3's geometry with nothing to undo it.
++        std::printf("View upscale: the temporal upscaler's jitter is %s for this game (BB_JITTER)\n",
++                    BbSettings::Get().jitter.load(std::memory_order_relaxed) ? "ON" : "off");
++        return;
++    }
++    if (u.live_path.empty()) {
++        return;
++    }
++    std::array<u64, 4> now{};
++    const bool exists = stamp(u.live_path, now);
++    if (now == u.live_stamp) {
++        return;
++    }
++    u.live_stamp = now;
++    if (!exists) {
++        return; // between the app's write and its rename: the next content counts
++    }
++    std::string text;
++    if (FILE* file = std::fopen(u.live_path.c_str(), "rb")) {
++        char buffer[4096];
++        const size_t got = std::fread(buffer, 1, sizeof(buffer) - 1, file);
++        std::fclose(file);
++        text.assign(buffer, got);
++    } else {
++        return;
++    }
++    // NAME=value lines (CtrlSettings.java): DS3_UPSCALER=spatial (missing: off) and DS3_SHARPNESS=s
++    // (missing: the start's).
++    bool spatial = false;
++    float sharpness = u.start_sharpness;
++    size_t at = 0;
++    while (at < text.size()) {
++        size_t end = text.find('\n', at);
++        if (end == std::string::npos) {
++            end = text.size();
++        }
++        std::string line = text.substr(at, end - at);
++        at = end + 1;
++        if (!line.empty() && line.back() == '\r') {
++            line.pop_back();
++        }
++        if (line.rfind("DS3_UPSCALER=", 0) == 0) {
++            spatial = line.substr(13) == "spatial";
++        } else if (line.rfind("DS3_SHARPNESS=", 0) == 0) {
++            char* stop = nullptr;
++            const float value = std::strtof(line.c_str() + 14, &stop);
++            if (stop != line.c_str() + 14) {
++                sharpness = std::clamp(value, 0.0f, 2.0f);
++            }
++        }
++    }
++    if (spatial != u.spatial || sharpness != u.sharpness) {
++        u.spatial = spatial;
++        u.sharpness = sharpness;
++        say("(CTRL menu, while the game runs)");
+     }
+ }
+ 
+@@ -7896,11 +8087,15 @@ void Rasterizer::Ds3ViewFrameEnd(VAddr presented) {
+         ds3_trace_left = 800;
+         std::printf("ViewTrace: f%u begins (%u of 10)\n", ds3_frame, ds3_traced_frames);
+     }
++    // DS3 port (0200): the upscaler's choice, from the CTRL menu's file while the game runs.
++    if (view.on && (!ds3_upscale.read || ds3_frame % 30 == 0)) {
++        Ds3UpscaleFollow();
++    }
+     if (view.on && ds3_frame % 600 == 0) {
+-        std::printf("View stretch: last 600 frames: %u stretches, %u view draws stretched in place, "
+-                    "%u left at the view's size, %u targets gone first\n",
+-                    ds3_counts.stretches, ds3_counts.inplace, ds3_counts.inplace_refused,
+-                    ds3_counts.gone);
++        std::printf("View stretch: last 600 frames: %u stretches (%u by FSR 1), %u view draws "
++                    "stretched in place, %u left at the view's size, %u targets gone first\n",
++                    ds3_counts.stretches, ds3_counts.upscaled, ds3_counts.inplace,
++                    ds3_counts.inplace_refused, ds3_counts.gone);
+         ds3_counts = {};
+     }
+ }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index d330703..78b17d7 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -597,14 +597,28 @@ private:
+     struct Ds3Temp {
+         vk::Format format{};
+         VideoCore::UniqueImage image;
++        vk::UniqueImageView view; ///< 0200: sampled by the spatial upscaler
+     };
+     std::deque<Ds3Temp> ds3_temps;       ///< view-size copies of the rectangle, one per format
++    /// DS3 port (0200): the view stretch's upscaler (DS3_UPSCALER=off|spatial, the sharpness;
++    /// vk_ds3_upscale.h), followed from the CTRL menu's file while the game runs (DS3_CTRL_LIVE).
++    struct Ds3UpscaleChoice {
++        bool read = false;     ///< the start's choice taken (Ds3UpscaleFollow)
++        bool spatial = false;  ///< FSR 1 instead of the linear blit
++        float sharpness = 0.3f; ///< bbport.ini sharpness (0..1; 0: no RCAS)
++        float start_sharpness = 0.3f;
++        std::string live_path; ///< DS3_CTRL_LIVE
++        std::array<u64, 4> live_stamp{};
++    } ds3_upscale{};
++    std::unique_ptr<class Ds3Upscaler> ds3_upscaler; ///< made at the first spatial stretch
++    /// The start's choice (once) and, every 30 frames, the CTRL menu's live file.
++    void Ds3UpscaleFollow();
+     u32 ds3_frame = 0;                   ///< frames taken by the presenter (Ds3ViewFrameEnd)
+     u32 ds3_trace_left = 0;              ///< DS3_VIEW_TRACE: lines left for this frame (0: untraced)
+     u32 ds3_traced_frames = 0;
+     u32 ds3_draw_index = 0;              ///< draws and dispatches of this frame, for the trace
+     struct Ds3Counts {
+-        u32 stretches = 0, inplace = 0, inplace_refused = 0, gone = 0;
++        u32 stretches = 0, inplace = 0, inplace_refused = 0, gone = 0, upscaled = 0;
+     } ds3_counts{};
+     /// Every draw, first: whether it writes the view's rectangle into a target that may take a
+     /// stretch, after stretching a pending rectangle it would otherwise draw over or read.
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlDialog.java b/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlDialog.java
+index 05530e9..e4b3ea2 100644
+--- a/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlDialog.java
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlDialog.java
+@@ -14,6 +14,7 @@ import android.widget.LinearLayout;
+ import android.widget.RadioButton;
+ import android.widget.RadioGroup;
+ import android.widget.ScrollView;
++import android.widget.SeekBar;
+ import android.widget.TextView;
+ import android.widget.Toast;
+ import java.io.File;
+@@ -25,8 +26,9 @@ import java.util.Map;
+  * DS3 port (0190): the CTRL menu (PLAN 11), the DS2 port's settings dialog (TouchControlsView.showSettings) for this
+  * app: collapsible sections, all closed at first, one open at a time (the owner, for DS2: "sections that start
+  * collapsed and can be expanded (but expanding one collapses the others)"), Quit game at the top right.
+- *   Frame rate and performance: the recommended setting for this GPU, the FPS cap, the frame rate unlock, the scene
+- *     resolution, the performance overlay (all at the next start: Apply says "Apply and restart game" then);
++ *   Frame rate and performance: the recommended setting for this GPU, the FPS cap, the frame rate unlock, the render
++ *     resolution, the performance overlay (all at the next start: Apply says "Apply and restart game" then), the
++ *     upscaler and its sharpness (0200: at once);
+  *   Graphics detail: level of detail, per-object and full-screen motion blur, the game's own statics and its scene
+  *     pipeline's motion blur switch (at once, CtrlSettings);
+  *   Controls: the on-screen controller, its layout, button remapping, the CTRL button;
+@@ -216,7 +218,8 @@ final class CtrlDialog {
+         ScrollView scroll = new ScrollView(activity);
+         List<TextView> headers = new ArrayList<>();
+         List<LinearLayout> bodies = new ArrayList<>();
+-        TextView note = hint(content, "* Applies when the game restarts (Apply then restarts it). Graphics detail applies at once.");
++        TextView note = hint(content, "* Applies when the game restarts (Apply then restarts it). Graphics detail, the upscaler "
++            + "and its sharpness apply at once.");
+         note.setPadding(0, dp(4), 0, dp(8));
+         LinearLayout rate = section(content, scroll, headers, bodies, "Frame rate and performance");
+         LinearLayout detail = section(content, scroll, headers, bodies, "Graphics detail");
+@@ -226,7 +229,7 @@ final class CtrlDialog {
+ 
+         // --- Frame rate and performance (bbport.ini: fps_limit, ctrl_fps_unlock, ds3_scene_res, show_fps).
+         String unlockAuto = device.unlockAuto ? "on" : "off";
+-        hint(rate, "Recommended for " + device.gpu + ": " + CtrlSettings.sceneName(device.scene()) + " scene, "
++        hint(rate, "Recommended for " + device.gpu + ": render resolution " + CtrlSettings.sceneName(device.scene()) + ", "
+             + device.fps() + " FPS cap, frame-rate unlock automatic (" + unlockAuto + ").").setPadding(0, 0, 0, dp(2));
+         Button recommended = button(rate, "Use the recommended settings");
+         // A cap the app's Graphics settings set (40, no cap) shows as a fourth choice, kept unless another is picked.
+@@ -242,10 +245,29 @@ final class CtrlDialog {
+         TextView capNote = hint(rate, "Without the frame-rate unlock the game paces itself at 30 FPS whatever the cap.");
+         capNote.setTextColor(WARN);
+         capNote.setAlpha(1f);
+-        RadioGroup scene = radio(rate, "Scene resolution *", indexOf(CtrlSettings.SCENE_VALUES, start.scene),
++        RadioGroup scene = radio(rate, "Render resolution *", indexOf(CtrlSettings.SCENE_VALUES, start.scene),
+             CtrlSettings.SCENE_NAMES, null);
+-        hint(rate, "The size the game draws its 3D scene at; its menus and HUD stay at 1920 × 1080. The smaller sizes need "
+-            + "native code built with the scene-size variants (else the game keeps 1920 × 1080 and its log says so).");
++        hint(rate, "The size the game draws its 3D scene at, named by its scale to the 1920 × 1080 output; its menus and HUD "
++            + "stay at 1920 × 1080. The smaller sizes need native code built with the scene-size variants (else the game "
++            + "keeps 1920 × 1080 and its log says so).");
++        // DS3 port (0200): the upscaler from the render resolution to 1920 x 1080, and FSR 1's sharpening (bbport.ini
++        // ds3_upscaler, sharpness), while the game runs.
++        RadioGroup upscale = radio(rate, "Upscaler", indexOf(CtrlSettings.UPSCALER_VALUES, start.upscaler),
++            CtrlSettings.UPSCALER_NAMES, CtrlSettings.UPSCALER_HELP);
++        header(rate, "Sharpness (Spatial)");
++        final SeekBar sharp = new SeekBar(activity);
++        sharp.setMax(20); // steps of 5%
++        final int sharpStart = Math.round(Math.min(1f, start.sharpness) * 20f);
++        sharp.setProgress(sharpStart);
++        sharp.setFocusable(true);
++        rate.addView(sharp);
++        final TextView sharpText = hint(rate, "");
++        final Runnable sharpShow = () -> {
++            int p = sharp.getProgress();
++            sharpText.setText(p == 0 ? "0%: no sharpening" : (p * 5) + "%" + (p == 20 ? " (the most)" : ""));
++        };
++        sharpShow.run();
++        hint(rate, "No effect at 1920 × 1080, where nothing is upscaled.");
+         CheckBox overlay = option(rate, "Performance overlay *", "The frame rate counter in the corner.", start.overlay);
+ 
+         // --- Graphics detail (ctrl_lod, ctrl_object_blur, ctrl_motion_blur): the game's own statics and its scene
+@@ -323,6 +345,9 @@ final class CtrlDialog {
+             if (l >= 0) s.lod = l;
+             s.objectBlur = blur.isChecked();
+             s.motionBlur = fullBlur.isChecked();
++            int up = choice(upscale);
++            if (up >= 0) s.upscaler = CtrlSettings.UPSCALER_VALUES[up];
++            if (sharp.getProgress() != sharpStart) s.sharpness = sharp.getProgress() / 20f; // untouched: as it was
+             return s;
+         };
+         refresh[0] = () -> {
+@@ -334,7 +359,12 @@ final class CtrlDialog {
+             if (apply != null) apply.setText(running && s.restartDiffers(start) ? "Apply and restart game" : "Apply");
+         };
+         RadioGroup.OnCheckedChangeListener changed = (group, id) -> refresh[0].run();
+-        for (RadioGroup group : new RadioGroup[] {cap, unlock, scene, lod}) group.setOnCheckedChangeListener(changed);
++        for (RadioGroup group : new RadioGroup[] {cap, unlock, scene, lod, upscale}) group.setOnCheckedChangeListener(changed);
++        sharp.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
++            @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) { sharpShow.run(); refresh[0].run(); }
++            @Override public void onStartTrackingTouch(SeekBar bar) {}
++            @Override public void onStopTrackingTouch(SeekBar bar) {}
++        });
+         overlay.setOnCheckedChangeListener((b, on) -> refresh[0].run());
+         blur.setOnCheckedChangeListener((b, on) -> refresh[0].run());
+         fullBlur.setOnCheckedChangeListener((b, on) -> refresh[0].run());
+@@ -368,6 +398,7 @@ final class CtrlDialog {
+             CtrlSettings s;
+             try { s = chosen.call(); } catch (Exception e) { return; }
+             Map<String, String> lines = s.ini();
++            if (s.sharpness == start.sharpness) lines.remove("sharpness"); // 0200: a value another menu wrote stays as it is
+             if (indexOf(CtrlSettings.FPS_VALUES, s.fps) < 0) lines.remove("fps_limit"); // another menu's cap: as it is
+             if (!host.ini().setAll(lines)) {
+                 new AlertDialog.Builder(activity).setMessage("The settings could not be saved.").setPositiveButton("OK", null).show();
+@@ -382,7 +413,7 @@ final class CtrlDialog {
+             dialog.dismiss();
+             if (restartNow) host.restartGame();
+             else if (s.detailDiffers(start) && host.gameRunning())
+-                Toast.makeText(activity, live ? "Graphics detail changed in the game." : "Saved: applies at the next start.",
++                Toast.makeText(activity, live ? "Changed in the game." : "Saved: applies at the next start.",
+                     Toast.LENGTH_SHORT).show();
+         });
+     }
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlSettings.java b/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlSettings.java
+index 3159569..866b8a7 100644
+--- a/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlSettings.java
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlSettings.java
+@@ -13,7 +13,10 @@ import java.util.Map;
+  * DS3 port (0190): the CTRL menu's settings for Dark Souls III, kept in bbport.ini with the app's other settings
+  * (so the problem report's copy of it shows them, and a device test's own bbport.ini starts from the defaults):
+  *   fps_limit           30 / 45 / 60: the present thread's cap (run-bionic.sh BB_FPS_LIMIT); at the next start
+- *   ds3_scene_res       640x360 / 960x540 / 1280x720 / native (1920x1080): the game's own scene size (run-bionic.sh); next start
++ *   ds3_scene_res       640x360 / 960x540 / 1280x720 / native (1920x1080): the game's own scene size (run-bionic.sh); next start;
++ *                       0200: shown as the render resolution, labelled by its scale to 1920x1080 (PLAN 12.5)
++ *   ds3_upscaler        off / spatial (0200): the view stretch's linear blit or FSR 1 (DS3_UPSCALER); at once
++ *   sharpness           0..1 (0200; the key Bloodborne's FSR 3.1 uses too): FSR 1's RCAS, 0 none (DS3_SHARPNESS); at once
+  *   show_fps            0 / 1: the renderer's frame rate counter (libbbgpu reads bbport.ini at start)
+  *   ctrl_fps_unlock     auto / 1 / 0: DS3_FPS_UNLOCK (auto: run-bionic.sh's default, on for an Adreno 7xx); next start
+  *   ctrl_lod            0..3: Normal, Slightly lower (DS3_LOD_DIST_BIAS=-25), Lower (DS3_LOD_BIAS=1),
+@@ -25,13 +28,24 @@ import java.util.Map;
+  *                       put the game's own blur (on) back
+  * Before each start the app writes files/bbport/ctrl-settings.sh from them (run-bionic.sh sources it before
+  * bionic-local.sh, so a test's own value there wins) and ctrl-live.state, the detail choices, which the game
+- * process follows while it runs (DS3_CTRL_LIVE in probe.c); Apply rewrites ctrl-live.state too.
++ * process follows while it runs (DS3_CTRL_LIVE in probe.c; the renderer follows DS3_UPSCALER and DS3_SHARPNESS in
++ * it, 0200); Apply rewrites ctrl-live.state too.
+  */
+ final class CtrlSettings {
+     static final String[] FPS_VALUES = {"30", "45", "60"};
+     // DS3 port (0195): 640x360 too (the variant catalog's third group; run-bionic.sh checks the native code has it).
+     static final String[] SCENE_VALUES = {"640x360", "960x540", "1280x720", "native"};
+-    static final String[] SCENE_NAMES = {"640 × 360 (fastest)", "960 × 540", "1280 × 720", "1920 × 1080 (the game's own)"};
++    // DS3 port (0200): named by their scale to the 1920 x 1080 output, as the upscalers' presets are (PLAN 12.5).
++    static final String[] SCENE_NAMES = {"640 × 360 · Ultra Performance (3×, fastest)", "960 × 540 · Performance (2×)",
++        "1280 × 720 · Quality (1.5×)", "1920 × 1080 · Native (the game's own)"};
++    // DS3 port (0200): the view stretch's upscaler (ds3_upscaler).
++    static final String[] UPSCALER_VALUES = {"off", "spatial"};
++    static final String[] UPSCALER_NAMES = {"Off (linear stretch)", "Spatial (FSR 1: edge-aware upscale and sharpening)"};
++    static final String[] UPSCALER_HELP = {
++        "The scene is stretched to 1920 × 1080 with plain bilinear filtering.",
++        "AMD FidelityFX Super Resolution 1: edges stay sharper than with the stretch, then sharpening by the amount "
++            + "below. The HUD stays at 1920 × 1080 either way."};
++    static final float SHARPNESS_DEFAULT = 0.3f; // the renderer's when bbport.ini has none (bbport_settings.h)
+     static final String[] UNLOCK_VALUES = {"auto", "1", "0"};
+     static final String[] LOD_NAMES = {"Normal (the game's own)", "Slightly lower", "Lower", "Lowest"};
+     static final String[] LOD_HELP = {
+@@ -47,6 +61,8 @@ final class CtrlSettings {
+     int lod;             // 0..3
+     boolean objectBlur;
+     boolean motionBlur;  // 0197: the full-screen motion blur
++    String upscaler;     // 0200: one of UPSCALER_VALUES
++    float sharpness;     // 0200: bbport.ini's sharpness (0..2 there; 0..1 matters)
+ 
+     private CtrlSettings() {}
+ 
+@@ -64,6 +80,10 @@ final class CtrlSettings {
+         s.lod = Math.max(0, Math.min(3, lod));
+         s.objectBlur = !"0".equals(value(ini, "ctrl_object_blur"));
+         s.motionBlur = "1".equals(value(ini, "ctrl_motion_blur")); // 0199: off unless chosen
++        s.upscaler = "spatial".equals(value(ini, "ds3_upscaler")) ? "spatial" : "off";
++        s.sharpness = SHARPNESS_DEFAULT;
++        try { s.sharpness = Math.max(0f, Math.min(2f, Float.parseFloat(String.valueOf(value(ini, "sharpness"))))); }
++        catch (NumberFormatException ignored) {}
+         return s;
+     }
+ 
+@@ -76,6 +96,7 @@ final class CtrlSettings {
+         CtrlSettings s = new CtrlSettings();
+         s.fps = fps; s.scene = scene; s.unlock = unlock; s.overlay = overlay; s.lod = lod; s.objectBlur = objectBlur;
+         s.motionBlur = motionBlur;
++        s.upscaler = upscaler; s.sharpness = sharpness;
+         return s;
+     }
+ 
+@@ -89,16 +110,23 @@ final class CtrlSettings {
+         m.put("ctrl_lod", String.valueOf(lod));
+         m.put("ctrl_object_blur", objectBlur ? "1" : "0");
+         m.put("ctrl_motion_blur", motionBlur ? "1" : "0");
++        m.put("ds3_upscaler", upscaler);
++        m.put("sharpness", sharpnessText());
+         return m;
+     }
+ 
++    String sharpnessText() { return String.format(Locale.ROOT, "%.2f", sharpness); }
++
++    boolean spatial() { return "spatial".equals(upscaler); }
++
+     /** What takes a restart of the game: everything but the detail choices. */
+     boolean restartDiffers(CtrlSettings other) {
+         return !fps.equals(other.fps) || !scene.equals(other.scene) || !unlock.equals(other.unlock) || overlay != other.overlay;
+     }
+ 
+     boolean detailDiffers(CtrlSettings other) {
+-        return lod != other.lod || objectBlur != other.objectBlur || motionBlur != other.motionBlur;
++        return lod != other.lod || objectBlur != other.objectBlur || motionBlur != other.motionBlur
++            || !upscaler.equals(other.upscaler) || sharpness != other.sharpness;
+     }
+ 
+     /** The detail choices as variables (none for the game's own values; the full-screen motion blur always, 0199). */
+@@ -109,6 +137,11 @@ final class CtrlSettings {
+         if (lod == 3) v.add(new String[] {"DS3_LOD_OVERRIDE", "2"});
+         if (!objectBlur) v.add(new String[] {"DS3_MOTION_BLUR_DIST_BIAS", "-10000"});
+         v.add(new String[] {"DS3_MOTION_BLUR", motionBlur ? "1" : "0"});
++        // 0200: the upscaler (the renderer reads these; a missing DS3_UPSCALER is off).
++        if (spatial()) {
++            v.add(new String[] {"DS3_UPSCALER", "spatial"});
++            v.add(new String[] {"DS3_SHARPNESS", sharpnessText()});
++        }
+         return v;
+     }
+ 
+@@ -209,7 +242,8 @@ final class CtrlSettings {
+ 
+     /** One line for the app menu's CTRL row. */
+     String summary() {
+-        return String.format(Locale.ROOT, "%s · %s FPS cap · %s detail", "native".equals(scene) ? "1920×1080" : scene.replace('x', '×'),
++        return String.format(Locale.ROOT, "%s%s · %s FPS cap · %s detail", "native".equals(scene) ? "1920×1080" : scene.replace('x', '×'),
++            spatial() && !"native".equals(scene) ? " FSR 1" : "",
+             "0".equals(fps) ? "no" : fps, lod == 0 ? "normal" : LOD_NAMES[lod].toLowerCase(Locale.ROOT));
+     }
+ }
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index db2f9b4..2b6e1e0 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -625,6 +625,28 @@ if [ "$game_kind" = ds3 ] && [ "${1:-game}" = game ]; then
+             fi ;;
+         *) echo "Scene: ds3_scene_res=$ds3_scene is not 1280x720, 960x540 or 640x360: the game's 1920x1080" ;;
+     esac
++    # DS3 port (0200): the view stretch's upscaler: ds3_upscaler=off (the linear blit; missing: off) or spatial
++    # (FSR 1: EASU, then RCAS at bbport.ini's sharpness, 0..1, 0 without RCAS; vk_ds3_upscale.h). DS3_UPSCALER from
++    # the CTRL menu's ctrl-settings.sh or bionic-local.sh wins; the renderer follows the CTRL menu's changes of it
++    # and of the sharpness while the game runs (DS3_CTRL_LIVE). Nothing to upscale without the stretch.
++    ds3_upscaler=${DS3_UPSCALER:-$(setting ds3_upscaler)}
++    case $ds3_upscaler in
++        ''|off) ds3_upscaler=off ;;
++        spatial) ;;
++        *) echo "Upscaler: ds3_upscaler=$ds3_upscaler is not off or spatial: off"; ds3_upscaler=off ;;
++    esac
++    export DS3_UPSCALER=$ds3_upscaler
++    if [ -n "${DS3_VIEW_STRETCH:-}" ]; then
++        if [ "$ds3_upscaler" = spatial ]; then
++            ds3_sharpness=${DS3_SHARPNESS:-$(setting sharpness)}
++            [ -n "$ds3_sharpness" ] || ds3_sharpness="0.30 (none in bbport.ini: the default)"
++            echo "Upscaler: spatial, FSR 1 from $DS3_VIEW_STRETCH to 1920x1080, sharpness $ds3_sharpness (ds3_upscaler, sharpness)"
++        else
++            echo "Upscaler: off, the linear stretch from $DS3_VIEW_STRETCH to 1920x1080 (ds3_upscaler=spatial: FSR 1)"
++        fi
++    else
++        echo "Upscaler: none, the scene is not stretched (ds3_upscaler=$ds3_upscaler applies to a smaller ds3_scene_res)"
++    fi
+ fi
+ # DS3 port: render pass cuts for Dark Souls III (Bloodborne keeps its passes; vk_rasterizer.cpp): a draw
+ # without effect begins no render pass (DS3_SKIP_EMPTY_PASS), and a dispatch inside a render pass goes in

@@ -1,0 +1,197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Fri, 4 Dec 2026 23:30:00 +0800
+Subject: [PATCH] DS3 port (0415): DS3_GAME_SPEED=realtime (default): the frame
+ pacer's VFR byte (flipper +0x360) is set at its gettimeofday polls, so the
+ game keeps its own 30 FPS pacing but steps by the measured frame time (the
+ game's own clamp, 1/20 s): real time down to 20 FPS instead of slow motion
+ below 30 (the fixed 1/30 s step whenever DS3_FPS_UNLOCK was off, i.e. at the
+ CTRL 30 cap). DS3_GAME_SPEED=fixed (or 0): the old step. With frame stats, a
+ "Game speed" line per window (game time against wall time). The start line's
+ Bloodborne speed_floor text is replaced (docs/analysis/
+ game_speed_and_load_in_2026-12-04.md in the DS3 repo)
+
+---
+ gpu/shadps4/core/libraries/videoout/driver.cpp |  4 ++
+ src/runtime.h                                  |  2 +
+ src/runtime_pacer.c                            | 68 +++++++++++++++++++++++++-
+ tools/android/run-bionic.sh                    |  4 +-
+ 4 files changed, 75 insertions(+), 3 deletions(-)
+
+diff --git a/gpu/shadps4/core/libraries/videoout/driver.cpp b/gpu/shadps4/core/libraries/videoout/driver.cpp
+index 97f9ae6..fbd7020 100644
+--- a/gpu/shadps4/core/libraries/videoout/driver.cpp
++++ b/gpu/shadps4/core/libraries/videoout/driver.cpp
+@@ -38,6 +38,8 @@ extern "C" void runtime_memory_lock_stats(uint64_t* protect_wait_ns, uint64_t* p
+ 
+ extern "C" void runtime_sleep_stats(uint64_t* calls, uint64_t* ns);
+ extern "C" int runtime_pacer_nap_stats(uint64_t out[8]); // DS3 port (0362): BB_PACER_NAP (src/runtime_pacer.c)
++extern "C" void runtime_pacer_speed_flip(void);              // DS3 port (0415): DS3_GAME_SPEED (src/runtime_pacer.c)
++extern "C" void runtime_pacer_speed_report(double window_s); // DS3 port (0415)
+ extern "C" void runtime_wait_report(double frames);
+ extern "C" void runtime_stub_report(int final); // DS3 port: stub call counters (src/runtime_stubs.c)
+ #include "video_core/page_manager.h"
+@@ -982,6 +984,7 @@ void VideoOutDriver::Flip(const Request& req) {
+         last_image_bytes = image_bytes;
+         last_buffer_bytes = buffer_bytes;
+         ++frames;
++        runtime_pacer_speed_flip(); // DS3 port (0415): the game's step, for the game-speed line
+         const double window = std::chrono::duration<double>(now - window_start).count();
+         if (window >= 5.0) {
+             const u32 compiles = Vulkan::g_bb_compiles.exchange(0);
+@@ -1158,6 +1161,7 @@ void VideoOutDriver::Flip(const Request& req) {
+                             pn[4] / window, (unsigned long long)pn[5], (unsigned long long)pn[6],
+                             (unsigned long long)pn[7]);
+             }
++            runtime_pacer_speed_report(window); // DS3 port (0415): game time against wall time
+             if (const u64 copies = BbStats::shadow_copies.exchange(0)) {
+                 std::printf("Shadow copies: %.0f/frame, %.1f MB/frame (in-place data the CPU writes, "
+                             "copied into VRAM for reading)\n",
+diff --git a/src/runtime.h b/src/runtime.h
+index f77490c..39c0d23 100644
+--- a/src/runtime.h
++++ b/src/runtime.h
+@@ -196,6 +196,8 @@ void runtime_pacer_nap_setup(unsigned char *image, uint64_t image_size);
+ void runtime_pacer_nap(const void *tv, uintptr_t native_return);
+ int runtime_pacer_nap_stats(uint64_t out[8]);
+ int runtime_pacer_frame_work(uint64_t *seq, uint64_t *work_us); /* 0365: BB_ADPF_WORK=pacer */
++void runtime_pacer_speed_flip(void);              /* 0415: DS3_GAME_SPEED, per flip with frame stats */
++void runtime_pacer_speed_report(double window_s); /* 0415: the game-time line */
+ /* DS3 port (0364): BB_YIELD_CENSUS / BB_YIELD_NAP (runtime_yield.c): the guest yield HLEs call runtime_yield_call while set. */
+ extern int runtime_yield_watch;
+ void runtime_yield_setup(void);
+diff --git a/src/runtime_pacer.c b/src/runtime_pacer.c
+index ad693b8..051c2c5 100755
+--- a/src/runtime_pacer.c
++++ b/src/runtime_pacer.c
+@@ -40,6 +40,18 @@
+ int runtime_pacer_nap_on;
+ static int pacer_nap_enabled, pacer_watch; /* 0365: BB_PACER_NAP, BB_ADPF_WORK=pacer */
+ static int pacer_place; /* 0367: BB_CPU_PLACEMENT=cluster's busy rule */
++/* 0415: DS3_GAME_SPEED (default realtime). The flipper steps the world by a fixed 1/30 s a frame unless its VFR byte
++ * (+0x360, Game.IsVFRMode, defaulted from the PS4 Pro flag) is set: then by the measured frame time, clamped by the
++ * game to 1/20 s (+0x2c0 = 20.0) and averaged over 3 frames (+0x17ff2d6..+0x17ff30a; docs/analysis/
++ * game_speed_and_load_in_2026-12-04.md in the DS3 repo). Without DS3_FPS_UNLOCK the byte is 0, so every frame over
++ * 33.3 ms was slow motion. realtime sets the byte at the pacer's polls: the game keeps its own 30 FPS pacing and runs
++ * at real time down to 20 FPS (below 20 it slows, as the engine always did). The game's one-shot fixed step (+0x361,
++ * set after its own events) still works. DS3_GAME_SPEED=fixed (or 0): the old fixed step. */
++static int pacer_realtime;
++static uint64_t speed_vfr_writes, speed_frames, speed_vfr_frames;
++static double speed_game_s;
++#define PACER_VFR_BYTE  0x360u                /* flipper: Game.IsVFRMode (1: measured step) */
++#define PACER_STEP      0x268u                /* flipper: the step handed to FD4TaskManager (float s) */
+ static uint64_t watch_last_start, watch_seq, watch_work_us; /* main thread writes; seq/work read by the ADPF */
+ 
+ #define PACER_CODE_LO   0x17fea50u            /* movq [+0x4bee8e8],r14 ... */
+@@ -69,10 +81,19 @@ void runtime_pacer_nap_setup(unsigned char *image, uint64_t image_size) {
+     pacer_nap_enabled = env && *env && strcmp(env, "0");
+     const char *place = getenv("BB_CPU_PLACEMENT"); /* 0367 */
+     pacer_place = place && !strcmp(place, "cluster");
+-    if (!pacer_nap_enabled && !pacer_watch && !pacer_place) return;
++    const char *speed = getenv("DS3_GAME_SPEED"); /* 0415 */
++    pacer_realtime = !(speed && (!strcmp(speed, "fixed") || !strcmp(speed, "0")));
++    if (!pacer_realtime) {
++        const char *unlock = getenv("DS3_FPS_UNLOCK");
++        printf("Game speed: the game's own step (DS3_GAME_SPEED=%s): %s\n", speed,
++               unlock && !strcmp(unlock, "1") ? "measured, DS3_FPS_UNLOCK=1 (real time down to 20 FPS)"
++                                              : "a fixed 1/30 s a frame (slow motion below 30 FPS)");
++    }
++    if (!pacer_nap_enabled && !pacer_watch && !pacer_place && !pacer_realtime) return;
+     const char *why = pacer_watch && pacer_place ? "BB_ADPF_WORK=pacer, BB_CPU_PLACEMENT=cluster"
+                     : pacer_watch ? "BB_ADPF_WORK=pacer" : "BB_CPU_PLACEMENT=cluster";
+-    if (!pacer_nap_enabled) env = pacer_watch ? "unset; BB_ADPF_WORK=pacer" : "unset; BB_CPU_PLACEMENT=cluster";
++    if (!pacer_nap_enabled) env = pacer_watch ? "unset; BB_ADPF_WORK=pacer"
++                                : pacer_place ? "unset; BB_CPU_PLACEMENT=cluster" : "unset; DS3_GAME_SPEED=realtime";
+     char *end = NULL;
+     const long v = strtol(env, &end, 10);
+     if (end && !*end && v >= 20 && v <= 5000) pacer_margin_us = v;
+@@ -84,12 +105,19 @@ void runtime_pacer_nap_setup(unsigned char *image, uint64_t image_size) {
+     if (h != PACER_CODE_FNV) {
+         printf("Pacer nap: BB_PACER_NAP=%s but the frame pacer at +%#x is not the expected code (%016" PRIx64
+                "; another build of the game?): not applied\n", env, PACER_CODE_LO, h);
++        if (pacer_realtime) printf("Game speed: the game's own (realtime not applied: the pacer's code differs)\n");
++        pacer_realtime = 0;
+         return;
+     }
+     pacer_image = image;
+     pacer_ret[0] = (uintptr_t)image + PACER_RET_SPIN;
+     pacer_ret[1] = (uintptr_t)image + PACER_RET_SLEEP;
+     __atomic_store_n(&runtime_pacer_nap_on, 1, __ATOMIC_RELEASE);
++    if (pacer_realtime)
++        printf("Game speed: real time down to 20 FPS (DS3_GAME_SPEED=realtime, the default): the frame pacer's VFR "
++               "byte (flipper +%#x) is set at its polls, so the game keeps its own pacing and steps by the measured "
++               "frame time (the game's clamp 1/20 s); DS3_GAME_SPEED=fixed: the fixed 1/30 s step\n", PACER_VFR_BYTE);
++    if (!pacer_nap_enabled && !pacer_watch && !pacer_place) return;
+     if (!pacer_nap_enabled) {
+         printf("Pacer watch: on (%s): the frame pacer's first gettimeofday poll of a frame (returns +%#x, "
+                "+%#x) gives the main thread's work in that frame to %s; no nap (BB_PACER_NAP unset)\n",
+@@ -121,6 +149,15 @@ void runtime_pacer_nap(const void *tv, uintptr_t native_return) {
+     if (!tv) return;
+     uint64_t flipper;
+     memcpy(&flipper, pacer_image + PACER_FLIPPER, 8);
++    if (pacer_realtime && flipper) { /* 0415: the main thread is in its own pacer here; the step code reads it */
++        volatile uint8_t *vfr = (volatile uint8_t *)(uintptr_t)(flipper + PACER_VFR_BYTE);
++        if (!*vfr) {
++            *vfr = 1;
++            if (__atomic_fetch_add(&speed_vfr_writes, 1, __ATOMIC_RELAXED) == 0)
++                printf("Game speed: the pacer's VFR byte set (flipper %#" PRIx64 "): real-time step from the next frame\n",
++                       flipper);
++        }
++    }
+     float target_s;
+     memcpy(&target_s, (const unsigned char *)tv - 8, 4);
+     if ((pacer_watch || pacer_place) && flipper) { /* 0365: the main thread's frame work, before any nap */
+@@ -189,6 +226,31 @@ int runtime_pacer_frame_work(uint64_t *seq, uint64_t *work_us) {
+     return 1;
+ }
+ 
++/* 0415: once a flip (videoout driver, with frame stats): the game's current step and step mode, summed for a
++ * game-time against wall-time line. */
++void runtime_pacer_speed_flip(void) {
++    if (!pacer_image || !__atomic_load_n(&runtime_pacer_nap_on, __ATOMIC_ACQUIRE)) return;
++    uint64_t flipper;
++    memcpy(&flipper, pacer_image + PACER_FLIPPER, 8);
++    if (!flipper) return;
++    float step;
++    memcpy(&step, (const void *)(uintptr_t)(flipper + PACER_STEP), 4);
++    if (!(step > 0.0f && step < 1.0f)) return;
++    speed_game_s += step;
++    ++speed_frames;
++    if (*(const volatile uint8_t *)(uintptr_t)(flipper + PACER_VFR_BYTE)) ++speed_vfr_frames;
++}
++
++/* 0415: one line per frame-stats window: game time against wall time (1.00 = real time). */
++void runtime_pacer_speed_report(double window_s) {
++    if (!pacer_image || !speed_frames || !(window_s > 0)) return;
++    printf("Game speed: %.3f s of game time in %.3f s (%.0f%%), %llu frames, %llu of them with the measured step "
++           "(VFR); DS3_GAME_SPEED=%s\n", speed_game_s, window_s, 100.0 * speed_game_s / window_s,
++           (unsigned long long)speed_frames, (unsigned long long)speed_vfr_frames,
++           pacer_realtime ? "realtime" : "fixed");
++    speed_game_s = 0; speed_frames = 0; speed_vfr_frames = 0;
++}
++
+ /* For the frame stats line (videoout driver): counters since the last call. Returns 0 while the switch is off. */
+ int runtime_pacer_nap_stats(uint64_t out[8]) {
+     if (!pacer_nap_enabled || !__atomic_load_n(&runtime_pacer_nap_on, __ATOMIC_ACQUIRE)) return 0;
+@@ -208,4 +270,6 @@ void runtime_pacer_nap_setup(unsigned char *image, uint64_t image_size) { (void)
+ void runtime_pacer_nap(const void *tv, uintptr_t native_return) { (void)tv; (void)native_return; }
+ int runtime_pacer_nap_stats(uint64_t out[8]) { (void)out; return 0; }
+ int runtime_pacer_frame_work(uint64_t *seq, uint64_t *work_us) { (void)seq; (void)work_us; return 0; }
++void runtime_pacer_speed_flip(void) {}
++void runtime_pacer_speed_report(double window_s) { (void)window_s; }
+ #endif
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 3b4766c..f9a5a8a 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -432,7 +432,9 @@ fi
+ speed_floor=$(setting speed_floor)
+ case $speed_floor in 20|30) ;; *) speed_floor=20 ;; esac
+ export BB_FRAME_DT_MAX_FPS=$speed_floor
+-echo "Frame rate: limit $fps_limit, hooks $([ "$frame_hooks" = 1 ] && echo on || echo 'off (BB_FRAME_HOOKS=0)'), game speed kept down to $speed_floor FPS"
++# DS3 port (0415): speed_floor / BB_FRAME_DT_MAX_FPS drive Bloodborne's delta-time hooks only; DS3's own step mode is
++# DS3_GAME_SPEED (runtime_pacer.c: realtime, the default, keeps real time down to 20 FPS; fixed: 1/30 s a frame).
++echo "Frame rate: limit $fps_limit; game speed: DS3_GAME_SPEED=${DS3_GAME_SPEED:-realtime} (the runtime's Game speed line)"
+ cd "$base"
+ [ -x "$bionic/bin/bb-probe" ] || { echo "The Bionic runtime is missing: $bionic" >&2; exit 2; }
+ 

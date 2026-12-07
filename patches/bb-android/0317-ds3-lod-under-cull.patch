@@ -1,0 +1,805 @@
+From bf49d1822745170f90e42c5c101d165e4ece91f5 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Mon, 30 Nov 2026 08:04:36 +0800
+Subject: [PATCH] DS3 port (0317): DS3_LOD_CULL=1 (off by default), the
+ generated levels under the cluster cull: each kept level's own meshlets in
+ the mesh's one cluster table and cluster-ordered region, a job per level run,
+ occlusion boxes grown by twice the coarsest level's error; CPU parts of a
+ draw in the LOD gen line
+
+---
+ .../renderer_vulkan/vk_ds3_cluster_cull.cpp   | 175 +++++++++++++++---
+ .../renderer_vulkan/vk_ds3_cluster_cull.h     |  24 ++-
+ .../renderer_vulkan/vk_ds3_lod_gen.cpp        | 139 ++++++++++++--
+ .../renderer_vulkan/vk_ds3_lod_gen.h          |  46 +++++
+ .../renderer_vulkan/vk_rasterizer.cpp         |  38 +++-
+ tools/android/run-bionic.sh                   |   6 +
+ 6 files changed, 377 insertions(+), 51 deletions(-)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp
+index f69cc11..7bb2a70 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp
+@@ -266,8 +266,8 @@ Ds3ClusterCull::Ds3ClusterCull(const Instance& instance_, Scheduler& scheduler_,
+         "previous frame's depth tiles (%s); kept clusters compacted in their order into indirect draws over the "
+         "cluster-ordered indices (runs of a record; whole consecutive instances %s), one compute pass in front of "
+         "each render pass (a hoisted dispatch; passes whose window closed get a prepass segment: %s); instanced "
+-        "objects %s; map pieces over %u clusters split into up to %u jobs; a draw at a generated LOD level is drawn "
+-        "whole (cluster-cull at level 0 only); shadow maps %s; timestamps %s; a \"Cluster cull:\" line every 600 "
++        "objects %s; map pieces over %u clusters split into up to %u jobs; a draw at a generated LOD level is %s; "
++        "shadow maps %s; timestamps %s; a \"Cluster cull:\" line every 600 "
+         "frames\n",
+         settings.mode,
+         !settings.backface ? "off, DS3_CLUSTER_CULL_BACKFACE=0" : "on, checked against real triangles now and then",
+@@ -282,6 +282,8 @@ Ds3ClusterCull::Ds3ClusterCull(const Instance& instance_, Scheduler& scheduler_,
+         : !settings.props ? "drawn whole (DS3_CLUSTER_CULL_PROPS=0)"
+                           : "drawn whole (no drawIndirectFirstInstance)",
+         settings.split, MaxSplit,
++        lod.LevelCull() ? "culled at that level (DS3_LOD_CULL=1, 0317: the level's own clusters)"
++                        : "drawn whole (cluster-cull at level 0 only)",
+         settings.mode == 3 && settings.shadow
+             ? "surveyed only (their vertex shaders are not decoded)"
+             : "not culled",
+@@ -715,7 +717,7 @@ void Ds3ClusterCull::NoteBounds(u32 status, u64 vs, u64 ps, u64 indices) {
+ bool Ds3ClusterCull::Prepare(const Ds3LodGen::Mesh& mesh, std::span<const std::array<float, 12>> matrices,
+                              const Ds3Cull::View& view, bool map_piece, u32 instances, bool occlusion_ok, u64 vs,
+                              u64 indices, VAddr position_address, u32 position_stride, u32 vertex_offset,
+-                             const std::function<bool(VAddr, u64)>& readable) {
++                             const std::function<bool(VAddr, u64)>& readable, std::span<const LevelRun> runs) {
+     // DS3 port (0253, DS3_PERDRAW_CLOCKS): the "CPU x us a culled draw" statistic from one draw in
+     // 16 (Prepare and its Place both). Four clock reads every culled draw were 252 samples of
+     // bb:DrawRec in the q103 Thor profile (with Ds3LodDraw's two, ~0.22 us a draw).
+@@ -745,12 +747,78 @@ bool Ds3ClusterCull::Prepare(const Ds3LodGen::Mesh& mesh, std::span<const std::a
+         NoteFallback(Fallback::Matrices, indices, vs);
+         return false;
+     }
+-    const u32 n = u32(mesh.clusters.size());
+-    const u64 per_job = map_piece ? std::max<u64>(std::min<u64>(n, settings.split), (n + MaxSplit - 1) / MaxSplit)
+-                                  : u64(n) * records;
+-    if (per_job > Ds3Cull::MaxElements) {
+-        NoteFallback(Fallback::TooBig, indices, vs);
+-        return false;
++    // DS3 port (0317, DS3_LOD_CULL): the parts, a run of records at one level each (level 0's clusters first in the
++    // mesh's table; a level's own after them). No runs: every record at level 0, as before.
++    plan.num_parts = 0;
++    plan.levels = false;
++    const auto level_range = [&](u32 level, u32& first, u32& count) {
++        if (level == 0) {
++            first = 0;
++            count = mesh.level_clusters ? mesh.level_count[0] : u32(mesh.clusters.size());
++            return count != 0;
++        }
++        if (!mesh.level_clusters || level > mesh.num_levels || level > Ds3LodGen::MaxLevels) {
++            return false;
++        }
++        first = mesh.level_first[level];
++        count = mesh.level_count[level];
++        return count != 0 && u64(first) + count <= mesh.clusters.size();
++    };
++    if (runs.empty() || map_piece) {
++        // A map piece: its one record at the run's level (one run).
++        if (map_piece && runs.size() > 1) {
++            NoteFallback(Fallback::Level, indices, vs);
++            return false;
++        }
++        Plan::Part p{};
++        p.level = runs.empty() ? 0u : runs[0].level;
++        p.first_record = 0;
++        p.records = records;
++        if (!level_range(p.level, p.first_cluster, p.clusters)) {
++            NoteFallback(Fallback::Level, indices, vs);
++            return false;
++        }
++        plan.parts[plan.num_parts++] = p;
++    } else {
++        if (runs.size() > MaxSplit) {
++            NoteFallback(Fallback::Level, indices, vs);
++            return false;
++        }
++        u32 next = 0;
++        for (const auto& run : runs) {
++            Plan::Part p{};
++            p.level = run.level;
++            p.first_record = run.first;
++            p.records = run.count;
++            if (run.first != next || run.count == 0 || u64(run.first) + run.count > records ||
++                !level_range(p.level, p.first_cluster, p.clusters)) {
++                NoteFallback(Fallback::Level, indices, vs);
++                return false;
++            }
++            next = run.first + run.count;
++            plan.parts[plan.num_parts++] = p;
++        }
++        if (next != records) {
++            NoteFallback(Fallback::Level, indices, vs);
++            return false;
++        }
++    }
++    for (u32 k = 0; k < plan.num_parts; ++k) {
++        const auto& p = plan.parts[k];
++        plan.levels |= p.level != 0;
++        const u64 n_part = p.clusters;
++        const u64 per_job = map_piece ? std::max<u64>(std::min<u64>(n_part, settings.split),
++                                                      (n_part + MaxSplit - 1) / MaxSplit)
++                                      : n_part * p.records;
++        if (per_job > Ds3Cull::MaxElements) {
++            NoteFallback(Fallback::TooBig, indices, vs);
++            return false;
++        }
++    }
++    const u32 n = plan.parts[0].clusters; // a map piece's (one part)
++    {
++        u32 first0 = 0;
++        level_range(0, first0, plan.base_clusters);
+     }
+     // The occlusion test: this frame's tiles, and the draw's eye within DS3_TEMPORAL_RESET_M of theirs.
+     bool occlusion = settings.occlusion && occlusion_ok && tiles_ready;
+@@ -805,7 +873,15 @@ bool Ds3ClusterCull::Prepare(const Ds3LodGen::Mesh& mesh, std::span<const std::a
+     plan.index_buffer = mesh.buffer;
+     plan.index_offset = mesh.cluster_index_offset;
+     plan.index_type = mesh.type;
+-    plan.vertices = vertices;
++    // 0317: before the cull, by estimate: each part at its level's distinct vertices (the cull's own saving apart
++    // from the level's).
++    plan.vertices = 0;
++    for (u32 k = 0; k < plan.num_parts; ++k) {
++        const auto& p = plan.parts[k];
++        const u64 distinct = p.level == 0 ? mesh.distinct : mesh.levels[p.level - 1].distinct;
++        plan.vertices += distinct * (map_piece ? instances : p.records);
++    }
++    (void)vertices;
+     plan.indices = indices;
+     plan.pending = true;
+     plan.ns = timed ? NowNs() - begin : 0;
+@@ -938,15 +1014,33 @@ bool Ds3ClusterCull::Place(s32 vertex_offset, u32 first_instance, Placed& out) {
+         return false;
+     }
+     Slot& s = slots[slot_index];
+-    const u32 n = plan.clusters;
+-    u32 jobs = 1, chunk = n;
+-    if (plan.map_piece && n > settings.split) {
+-        jobs = std::min<u32>(MaxSplit, (n + settings.split - 1) / settings.split);
+-        chunk = (n + jobs - 1) / jobs;
++    // DS3 port (0317): the jobs, per part (Plan::parts): a map piece's one part split by clusters as before, an
++    // instanced object's part (a run of its records at one level) one job. MaxSplit jobs at most.
++    struct JobPart {
++        u32 first_cluster, clusters, first_record, records;
++    };
++    std::array<JobPart, MaxSplit> job_parts{};
++    u32 jobs = 0;
++    if (plan.map_piece) {
++        const auto& p = plan.parts[0];
++        const u32 n = p.clusters;
++        u32 split = 1, chunk = n;
++        if (n > settings.split) {
++            split = std::min<u32>(MaxSplit, (n + settings.split - 1) / settings.split);
++            chunk = (n + split - 1) / split;
++        }
++        for (u32 k = 0; k < split && k * chunk < n; ++k) {
++            job_parts[jobs++] = {p.first_cluster + k * chunk, std::min(chunk, n - k * chunk), 0, plan.records};
++        }
++    } else {
++        for (u32 k = 0; k < plan.num_parts && jobs < MaxSplit; ++k) {
++            const auto& p = plan.parts[k];
++            job_parts[jobs++] = {p.first_cluster, p.clusters, p.first_record, p.records};
++        }
+     }
+     u32 chunks = 0;
+     for (u32 k = 0; k < jobs; ++k) {
+-        chunks += Ds3Cull::Chunks(std::min(chunk, n - k * chunk), plan.records);
++        chunks += Ds3Cull::Chunks(job_parts[k].clusters, job_parts[k].records);
+     }
+     // 0227: a draw of the submission whose batch is open joins it, in whatever pass (its dispatch runs before them).
+     const bool joined = s.batch.open && s.batch.tick == scheduler.CurrentTick() && s.batch.jobs + jobs <= BatchJobs &&
+@@ -959,8 +1053,8 @@ bool Ds3ClusterCull::Place(s32 vertex_offset, u32 first_instance, Placed& out) {
+     const u64 record_bytes = u64(plan.records) * Ds3Cull::RecordVec4 * 16;
+     u64 needed = 0;
+     for (u32 k = 0; k < jobs; ++k) {
+-        const u32 nc = std::min(chunk, n - k * chunk);
+-        needed += u64(Ds3Cull::JobOutWords(Ds3Cull::MaxCommands(nc, plan.records), nc, plan.records)) * 4;
++        const u32 nc = job_parts[k].clusters, nr = job_parts[k].records;
++        needed += u64(Ds3Cull::JobOutWords(Ds3Cull::MaxCommands(nc, nr), nc, nr)) * 4;
+     }
+     if (s.host_used + RoundUp(record_bytes, 16) > s.host.size || s.out_used + needed > s.out.size) {
+         s.host_wanted += RoundUp(record_bytes, 16);
+@@ -983,17 +1077,18 @@ bool Ds3ClusterCull::Place(s32 vertex_offset, u32 first_instance, Placed& out) {
+     out.draws = jobs;
+     auto* chunk_table = reinterpret_cast<u32*>(s.host.mapped + u64(b.chunks_vec4) * 16);
+     for (u32 k = 0; k < jobs; ++k) {
+-        const u32 c0 = k * chunk;
+-        const u32 nc = std::min(chunk, n - c0);
+-        const u32 max_commands = Ds3Cull::MaxCommands(nc, plan.records);
+-        const u64 at = TakeOut(s, u64(Ds3Cull::JobOutWords(max_commands, nc, plan.records)) * 4);
++        const u32 c0 = job_parts[k].first_cluster; // 0317: in the mesh's whole table (its level's part)
++        const u32 nc = job_parts[k].clusters;
++        const u32 nr = job_parts[k].records;
++        const u32 max_commands = Ds3Cull::MaxCommands(nc, nr);
++        const u64 at = TakeOut(s, u64(Ds3Cull::JobOutWords(max_commands, nc, nr)) * 4);
+         const u64 count_at = at + u64(max_commands) * Ds3Cull::CommandWords * 4;
+         const u32 job = b.jobs + k;
+-        Ds3Cull::MakeJob(plan.address, c0, nc, plan.records, u32(records_at / 16), plan.flags, u32(at / 4),
+-                         max_commands, vertex_offset, plan.eye_rel, plan.t,
+-                         table + size_t(job) * Ds3Cull::JobVec4 * 4);
++        const u32 first_record = u32(records_at / 16) + job_parts[k].first_record * Ds3Cull::RecordVec4;
++        Ds3Cull::MakeJob(plan.address, c0, nc, nr, first_record, plan.flags, u32(at / 4), max_commands, vertex_offset,
++                         plan.eye_rel, plan.t, table + size_t(job) * Ds3Cull::JobVec4 * 4);
+         reinterpret_cast<u32*>(s.out.mapped + count_at)[1] = 0; // its chunks done
+-        const u32 job_chunks = Ds3Cull::Chunks(nc, plan.records);
++        const u32 job_chunks = Ds3Cull::Chunks(nc, nr);
+         for (u32 c = 0; c < job_chunks; ++c) {
+             chunk_table[b.chunks + c] = job << 16 | c;
+         }
+@@ -1018,6 +1113,17 @@ bool Ds3ClusterCull::Place(s32 vertex_offset, u32 first_instance, Placed& out) {
+         ++window.cpu_timed;
+     }
+     ++window.cpu_draws;
++    if (plan.levels) { // 0317
++        ++window.level_draws;
++        for (u32 k = 0; k < plan.num_parts; ++k) {
++            const auto& p = plan.parts[k];
++            if (p.level != 0) {
++                window.level_records += plan.map_piece ? plan.instances : p.records;
++                window.level_clusters += u64(p.clusters) * p.records;
++                window.level_clusters_full += u64(plan.base_clusters) * p.records;
++            }
++        }
++    }
+     return true;
+ }
+ 
+@@ -1231,9 +1337,22 @@ void Ds3ClusterCull::PrintLine(u32 at) {
+             more += text;
+         }
+     }
++    // DS3 port (0317, DS3_LOD_CULL): the draws culled at a generated level, their clusters against level 0's.
++    std::string level_text = "cluster-cull at level 0 only";
++    if (lod.LevelCull()) {
++        char text[256];
++        std::snprintf(text, sizeof(text),
++                      "the generated levels under the cull (DS3_LOD_CULL=1): %.1f draws a frame at a level "
++                      "(%.1f records), their clusters %.0f a frame against %.0f at level 0 (-%.1f%%)",
++                      per(w.level_draws), per(w.level_records), per(w.level_clusters),
++                      per(w.level_clusters_full),
++                      w.level_clusters_full ? 100.0 * (1.0 - double(w.level_clusters) / double(w.level_clusters_full))
++                                            : 0.0);
++        level_text = text;
++    }
+     std::printf(
+         "Cluster cull: last %u frames (DS3_CLUSTER_CULL=%u; occlusion %s, back-face %s, whole instances %s; "
+-        "cluster-cull at level 0 only; the GPU's counts from %u frames, one in %u): per frame: draws culled %.1f (map pieces %.1f in %.1f jobs, instanced objects "
++        "%s; the GPU's counts from %u frames, one in %u): per frame: draws culled %.1f (map pieces %.1f in %.1f jobs, instanced objects "
+         "%.1f with %.1f instances); clusters tested %.0f: frustum %.1f%%, back-face %.1f%%, occluded %.1f%%, kept "
+         "%.1f%% (map pieces %.1f%%, instanced objects %.1f%%); indirect commands %.0f (whole-instance groups %.1f%s); "
+         "vertices by estimate %.3f M -> %.3f M (%.3f M saved, %.1f%%; about %.2f ms at 1.1 ms per M on the Thor); "
+@@ -1244,7 +1363,7 @@ void Ds3ClusterCull::PrintLine(u32 at) {
+         "%llu; drawn whole a frame (draws, M indices): %s; back-face check: %llu clusters, %llu triangles (%llu crossing the eye plane "
+         "skipped), %llu front-facing%s\n",
+         at - w.first_frame, settings.mode, settings.occlusion && hidden ? "on" : "off", backface_on ? "on" : "off",
+-        settings.merge ? "merged" : "apart", w.stat_frames, settings.stats_every, per_read(draws_all),
++        settings.merge ? "merged" : "apart", level_text.c_str(), w.stat_frames, settings.stats_every, per_read(draws_all),
+         per_read(w.draws[0]), per_read(w.jobs[0]), per_read(w.draws[1]), per_read(w.records[1]),
+         per_stat(g[Ds3Cull::CountElements]),
+         pct(g[Ds3Cull::CountFrustum], g[Ds3Cull::CountElements]),
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h
+index 339beb6..ce24b83 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h
+@@ -242,13 +242,24 @@ public:
+     /// (a map piece: one); `instances`: the draw's instance count; `occlusion_ok`: none of 0219's occlusion blockers.
+     /// `position_address` / `position_stride` / `vertex_offset` / `readable`: for the back-face check. False: drawn
+     /// whole (counted).
++    /// DS3 port (0317, DS3_LOD_CULL): a run of a draw's instance records at one level (0: the original; a map piece:
++    /// one run of its one record). The runs follow the records' order and cover them all.
++    struct LevelRun {
++        u32 level, first, count;
++    };
++    /// 0317: `runs` empty: every record at level 0 (as before). Else at most MaxSplit runs, each level with clusters
++    /// in `mesh` (Mesh::level_clusters for a level past 0); one job per run (a map piece's run split as before).
+     bool Prepare(const Ds3LodGen::Mesh& mesh, std::span<const std::array<float, 12>> matrices,
+                  const Ds3Cull::View& view, bool map_piece, u32 instances, bool occlusion_ok, u64 vs, u64 indices,
+                  VAddr position_address, u32 position_stride, u32 vertex_offset,
+-                 const std::function<bool(VAddr, u64)>& readable);
++                 const std::function<bool(VAddr, u64)>& readable, std::span<const LevelRun> runs = {});
+     [[nodiscard]] bool Pending() const noexcept {
+         return plan.pending;
+     }
++    /// 0317: the pending plan draws a generated level (some run past level 0).
++    [[nodiscard]] bool PendingLevels() const noexcept {
++        return plan.pending && plan.levels;
++    }
+     /// The draw as recorded: its index buffer and indirect draws.
+     struct Placed {
+         vk::Buffer index_buffer{};
+@@ -331,6 +342,14 @@ private:
+         u64 indices = 0;         ///< for the fallbacks
+         u64 ns = 0;
+         bool timed = false; ///< DS3 port (0253): this draw's CPU time is taken (one in 16)
++        /// 0317: its parts (a run of records at one level: that level's clusters), MaxSplit at most.
++        struct Part {
++            u32 first_cluster = 0, clusters = 0, first_record = 0, records = 0, level = 0;
++        };
++        std::array<Part, MaxSplit> parts{};
++        u32 num_parts = 0;
++        bool levels = false;   ///< 0317: a part past level 0
++        u32 base_clusters = 0; ///< 0317: level 0's clusters (for the line)
+     };
+ 
+     bool MakePipeline();
+@@ -391,6 +410,9 @@ private:
+         u64 gpu_ns = 0, gpu_max_ns = 0, batches = 0, timed = 0;
+         u64 cpu_ns = 0, cpu_draws = 0;
+         u64 cpu_timed = 0; ///< DS3 port (0253): the draws of cpu_ns (DS3_PERDRAW_CLOCKS: one in 16)
++        /// 0317 (DS3_LOD_CULL): placed draws with a part past level 0, those parts' records (instances for a map
++        /// piece) and their clusters per record against level 0's.
++        u64 level_draws = 0, level_records = 0, level_clusters = 0, level_clusters_full = 0;
+         std::array<u64, u32(Fallback::Count)> fallbacks{}, fallback_indices{};
+         // 0269 (DS3_CLUSTER_CULL_MORE): the newly covered shaders' fallbacks (draws, indices) by reason, and the
+         // bounds not validated by status (CullResult: GPU-written, pending, unusable, changed) and by shader pair.
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
+index 8e3561a..058a805 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
+@@ -431,6 +431,15 @@ Ds3LodGen::Ds3LodGen(const Instance& instance_, Scheduler& scheduler_, Mode mode
+     cluster = ClusterSetting();
+     cluster_gpu = (ClusterMode() == 1 || ClusterMode() == 3) && instance.IsBufferDeviceAddressSupported();
+     make_levels = Setting() != Mode::Off;
++    // DS3 port (0317): DS3_LOD_CULL=1, the levels under the cull (vk_ds3_lod_gen.h): their own meshlets.
++    if (const char* env = std::getenv("DS3_LOD_CULL"); env && env[0] == '1') {
++        level_cull = cluster_gpu && Setting() == Mode::Draw;
++        std::printf("LOD gen: DS3_LOD_CULL=1 (0317): %s\n",
++                    level_cull ? "the generated levels under the cluster cull (each kept level's own meshlets and GPU "
++                                 "records; a level is drawn whole only when the cull falls back)"
++                               : "NOT ON: it needs DS3_LOD_GEN=1 and the GPU cull's records (DS3_CLUSTER_CULL=1|3 with "
++                                 "buffer device addresses)");
++    }
+     // 0271: DS3_LOD_EVICT_PROTECT=1 (off by default; it changes every shader's eviction: its own A/B).
+     if (const char* env = std::getenv("DS3_LOD_EVICT_PROTECT"); env && env[0] == '1') {
+         evict_protect = true;
+@@ -814,6 +823,11 @@ void Ds3LodGen::Build(const Work& job, Result& out) const {
+     std::vector<u32> dst(indices.size());
+     std::vector<u8> seen(used);
+     size_t last = indices.size();
++    // DS3 port (0317, DS3_LOD_CULL): level 0's clusters (BuildClusters above) are the table's first part.
++    const bool level_clusters = level_cull && !out.clusters.empty() && !out.cluster_order.empty();
++    out.level_clusters = level_clusters;
++    out.level_first[0] = 0;
++    out.level_count[0] = u32(out.clusters.size());
+     for (u32 k = 0; k < MaxLevels; ++k) {
+         const float target = LevelErrors[k];
+         float error = 0.0f;
+@@ -847,10 +861,30 @@ void Ds3LodGen::Build(const Work& job, Result& out) const {
+         }
+         out.errors[out.num_levels] = error * scale; // object units
+         out.distinct_levels[out.num_levels] = distinct;
++        if (out.level_clusters) {
++            // 0317: the level's own meshlets (its triangles, the packed vertices), after the clusters before it.
++            const u32 k_level = out.num_levels;
++            const size_t order_before = out.cluster_order.size();
++            out.level_first[k_level + 1] = u32(out.clusters.size());
++            out.level_count[k_level + 1] =
++                AppendClusters(dst.data(), count, positions, used, back, job.vmin, out);
++            out.level_index_first[k_level] = u32(order_before);
++            out.level_index_count[k_level] = u32(out.cluster_order.size() - order_before);
++            if (out.level_count[k_level + 1] == 0 || out.level_index_count[k_level] != count) {
++                // Every triangle of the level must be in its clusters (the whole-level draw uses them): else the
++                // levels stay apart from the cull (the table back to level 0's).
++                out.level_clusters = false;
++                out.clusters.resize(out.level_count[0]);
++                out.cluster_order.resize(out.clusters.empty() ? 0
++                                                              : size_t(out.clusters.back().first) +
++                                                                    size_t(out.clusters.back().triangles) * 3);
++            }
++        }
+         ++out.num_levels;
+         last = count;
+     }
+     if (out.num_levels == 0) {
++        out.level_clusters = false; // 0317
+         out.rejected = out.clusters.empty() ? NoReduction : NoReason; // 0223: the clusters alone
+         return;
+     }
+@@ -864,25 +898,36 @@ void Ds3LodGen::BuildClusters(const std::vector<u32>& indices, const std::vector
+     // 0226: with the GPU cull, each meshlet's triangles as the draw indexes them, in the meshlet's order and with
+     // their own corner order (meshopt_buildMeshlets keeps a triangle's corners as given: the winding is the game's).
+     // Triangles with two equal indices were left out when the mesh was read (they draw nothing).
+-    const u64 begin = NowNs();
+     if (used == 0 || indices.size() < 3) {
+         return;
+     }
+-    std::vector<meshopt_Meshlet> meshlets(
+-        meshopt_buildMeshletsBound(indices.size(), ClusterVertices, ClusterTriangles));
+-    std::vector<unsigned> vertices(indices.size());
+-    std::vector<unsigned char> triangles(indices.size());
+-    const size_t count = meshopt_buildMeshlets(meshlets.data(), vertices.data(), triangles.data(), indices.data(),
+-                                               indices.size(), positions.data(), used, 12, ClusterVertices,
+-                                               ClusterTriangles, ClusterConeWeight);
+-    out.clusters.resize(count);
++    out.clusters.clear();
+     if (cluster_gpu) {
+         out.cluster_order.clear();
+         out.cluster_order.reserve(indices.size());
+     }
++    AppendClusters(indices.data(), indices.size(), positions, used, back, vmin, out);
++}
++
++u32 Ds3LodGen::AppendClusters(const u32* indices, size_t index_count, const std::vector<float>& positions, u32 used,
++                              const std::vector<u32>& back, u32 vmin, Result& out) const {
++    // DS3 port (0317): BuildClusters' body, appending (level 0's clusters first, then each level's with DS3_LOD_CULL).
++    const u64 begin = NowNs();
++    if (used == 0 || index_count < 3) {
++        return 0;
++    }
++    std::vector<meshopt_Meshlet> meshlets(meshopt_buildMeshletsBound(index_count, ClusterVertices, ClusterTriangles));
++    std::vector<unsigned> vertices(index_count);
++    std::vector<unsigned char> triangles(index_count);
++    const size_t count = meshopt_buildMeshlets(meshlets.data(), vertices.data(), triangles.data(), indices,
++                                               index_count, positions.data(), used, 12, ClusterVertices,
++                                               ClusterTriangles, ClusterConeWeight);
++    const size_t base = out.clusters.size();
++    out.clusters.resize(base + count);
+     std::array<unsigned char, ClusterTriangles * 3> reversed{};
+-    for (size_t i = 0; i < count; ++i) {
+-        const meshopt_Meshlet& m = meshlets[i];
++    for (size_t j = 0; j < count; ++j) {
++        const size_t i = base + j;
++        const meshopt_Meshlet& m = meshlets[j];
+         const unsigned* v = &vertices[m.vertex_offset];
+         const unsigned char* t = &triangles[m.triangle_offset];
+         out.clusters[i].first = u32(out.cluster_order.size());
+@@ -922,7 +967,8 @@ void Ds3LodGen::BuildClusters(const std::vector<u32>& indices, const std::vector
+         c.vertices = u16(m.vertex_count);
+         c.triangles = u16(m.triangle_count);
+     }
+-    out.cluster_ns = NowNs() - begin;
++    out.cluster_ns += NowNs() - begin;
++    return u32(count);
+ }
+ 
+ void Ds3LodGen::Free(MeshEntry& entry) {
+@@ -935,6 +981,9 @@ void Ds3LodGen::Free(MeshEntry& entry) {
+     const u64 clusters = u64(entry.mesh.clusters.size()) * sizeof(Cluster);
+     cluster_bytes -= std::min(cluster_bytes, clusters);
+     cluster_gpu_bytes -= std::min(cluster_gpu_bytes, entry.gpu_cluster_bytes); // 0226
++    level_cluster_bytes -= std::min(level_cluster_bytes, entry.level_cluster_bytes); // 0317
++    entry.level_cluster_bytes = 0;
++    entry.mesh.level_clusters = false;
+     entry.allocation = nullptr;
+     entry.mesh.buffer = vk::Buffer{};
+     entry.mesh.clusters = {};
+@@ -1071,15 +1120,21 @@ void Ds3LodGen::Install(Result& r, u32 at) {
+     }
+     const u32 index_bytes = r.fits16 ? 2 : 4;
+     std::array<u64, MaxLevels> offsets{};
++    std::array<u32, MaxLevels> counts{};
+     u64 bytes = 0;
+-    for (u32 k = 0; k < r.num_levels; ++k) {
+-        offsets[k] = bytes;
+-        bytes = (bytes + u64(r.levels[k].size()) * index_bytes + 3) & ~u64(3);
+-    }
+     const u64 cluster_size = u64(r.clusters.size()) * sizeof(Cluster); // 0223: CPU memory, in the same budget
+     // 0226 (DS3_CLUSTER_CULL=1|3): after the levels, the cluster-ordered indices (the levels' index type) and the
+     // clusters' GPU records (16-byte aligned, reached by device address).
+     const bool gpu_clusters = cluster_gpu && !r.clusters.empty() && !r.cluster_order.empty();
++    // DS3 port (0317, DS3_LOD_CULL): the levels' lists are their parts of the cluster-ordered region (no copy).
++    const bool level_clusters = gpu_clusters && r.level_clusters && r.num_levels != 0;
++    for (u32 k = 0; k < r.num_levels; ++k) {
++        counts[k] = level_clusters ? r.level_index_count[k] : u32(r.levels[k].size());
++        if (!level_clusters) {
++            offsets[k] = bytes;
++            bytes = (bytes + u64(r.levels[k].size()) * index_bytes + 3) & ~u64(3);
++        }
++    }
+     u64 order_offset = 0, records_offset = 0;
+     if (gpu_clusters) {
+         order_offset = bytes;
+@@ -1087,6 +1142,15 @@ void Ds3LodGen::Install(Result& r, u32 at) {
+         records_offset = bytes;
+         bytes += u64(r.clusters.size()) * Ds3Cull::ClusterVec4 * 16;
+     }
++    if (level_clusters) {
++        for (u32 k = 0; k < r.num_levels; ++k) {
++            offsets[k] = order_offset + u64(r.level_index_first[k]) * index_bytes;
++        }
++    }
++    // 0317: the levels' share of the clusters (their records, CPU and GPU), for the line.
++    const u64 level_cluster_size =
++        level_clusters ? u64(r.clusters.size() - r.level_count[0]) * (sizeof(Cluster) + Ds3Cull::ClusterVec4 * 16)
++                       : 0;
+     const u64 gpu_cluster_size = gpu_clusters ? bytes - order_offset : 0;
+     if (!MakeRoom(bytes + cluster_size, at)) {
+         ++totals.over_cap;
+@@ -1119,7 +1183,7 @@ void Ds3LodGen::Install(Result& r, u32 at) {
+     }
+     // Written before the submission that first reads it (a queue submission makes host writes visible).
+     auto* mapped = static_cast<u8*>(info.pMappedData);
+-    for (u32 k = 0; k < r.num_levels; ++k) {
++    for (u32 k = 0; k < r.num_levels && !level_clusters; ++k) { // 0317: in the cluster order below
+         const auto& level = r.levels[k];
+         if (r.fits16) {
+             auto* out = reinterpret_cast<u16*>(mapped + offsets[k]);
+@@ -1142,8 +1206,26 @@ void Ds3LodGen::Install(Result& r, u32 at) {
+             std::memcpy(mapped + order_offset, r.cluster_order.data(), r.cluster_order.size() * sizeof(u32));
+         }
+         auto* records = reinterpret_cast<float*>(mapped + records_offset);
++        // DS3 port (0317, DS3_LOD_CULL): the depth tiles are the previous frame's, maybe drawn at another level of this
++        // mesh, which lies up to that level's error (meshoptimizer's measure, not a strict bound) from this one. With
++        // the levels' clusters, every cluster's box (the occlusion test's only; the sphere and cones are untouched)
++        // grows by twice the coarsest level's error, so a cluster is never hidden behind its own mesh drawn at another
++        // level. Without them (DS3_LOD_CULL unset) the boxes are as before.
++        float grow = 0.0f;
++        if (level_clusters) {
++            for (u32 k = 0; k < r.num_levels; ++k) {
++                grow = std::max(grow, 2.0f * r.errors[k]);
++            }
++            if (!std::isfinite(grow)) {
++                grow = 1e30f; // a box around the camera: never hidden
++            }
++        }
+         for (size_t i = 0; i < r.clusters.size(); ++i) {
+-            const Cluster& c = r.clusters[i];
++            Cluster& c = r.clusters[i];
++            for (u32 a = 0; a < 3 && grow > 0.0f; ++a) {
++                c.low[a] -= grow;
++                c.high[a] += grow;
++            }
+             Ds3Cull::MakeCluster(c.center, c.radius, c.low, c.high, c.apex, c.axis, c.cutoff, c.first,
+                                  u32(c.triangles) * 3, c.vertices, c.triangles,
+                                  records + i * Ds3Cull::ClusterVec4 * 4);
+@@ -1165,6 +1247,16 @@ void Ds3LodGen::Install(Result& r, u32 at) {
+     e.mesh.cluster_indices = gpu_clusters ? u32(r.cluster_order.size()) : 0;
+     e.mesh.cluster_address = cluster_address;
+     e.mesh.mapped = gpu_clusters ? mapped : nullptr;
++    e.mesh.level_clusters = level_clusters; // 0317
++    e.mesh.level_first = r.level_first;
++    e.mesh.level_count = r.level_count;
++    if (!level_clusters) {
++        e.mesh.level_first = {};
++        e.mesh.level_count = {0, 0, 0, 0};
++        e.mesh.level_count[0] = gpu_clusters ? u32(r.clusters.size()) : 0;
++    }
++    level_cluster_bytes += level_cluster_size;
++    e.level_cluster_bytes = level_cluster_size;
+     e.last_used = at;
+     e.mesh.buffer = vk::Buffer{buffer};
+     e.mesh.type = r.fits16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
+@@ -1177,7 +1269,7 @@ void Ds3LodGen::Install(Result& r, u32 at) {
+     cluster_bytes += cluster_size;
+     e.mesh.num_levels = r.num_levels;
+     for (u32 k = 0; k < r.num_levels; ++k) {
+-        e.mesh.levels[k] = {u32(r.levels[k].size()), r.distinct_levels[k], r.errors[k], offsets[k]};
++        e.mesh.levels[k] = {counts[k], r.distinct_levels[k], r.errors[k], offsets[k]};
+     }
+     {
+         std::lock_guard lock{mutex};
+@@ -1592,6 +1684,15 @@ void Ds3LodGen::PrintLine(u32 at) {
+         double(cpu) / 1e6, static_cast<unsigned long long>(totals.worker_meshes), double(totals.worker_ns) / 1e6,
+         double(totals.worker_max_ns) / 1e6, double(window.read_bytes) / double(1 << 20),
+         double(window.read_ns) / 1e6);
++    // DS3 port (0317): the parts of a draw's CPU time (the same one-in-16 sample), and the levels' clusters.
++    if (window.part_draws != 0) {
++        const auto us = [&](Part p) { return double(window.part_ns[u32(p)]) / double(window.part_draws) / 1e3; };
++        std::printf("LOD gen: CPU parts per eligible draw (%llu timed): inputs and Find %.2f us, corners %.2f us, "
++                    "level choice %.2f us, cull Prepare %.2f us; levels under the cull %s, their clusters %.2f MB\n",
++                    static_cast<unsigned long long>(window.part_draws), us(Part::Find), us(Part::Corners),
++                    us(Part::Pick), us(Part::Prepare), level_cull ? "on (DS3_LOD_CULL=1)" : "off",
++                    double(level_cluster_bytes) / double(1 << 20));
++    }
+     // 0223: DS3_CLUSTER_CULL, per sampled frame.
+     if (cluster_every != 0) {
+         const auto& cw = cluster_window;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
+index b77e128..73bdf76 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
+@@ -91,6 +91,20 @@
+ // MakeRoom never evicts a mesh drawn this frame or the one before (it runs at a frame's first draw, when none has
+ // this frame's mark yet, so without it a mesh still in view can be evicted and rebuilt); a mesh that then finds no
+ // room is refused and waits as 0270 has it.
++//
++// DS3 port (0317): DS3_LOD_CULL=1 (off by default; needs DS3_LOD_GEN=1 and the GPU cull, DS3_CLUSTER_CULL=1|3), the
++// generated levels under the cluster cull (the DS3 repo's docs/analysis/fable_gpu_levers_720p.md, design (b)). The
++// worker makes meshlets of each level it keeps too, from that level's own triangles (so a level's spheres, boxes and
++// cones bound what that level draws: the tests stay conservative; the borders stay locked as the levels are made). A
++// mesh then holds one cluster table and one cluster-ordered index region: level 0's clusters first, then each level's
++// (Mesh::level_first / level_count), every cluster's first index counted from the region's start, so one index-buffer
++// binding serves every level and the cull shader is unchanged (a job's first cluster is its level's). A level's whole
++// index list is its part of that region (no second copy: Level::offset points there), so a level drawn whole (a
++// fallback) draws the same triangles in cluster order. The draw chooses its level as before (Pick); the cull then tests
++// that level's clusters: a map piece's one level, an instanced object's level per run of instances (one job per run).
++// The occlusion test reads the previous frame's depth tiles, which may hold this mesh at another level: every cluster
++// box of such a mesh (level 0's too) grows by twice its coarsest level's error (the box only; spheres and cones stay).
++// The cluster store (0291) holds clusters-only meshes, which have no levels: unchanged.
+ #pragma once
+ 
+ #include <array>
+@@ -211,6 +225,11 @@ public:
+         u32 cluster_indices = 0;
+         u64 cluster_address = 0;
+         const u8* mapped = nullptr;
++        /// DS3 port (0317, DS3_LOD_CULL=1): each level's clusters in `clusters` and the GPU records (level 0 the
++        /// original's: first 0); `level_clusters` false: only level 0 has clusters (the levels are drawn whole).
++        bool level_clusters = false;
++        std::array<u32, MaxLevels + 1> level_first{};
++        std::array<u32, MaxLevels + 1> level_count{};
+     };
+ 
+     /// Every draw first, with BbStats' frame number: a new frame installs the worker's meshes, frees what is due and
+@@ -279,6 +298,19 @@ public:
+     [[nodiscard]] bool ClusterGpu() const noexcept {
+         return cluster_gpu;
+     }
++    /// DS3 port (0317): DS3_LOD_CULL=1 with the levels drawn and the GPU cull's records made (the levels' clusters).
++    [[nodiscard]] bool LevelCull() const noexcept {
++        return level_cull;
++    }
++    /// DS3 port (0317): the parts of an eligible draw's CPU time (one draw in 16, as `ns`): the mesh's inputs and
++    /// Find, its corners (WorldCorners), the level choice (Pick), the cull's Prepare.
++    enum class Part : u8 { Find, Corners, Pick, Prepare, Count };
++    void NoteParts(const std::array<u64, u32(Part::Count)>& ns) noexcept {
++        for (u32 i = 0; i < u32(Part::Count); ++i) {
++            window.part_ns[i] += ns[i];
++        }
++        ++window.part_draws;
++    }
+     /// 0226: the bytes of cluster-ordered indices and GPU records held (in the budget with the levels).
+     [[nodiscard]] u64 ClusterGpuBytes() const noexcept {
+         return cluster_gpu_bytes;
+@@ -350,6 +382,7 @@ private:
+         u32 last_used = 0;
+         u64 gpu_cluster_bytes = 0; ///< 0226: of `bytes`
+         bool clusters_only = false; ///< 0271: made for a clusters-only source (no levels)
++        u64 level_cluster_bytes = 0; ///< 0317: of `bytes`, the levels' cluster records
+     };
+     /// DS3 port (0265, DS3_CULL_MEMO=1; CullMemo in vk_cull_bounds.h): Find's memo of bound bindings. A binding lives
+     /// in its key's slot only: its erase clears that slot (MemoForget). A mesh entry may serve several bindings: its
+@@ -414,6 +447,11 @@ private:
+         std::vector<Cluster> clusters; ///< 0223
+         u64 cluster_ns = 0;
+         std::vector<u32> cluster_order; ///< 0226: the triangles in cluster order, as the draw indexes
++        /// 0317 (DS3_LOD_CULL): the levels' clusters after level 0's in `clusters`, their triangles after level 0's in
++        /// `cluster_order` (level k + 1's from index level_index_first[k], level_index_count[k] of them).
++        bool level_clusters = false;
++        std::array<u32, MaxLevels + 1> level_first{}, level_count{};
++        std::array<u32, MaxLevels> level_index_first{}, level_index_count{};
+     };
+     static constexpr u32 AttributeCount = 7; ///< normal x y z, UV 0 u v, UV 1 u v
+ 
+@@ -426,6 +464,10 @@ private:
+     /// number relative to `vmin`).
+     void BuildClusters(const std::vector<u32>& indices, const std::vector<float>& positions, u32 used,
+                        const std::vector<u32>& back, u32 vmin, Result& out) const;
++    /// 0317: BuildClusters' meshlets of `count` packed indices appended to out.clusters and out.cluster_order (each
++    /// cluster's first index counted from the order's start); the clusters added.
++    u32 AppendClusters(const u32* indices, size_t count, const std::vector<float>& positions, u32 used,
++                       const std::vector<u32>& back, u32 vmin, Result& out) const;
+     void Install(Result& result, u32 frame);
+     void Free(MeshEntry& entry);
+     void EvictIdle(u32 frame);
+@@ -457,6 +499,8 @@ private:
+     // 0223: DS3_CLUSTER_CULL.
+     bool cluster = false;
+     bool cluster_gpu = false;      ///< 0226: DS3_CLUSTER_CULL=1|3
++    bool level_cull = false;       ///< 0317: DS3_LOD_CULL=1 (with the levels drawn and cluster_gpu)
++    u64 level_cluster_bytes = 0;   ///< 0317: the levels' cluster records (GPU and CPU), in used_bytes too
+     u64 cluster_gpu_bytes = 0;     ///< 0226
+     bool make_levels = true;       ///< false: DS3_LOD_GEN unset (the clusters only)
+     u32 cluster_every = 0;         ///< 0: off
+@@ -525,6 +569,8 @@ private:
+         u64 indices_before = 0, indices_after = 0, invocations_before = 0, invocations_after = 0;
+         u64 ns = 0;
+         u64 timed_draws = 0; ///< DS3 port (0253): the draws of `ns`
++        std::array<u64, u32(Part::Count)> part_ns{}; ///< 0317: NoteParts
++        u64 part_draws = 0;
+         std::array<u64, u32(Skip::Count)> skipped{};
+         std::array<u64, u32(Skip::Count)> skipped_indices{};
+         u64 worker_ns = 0, worker_meshes = 0, read_ns = 0, read_bytes = 0;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 4fcc3f3..f943cda 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -4534,8 +4534,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     // original below.
+     Ds3ClusterCull::Placed cluster_draw{};
+     const bool game_draw = !no_effect && !ds3_fxaa_now; // DS3 port (0262): not when our FXAA drew in its place
++    // DS3 port (0317, DS3_LOD_CULL): a plan at generated levels is placed while its runs stay set (they draw the
++    // levels whole if it is not placed).
+     const bool cluster_culled = game_draw && is_indexed && ds3_cull && ds3_cull->Pending() &&
+-                                ds3_lod_num_runs == 0 &&
++                                (ds3_lod_num_runs == 0 || ds3_cull->PendingLevels()) &&
+                                 ds3_cull->Place(s32(first_vertex), first_instance, cluster_draw);
+     if (ds3_cull) {
+         ds3_cull->Drop();
+@@ -11356,6 +11358,17 @@ bool Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+     };
+     const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
+     const Ds3LodGen::Mesh* levels = lod.Find(source, frame, readable);
++    // DS3 port (0317): the parts of the timed draw's CPU time (inputs and Find, corners, level choice, Prepare).
++    std::array<u64, u32(Ds3LodGen::Part::Count)> part_ns{};
++    auto part_mark = begin;
++    const auto part_end = [&](Ds3LodGen::Part part) {
++        if (timed) {
++            const auto now = std::chrono::steady_clock::now();
++            part_ns[u32(part)] += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(now - part_mark).count());
++            part_mark = now;
++        }
++    };
++    part_end(Ds3LodGen::Part::Find);
+     // DS3 port (0226, DS3_CLUSTER_CULL=1|3; vk_ds3_cluster_cull.h): a world G-buffer draw (never the character pass or
+     // a character's draw) is a candidate for the GPU cluster cull.
+     using CullFallback = Ds3ClusterCull::Fallback;
+@@ -11396,6 +11409,7 @@ bool Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+         lod.NoteSkipped(Skip::Bounds, indices);
+         return false;
+     }
++    part_end(Ds3LodGen::Part::Corners); // 0317
+     const auto& vp = regs.viewports[0];
+     const auto& ctl = regs.viewport_control;
+     const float xscale = ctl.xscale_enable ? vp.xscale : 1.0f;
+@@ -11461,6 +11475,7 @@ bool Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+         num_runs = 1;
+         runs[0] = {finest, 0, instances};
+     }
++    part_end(Ds3LodGen::Part::Pick); // 0317 (the CPU-only test of a sampled frame, DS3_CLUSTER_CULL=2, counts here)
+     u64 indices_after = 0, invocations_after = 0;
+     u32 swapped = 0;
+     for (u32 r = 0; r < num_runs; ++r) {
+@@ -11490,8 +11505,12 @@ bool Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+     // DS3 port (0226, DS3_CLUSTER_CULL=1|3; vk_ds3_cluster_cull.h): the GPU cluster cull, at level 0 only (a draw 0220
+     // swaps to a generated level, any of its instances, draws the level whole). Each instance record's rows (a map
+     // piece: one for all its instances) and this draw's view and rasterizer state; DrawRecord places the job.
++    // DS3 port (0317, DS3_LOD_CULL=1): with the levels' own clusters, the cull tests the chosen levels' clusters (a run
++    // per level: a map piece's one, an instanced object's runs of instances); the runs above stay set and draw the
++    // levels whole when the cull falls back. A mesh without its levels' clusters: the levels whole, as before.
++    const bool level_cull = lod.LevelCull() && ds3_lod_num_runs != 0 && levels->level_clusters;
+     if (cluster_bounds) {
+-        if (ds3_lod_num_runs != 0) {
++        if (ds3_lod_num_runs != 0 && !level_cull) {
+             ds3_cull->NoteFallback(CullFallback::Level, indices, vs.pgm_hash);
+         } else if (per_base != 8 || ds3_cluster_matrices.size() != bases) {
+             ds3_cull->NoteFallback(CullFallback::Matrices, indices, vs.pgm_hash);
+@@ -11520,11 +11539,24 @@ bool Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+             cv.cull_front = regs.polygon_control.cull_front != 0;
+             cv.cull_back = regs.polygon_control.cull_back != 0;
+             cv.front_ccw = regs.polygon_control.front_face == AmdGpu::FrontFace::CounterClockwise;
++            std::array<Ds3ClusterCull::LevelRun, Ds3ClusterCull::MaxSplit> cull_runs{};
++            u32 num_cull_runs = 0;
++            if (level_cull) {
++                for (u32 r = 0; r < ds3_lod_num_runs && num_cull_runs < cull_runs.size(); ++r) {
++                    cull_runs[num_cull_runs++] = {runs[r].level, map_piece ? 0u : runs[r].first,
++                                                  map_piece ? 1u : runs[r].count};
++                }
++            }
+             ds3_cull->Prepare(*levels, ds3_cluster_matrices, cv, map_piece, instances,
+                               (cull.blockers & CullOcclusionBlockers) == 0, vs.pgm_hash, indices,
+-                              source.position_address, source.position_stride, source.vertex_offset, readable);
++                              source.position_address, source.position_stride, source.vertex_offset, readable,
++                              std::span<const Ds3ClusterCull::LevelRun>{cull_runs.data(), num_cull_runs});
+         }
+     }
++    part_end(Ds3LodGen::Part::Prepare); // 0317
++    if (timed) {
++        lod.NoteParts(part_ns); // 0317
++    }
+     lod.NoteDraw(indices, indices_after, u64(levels->distinct) * instances, invocations_after, swapped, num_runs,
+                  timed ? u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+                                                                                    begin)
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 38f0460..05c8a7a 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -956,6 +956,12 @@ fi
+ if [ -n "${DS3_LOD_GEN:-}" ] && [ "${DS3_LOD_GEN}" != 0 ]; then
+     echo "LOD gen: DS3_LOD_GEN=$DS3_LOD_GEN ($([ "$DS3_LOD_GEN" = 1 ] && echo "levels drawn" || echo "measured only, the originals drawn")), mode ${DS3_LOD_GEN_MODE:-attr}, ${DS3_LOD_GEN_PX:-1.0} px, from ${DS3_LOD_GEN_MIN_INDICES:-900} indices, ${DS3_LOD_GEN_MB:-64} MB; characters ${DS3_LOD_GEN_CHARACTERS:-0} (${DS3_LOD_GEN_CHARACTER_PX:-0.5} px)"
+ fi
++# DS3 port (0317): DS3_LOD_CULL=1 (off by default; vk_ds3_lod_gen.h): the generated levels under the cluster cull (each
++# kept level's own meshlets; needs DS3_LOD_GEN=1 and DS3_CLUSTER_CULL=1|3).
++if [ "${DS3_LOD_CULL:-0}" = 1 ]; then
++    export DS3_LOD_CULL
++    echo "LOD gen: DS3_LOD_CULL=1 (0317): the generated levels under the cluster cull"
++fi
+ # DS3 port (0226): DS3_CLUSTER_CULL=1|3 (bionic-local.sh or the environment; 0239: on by default, the CTRL menu's
+ # Cluster culling above; vk_ds3_cluster_cull.h):
+ # the GPU cluster cull of the static world G-buffer draws (vs 612549bc, fd44ce67; never characters): 1 the G-buffer,
+-- 
+2.43.0
+

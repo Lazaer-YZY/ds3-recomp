@@ -1,0 +1,194 @@
+bb-android 0430: FE probe, logging only (DS3_FE_PROBE=1, off by default). Measurement for issue #17; see
+docs/design/hide_hud_17.md (sections 3.4, 4, 6.7).
+
+What: a thread in src/runtime_hud.c that reads the live HUD's data block B = [image+0x4aacc38] + 0x170 (filled each
+frame by 0x14939e0) and logs one "FE probe:" line to the game log every 2 s and on any change of a show byte, the
+game's HUD option byte [[image+0x4a9fde8]+0x58]+0x11, the menu level B+0x3001, the skip byte S+0x3265 or the buff
+list. Logged: B's address; the show bytes +0x00, +0x0c/+0x18/+0x24, the six item slots, +0x65, +0xa8, +0xb4, +0xbc,
++0x138, +0x2ff8 and raw bytes at +0x29a0/+0x2a29; B's HP/FP/stamina/souls/HeroPoint values beside the reader's own;
+the non-empty buff entries (B+0x2bd0, 19 x 0x38: icon id = first qword + 9999, the next three qwords raw); a count
+of ticks whose two reads of S disagreed ("torn"). "FE probe: no block (<why>)" on the title screen and in loads.
+Why: patch 0431 hooks 0xeaa5b4 and clears these bytes; the static study's offsets and the option's value order are
+confirmed on a device first.
+Off: one getenv at start, no thread. On: reads only (the reader's backing-view and pipe reads, every pointer
+checked), nothing is written to the game; another build (the 12 bytes at 0xeaa5af differ) logs one line and stays off.
+Applies to the tree with 0380 reversed (as build_0430.sh does).
+
+diff --git a/src/runtime_hud.c b/src/runtime_hud.c
+index 8ded2d8..1c838c7 100755
+--- a/src/runtime_hud.c
++++ b/src/runtime_hud.c
+@@ -940,11 +940,164 @@ static void hud_publish_start(const char *path) {
+     fflush(stdout);
+ }
+ 
++/* ==== The FE probe (0430): DS3_FE_PROBE=1, logging only (measurement for issue #17) ====
++ * docs/design/hide_hud_17.md section 6: the live HUD is one Scaleform view fed by a data block B = S + 0x170, S the
++ * new menu system's singleton ([image+0x4aacc38], also [image+0x4ad8268]), filled each frame by 0x14939e0 (called
++ * at 0xeaa5af, skipped while [S+0x3265] != 0). This thread reads S every 250 ms and logs one "FE probe:" line every
++ * 2 s and whenever a show byte, the game's HUD option, the menu level, the skip byte or the buff list changes:
++ *   the option byte [[image+0x4a9fde8]+0x58]+0x11 (static study: Off 0, On 1, Auto 2; the order is unconfirmed);
++ *   B's show bytes: +0x00 PlayerHUD, +0x0c/+0x18/+0x24 HP/FP/stamina, the six item slots +0x32c +0x51c +0x70c +0x8fc
++ *   +0xaec +0xce4, +0x65 HeroPoint, +0xa8 ArtsPoint, +0xb4 souls, +0xbc/+0x138 arena score/medal, +0x2ff8 the
++ *   status-icon row; raw bytes in the boss-bar/key-guide area (+0x29a0, +0x2a29; not mapped yet);
++ *   the menu level B+0x3001 (3 normal, 0/2 with a menu window) and S+0x3265;
++ *   B's values ({cur, max} at +0x04/+0x10/+0x1c, souls +0xb0, HeroPoint +0x60) beside the reader's own (the data
++ *   module +0xd8.., PlayerGameData +0x74);
++ *   the non-empty buff entries (B+0x2bd0, 19 x 0x38; icon id = first qword + 9999) with their next three qwords raw.
++ * S is read twice per tick; "torn" counts ticks whose two reads disagreed on the logged bytes (the filler ran
++ * between them). "FE probe: no block (<why>)" when the chain is not there (title screen, loading). Same reads as the
++ * reader above (the backing view, the pipe for statics, every pointer checked); nothing is written to the game. */
++enum {
++    FeMenuSlot = 0x4aacc38, FeMenuSlot2 = 0x4ad8268, FeGameDataMan = 0x4a9fde8, FeBlockAt = 0x170, FeSBytes = 0x3278,
++    FeTickMs = 250, FeLogMs = 2000, FeBuffs = 19, FeBuffAt = 0x2bd0, FeBuffSize = 0x38
++};
++/* The filler's call and the next instruction (the 0431 hook site), as in section 6.5: another build, no probe. */
++static const uint8_t fe_site_code[12] = {0xe8, 0x2c, 0x94, 0x5e, 0x00, 0x48, 0x8d, 0x05, 0x6d, 0x6e, 0x8b, 0x03};
++static const uint32_t fe_site_at = 0xeaa5afu;
++static const uint16_t fe_show[] = {0x00, 0x0c, 0x18, 0x24, 0x32c, 0x51c, 0x70c, 0x8fc, 0xaec, 0xce4,
++                                   0x65, 0xa8, 0xb4, 0xbc, 0x138, 0x2ff8, 0x29a0, 0x2a29, 0x3001};
++enum { FeNShow = sizeof(fe_show) / sizeof(*fe_show) };
++
++static unsigned char fe_s[2][FeSBytes];
++
++static uint32_t fe_u32(const unsigned char *b, uint32_t at) { uint32_t v; memcpy(&v, b + at, 4); return v; }
++static uint64_t fe_u64(const unsigned char *b, uint32_t at) { uint64_t v; memcpy(&v, b + at, 8); return v; }
++
++/* A signature of what is logged on change: show bytes, the skip byte and the buff list's first qwords. */
++static uint64_t fe_sig(const unsigned char *s, int option) {
++    const unsigned char *b = s + FeBlockAt;
++    uint64_t h = 1469598103934665603ull ^ (uint64_t)(uint32_t)option;
++    for (int i = 0; i < FeNShow; ++i) h = (h ^ b[fe_show[i]]) * 1099511628211ull;
++    h = (h ^ s[0x3265]) * 1099511628211ull;
++    for (uint32_t k = 0; k < FeBuffs; ++k) h = (h ^ fe_u64(b, FeBuffAt + FeBuffSize * k)) * 1099511628211ull;
++    return h;
++}
++
++/* The game's HUD option byte, or -1 when its chain is not readable. */
++static int fe_option(void) {
++    uint64_t gdm = 0, opt = 0;
++    unsigned char o[8];
++    if (!static_read(FeGameDataMan, &gdm, 8) || !gdm || !heap_read(gdm + 0x58, &opt, 8) || !opt ||
++        !heap_read(opt + 0x10, o, sizeof(o)))
++        return -1;
++    return o[1];
++}
++
++#define FE(...) do { if (k < (int)sizeof(line)) k += snprintf(line + k, sizeof(line) - (size_t)k, __VA_ARGS__); } while (0)
++
++static void *fe_probe_thread(void *arg) {
++    (void)arg;
++    cpu_set_t little;
++    CPU_ZERO(&little);
++    for (int c = 0; c < 3; ++c) CPU_SET(c, &little);
++    sched_setaffinity(0, sizeof(little), &little);
++    uint64_t last_sig = 0, last_log = 0;
++    unsigned torn = 0;
++    const char *last_why = NULL;
++    static char line[4096];
++    for (;;) {
++        const uint64_t now = ms_now(CLOCK_MONOTONIC);
++        const double tb = (double)ms_now(CLOCK_BOOTTIME) / 1000.0;
++        uint64_t s = 0, s2 = 0;
++        const char *why = NULL;
++        if (!static_read(FeMenuSlot, &s, 8)) why = "the menu system's slot not readable";
++        else if (!s) why = "no menu system";
++        else if (s & 7u) why = "the menu system's pointer is not aligned";
++        else if (!heap_read(s, fe_s[0], FeSBytes) || !heap_read(s, fe_s[1], FeSBytes)) why = "the menu system not readable";
++        if (why) {
++            if (why != last_why || now - last_log >= FeLogMs) {
++                printf("FE probe: t %.3f no block (%s)\n", tb, why);
++                fflush(stdout);
++                last_log = now;
++            }
++            last_why = why;
++            last_sig = 0;
++            sleep_ms(FeTickMs);
++            continue;
++        }
++        last_why = NULL;
++        const int option = fe_option();
++        const uint64_t sig0 = fe_sig(fe_s[0], option), sig = fe_sig(fe_s[1], option);
++        if (sig0 != sig) ++torn;
++        if (sig == last_sig && now - last_log < FeLogMs) { sleep_ms(FeTickMs); continue; }
++        const int changed = sig != last_sig;
++        last_sig = sig;
++        last_log = now;
++        if (!static_read(FeMenuSlot2, &s2, 8)) s2 = 0;
++        const unsigned char *S = fe_s[1], *b = S + FeBlockAt;
++        int k = 0;
++        FE("FE probe: t %.3f%s option ", tb, changed ? " change" : "");
++        if (option < 0) FE("?"); else FE("%d", option);
++        FE(" S %#" PRIx64 " (vtable +%#" PRIx64 ", +0x4ad8268 %s) B %#" PRIx64 " skip %02x level %02x", s, object_vt(s),
++           s2 == s ? "same" : "differs", s + FeBlockAt, S[0x3265], b[0x3001]);
++        FE(" show root %02x hp %02x fp %02x st %02x items %02x %02x %02x %02x %02x %02x hero %02x arts %02x souls %02x"
++           " arena %02x medal %02x buffrow %02x raw29a0 %02x raw2a29 %02x",
++           b[0x00], b[0x0c], b[0x18], b[0x24], b[0x32c], b[0x51c], b[0x70c], b[0x8fc], b[0xaec], b[0xce4], b[0x65],
++           b[0xa8], b[0xb4], b[0xbc], b[0x138], b[0x2ff8], b[0x29a0], b[0x2a29]);
++        FE(" | B hp %d/%d fp %d/%d st %d/%d souls %d hero %d", (int32_t)fe_u32(b, 0x04), (int32_t)fe_u32(b, 0x08),
++           (int32_t)fe_u32(b, 0x10), (int32_t)fe_u32(b, 0x14), (int32_t)fe_u32(b, 0x1c), (int32_t)fe_u32(b, 0x20),
++           (int32_t)fe_u32(b, 0xb0), (int32_t)fe_u32(b, 0x60));
++        Chain c;
++        unsigned char d[0x20];
++        int32_t gs[2];
++        if (read_chain(&c) && heap_read(c.data + 0xd8, d, sizeof(d))) {
++            FE(" | reader hp %d/%d fp %d/%d st %d/%d", (int32_t)fe_u32(d, 0), (int32_t)fe_u32(d, 4), (int32_t)fe_u32(d, 0xc),
++               (int32_t)fe_u32(d, 0x10), (int32_t)fe_u32(d, 0x18), (int32_t)fe_u32(d, 0x1c));
++            if (c.game && heap_read(c.game + 0x70, gs, sizeof(gs))) FE(" souls %d", gs[1]);
++            else FE(" souls ?");
++        } else {
++            FE(" | reader: no player");
++        }
++        int n = 0;
++        for (uint32_t e = 0; e < FeBuffs; ++e) n += fe_u64(b, FeBuffAt + FeBuffSize * e) != 0;
++        FE(" | buffs %d", n);
++        for (uint32_t e = 0; e < FeBuffs; ++e) {
++            const uint32_t at = FeBuffAt + FeBuffSize * e;
++            const uint64_t q0 = fe_u64(b, at);
++            if (!q0) continue;
++            FE(" [%u] icon %" PRId64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64, e, (int64_t)q0 + 9999, fe_u64(b, at + 8),
++               fe_u64(b, at + 0x10), fe_u64(b, at + 0x18));
++        }
++        FE(" | torn %u", torn);
++        puts(line);
++        fflush(stdout);
++        sleep_ms(FeTickMs);
++    }
++    return NULL;
++}
++#undef FE
++
++static void fe_probe_start(unsigned char *image, uint64_t size) {
++    if (size < (uint64_t)fe_site_at + sizeof(fe_site_code) || memcmp(image + fe_site_at, fe_site_code, sizeof(fe_site_code))) {
++        printf("FE probe: the code at +%#x is not the filler's call of DS3 1.00: off\n", fe_site_at);
++        fflush(stdout);
++        return;
++    }
++    pthread_t thread;
++    if (pthread_create(&thread, NULL, fe_probe_thread, NULL) != 0) { puts("FE probe: its thread did not start: off"); fflush(stdout); return; }
++    pthread_setname_np(thread, "ds3-fe-probe");
++    pthread_detach(thread);
++    printf("FE probe: on (DS3_FE_PROBE=1, logging only): B = [image+%#x] + %#x, %d-ms ticks, a line every %d ms and on"
++           " any change\n", FeMenuSlot, FeBlockAt, FeTickMs, FeLogMs);
++    fflush(stdout);
++}
++
+ void runtime_hud_start(unsigned char *image, uint64_t size) {
+     const char *v = getenv("DS3_HUD_PROBE");
+     const char *file = getenv("DS3_HUD_FILE");
++    const char *fe = getenv("DS3_FE_PROBE");
+     const int probe = v && !strcmp(v, "1");
+-    if ((!probe && !(file && *file)) || !image) return;
++    const int fe_probe = fe && !strcmp(fe, "1"); /* 0430 */
++    if ((!probe && !fe_probe && !(file && *file)) || !image) return;
+     for (size_t i = 0; i < sizeof(hud_sites) / sizeof(*hud_sites); ++i) {
+         if (size < (uint64_t)hud_sites[i].at + hud_sites[i].len ||
+             memcmp(image + hud_sites[i].at, hud_sites[i].code, hud_sites[i].len)) {
+@@ -963,6 +1116,7 @@ void runtime_hud_start(unsigned char *image, uint64_t size) {
+     const char *g = getenv("DS3_HUD_PROBE_GAMEDATA");
+     if (g && *g) GameDataGuessAt = (uint32_t)strtoul(g, NULL, 16) & ~7u;
+     if (file && *file) hud_publish_start(file);
++    if (fe_probe) fe_probe_start(image, size);
+     if (!probe) return;
+     printf("HUD probe: on (DS3_HUD_PROBE=1, logging only): D data module 0x200, P PlayerIns 0x2000, G [P+%#x] 0x1000;"
+            " %d-ms ticks, changes merged per second; baseline 15 s\n", GameDataGuessAt, TickMs);

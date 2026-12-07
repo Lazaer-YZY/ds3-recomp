@@ -1,0 +1,231 @@
+diff --git a/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv.cpp b/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv.cpp
+index 497739a..d0d2a7e 100644
+--- a/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv.cpp
++++ b/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv.cpp
+@@ -682,7 +682,7 @@ bool FromBallot(const IR::Value& value, u32 depth, u32& budget) {
+ // they are (the device does not have them in this stage).
+ void ReportOneLaneWave(const EmitContext& ctx, const IR::Program& program) {
+     u32 ballots = 0, inverse = 0, inverse_other = 0, find_lsb = 0, lane_ids = 0, lane_reads = 0,
+-        any = 0, quad_shuffle = 0;
++        lane_reads_unproven = 0, any = 0, quad_shuffle = 0, quad_derivatives = 0;
+     for (IR::Block* const block : program.blocks) {
+         for (IR::Inst& inst : block->Instructions()) {
+             switch (inst.GetOpcode()) {
+@@ -704,11 +704,17 @@ void ReportOneLaneWave(const EmitContext& ctx, const IR::Program& program) {
+             case IR::Opcode::ReadLane:
+             case IR::Opcode::ReadFirstLane:
+                 ++lane_reads;
++                lane_reads_unproven += !ProvenUniform(inst.Arg(0));
+                 break;
+             case IR::Opcode::GroupAny:
+                 ++any;
+                 break;
+             case IR::Opcode::QuadBroadcast:
++                if (QuadBroadcastByDerivatives(inst)) {
++                    ++quad_derivatives;
++                    break;
++                }
++                [[fallthrough]];
+             case IR::Opcode::Shuffle:
+             case IR::Opcode::ShuffleXor:
+                 ++quad_shuffle;
+@@ -718,17 +724,24 @@ void ReportOneLaneWave(const EmitContext& ctx, const IR::Program& program) {
+             }
+         }
+     }
+-    if (ballots + inverse + find_lsb + lane_ids + lane_reads + any + quad_shuffle == 0) {
++    if (ballots + inverse + find_lsb + lane_ids + lane_reads + any + quad_shuffle +
++            quad_derivatives == 0) {
+         return;
+     }
+-    const bool inexact = inverse_other != 0 || lane_ids != 0 || lane_reads != 0 ||
+-                         find_lsb != 0 || quad_shuffle != 0;
++    // Lane ids count only when something but the quad and shuffle forms could use them (those
++    // are counted themselves).
++    const bool inexact = inverse_other != 0 || lane_reads_unproven != 0 || find_lsb != 0 ||
++                         quad_shuffle != 0 || (lane_ids != 0 && quad_shuffle == 0);
+     std::printf("Shader subgroups: shader %016llx stage %u gets one-lane waves: %u ballots, %u "
+                 "inverse ballots (%u of a mask not from a ballot), %u find-lsb, %u lane ids, %u "
+-                "lane reads, %u any, %u quad/shuffle (kept as they are)%s\n",
++                "lane reads (%u not proven uniform), %u any, %u quad broadcasts by fine "
++                "derivatives, %u quad/shuffle kept as they are (integer or unknown value, or a "
++                "lane from the lane id)%s\n",
+                 (unsigned long long)program.info.pgm_hash, u32(program.info.sw_stage), ballots,
+-                inverse, inverse_other, find_lsb, lane_ids, lane_reads, any, quad_shuffle,
+-                inexact ? ": NOT EXACT" : ": exact");
++                inverse, inverse_other, find_lsb, lane_ids, lane_reads, lane_reads_unproven, any,
++                quad_derivatives, quad_shuffle,
++                inexact ? ": NOT EXACT" : quad_derivatives != 0 ? ": approximate (float rounding)"
++                                                                : ": exact");
+ }
+ } // namespace
+ 
+diff --git a/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_instructions.h b/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_instructions.h
+index 2f6e052..d3a71ef 100644
+--- a/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_instructions.h
++++ b/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_instructions.h
+@@ -472,7 +472,12 @@ Id EmitImageAtomicCmpSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id add
+ Id EmitCubeFaceIndex(EmitContext& ctx, IR::Inst* inst, Id cube_coords);
+ Id EmitLaneId(EmitContext& ctx);
+ Id EmitWarpId(EmitContext& ctx);
+-Id EmitQuadBroadcast(EmitContext& ctx, Id value, Id index);
++Id EmitQuadBroadcast(EmitContext& ctx, IR::Inst* inst, Id value, Id index);
++/// DS3 port: one-lane waves (EmitContext::OneLaneWave): a quad broadcast of a float value with a
++/// constant lane, which fine derivatives can stand in for.
++bool QuadBroadcastByDerivatives(const IR::Inst& inst);
++/// DS3 port: whether `value` is proven the same in every lane (see emit_spirv_warp.cpp).
++bool ProvenUniform(const IR::Value& value);
+ Id EmitShuffle(EmitContext& ctx, Id value, Id index);
+ Id EmitShuffleXor(EmitContext& ctx, Id value, Id mask);
+ Id EmitReadFirstLane(EmitContext& ctx, Id value);
+diff --git a/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_warp.cpp b/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_warp.cpp
+index 077fc81..c4d50a4 100644
+--- a/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_warp.cpp
++++ b/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_warp.cpp
+@@ -1,6 +1,10 @@
+ // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <string_view>
++#include "shader_recompiler/ir/opcodes.h"
++#include "shader_recompiler/ir/value.h"
++#include "shader_recompiler/ir/basic_block.h"
+ #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
+ #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
+ 
+@@ -24,8 +28,121 @@ Id EmitLaneId(EmitContext& ctx) {
+     return ctx.OpLoad(ctx.U32[1], ctx.subgroup_local_invocation_id);
+ }
+ 
+-Id EmitQuadBroadcast(EmitContext& ctx, Id value, Id index) {
+-    return ctx.OpGroupNonUniformQuadBroadcast(ctx.U32[1], SubgroupScope(ctx), value, index);
++// DS3 port: a quad broadcast the one-lane lowering can stand in for: a constant lane, and a
++// value that is a float's bits (the register holds what a BitCastU32F32 gave). An integer or a
++// value of unknown kind is not: float arithmetic on its bits would be wrong.
++bool QuadBroadcastByDerivatives(const IR::Inst& inst) {
++    if (inst.GetOpcode() != IR::Opcode::QuadBroadcast || !inst.Arg(1).IsImmediate() ||
++        inst.Arg(0).IsImmediate()) {
++        return false;
++    }
++    const IR::Inst* source = inst.Arg(0).TryInst();
++    return source && source->GetOpcode() == IR::Opcode::BitCastU32F32;
++}
++
++// DS3 port: proven the same in every lane of the wave: constants, the shader's user data and
++// initial scalar registers, constant and buffer loads at such an index, and pure arithmetic of
++// those. Anything else (a pixel input, a texture sample, a phi, an operation not listed) is not
++// proven. A lane read of such a value is exact for a one-lane wave.
++namespace {
++bool PureOperation(std::string_view name) {
++    static constexpr std::string_view Prefixes[] = {
++        "IAdd", "ISub", "IMul", "INeg", "IAbs", "IDiv", "UDiv", "SDiv", "IMod", "UMod", "SMod",
++        "Bitwise", "ShiftLeft", "ShiftRight", "BitCast", "BitField", "BitCount", "BitReverse",
++        "FindSMsb", "FindUMsb", "FindILsb", "SMin", "UMin", "SMax", "UMax", "SClamp", "UClamp",
++        "Convert", "UConvert", "SConvert", "FPAdd", "FPSub", "FPMul", "FPDiv", "FPNeg", "FPAbs",
++        "FPMin", "FPMax", "FPFma", "FPSqrt", "FPRecip", "FPFloor", "FPCeil", "FPTrunc", "FPRound",
++        "FPFract", "FPClamp", "FPSaturate", "FPOrd", "FPUnord", "FPIsNan", "FPIsInf", "FPCmp",
++        "Composite", "Select", "Pack", "Unpack", "Identity", "Logical", "IEqual", "INotEqual",
++        "SLessThan", "ULessThan", "SGreaterThan", "UGreaterThan", "GetUserData",
++        "GetScalarRegister", "ReadConst", "LoadBuffer",
++    };
++    for (const std::string_view prefix : Prefixes) {
++        if (name.starts_with(prefix)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++bool ProvenUniformInner(const IR::Value& value, u32 depth, u32& budget) {
++    if (value.IsImmediate()) {
++        return true;
++    }
++    if (depth > 48 || budget == 0) {
++        return false;
++    }
++    --budget;
++    const IR::Inst* inst = value.TryInst();
++    if (!inst || inst->GetOpcode() == IR::Opcode::Phi || !PureOperation(IR::NameOf(inst->GetOpcode()))) {
++        return false;
++    }
++    for (size_t i = 0; i < inst->NumArgs(); ++i) {
++        if (!ProvenUniformInner(inst->Arg(i), depth + 1, budget)) {
++            return false;
++        }
++    }
++    return true;
++}
++} // namespace
++
++bool ProvenUniform(const IR::Value& value) {
++    u32 budget = 8192;
++    return ProvenUniformInner(value, 0, budget);
++}
++
++Id EmitQuadBroadcast(EmitContext& ctx, IR::Inst* inst, Id value, Id index) {
++    if (!ctx.OneLaneWave() || !QuadBroadcastByDerivatives(*inst)) {
++        return ctx.OpGroupNonUniformQuadBroadcast(ctx.U32[1], SubgroupScope(ctx), value, index);
++    }
++    // DS3 port: the device has no quad operations in this stage (Adreno 6xx: compute only). The
++    // game reads a value of another pixel of its 2x2 quad to make its own ddx/ddy; fine
++    // derivatives give the same differences.
++    // Quad lanes, as Vulkan orders a fragment quad and as GCN's ds_swizzle quad_perm is taken
++    // here (not checked against a reference for GCN): 0 top-left, 1 top-right, 2 bottom-left,
++    // 3 bottom-right. A quad starts on even pixel coordinates: this pixel's place in it is
++    // floor(gl_FragCoord.xy) mod 2 (px, py).
++    // With v this pixel's value: w = v - px * dFdxFine(v) is the value in column 0 of this row,
++    // u = v - py * dFdyFine(v) the value in row 0 of this column. Then
++    //   lane 0 = w - py * dFdyFine(w), lane 1 = lane 0 + dFdxFine(u), lane 2 = lane 0 + dFdyFine(w),
++    //   lane 3 = lane 1 + dFdyFine(z), z = v + (1 - px) * dFdxFine(v) (column 1 of this row).
++    // Float arithmetic: equal to the other pixel's value up to rounding, not bit for bit. Valid
++    // where derivatives are (not inside non-uniform control flow).
++    ctx.AddCapability(spv::Capability::DerivativeControl);
++    const Id f32{ctx.F32[1]};
++    const Id v{ctx.OpBitcast(f32, value)};
++    const Id coord{ctx.OpLoad(ctx.F32[4], ctx.frag_coord)};
++    const auto parity = [&](u32 component) {
++        const Id pixel{ctx.OpConvertFToU(ctx.U32[1], ctx.OpCompositeExtract(f32, coord, component))};
++        return ctx.OpConvertUToF(f32, ctx.OpBitwiseAnd(ctx.U32[1], pixel, ctx.ConstU32(1u)));
++    };
++    const Id px{parity(0)};
++    const Id py{parity(1)};
++    const Id dx{ctx.OpDPdxFine(f32, v)};
++    const Id dy{ctx.OpDPdyFine(f32, v)};
++    const Id w{ctx.OpFSub(f32, v, ctx.OpFMul(f32, px, dx))};
++    const Id u{ctx.OpFSub(f32, v, ctx.OpFMul(f32, py, dy))};
++    const Id dyw{ctx.OpDPdyFine(f32, w)};
++    const Id lane0{ctx.OpFSub(f32, w, ctx.OpFMul(f32, py, dyw))};
++    Id result{lane0};
++    switch (inst->Arg(1).U32() & 3) {
++    case 0:
++        break;
++    case 1:
++        result = ctx.OpFAdd(f32, lane0, ctx.OpDPdxFine(f32, u));
++        break;
++    case 2:
++        result = ctx.OpFAdd(f32, lane0, dyw);
++        break;
++    case 3: {
++        const Id one_minus_px{ctx.OpFSub(f32, ctx.Constant(f32, 1.0f), px)};
++        const Id z{ctx.OpFAdd(f32, v, ctx.OpFMul(f32, one_minus_px, dx))};
++        const Id lane1{ctx.OpFAdd(f32, lane0, ctx.OpDPdxFine(f32, u))};
++        result = ctx.OpFAdd(f32, lane1, ctx.OpDPdyFine(f32, z));
++        break;
++    }
++    }
++    return ctx.OpBitcast(ctx.U32[1], result);
+ }
+ 
+ Id EmitReadFirstLane(EmitContext& ctx, Id value) {
+diff --git a/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+index 7f791e3..da8a685 100644
+--- a/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp
++++ b/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+@@ -352,6 +352,7 @@ void EmitContext::DefineInputs() {
+     }
+     case SwStage::Fragment: {
+         if (FragmentMotion() || info.loads.GetAny(IR::Attribute::FragCoord) ||
++            (info.uses_group_quad && OneLaneWave()) || // DS3 port: EmitQuadBroadcast
+             (info.loads.GetAny(IR::Attribute::BaryCoordPullModel) &&
+              !profile.supports_amd_shader_explicit_vertex_parameter)) {
+             frag_coord = DefineVariable(F32[4], spv::BuiltIn::FragCoord, spv::StorageClass::Input);

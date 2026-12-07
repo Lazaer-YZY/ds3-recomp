@@ -1,0 +1,75 @@
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+index 4f4a992..cf16754 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+@@ -108,6 +108,7 @@ public final class MainActivity extends Activity {
+     /** The display (BbPresent's listener) is running and the game may start. */
+     private volatile boolean displayReady;
+     private volatile boolean destroyed;
++    private volatile boolean quitting; // DS3 port (0435): Quit game was chosen
+     /** Vulkan drivers installed from zips (the GPU driver menu). */
+     private DriverManager drivers;
+     /** The phone's GPU family (cached once the runtime can read it), what auto resolved to at the last start (for
+@@ -270,10 +271,18 @@ public final class MainActivity extends Activity {
+     private void confirmQuit() {
+         new AlertDialog.Builder(this)
+             .setTitle("Quit "+GameCheck.gameName()+"?").setMessage("Any unsaved progress will be lost.")
+-            .setNegativeButton("Cancel",null).setPositiveButton("Quit",(dialog,which) -> finish())
++            .setNegativeButton("Cancel",null).setPositiveButton("Quit",(dialog,which) -> quitApp())
+             .setOnDismissListener(d -> immersive()).show();
+     }
+ 
++    // DS3 port (0435): Quit ends the app, not only the activity. finish() left the frontend process cached (~130 MB,
++    // adj 900) and the task in Recents after the game process was stopped; the owner wants Quit to close the game.
++    // onDestroy stops the game process as before, then lets the save backup thread finish and ends this process.
++    private void quitApp() {
++        quitting=true;
++        finishAndRemoveTask();
++    }
++
+     private void restartGame() {
+         status.setText("Restarting "+GameCheck.gameName()+"…"); status.setVisibility(View.VISIBLE);
+         worker.execute(() -> { stopGame(); startGame(); });
+@@ -1444,5 +1453,13 @@ public final class MainActivity extends Activity {
+         destroyed=true; if (saveWorker!=null) saveWorker.shutdown(); if (nativeCpu!=null) nativeCpu.close(); if (rebuild!=null) rebuild.close(); if (pkgFlow!=null) pkgFlow.close(); AotBuildService.unlisten(buildListener); pad.reset(); rumble.close(); audio.stop(); main.removeCallbacksAndMessages(null);
+         stopGame();
+         worker.shutdownNow(); super.onDestroy();
++        if (quitting) {
++            final SaveSnapshots.Worker saves=saveWorker;
++            new Thread(() -> {
++                if (saves!=null) saves.awaitStop(3000);
++                android.util.Log.i("Bloodborne","Quit game: ending the app process");
++                android.os.Process.killProcess(android.os.Process.myPid());
++            },"DS3 quit").start();
++        }
+     }
+ }
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/SaveSnapshots.java b/tools/android/frontend/src/com/lazaer/ds3/SaveSnapshots.java
+index 86773db..946148e 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/SaveSnapshots.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/SaveSnapshots.java
+@@ -698,10 +698,11 @@ final class SaveSnapshots {
+         private final Context context;
+         private final Object signal = new Object();
+         private boolean stopped, poked;
++        private final Thread thread;
+ 
+         Worker(Context context) {
+             this.context = context.getApplicationContext();
+-            Thread thread = new Thread(this::run, "DS3 save backups");
++            thread = new Thread(this::run, "DS3 save backups");
+             thread.setDaemon(true);
+             thread.start();
+         }
+@@ -715,6 +716,11 @@ final class SaveSnapshots {
+             synchronized (signal) { stopped = true; signal.notifyAll(); }
+         }
+ 
++        /** DS3 port (0435): waits up to ms for a backup in progress to finish after shutdown() (Quit game). */
++        void awaitStop(long ms) {
++            try { thread.join(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
++        }
++
+         private boolean pause(long ms, boolean wakeOnPoke) {
+             long end = SystemClock.elapsedRealtime() + ms;
+             synchronized (signal) {

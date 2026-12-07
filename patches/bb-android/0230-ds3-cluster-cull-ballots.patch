@@ -1,0 +1,357 @@
+diff --git a/gpu/shadps4/video_core/host_shaders/ds3_cluster_cull.comp b/gpu/shadps4/video_core/host_shaders/ds3_cluster_cull.comp
+index f0eb546..cdb06c5 100644
+--- a/gpu/shadps4/video_core/host_shaders/ds3_cluster_cull.comp
++++ b/gpu/shadps4/video_core/host_shaders/ds3_cluster_cull.comp
+@@ -15,16 +15,19 @@
+ //      instances. The order of commands and of triangles in them is fixed per mesh (no atomics decide it);
+ //   3. the command count for vkCmdDrawIndexedIndirectCount and the per-reason counts (one atomic per counter and
+ //      workgroup, spread over StatSets copies; the CPU adds them up once the GPU is done).
+-// 0229: the kept bits, the counts and the compaction's prefix sums by subgroup operations. 0227's lanes looped over
+-// the chunk in shared memory (up to 96 dependent steps in single lanes) and its scan took 12 barriers a step: the
+-// pass cost 4.2 ms on the S10 with only the frustum test (q58), its tests about 0.6 ms of that.
++// 0230: the kept bits and the compaction's run starts by ballots (one instruction on Adreno 6xx), the slots by
++// popcounts; the counts per test only on statistics frames (pc.stats; DS3_CLUSTER_CULL_STATS_EVERY), by shared
++// atomics. 0227's lanes looped over the chunk in shared memory (up to 96 dependent steps in single lanes) and its
++// scan took 12 barriers a step: 4.2 ms on the S10 with only the frustum test (q58), the tests 0.6 ms of that.
++// 0229's subgroupAdd/subgroupOr were worse (8.3 ms): Turnip on Adreno 6xx loops over the lanes for them.
+ // Conservative throughout: an element is culled only on a margin wider than float's error; any doubt keeps it.
+ 
+ #version 450
+ #extension GL_EXT_buffer_reference : require
+ #extension GL_EXT_buffer_reference_uvec2 : require
+ #extension GL_KHR_shader_subgroup_basic : require
+-#extension GL_KHR_shader_subgroup_arithmetic : require
++#extension GL_KHR_shader_subgroup_ballot : require
++#extension GL_KHR_shader_subgroup_vote : require
+ 
+ layout(local_size_x = 64) in;
+ 
+@@ -68,8 +71,15 @@ const uint FlagProps = 8u;
+ 
+ shared uint s_bits[MaxWords];
+ shared uint s_mask[2]; // LaneMask's words when the workgroup has several subgroups
++shared uint s_order;   // 1 while every subgroup's lanes are in local order
++shared uint s_count[6]; // a statistics frame's counts of the chunk
++shared uint s_groups;   // a statistics frame's whole-instance group commands of the job
+ shared bool s_last;
+ 
++// Whether lane `lid` is lane `lid - gl_SubgroupID * gl_SubgroupSize` of its subgroup in every subgroup of the
++// workgroup (the same in all lanes). Set at the start of main.
++bool g_in_order = false;
++
+ // ---- The occlusion test (Ds3HiddenSkip::Test for one box, vk_ds3_hidden.cpp) ----
+ 
+ vec4 H(uint i) {
+@@ -269,16 +279,15 @@ uint Test(ClusterData cd, uint ci, uint rec, uint flags, vec4 move) {
+     return 0u;
+ }
+ 
+-// ---- 0229: a flag of each of the workgroup's 64 lanes as two words (bit `lid`) ----
++// ---- A flag of each of the workgroup's 64 lanes as two words (bit `lid`) ----
+ 
+-// Each lane ORs in its own bit, so no order of lanes in subgroups is assumed. A workgroup of several subgroups
+-// (lavapipe; GPUs with fewer than 64 lanes a subgroup) adds theirs in shared memory. Call it in uniform control
+-// flow: all of the workgroup's lanes, the same number of times.
++// One subgroup in local order (Adreno: 64 or 128 lanes): its ballot, no barrier. Several subgroups in order
++// (lavapipe: 8 lanes): their ballots placed by their first lane, in shared memory. Lanes in another order: each lane's
++// own bit, in shared memory. Call it in uniform control flow (all of the workgroup's lanes, the same number of times).
+ uvec2 LaneMask(bool flag, uint lid) {
+-    const uint lo = subgroupOr(flag && lid < 32u ? (1u << lid) : 0u);
+-    const uint hi = subgroupOr(flag && lid >= 32u ? (1u << (lid - 32u)) : 0u);
+-    if (gl_NumSubgroups == 1u) {
+-        return uvec2(lo, hi);
++    const uvec4 b = subgroupBallot(flag);
++    if (g_in_order && gl_NumSubgroups == 1u) {
++        return b.xy;
+     }
+     memoryBarrierShared();
+     barrier(); // the last call's reads of s_mask are done
+@@ -287,9 +296,20 @@ uvec2 LaneMask(bool flag, uint lid) {
+     }
+     memoryBarrierShared();
+     barrier();
+-    if (subgroupElect()) {
+-        atomicOr(s_mask[0], lo);
+-        atomicOr(s_mask[1], hi);
++    if (g_in_order) {
++        if (subgroupElect()) {
++            const uint first = gl_SubgroupID * gl_SubgroupSize;
++            if (gl_SubgroupSize >= 32u) {
++                for (uint k = 0u; k * 32u < gl_SubgroupSize && first + k * 32u < 64u; ++k) {
++                    atomicOr(s_mask[(first >> 5u) + k], b[k]);
++                }
++            } else {
++                const uint m = (1u << gl_SubgroupSize) - 1u;
++                atomicOr(s_mask[first >> 5u], (b.x & m) << (first & 31u));
++            }
++        }
++    } else if (flag) {
++        atomicOr(s_mask[lid >> 5u], 1u << (lid & 31u));
+     }
+     memoryBarrierShared();
+     barrier();
+@@ -342,6 +362,31 @@ uint RunEnd(uint e, uint last) {
+ void main() {
+     const uint lid = gl_LocalInvocationID.x;
+     const uint group = gl_WorkGroupID.x;
++    // The lanes' order in their subgroups (see g_in_order), agreed by the workgroup.
++    const bool own_order = subgroupAll(gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID == lid);
++    if (gl_NumSubgroups == 1u) {
++        g_in_order = own_order;
++    } else {
++        if (lid == 0u) {
++            s_order = 1u;
++        }
++        memoryBarrierShared();
++        barrier();
++        if (!own_order) {
++            atomicAnd(s_order, 0u);
++        }
++        memoryBarrierShared();
++        barrier();
++        g_in_order = s_order != 0u;
++    }
++    const bool stats_on = pc.stats != 0xffffffffu;
++    if (stats_on) {
++        if (lid < 6u) {
++            s_count[lid] = 0u;
++        }
++        memoryBarrierShared();
++        barrier();
++    }
+     const uint entry = floatBitsToUint(a[pc.chunks + (group >> 2u)][group & 3u]);
+     const uint j = pc.jobs + (entry >> 16u) * JobVec4;
+     const uint chunk = entry & 0xffffu;
+@@ -364,7 +409,8 @@ void main() {
+     const uint bits_word = j4.x;
+     const uint done_word = j4.y;
+     const uint total = nc * records;
+-    const uint stats = pc.stats + (group % StatSets) * 2u * Counters + ((flags & FlagProps) != 0u ? Counters : 0u);
++    const uint stats = stats_on ? pc.stats + (group % StatSets) * 2u * Counters + ((flags & FlagProps) != 0u ? Counters : 0u)
++                                : 0u;
+ 
+     // 1. The chunk's tests.
+     const uint e = chunk * 64u + lid;
+@@ -377,43 +423,30 @@ void main() {
+         why = Test(cd, ci, rec, flags, move);
+         verts = why == 0u ? weight * floatBitsToUint(cd.v[ci * ClusterVec4 + 4u].w) : 0u;
+     }
+-    // The kept bits and the counts (0229: subgroup operations; no atomics on shared memory).
++    // The kept bits.
+     const uvec2 kept = LaneMask(why == 0u, lid);
+     if (lid < 2u && chunk * 2u + lid < (total + 31u) / 32u) {
+         w[bits_word + chunk * 2u + lid] = kept[lid];
+     }
+-    // Counters: 0 elements, 1..3 frustum, back-face, occluded, 4 kept, 5 kept vertices (all weighted by instances).
+-    const uint n_elements = subgroupAdd(why < 4u ? weight : 0u);
+-    const uint n_frustum = subgroupAdd(why == 1u ? weight : 0u);
+-    const uint n_backface = subgroupAdd(why == 2u ? weight : 0u);
+-    const uint n_occluded = subgroupAdd(why == 3u ? weight : 0u);
+-    const uint n_kept = subgroupAdd(why == 0u ? weight : 0u);
+-    const uint n_verts = subgroupAdd(verts);
+-    if (subgroupElect()) {
+-        if (n_elements != 0u) {
+-            atomicAdd(w[stats + 0u], n_elements);
+-        }
+-        if (n_frustum != 0u) {
+-            atomicAdd(w[stats + 1u], n_frustum);
+-        }
+-        if (n_backface != 0u) {
+-            atomicAdd(w[stats + 2u], n_backface);
+-        }
+-        if (n_occluded != 0u) {
+-            atomicAdd(w[stats + 3u], n_occluded);
+-        }
+-        if (n_kept != 0u) {
+-            atomicAdd(w[stats + 4u], n_kept);
+-        }
+-        if (n_verts != 0u) {
+-            atomicAdd(w[stats + 5u], n_verts);
++    // A statistics frame's counts (weighted by instances): 0 elements, 1..3 frustum, back-face, occluded, 4 kept,
++    // 5 kept vertices.
++    if (stats_on && why < 4u) {
++        atomicAdd(s_count[0], weight);
++        atomicAdd(s_count[why == 0u ? 4u : why], weight);
++        if (verts != 0u) {
++            atomicAdd(s_count[5], verts);
+         }
+     }
+     // The job's chunks done: the last one compacts the job.
++    memoryBarrierShared();
+     memoryBarrierBuffer();
+     barrier();
++    if (stats_on && lid < 6u && s_count[lid] != 0u) {
++        atomicAdd(w[stats + lid], s_count[lid]);
++    }
+     if (lid == 0u) {
+         s_last = atomicAdd(w[done_word], 1u) == chunks - 1u;
++        s_groups = 0u;
+     }
+     memoryBarrierShared();
+     barrier();
+@@ -431,7 +464,6 @@ void main() {
+     // 2. The commands, in element order. `base`: the commands so far, the same in every lane.
+     const bool merge = (flags & FlagMerge) != 0u;
+     uint base = 0u;
+-    uint groups = 0u; // this lane's whole-instance group commands
+     for (uint step = 0u; step < total; step += 64u) {
+         const uint el = step + lid;
+         bool start = false;
+@@ -484,24 +516,29 @@ void main() {
+                 w[at + 3u] = cmd.w;
+                 w[at + 4u] = first_instance;
+             }
+-            if (group_cmd) {
+-                ++groups;
++            if (group_cmd && stats_on) {
++                atomicAdd(s_groups, 1u);
+             }
+         }
+         base += bitCount(starts.x) + bitCount(starts.y);
+     }
+ 
+-    // 3. The count and the job's statistics.
+-    const uint n_groups = subgroupAdd(groups);
+-    if (subgroupElect() && n_groups != 0u) {
+-        atomicAdd(w[stats + 7u], n_groups);
++    // 3. The count, and a statistics frame's job counts.
++    if (stats_on) {
++        memoryBarrierShared();
++        barrier();
+     }
+     if (lid == 0u) {
+         w[count_word] = min(base, max_cmds);
+-        atomicAdd(w[stats + 6u], base);
+-        atomicAdd(w[stats + 8u], 1u);
+-        if (base > max_cmds) {
+-            atomicAdd(w[stats + 9u], 1u);
++        if (stats_on) {
++            atomicAdd(w[stats + 6u], base);
++            if (s_groups != 0u) {
++                atomicAdd(w[stats + 7u], s_groups);
++            }
++            atomicAdd(w[stats + 8u], 1u);
++            if (base > max_cmds) {
++                atomicAdd(w[stats + 9u], 1u);
++            }
+         }
+     }
+ }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp
+index d54362d..46741c7 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp
+@@ -154,6 +154,8 @@ const Ds3ClusterCull::Settings& Ds3ClusterCull::Read() {
+         s.split = EnvU32("DS3_CLUSTER_CULL_SPLIT", 256, 32, Ds3Cull::MaxElements);
+         s.arena_mb = EnvU32("DS3_CLUSTER_CULL_ARENA_MB", 8, 1, 64);
+         s.out_cached = EnvBool("DS3_CLUSTER_CULL_OUT_CACHED", false);
++        // 0230: the shader's counts per test (shared atomics) on one frame in N; 1: every frame.
++        s.stats_every = EnvU32("DS3_CLUSTER_CULL_STATS_EVERY", 128, 1, 1u << 20);
+         return s;
+     }();
+     return settings;
+@@ -426,6 +428,7 @@ void Ds3ClusterCull::BeginDraw(u32 new_frame) {
+     s.chunks = 0;
+     s.frame = frame;
+     s.used = false;
++    s.stats = settings.stats_every <= 1 || frame % settings.stats_every == 0;
+     slot_index = next;
+     if (!s.host.buffer || !s.out.buffer) {
+         return;
+@@ -441,7 +444,8 @@ void Ds3ClusterCull::BeginDraw(u32 new_frame) {
+ void Ds3ClusterCull::Collect(Slot& s) {
+     // The GPU's statistics block and the CPU's side of the same frame.
+     const auto* words = reinterpret_cast<const u32*>(s.out.mapped);
+-    if (words && s.batches) {
++    if (words && s.batches && s.stats) {
++        ++window.stat_frames;
+         for (u32 set = 0; set < Ds3Cull::StatSets; ++set) {
+             for (u32 kind = 0; kind < 2; ++kind) {
+                 for (u32 i = 0; i < Ds3Cull::Counters; ++i) {
+@@ -691,7 +695,8 @@ bool Ds3ClusterCull::OpenBatch(Slot& s) {
+         profiled = profiler->TakeHoistedMark(LabelKey, [] { return std::string("cluster cull"); }, profile_pool,
+                                              profile_start, profile_resume);
+     }
+-    const Push push{.jobs = b.jobs_vec4, .header = s.header, .stats = 0, .chunks = b.chunks_vec4};
++    const Push push{
++        .jobs = b.jobs_vec4, .header = s.header, .stats = s.stats ? 0u : 0xffffffffu, .chunks = b.chunks_vec4};
+     scheduler.RecordHoisted([pipeline = *pipeline, layout = *pipeline_layout, host = s.host.buffer,
+                              host_size = s.host.size, out = s.out.buffer, out_size = s.out.size,
+                              args_offset = u64(b.args_vec4) * 16, push, pool = timed ? *queries : vk::QueryPool{},
+@@ -926,6 +931,8 @@ void Ds3ClusterCull::PrintLine(u32 at) {
+     const double read = double(std::max<u32>(w.read_frames, 1));
+     const auto per = [&](u64 v) { return double(v) / frames; };
+     const auto per_read = [&](u64 v) { return double(v) / read; };
++    const double stat = double(std::max<u32>(w.stat_frames, 1));
++    const auto per_stat = [&](u64 v) { return double(v) / stat; };
+     const auto pct = [](u64 part, u64 whole) { return whole ? 100.0 * double(part) / double(whole) : 0.0; };
+     std::array<u64, Ds3Cull::Counters> g{};
+     for (u32 i = 0; i < Ds3Cull::Counters; ++i) {
+@@ -933,7 +940,7 @@ void Ds3ClusterCull::PrintLine(u32 at) {
+     }
+     const u64 before = w.vertices_before[0] + w.vertices_before[1];
+     const u64 after = g[Ds3Cull::CountKeptVertices];
+-    const double saved = (double(before) - double(after)) / read / Mega;
++    const double saved = (double(before) / read - double(after) / stat) / Mega;
+     std::string fallbacks;
+     for (u32 i = 0; i < u32(Fallback::Count); ++i) {
+         if (w.fallbacks[i]) {
+@@ -952,7 +959,7 @@ void Ds3ClusterCull::PrintLine(u32 at) {
+     }
+     std::printf(
+         "Cluster cull: last %u frames (DS3_CLUSTER_CULL=%u; occlusion %s, back-face %s, whole instances %s; "
+-        "cluster-cull at level 0 only): per frame: draws culled %.1f (map pieces %.1f in %.1f jobs, instanced objects "
++        "cluster-cull at level 0 only; the GPU's counts from %u frames, one in %u): per frame: draws culled %.1f (map pieces %.1f in %.1f jobs, instanced objects "
+         "%.1f with %.1f instances); clusters tested %.0f: frustum %.1f%%, back-face %.1f%%, occluded %.1f%%, kept "
+         "%.1f%% (map pieces %.1f%%, instanced objects %.1f%%); indirect commands %.0f (whole-instance groups %.1f%s); "
+         "vertices by estimate %.3f M -> %.3f M (%.3f M saved, %.1f%%; about %.2f ms at 1.1 ms per M on the Thor); "
+@@ -963,15 +970,16 @@ void Ds3ClusterCull::PrintLine(u32 at) {
+         "%llu; drawn whole a frame (draws, M indices): %s; back-face check: %llu clusters, %llu triangles (%llu crossing the eye plane "
+         "skipped), %llu front-facing\n",
+         at - w.first_frame, settings.mode, settings.occlusion && hidden ? "on" : "off", backface_on ? "on" : "off",
+-        settings.merge ? "merged" : "apart", per_read(w.draws[0] + w.draws[1]), per_read(w.draws[0]),
+-        per_read(w.jobs[0]), per_read(w.draws[1]), per_read(w.records[1]), per_read(g[Ds3Cull::CountElements]),
++        settings.merge ? "merged" : "apart", w.stat_frames, settings.stats_every, per_read(w.draws[0] + w.draws[1]),
++        per_read(w.draws[0]), per_read(w.jobs[0]), per_read(w.draws[1]), per_read(w.records[1]),
++        per_stat(g[Ds3Cull::CountElements]),
+         pct(g[Ds3Cull::CountFrustum], g[Ds3Cull::CountElements]),
+         pct(g[Ds3Cull::CountBackface], g[Ds3Cull::CountElements]),
+         pct(g[Ds3Cull::CountOccluded], g[Ds3Cull::CountElements]), pct(g[Ds3Cull::CountKept], g[Ds3Cull::CountElements]),
+         pct(w.gpu[0][Ds3Cull::CountKept], w.gpu[0][Ds3Cull::CountElements]),
+-        pct(w.gpu[1][Ds3Cull::CountKept], w.gpu[1][Ds3Cull::CountElements]), per_read(g[Ds3Cull::CountCommands]),
+-        per_read(g[Ds3Cull::CountGroups]), g[Ds3Cull::CountOverflow] ? "; OVERFLOW" : "", double(before) / read / Mega,
+-        double(after) / read / Mega, saved, before ? 100.0 * saved * read * Mega / double(before) : 0.0, 1.1 * saved,
++        pct(w.gpu[1][Ds3Cull::CountKept], w.gpu[1][Ds3Cull::CountElements]), per_stat(g[Ds3Cull::CountCommands]),
++        per_stat(g[Ds3Cull::CountGroups]), g[Ds3Cull::CountOverflow] ? "; OVERFLOW" : "", double(before) / read / Mega,
++        double(after) / stat / Mega, saved, before ? 100.0 * saved * read * Mega / double(before) : 0.0, 1.1 * saved,
+         w.timed ? double(w.gpu_ns) / read / Mega : 0.0, per_read(w.batches), per_read(w.chunks),
+         double(w.gpu_max_ns) / Mega,
+         w.cpu_draws ? double(w.cpu_ns) / double(w.cpu_draws) / 1e3 : 0.0, double(lod.ClusterGpuBytes()) / double(1 << 20),
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h
+index 6d734de..24f4d65 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h
+@@ -96,6 +96,7 @@ public:
+         u32 split = 256;       ///< DS3_CLUSTER_CULL_SPLIT: clusters per job of a map piece
+         u32 arena_mb = 8;      ///< DS3_CLUSTER_CULL_ARENA_MB: the largest arena buffer
+         bool out_cached = false; ///< DS3_CLUSTER_CULL_OUT_CACHED: the outputs in host-cached memory (0226/0227)
++        u32 stats_every = 128; ///< DS3_CLUSTER_CULL_STATS_EVERY: the GPU's counts per test on one frame in N (0230)
+     };
+     /// The switches (read once).
+     [[nodiscard]] static const Settings& Read();
+@@ -205,6 +206,7 @@ private:
+         u32 batches = 0;
+         u32 timed = 0; ///< batches with timestamps
+         u32 header = ~0u;
++        bool stats = false; ///< 0230: the GPU counts this frame (DS3_CLUSTER_CULL_STATS_EVERY)
+         Batch batch{};
+         // The CPU's side of the frame's statistics (read with the GPU's).
+         std::array<u64, 2> draws{}, jobs{}, records{}, vertices_before{};
+@@ -279,6 +281,7 @@ private:
+     struct Window {
+         u32 first_frame = 0;
+         u32 frames = 0, read_frames = 0, no_slot_frames = 0, tiles_frames = 0;
++        u32 stat_frames = 0; ///< 0230: read frames with the GPU's counts
+         std::array<std::array<u64, Ds3Cull::Counters>, 2> gpu{};
+         std::array<u64, 2> draws{}, jobs{}, records{}, vertices_before{};
+         u64 chunks = 0;

@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Tue, 01 Dec 2026 22:00:00 +0800
+Subject: [PATCH] DS3 port (0379, issue #32): no image view in the other channel order of its image: texture-cache views without a format list take the image's order with R and B exchanged in the mapping, and the display pass always draws into B8G8R8A8 frames through its red/blue-exchanged twin; DS3_CROSS_ORDER_VIEWS=1 (a test) restores the old views. Turnip v27 tiles mutable images without a list, so the S10 showed red and blue exchanged in the whole picture
+
+---
+diff --git a/gpu/shadps4/video_core/texture_cache/image.h b/gpu/shadps4/video_core/texture_cache/image.h
+--- a/gpu/shadps4/video_core/texture_cache/image.h
++++ b/gpu/shadps4/video_core/texture_cache/image.h
+@@ -105,9 +105,19 @@
+ /// image lists in RGBA order (the presenter's view of a display buffer) takes the listed format,
+ /// with R and B exchanged in `mapping`: a tiled image is stored without the byte swap, so the
+ /// driver would read the channels of an unlisted BGRA view crossed. Otherwise `view_format`.
++/// DS3 port (0379, issue #32): with no list as well, a view in the other channel order of the image's own
++/// format (B8G8R8A8 of R8G8B8A8, A2R10G10B10 of A2B10G10R10, and back) takes the image's order with R and B
++/// exchanged in `mapping`. That is what such a view means by the specification (the texels' bits read in the
++/// other order), and it no longer depends on how the driver stores a mutable image without a list: Turnip
++/// v27 keeps such images tiled, and a tiled image ignores the view's channel order (the S10's whole picture
++/// had red and blue exchanged). DS3_CROSS_ORDER_VIEWS=1 (a test): the other-order view as before.
+ vk::Format ListedViewFormat(const UniqueImage& image, vk::Format view_format,
+                             vk::ComponentMapping& mapping);
+ 
++/// DS3 port (0379): DS3_CROSS_ORDER_VIEWS=1 (default 0, a test): views and the display pass's direct target in
++/// the other channel order of their image, as before 0379 (red and blue exchanged where the driver tiles them).
++bool CrossOrderViews();
++
+ /// bbport: whether a view of `image` in `view_format` is covered by its list (no list, a listed
+ /// format, or the BGRA order of one, which ListedViewFormat exchanges).
+ bool ViewFormatListed(const UniqueImage& image, vk::Format view_format);
+diff --git a/gpu/shadps4/video_core/texture_cache/image.cpp b/gpu/shadps4/video_core/texture_cache/image.cpp
+--- a/gpu/shadps4/video_core/texture_cache/image.cpp
++++ b/gpu/shadps4/video_core/texture_cache/image.cpp
+@@ -258,12 +258,99 @@
+     }
+ }
+ 
++bool CrossOrderViews() {
++    // DS3 port (0379): see image.h.
++    static const bool on = [] {
++        const char* env = std::getenv("DS3_CROSS_ORDER_VIEWS");
++        return env && env[0] == '1';
++    }();
++    return on;
++}
++
++namespace {
++/// DS3 port (0379): the same format in the other channel order, else undefined.
++vk::Format OtherChannelOrder(vk::Format format) {
++    switch (format) {
++    case vk::Format::eR8G8B8A8Unorm:
++        return vk::Format::eB8G8R8A8Unorm;
++    case vk::Format::eR8G8B8A8Srgb:
++        return vk::Format::eB8G8R8A8Srgb;
++    case vk::Format::eB8G8R8A8Unorm:
++        return vk::Format::eR8G8B8A8Unorm;
++    case vk::Format::eB8G8R8A8Srgb:
++        return vk::Format::eR8G8B8A8Srgb;
++    case vk::Format::eA2R10G10B10UnormPack32:
++        return vk::Format::eA2B10G10R10UnormPack32;
++    case vk::Format::eA2B10G10R10UnormPack32:
++        return vk::Format::eA2R10G10B10UnormPack32;
++    default:
++        return vk::Format::eUndefined;
++    }
++}
++/// DS3 port (0379): 0 RGBA order, 1 BGRA order (A2R10G10B10 counts as BGRA), -1 neither.
++int ChannelOrder(vk::Format format) {
++    switch (format) {
++    case vk::Format::eR8G8B8A8Unorm:
++    case vk::Format::eR8G8B8A8Srgb:
++    case vk::Format::eA2B10G10R10UnormPack32:
++        return 0;
++    case vk::Format::eB8G8R8A8Unorm:
++    case vk::Format::eB8G8R8A8Srgb:
++    case vk::Format::eA2R10G10B10UnormPack32:
++        return 1;
++    default:
++        return -1;
++    }
++}
++/// The view's mapping with red and blue exchanged (0151; 0379 shares it).
++void ExchangeRb(vk::ComponentMapping& mapping) {
++    const auto exchanged = [](vk::ComponentSwizzle swizzle, vk::ComponentSwizzle own) {
++        if (swizzle == vk::ComponentSwizzle::eIdentity) {
++            swizzle = own;
++        }
++        return swizzle == vk::ComponentSwizzle::eR   ? vk::ComponentSwizzle::eB
++               : swizzle == vk::ComponentSwizzle::eB ? vk::ComponentSwizzle::eR
++                                                     : swizzle;
++    };
++    mapping.r = exchanged(mapping.r, vk::ComponentSwizzle::eR);
++    mapping.g = exchanged(mapping.g, vk::ComponentSwizzle::eG);
++    mapping.b = exchanged(mapping.b, vk::ComponentSwizzle::eB);
++    mapping.a = exchanged(mapping.a, vk::ComponentSwizzle::eA);
++}
++} // namespace
++
+ vk::Format ListedViewFormat(const UniqueImage& image, vk::Format view_format,
+                             vk::ComponentMapping& mapping) {
+     const auto& list = image.view_formats;
+-    if (list.empty() || std::ranges::find(list, view_format) != list.end()) {
++    if (std::ranges::find(list, view_format) != list.end()) {
+         return view_format;
+     }
++    if (list.empty()) {
++        // DS3 port (0379, issue #32; image.h): a view in the other channel order of the image's own format
++        // takes the image's order, red and blue exchanged in the mapping: the same colours on any driver.
++        const vk::Format own_order = OtherChannelOrder(view_format);
++        const vk::Format image_format = image.image_ci.format;
++        if (own_order == vk::Format::eUndefined || ChannelOrder(image_format) != ChannelOrder(own_order) ||
++            ChannelOrder(view_format) == ChannelOrder(image_format) || CrossOrderViews() ||
++            (own_order != image_format && !(image.image_ci.flags & vk::ImageCreateFlagBits::eMutableFormat))) {
++            return view_format;
++        }
++        ExchangeRb(mapping);
++        static std::mutex mutex;
++        static std::vector<std::pair<vk::Format, vk::Format>> seen;
++        std::scoped_lock lock{mutex};
++        const std::pair pair{image_format, view_format};
++        if (seen.size() < 64 && std::ranges::find(seen, pair) == seen.end()) {
++            seen.push_back(pair);
++            std::printf("Channel order: a %s view of a %s image is taken as %s with R and B exchanged (0379: "
++                        "the same colours whether or not the driver tiles it; DS3_CROSS_ORDER_VIEWS=1: the "
++                        "other-order view as before)\n",
++                        vk::to_string(view_format).c_str(), vk::to_string(image_format).c_str(),
++                        vk::to_string(own_order).c_str());
++            std::fflush(stdout);
++        }
++        return own_order;
++    }
+     vk::Format listed = vk::Format::eUndefined;
+     switch (view_format) {
+     case vk::Format::eB8G8R8A8Unorm:
+@@ -282,18 +369,7 @@
+         NoteViewFormat(image, view_format);
+         return view_format;
+     }
+-    const auto exchanged = [](vk::ComponentSwizzle swizzle, vk::ComponentSwizzle own) {
+-        if (swizzle == vk::ComponentSwizzle::eIdentity) {
+-            swizzle = own;
+-        }
+-        return swizzle == vk::ComponentSwizzle::eR   ? vk::ComponentSwizzle::eB
+-               : swizzle == vk::ComponentSwizzle::eB ? vk::ComponentSwizzle::eR
+-                                                     : swizzle;
+-    };
+-    mapping.r = exchanged(mapping.r, vk::ComponentSwizzle::eR);
+-    mapping.g = exchanged(mapping.g, vk::ComponentSwizzle::eG);
+-    mapping.b = exchanged(mapping.b, vk::ComponentSwizzle::eB);
+-    mapping.a = exchanged(mapping.a, vk::ComponentSwizzle::eA);
++    ExchangeRb(mapping);
+     static std::mutex mutex;
+     static std::vector<vk::Format> seen;
+     std::scoped_lock lock{mutex};
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+@@ -1768,7 +1768,9 @@
+ } // namespace
+ 
+ bool Presenter::SwapRbWanted() const {
+-    return frame_list.on && direct.on; // DS3 port (0264): both constant after the constructor
++    // DS3 port (0264): both constant after the constructor. 0379 (issue #32): with display direct on, whatever the
++    // frame list: the display pass never draws through a view of the other channel order (see Take).
++    return direct.on && (frame_list.on || !VideoCore::CrossOrderViews());
+ }
+ 
+ Ds3DisplayDirect::Reason Presenter::Take(VideoCore::ImageId id, VideoCore::Image& image, vk::Format view_format,
+@@ -1812,7 +1814,11 @@
+     // direction is ever asked for (not reachable in DS3: FrameFormat() makes R8G8B8A8Unorm frames B8G8R8A8).
+     vk::Format draw_format = view_format;
+     bool swap_rb = false;
+-    if (frame_list.on && Bgra(view_format) != Bgra(FrameFormat())) {
++    // DS3 port (0379, issue #32): with the list off too. A frame made without a list is not linear on every driver
++    // (Turnip v27 tiles it on the Adreno 640; a tiled image ignores a view's channel order), so the old R8G8B8A8
++    // view of a B8G8R8A8 frame exchanged red and blue in the whole picture there. The twin writes the same bytes
++    // as that view does on a linear frame, on any driver. DS3_CROSS_ORDER_VIEWS=1 (a test): the old view.
++    if ((frame_list.on || !VideoCore::CrossOrderViews()) && Bgra(view_format) != Bgra(FrameFormat())) {
+         if (!swap_rb_ok || Bgra(view_format)) {
+             return Reason::ChannelOrder;
+         }
+@@ -1858,7 +1864,7 @@
+         frame->direct_view = Check<"create direct frame view">(device.createImageView({
+             .image = frame->image,
+             .viewType = vk::ImageViewType::e2D,
+-            .format = draw_format, // 0264: in the frame's list (its channel order) when the list is on
++            .format = draw_format, // 0264, 0379: the frame's own channel order (unless DS3_CROSS_ORDER_VIEWS=1)
+             .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+         }));
+         frame->direct_view_format = draw_format;
+@@ -2067,7 +2073,7 @@
+                               vk::to_string(pending.frame->direct_view_format).c_str(),
+                               vk::to_string(FrameFormat()).c_str(),
+                               pending.swap_rb ? " by the display pass's red/blue-exchanged twin pipeline (0264, "
+-                                                "DS3_FRAME_FORMAT_LIST: the frames list their own channel order)"
++                                                "0379: no view of the frame in the other channel order)"
+                                               : "");
+                 first_line = line;
+             }

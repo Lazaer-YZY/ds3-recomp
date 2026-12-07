@@ -1,0 +1,301 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+index 2820f40..f8cb698 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+@@ -17,6 +17,35 @@
+ 
+ namespace Vulkan {
+ 
++namespace {
++// DS3 port: a copy with more regions than this is recorded as several copy commands of at most this many regions
++// (vkCmdCopy* of distinct regions in order: what one command with all of them does). Each command's regions travel
++// in its record chunk (Scheduler::RecordData): a level load's buffer upload of thousands of dirty ranges was more
++// than a chunk holds. The largest split so far is printed.
++template <typename T>
++constexpr size_t RegionsPerCommand = (RecordChunk::Capacity / 8) / sizeof(T);
++
++template <typename T, typename Func>
++void ForEachRegionBatch(const char* what, std::span<const T> regions, Func&& func) {
++    constexpr size_t batch = RegionsPerCommand<T>;
++    if (regions.size() > batch) [[unlikely]] {
++        static std::atomic<size_t> largest{0};
++        size_t seen = largest.load(std::memory_order_relaxed);
++        while (regions.size() > seen &&
++               !largest.compare_exchange_weak(seen, regions.size(), std::memory_order_relaxed)) {
++        }
++        if (regions.size() > seen) {
++            std::printf("Runtime: %s of %zu regions (%zu KiB) recorded as %zu commands (the largest so far)\n",
++                        what, regions.size(), regions.size_bytes() / 1024,
++                        (regions.size() + batch - 1) / batch);
++        }
++    }
++    for (size_t at = 0; at < regions.size(); at += batch) {
++        func(regions.subspan(at, std::min(batch, regions.size() - at)));
++    }
++}
++} // namespace
++
+ static vk::ImageType ConvertImageType(AmdGpu::ImageType type) noexcept {
+     switch (type) {
+     case AmdGpu::ImageType::Color1D:
+@@ -135,10 +164,12 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer*
+             }
+         }
+         if (scheduler.TryHoist(reads, writes)) {
+-            scheduler.RecordHoisted([src_handle = src->Handle(), dst_handle = dst->Handle(),
+-                                     regions = scheduler.RecordHoistedData(copies)](
+-                                        vk::CommandBuffer cmdbuf) {
+-                cmdbuf.copyBuffer(src_handle, dst_handle, regions.size(), regions.data());
++            ForEachRegionBatch("buffer copy", copies, [&](std::span<const vk::BufferCopy> batch) {
++                scheduler.RecordHoisted([src_handle = src->Handle(), dst_handle = dst->Handle(),
++                                         regions = scheduler.RecordHoistedData(batch)](
++                                            vk::CommandBuffer cmdbuf) {
++                    cmdbuf.copyBuffer(src_handle, dst_handle, regions.size(), regions.data());
++                });
+             });
+             return;
+         }
+@@ -172,9 +203,11 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer*
+         FlushBarriers();
+     }
+ 
+-    scheduler.Record([src_handle = src->Handle(), dst_handle = dst->Handle(),
+-                      regions = scheduler.RecordData(copies)](vk::CommandBuffer cmdbuf) {
+-        cmdbuf.copyBuffer(src_handle, dst_handle, regions.size(), regions.data());
++    ForEachRegionBatch("buffer copy", copies, [&](std::span<const vk::BufferCopy> batch) {
++        scheduler.Record([src_handle = src->Handle(), dst_handle = dst->Handle(),
++                          regions = scheduler.RecordData(batch)](vk::CommandBuffer cmdbuf) {
++            cmdbuf.copyBuffer(src_handle, dst_handle, regions.size(), regions.data());
++        });
+     });
+ 
+     if (bounded) {
+@@ -220,9 +253,11 @@ void Runtime::CopyFromGuestChunk(vk::Buffer src, const VideoCore::Buffer* dst,
+     if (needs_flush) {
+         FlushBarriers();
+     }
+-    scheduler.Record([src, dst_handle = dst->Handle(),
+-                      regions = scheduler.RecordData(copies)](vk::CommandBuffer cmdbuf) {
+-        cmdbuf.copyBuffer(src, dst_handle, regions.size(), regions.data());
++    ForEachRegionBatch("guest chunk copy", copies, [&](std::span<const vk::BufferCopy> batch) {
++        scheduler.Record([src, dst_handle = dst->Handle(),
++                          regions = scheduler.RecordData(batch)](vk::CommandBuffer cmdbuf) {
++            cmdbuf.copyBuffer(src, dst_handle, regions.size(), regions.data());
++        });
+     });
+     for (const auto& copy : copies) {
+         AccessBuffer(dst, copy.dstOffset, copy.size, vk::PipelineStageFlagBits2::eCopy,
+@@ -316,10 +351,12 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
+         FlushBarriers();
+     }
+ 
+-    scheduler.Record([src_handle = src->Handle(), image = dst->GetImage(),
+-                      regions = scheduler.RecordData(upload_copies)](vk::CommandBuffer cmdbuf) {
+-        cmdbuf.copyBufferToImage(src_handle, image, vk::ImageLayout::eTransferDstOptimal,
+-                                 regions.size(), regions.data());
++    ForEachRegionBatch("image upload", upload_copies, [&](std::span<const vk::BufferImageCopy> batch) {
++        scheduler.Record([src_handle = src->Handle(), image = dst->GetImage(),
++                          regions = scheduler.RecordData(batch)](vk::CommandBuffer cmdbuf) {
++            cmdbuf.copyBufferToImage(src_handle, image, vk::ImageLayout::eTransferDstOptimal,
++                                     regions.size(), regions.data());
++        });
+     });
+ 
+     for (const auto& copy : upload_copies) {
+@@ -348,10 +385,13 @@ void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
+         FlushBarriers();
+     }
+ 
+-    scheduler.Record([image = src->GetImage(), buffer = dst->Handle(),
+-                      regions = scheduler.RecordData(download_copies)](vk::CommandBuffer cmdbuf) {
+-        cmdbuf.copyImageToBuffer(image, vk::ImageLayout::eTransferSrcOptimal, buffer,
+-                                 regions.size(), regions.data());
++    ForEachRegionBatch("image download", download_copies,
++                       [&](std::span<const vk::BufferImageCopy> batch) {
++        scheduler.Record([image = src->GetImage(), buffer = dst->Handle(),
++                          regions = scheduler.RecordData(batch)](vk::CommandBuffer cmdbuf) {
++            cmdbuf.copyImageToBuffer(image, vk::ImageLayout::eTransferSrcOptimal, buffer,
++                                     regions.size(), regions.data());
++        });
+     });
+ 
+     for (const auto& copy : download_copies) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+index c5e400a..16371f2 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -777,6 +777,45 @@ void Scheduler::TraceDirectRecording(void* caller) {
+     callers.clear();
+ }
+ 
++void* Scheduler::AllocateOversized(size_t bytes) {
++    // operator new[] aligns to __STDCPP_DEFAULT_NEW_ALIGNMENT__ (16): enough for the Vulkan structures.
++    oversized_pending.push_back(std::make_unique<std::byte[]>(bytes));
++    return oversized_pending.back().get();
++}
++
++void Scheduler::NoteOversized(size_t bytes, void* caller) {
++    // The largest so far, and every size from 1.5 times the last printed: how big these get.
++    static std::atomic<u64> count{0};
++    static size_t printed = 0;
++    const u64 n = count.fetch_add(1, std::memory_order_relaxed) + 1;
++    if (bytes < printed + printed / 2 && printed != 0) {
++        return;
++    }
++    printed = std::max(printed, bytes);
++    const auto where = [](void* address) {
++        Dl_info info{};
++        dladdr(address, &info);
++        return std::pair{info.dli_fname ? info.dli_fname : "?",
++                         static_cast<unsigned long>(reinterpret_cast<uintptr_t>(address) -
++                                                    reinterpret_cast<uintptr_t>(info.dli_fbase))};
++    };
++    const auto [file, offset] = where(__builtin_return_address(0));
++    const auto [caller_file, caller_offset] = where(caller);
++    std::printf("Scheduler: record data of %zu bytes is more than a %zu KiB chunk holds: kept on the heap "
++                "with its command's chunk (largest so far; %llu such; at %s+0x%lx, called from %s+0x%lx)\n",
++                bytes, RecordChunk::Capacity / 1024, static_cast<unsigned long long>(n), file, offset,
++                caller_file, caller_offset);
++    std::fflush(stdout);
++}
++
++void Scheduler::AdoptOversized(RecordChunk& chunk) {
++    for (auto& block : oversized_pending) {
++        chunk.oversized.push_back(std::move(block));
++    }
++    oversized_pending.clear();
++    oversized_group = false;
++}
++
+ std::unique_ptr<RecordChunk> Scheduler::AcquireChunk() {
+     std::scoped_lock lk{recorder_mutex};
+     if (free_chunks.empty()) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+index 77bd0c2..5e13e87 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+@@ -644,8 +644,13 @@ public:
+         }
+         first = last = nullptr;
+         used = 0;
++        oversized.clear();
+     }
+ 
++    /// DS3 port: record data too large for a chunk (Scheduler::RecordData), on the heap: owned by
++    /// the chunk that holds the command using it, freed once the chunk's commands ran.
++    std::vector<std::unique_ptr<std::byte[]>> oversized;
++
+     [[nodiscard]] bool Empty() const noexcept {
+         return first == nullptr;
+     }
+@@ -809,11 +814,15 @@ public:
+         ProducerScope producer{*this, "Record"};
+         if (workers.empty() || direct_mode) {
+             func(current_cmdbuf);
++            oversized_pending.clear(); // DS3 port: the command that used it has run
++            oversized_group = false;
+             return;
+         }
+         if (BbToggle::Disabled(BbToggle::ThreadedRecording)) {
+             EnterDirectMode();
+             func(current_cmdbuf);
++            oversized_pending.clear();
++            oversized_group = false;
+             return;
+         }
+         if (!CurrentChunk().Push(std::forward<Func>(func))) {
+@@ -821,6 +830,10 @@ public:
+             const bool pushed = CurrentChunk().Push(std::forward<Func>(func));
+             ASSERT(pushed);
+         }
++        // DS3 port: oversized record data goes with the chunk that holds its command.
++        if (oversized_group || !oversized_pending.empty()) [[unlikely]] {
++            AdoptOversized(CurrentChunk());
++        }
+     }
+ 
+     /// bbport: Record() for a draw, dispatch or pass that runs shaders, between GPU breadcrumbs
+@@ -864,11 +877,18 @@ public:
+ 
+     /// Makes room for `bytes` of RecordData() plus the command that uses them in the current
+     /// chunk: data and command must share a chunk, which is recycled once executed.
++    /// DS3 port: more than a chunk holds (it was an assertion: a level load's buffer upload of
++    /// thousands of regions) is not split across chunks: the RecordData() calls up to the next
++    /// Record() put their data on the heap, owned by the chunk that gets the command.
+     void ReserveRecordData(size_t bytes) {
+         if (!IsRecordingDeferred()) {
+             return;
+         }
+-        ASSERT(bytes + 1024 <= RecordChunk::Capacity);
++        if (bytes + 1024 > RecordChunk::Capacity) [[unlikely]] {
++            NoteOversized(bytes, __builtin_return_address(0));
++            oversized_group = true;
++            return;
++        }
+         if (RecordChunk::Capacity - CurrentChunk().Size() < bytes + 1024) {
+             RetireChunk();
+         }
+@@ -884,6 +904,14 @@ public:
+         }
+         // Room for the data and the command that follows it, so both stay in one chunk.
+         const size_t bytes = data.size_bytes();
++        if (oversized_group || bytes + alignof(T) + 1024 > RecordChunk::Capacity) [[unlikely]] {
++            if (!oversized_group) {
++                NoteOversized(bytes, __builtin_return_address(0));
++            }
++            auto* dst = static_cast<T*>(AllocateOversized(bytes));
++            std::memcpy(dst, data.data(), bytes);
++            return {dst, data.size()};
++        }
+         ReserveRecordData(bytes + alignof(T));
+         auto* dst = static_cast<T*>(CurrentChunk().Allocate(bytes, alignof(T)));
+         std::memcpy(dst, data.data(), bytes);
+@@ -959,6 +987,9 @@ public:
+             const bool pushed = PrepassChunk().Push(std::forward<Func>(func));
+             ASSERT(pushed);
+         }
++        if (!oversized_pending.empty()) [[unlikely]] {
++            AdoptOversized(PrepassChunk()); // DS3 port: see RecordData
++        }
+     }
+ 
+     /// RecordData() for a hoisted command: the data lives in the prepass chunk the command uses.
+@@ -969,7 +1000,13 @@ public:
+             return data;
+         }
+         const size_t bytes = data.size_bytes() + alignof(T);
+-        ASSERT(bytes + 1024 <= RecordChunk::Capacity);
++        if (bytes + 1024 > RecordChunk::Capacity) [[unlikely]] {
++            // DS3 port: as RecordData (it was an assertion).
++            NoteOversized(data.size_bytes(), __builtin_return_address(0));
++            auto* dst = static_cast<T*>(AllocateOversized(data.size_bytes()));
++            std::memcpy(dst, data.data(), data.size_bytes());
++            return {dst, data.size()};
++        }
+         if (RecordChunk::Capacity - PrepassChunk().Size() < bytes + 1024) {
+             RetirePrepassChunk();
+         }
+@@ -1166,6 +1203,12 @@ private:
+     /// Splices the prepass in front of the pass's first chunk and ends the window. Called by
+     /// EndRendering and at the start of HandOver.
+     void CloseHoistWindow();
++    /// DS3 port: record data over a chunk (RecordData): a heap block, pending until the next
++    /// command's chunk adopts it; the size is noted (the largest so far is printed, with its caller
++    /// as an offset in this library).
++    [[gnu::noinline]] void* AllocateOversized(size_t bytes);
++    [[gnu::noinline]] void NoteOversized(size_t bytes, void* caller);
++    void AdoptOversized(RecordChunk& chunk);
+     RecordChunk& PrepassChunk() {
+         if (!prepass_chunk) [[unlikely]] {
+             prepass_chunk = AcquireChunk();
+@@ -1301,6 +1344,10 @@ private:
+     size_t split_bytes = 0;            ///< segment length at which the stream is cut
+     bool resume_rendering = false;     ///< a cut closed the render pass with render_state
+     void* pass_end_caller = nullptr;   ///< BB_PASS_BREAK_TRACE: who ended the last render pass
++    /// DS3 port: record data over a chunk, waiting for its command (AllocateOversized), and
++    /// whether the RecordData() calls up to the next Record() all go there (ReserveRecordData).
++    std::vector<std::unique_ptr<std::byte[]>> oversized_pending;
++    bool oversized_group = false;
+     std::unique_ptr<RecordChunk> record_chunk;
+     std::vector<std::unique_ptr<RecordChunk>> full_chunks;
+     std::unique_ptr<RecordChunk> ordered_chunk;

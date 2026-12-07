@@ -1,0 +1,1466 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
+index 0c87ed4..95c83fd 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
+@@ -14,6 +14,7 @@
+ #include "video_core/renderer_vulkan/vk_cull_bounds.h"
+ #include "video_core/renderer_vulkan/vk_ds3_geometry_stats.h"
+ #include "video_core/renderer_vulkan/vk_ds3_hidden.h"
++#include "video_core/renderer_vulkan/vk_ds3_lod_gen.h"
+ #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_platform.h"
+@@ -45,9 +46,9 @@ void CullBounds::Init() {
+     const u32 skip = skip_env && (skip_env[0] == '1' || skip_env[0] == '2') ? u32(skip_env[0] - '0')
+                                                                              : 0;
+     // 0207: the geometry statistics (vk_ds3_geometry_stats.h, made first) need EvaluateCull too.
+-    // 0219: and DS3_HIDDEN_SKIP (vk_ds3_hidden.h) the boxes.
++    // 0219: and DS3_HIDDEN_SKIP (vk_ds3_hidden.h) the boxes; 0220: and DS3_LOD_GEN (vk_ds3_lod_gen.h).
+     if (!oracle && !skip && !Ds3GeometryStats::Get() &&
+-        Ds3HiddenSkip::Setting() == Ds3HiddenSkip::Mode::Off) {
++        Ds3HiddenSkip::Setting() == Ds3HiddenSkip::Mode::Off && Ds3LodGen::Setting() == Ds3LodGen::Mode::Off) {
+         return;
+     }
+     auto* bounds = new CullBounds();
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
+new file mode 100644
+index 0000000..f343175
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
+@@ -0,0 +1,782 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0220): DS3_LOD_GEN, generated levels of detail for static world meshes (vk_ds3_lod_gen.h).
++
++#include "video_core/renderer_vulkan/vk_ds3_lod_gen.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <limits>
++#include <type_traits>
++#include <utility>
++
++#include <pthread.h>
++#include <sys/resource.h>
++#include <unistd.h>
++#include <xxhash.h>
++
++#include "meshoptimizer.h"
++#include "video_core/renderer_vulkan/vk_instance.h"
++#include "video_core/renderer_vulkan/vk_scheduler.h"
++
++#include <vk_mem_alloc.h>
++
++namespace Vulkan {
++
++namespace {
++
++u64 NowNs() {
++    return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                   std::chrono::steady_clock::now().time_since_epoch())
++                   .count());
++}
++
++/// Each level's target error, relative to the mesh's extent (0.5, 2 and 8 pixels when it spans 1000).
++constexpr std::array<float, Ds3LodGen::MaxLevels> LevelErrors{1.0f / 2000.0f, 1.0f / 500.0f, 1.0f / 125.0f};
++/// An attribute error that costs as much as the level's whole geometric error: the normal, a UV (1/2048 a unit).
++constexpr float NormalError = 0.05f;
++constexpr float UvError = 1.0f / 1024.0f;
++/// A level is kept with at most this share of the last kept level's indices.
++constexpr float KeepShare = 0.85f;
++constexpr u32 MaxVertices = 1u << 21;
++constexpr u32 MaxQueued = 8;
++constexpr u32 IdleFrames = 1800;  ///< not drawn for this long: freed (an area unloaded)
++constexpr u32 CheckFrames = 120;  ///< the source's mapping and sampled hash checked this often
++constexpr u32 EvictAfter = 300;   ///< over the cap: levels not drawn for this long may go
++constexpr u32 RetryAfter = 1800;  ///< a mesh refused for a passing reason is read again after this long
++constexpr u32 LineFrames = 600;
++constexpr double NearW = 0.5; ///< a corner this close to the eye plane (or behind it): the original
++
++enum Reason : u32 {
++    Unreadable,
++    Restart,
++    TooManyVertices,
++    PastStreams,
++    NoReduction,
++    NotFinite,
++    OverCap,
++    NoBuffer,
++    ReasonCount,
++};
++constexpr std::array<const char*, ReasonCount> ReasonNames{
++    "unreadable or GPU-written", "primitive restart used", "too many vertices", "vertices past the streams",
++    "no reduction",              "positions not finite",   "over the memory cap", "no buffer",
++};
++
++const char* SimplifyName(Ds3LodGen::Simplify s) {
++    switch (s) {
++    case Ds3LodGen::Simplify::Strict:
++        return "strict";
++    case Ds3LodGen::Simplify::Permissive:
++        return "permissive";
++    default:
++        return "attr";
++    }
++}
++
++} // namespace
++
++Ds3LodGen::Mode Ds3LodGen::Setting() noexcept {
++    static const Mode setting = [] {
++        const char* env = std::getenv("DS3_LOD_GEN");
++        if (env && env[0] == '1') {
++            return Mode::Draw;
++        }
++        if (env && env[0] == '2') {
++            return Mode::Measure;
++        }
++        return Mode::Off;
++    }();
++    return setting;
++}
++
++size_t Ds3LodGen::KeyHash::operator()(const Key& k) const noexcept {
++    static_assert(sizeof(Key) == 32 && std::has_unique_object_representations_v<Key>);
++    return size_t(XXH3_64bits(&k, sizeof(k)));
++}
++
++Ds3LodGen::Ds3LodGen(const Instance& instance_, Scheduler& scheduler_, Mode mode_)
++    : instance{instance_}, scheduler{scheduler_}, mode{mode_} {
++    if (const char* env = std::getenv("DS3_LOD_GEN_MODE")) {
++        if (std::strcmp(env, "strict") == 0) {
++            simplify = Simplify::Strict;
++        } else if (std::strcmp(env, "permissive") == 0) {
++            simplify = Simplify::Permissive;
++        }
++    }
++    if (const char* env = std::getenv("DS3_LOD_GEN_PX")) {
++        const float px = std::strtof(env, nullptr);
++        if (std::isfinite(px) && px > 0.0f) {
++            max_px = std::clamp(px, 0.05f, 64.0f);
++        }
++    }
++    if (const char* env = std::getenv("DS3_LOD_GEN_MIN_INDICES")) {
++        min_indices = u32(std::clamp<unsigned long>(std::strtoul(env, nullptr, 10), 3ul, 1ul << 24));
++    }
++    if (const char* env = std::getenv("DS3_LOD_GEN_MB")) {
++        cap_bytes = std::clamp<u64>(std::strtoull(env, nullptr, 10), 1, 4096) << 20;
++    }
++    std::printf("LOD gen: DS3_LOD_GEN=%u (%s): world G-buffer draws of vs 612549bc (map pieces, borders locked) and "
++                "fd44ce67 (instanced objects, borders free, pruned) with %u indices or more, never ps 9ff7883f; "
++                "meshoptimizer v1.3, mode %s (DS3_LOD_GEN_MODE), levels at 1/2000, 1/500, 1/125 of a mesh's extent "
++                "made on a worker at first sight; the coarsest level within %.2f pixels (DS3_LOD_GEN_PX) per draw "
++                "(per instance), the original near the camera; at most %llu MB of index lists (DS3_LOD_GEN_MB); a "
++                "\"LOD gen:\" line every %u frames\n",
++                u32(mode), mode == Mode::Draw ? "levels drawn" : "levels made and chosen, the originals drawn",
++                min_indices, SimplifyName(simplify), double(max_px),
++                static_cast<unsigned long long>(cap_bytes >> 20), LineFrames);
++    thread = std::thread([this] { Worker(); });
++}
++
++Ds3LodGen::~Ds3LodGen() {
++    {
++        std::lock_guard lock{mutex};
++        stop = true;
++    }
++    wake.notify_all();
++    if (thread.joinable()) {
++        thread.join();
++    }
++    bool any = false;
++    for (const auto& [key, entry] : entries) {
++        any |= entry.allocation != nullptr;
++    }
++    if (any) {
++        scheduler.Finish();
++    }
++    for (auto& [key, entry] : entries) {
++        if (entry.allocation) {
++            vmaDestroyBuffer(instance.GetAllocator(), VkBuffer(entry.mesh.buffer), entry.allocation);
++        }
++    }
++}
++
++void Ds3LodGen::Worker() {
++    pthread_setname_np(pthread_self(), "ds3-lod-gen");
++    setpriority(PRIO_PROCESS, gettid(), 10); // below the game's threads
++    for (;;) {
++        Job job;
++        {
++            std::unique_lock lock{mutex};
++            wake.wait(lock, [this] { return stop || !jobs.empty(); });
++            if (stop) {
++                return;
++            }
++            job = std::move(jobs.front());
++            jobs.pop_front();
++        }
++        Result result{};
++        const u64 begin = NowNs();
++        Build(job, result);
++        result.ns = NowNs() - begin;
++        std::lock_guard lock{mutex};
++        done.push_back(std::move(result));
++    }
++}
++
++void Ds3LodGen::Build(const Job& job, Result& out) const {
++    out.key = job.key;
++    out.vs = job.vs;
++    out.generation = job.generation;
++    out.vertices = job.vertices;
++    // The vertices the indices use, packed (meshoptimizer measures the extent of all it is given).
++    const u32 n = job.vertices;
++    std::vector<u32> remap(n, ~0u);
++    std::vector<u32> back;
++    back.reserve(std::min<size_t>(n, job.indices.size()));
++    std::vector<u32> indices(job.indices.size());
++    for (size_t i = 0; i < job.indices.size(); ++i) {
++        const u32 v = job.indices[i];
++        if (remap[v] == ~0u) {
++            remap[v] = u32(back.size());
++            back.push_back(v);
++        }
++        indices[i] = remap[v];
++    }
++    const u32 used = u32(back.size());
++    out.distinct = used;
++    std::vector<float> positions(size_t(used) * 3);
++    std::array<float, 3> lo{std::numeric_limits<float>::max(), std::numeric_limits<float>::max(),
++                            std::numeric_limits<float>::max()};
++    std::array<float, 3> hi{-lo[0], -lo[1], -lo[2]};
++    for (u32 v = 0; v < used; ++v) {
++        for (u32 a = 0; a < 3; ++a) {
++            const float x = job.positions[size_t(back[v]) * 3 + a];
++            if (!std::isfinite(x)) {
++                out.rejected = NotFinite;
++                return;
++            }
++            positions[size_t(v) * 3 + a] = x;
++            lo[a] = std::min(lo[a], x);
++            hi[a] = std::max(hi[a], x);
++        }
++    }
++    for (u32 a = 0; a < 3; ++a) {
++        out.extent[a] = used ? hi[a] - lo[a] : 0.0f;
++    }
++    const bool attributes = !job.attributes.empty();
++    std::vector<float> attrs;
++    if (attributes) {
++        attrs.resize(size_t(used) * AttributeCount);
++        for (u32 v = 0; v < used; ++v) {
++            std::memcpy(&attrs[size_t(v) * AttributeCount], &job.attributes[size_t(back[v]) * AttributeCount],
++                        AttributeCount * sizeof(float));
++        }
++    }
++    const float scale = meshopt_simplifyScale(positions.data(), used, 12);
++    if (used < 3 || indices.size() < 3 || !(scale > 0.0f) || !std::isfinite(scale)) {
++        out.rejected = NoReduction;
++        return;
++    }
++    // Map pieces keep their open borders (their neighbours); the instanced objects are whole objects.
++    unsigned options = job.map_piece ? meshopt_SimplifyLockBorder : meshopt_SimplifyPrune;
++    if (simplify != Simplify::Strict) {
++        options |= meshopt_SimplifyPermissive;
++    }
++    std::vector<u32> dst(indices.size());
++    std::vector<u8> seen(used);
++    size_t last = indices.size();
++    for (u32 k = 0; k < MaxLevels; ++k) {
++        const float target = LevelErrors[k];
++        float error = 0.0f;
++        size_t count = 0;
++        if (attributes) {
++            // An error of NormalError in the normal or UvError in a UV costs as much as the level's geometric error.
++            const float wn = job.has[0] ? target / NormalError : 0.0f;
++            const float wu = job.has[1] ? target / UvError : 0.0f;
++            const std::array<float, AttributeCount> weights{wn, wn, wn, wu, wu, wu, wu};
++            count = meshopt_simplifyWithAttributes(dst.data(), indices.data(), indices.size(), positions.data(), used,
++                                                   12, attrs.data(), AttributeCount * sizeof(float), weights.data(),
++                                                   AttributeCount, nullptr, 0, target, options, &error);
++        } else {
++            count = meshopt_simplify(dst.data(), indices.data(), indices.size(), positions.data(), used, 12, 0,
++                                     target, options, &error);
++        }
++        if (count < 3 || double(count) > double(last) * KeepShare) {
++            continue;
++        }
++        auto& level = out.levels[out.num_levels];
++        level.resize(count);
++        std::fill(seen.begin(), seen.end(), u8(0));
++        u32 distinct = 0;
++        for (size_t i = 0; i < count; ++i) {
++            const u32 v = dst[i];
++            distinct += seen[v] ? 0 : 1;
++            seen[v] = 1;
++            level[i] = back[v] + job.vmin;
++        }
++        out.errors[out.num_levels] = error * scale; // object units
++        out.distinct_levels[out.num_levels] = distinct;
++        ++out.num_levels;
++        last = count;
++    }
++    if (out.num_levels == 0) {
++        out.rejected = NoReduction;
++        return;
++    }
++    out.fits16 = u64(job.vmin) + n - 1 < 0xffffull;
++}
++
++void Ds3LodGen::Free(Entry& entry) {
++    if (!entry.allocation) {
++        return;
++    }
++    scheduler.DeferOperation([allocator = instance.GetAllocator(), buffer = VkBuffer(entry.mesh.buffer),
++                              allocation = entry.allocation] { vmaDestroyBuffer(allocator, buffer, allocation); });
++    used_bytes -= std::min(used_bytes, entry.bytes);
++    entry.allocation = nullptr;
++    entry.mesh.buffer = vk::Buffer{};
++    entry.bytes = 0;
++}
++
++void Ds3LodGen::Reject(Entry& entry, u32 at, u32 retry_after, u32 reason) {
++    Free(entry);
++    entry.state = Entry::State::Rejected;
++    entry.retry_frame = retry_after ? std::max<u32>(at + retry_after, 1) : 0;
++    ++totals.rejected;
++    if (reason < ReasonCount) {
++        ++totals.rejected_by[reason];
++    }
++}
++
++bool Ds3LodGen::MakeRoom(u64 bytes, u32 at) {
++    while (used_bytes + bytes > cap_bytes) {
++        auto victim = entries.end();
++        for (auto it = entries.begin(); it != entries.end(); ++it) {
++            const auto& e = it->second;
++            if (e.state == Entry::State::Ready && e.allocation && at - e.last_used >= EvictAfter &&
++                (victim == entries.end() || e.last_used < victim->second.last_used)) {
++                victim = it;
++            }
++        }
++        if (victim == entries.end()) {
++            return false;
++        }
++        Free(victim->second);
++        entries.erase(victim);
++        ++totals.evicted;
++    }
++    return true;
++}
++
++void Ds3LodGen::EvictIdle(u32 at) {
++    for (auto it = entries.begin(); it != entries.end();) {
++        auto& e = it->second;
++        if (e.state != Entry::State::Queued && at - e.last_used > IdleFrames) {
++            if (e.allocation) {
++                ++totals.evicted;
++            }
++            Free(e);
++            it = entries.erase(it);
++        } else {
++            ++it;
++        }
++    }
++}
++
++void Ds3LodGen::Install(Result& r, u32 at) {
++    totals.worker_ns += r.ns;
++    totals.worker_max_ns = std::max(totals.worker_max_ns, r.ns);
++    ++totals.worker_meshes;
++    window.worker_ns += r.ns;
++    ++window.worker_meshes;
++    const auto it = entries.find(r.key);
++    if (it == entries.end() || it->second.state != Entry::State::Queued || it->second.generation != r.generation) {
++        return; // unmapped, changed or evicted meanwhile
++    }
++    Entry& e = it->second;
++    if (r.rejected != NoReason) {
++        Reject(e, at, 0, r.rejected);
++        return;
++    }
++    const u32 index_bytes = r.fits16 ? 2 : 4;
++    std::array<u64, MaxLevels> offsets{};
++    u64 bytes = 0;
++    for (u32 k = 0; k < r.num_levels; ++k) {
++        offsets[k] = bytes;
++        bytes = (bytes + u64(r.levels[k].size()) * index_bytes + 3) & ~u64(3);
++    }
++    if (!MakeRoom(bytes, at)) {
++        ++totals.over_cap;
++        Reject(e, at, RetryAfter, OverCap);
++        return;
++    }
++    const VkBufferCreateInfo buffer_ci{
++        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++        .size = bytes,
++        .usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
++        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++    };
++    const VmaAllocationCreateInfo alloc_ci{
++        .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
++        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
++    };
++    VkBuffer buffer{};
++    VmaAllocation allocation{};
++    VmaAllocationInfo info{};
++    if (vmaCreateBuffer(instance.GetAllocator(), &buffer_ci, &alloc_ci, &buffer, &allocation, &info) != VK_SUCCESS ||
++        !info.pMappedData) {
++        if (buffer) {
++            vmaDestroyBuffer(instance.GetAllocator(), buffer, allocation);
++        }
++        Reject(e, at, RetryAfter, NoBuffer);
++        return;
++    }
++    // Written before the submission that first reads it (a queue submission makes host writes visible).
++    auto* mapped = static_cast<u8*>(info.pMappedData);
++    for (u32 k = 0; k < r.num_levels; ++k) {
++        const auto& level = r.levels[k];
++        if (r.fits16) {
++            auto* out = reinterpret_cast<u16*>(mapped + offsets[k]);
++            for (size_t i = 0; i < level.size(); ++i) {
++                out[i] = u16(level[i]);
++            }
++        } else {
++            std::memcpy(mapped + offsets[k], level.data(), level.size() * sizeof(u32));
++        }
++    }
++    vmaFlushAllocation(instance.GetAllocator(), allocation, 0, VK_WHOLE_SIZE);
++    e.state = Entry::State::Ready;
++    e.allocation = allocation;
++    e.bytes = bytes;
++    e.mesh.buffer = vk::Buffer{buffer};
++    e.mesh.type = r.fits16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
++    e.mesh.distinct = r.distinct;
++    e.mesh.extent = r.extent;
++    e.mesh.num_levels = r.num_levels;
++    for (u32 k = 0; k < r.num_levels; ++k) {
++        e.mesh.levels[k] = {u32(r.levels[k].size()), r.distinct_levels[k], r.errors[k], offsets[k]};
++    }
++    used_bytes += bytes;
++    ++totals.meshes;
++    totals.levels += r.num_levels;
++    if (totals.meshes <= 40 || totals.meshes % 100 == 0) {
++        char levels[192];
++        int at_char = 0;
++        for (u32 k = 0; k < r.num_levels && at_char < int(sizeof(levels)); ++k) {
++            at_char += std::snprintf(levels + at_char, sizeof(levels) - size_t(at_char), " %zu@%.3g (%u used)",
++                                     r.levels[k].size(), double(r.errors[k]), r.distinct_levels[k]);
++        }
++        std::printf("LOD gen: mesh %llu: vs %08llx %llx/%u (%u vertices, %u used, extent %.3g):%s in %.1f ms "
++                    "(worker); memory %.1f of %llu MB\n",
++                    static_cast<unsigned long long>(totals.meshes), static_cast<unsigned long long>(r.vs & 0xffffffffull),
++                    static_cast<unsigned long long>(r.key.index_address), r.key.count, r.vertices, r.distinct,
++                    double(std::max({r.extent[0], r.extent[1], r.extent[2]})), levels, double(r.ns) / 1e6,
++                    double(used_bytes) / double(1 << 20), static_cast<unsigned long long>(cap_bytes >> 20));
++    }
++}
++
++void Ds3LodGen::NoteUnmap(VAddr address, u64 size) {
++    std::lock_guard lock{unmap_mutex};
++    unmaps.emplace_back(address, address + size);
++    unmaps_pending.store(true, std::memory_order_release);
++}
++
++void Ds3LodGen::ProcessUnmaps() {
++    std::vector<std::pair<VAddr, VAddr>> ranges;
++    {
++        std::lock_guard lock{unmap_mutex};
++        ranges.swap(unmaps);
++        unmaps_pending.store(false, std::memory_order_relaxed);
++    }
++    for (auto it = entries.begin(); it != entries.end();) {
++        auto& e = it->second;
++        bool hit = false;
++        for (const auto& [begin, end] : ranges) {
++            hit |= (e.index_begin < end && begin < e.index_end) || (e.vertex_begin < end && begin < e.vertex_end);
++        }
++        if (hit) {
++            ++totals.unmapped;
++            Free(e);
++            it = entries.erase(it);
++        } else {
++            ++it;
++        }
++    }
++}
++
++u64 Ds3LodGen::SampleHash(VAddr begin, VAddr end) noexcept {
++    constexpr u32 Chunks = 32;
++    constexpr u32 ChunkBytes = 64;
++    std::array<u8, Chunks * ChunkBytes> sample;
++    const u64 bytes = end - begin;
++    u64 used = 0;
++    if (bytes <= sample.size()) {
++        std::memcpy(sample.data(), reinterpret_cast<const void*>(begin), bytes);
++        used = bytes;
++    } else {
++        for (u32 i = 0; i < Chunks; ++i) {
++            const u64 at = (bytes - ChunkBytes) * i / (Chunks - 1);
++            std::memcpy(sample.data() + used, reinterpret_cast<const void*>(begin + at), ChunkBytes);
++            used += ChunkBytes;
++        }
++    }
++    return XXH3_64bits_withSeed(sample.data(), used, bytes);
++}
++
++const Ds3LodGen::Mesh* Ds3LodGen::Find(const Source& s, u32 at, const std::function<bool(VAddr, u64)>& readable) {
++    if (unmaps_pending.load(std::memory_order_acquire)) {
++        ProcessUnmaps();
++    }
++    const Key key{s.index_address, s.position_address, s.count, s.vertex_offset, s.position_stride, s.index_size};
++    if (const auto it = entries.find(key); it != entries.end()) {
++        Entry& e = it->second;
++        switch (e.state) {
++        case Entry::State::Queued:
++            return nullptr;
++        case Entry::State::Rejected:
++            if (e.retry_frame == 0 || at < e.retry_frame) {
++                e.last_used = at;
++                return nullptr;
++            }
++            entries.erase(it); // read again below
++            break;
++        case Entry::State::Ready:
++            e.last_used = at;
++            if (at - e.checked >= CheckFrames) {
++                e.checked = at;
++                const bool same = readable(e.index_begin, e.index_end - e.index_begin) &&
++                                  readable(e.vertex_begin, e.vertex_end - e.vertex_begin) &&
++                                  SampleHash(e.index_begin, e.index_end) == e.index_hash &&
++                                  SampleHash(e.vertex_begin, e.vertex_end) == e.vertex_hash;
++                if (!same) {
++                    ++totals.invalidated;
++                    Free(e);
++                    entries.erase(it);
++                    return nullptr;
++                }
++            }
++            return &e.mesh;
++        }
++    }
++    // First sight: read it (within the frame's budget; one mesh a frame at least) and queue it.
++    const u64 index_bytes = u64(s.count) * s.index_size;
++    if (queued >= MaxQueued || (frame_copy_bytes != 0 && frame_copy_bytes + index_bytes * 4 > copy_budget)) {
++        return nullptr;
++    }
++    const u64 begin = NowNs();
++    Entry entry{};
++    entry.vs = s.vs;
++    entry.last_used = at;
++    entry.checked = at;
++    entry.index_begin = s.index_address;
++    entry.index_end = s.index_address + index_bytes;
++    const auto refuse = [&](u32 reason, u32 retry_after) -> const Mesh* {
++        Reject(entry, at, retry_after, reason);
++        entries.emplace(key, entry);
++        return nullptr;
++    };
++    if (!readable(s.index_address, index_bytes)) {
++        return refuse(Unreadable, RetryAfter);
++    }
++    const auto* index_data = reinterpret_cast<const u8*>(s.index_address);
++    const auto index_at = [&](u32 i) -> u32 {
++        if (s.index_size == 2) {
++            u16 v;
++            std::memcpy(&v, index_data + size_t(i) * 2, 2);
++            return v;
++        }
++        u32 v;
++        std::memcpy(&v, index_data + size_t(i) * 4, 4);
++        return v;
++    };
++    const u32 restart_value = s.index_size == 2 ? 0xffffu : 0xffffffffu;
++    u32 vmin = ~0u, vmax = 0;
++    for (u32 i = 0; i < s.count; ++i) {
++        const u32 v = index_at(i);
++        if (s.restart && v == restart_value) {
++            return refuse(Restart, 0); // it regroups a list's triangles: kept as it is
++        }
++        vmin = std::min(vmin, v);
++        vmax = std::max(vmax, v);
++    }
++    if (vmax - vmin >= MaxVertices) {
++        return refuse(TooManyVertices, 0);
++    }
++    if (u64(s.vertex_offset) + vmax >= s.vertex_limit) {
++        return refuse(PastStreams, 0);
++    }
++    const u32 n = vmax - vmin + 1;
++    const u64 first = u64(s.vertex_offset) + vmin;
++    const auto range = [&](VAddr base, u32 stride, u32 element) {
++        return std::pair<VAddr, VAddr>{base + first * stride, base + (first + n - 1) * stride + element};
++    };
++    const auto positions = range(s.position_address, s.position_stride, 12);
++    entry.vertex_begin = positions.first;
++    entry.vertex_end = positions.second;
++    if (!readable(positions.first, positions.second - positions.first)) {
++        return refuse(Unreadable, RetryAfter);
++    }
++    Job job{};
++    job.key = key;
++    job.vs = s.vs;
++    job.map_piece = s.vs == 0x612549bcull;
++    job.vmin = vmin;
++    job.vertices = n;
++    job.indices.reserve(s.count);
++    for (u32 i = 0; i + 2 < s.count; i += 3) {
++        const u32 a = index_at(i) - vmin, b = index_at(i + 1) - vmin, c = index_at(i + 2) - vmin;
++        if (a != b && b != c && a != c) {
++            job.indices.insert(job.indices.end(), {a, b, c});
++        }
++    }
++    job.positions.resize(size_t(n) * 3);
++    for (u32 v = 0; v < n; ++v) {
++        std::memcpy(&job.positions[size_t(v) * 3],
++                    reinterpret_cast<const void*>(s.position_address + (first + v) * s.position_stride), 12);
++    }
++    u64 read = index_bytes + u64(n) * 12;
++    if (simplify != Simplify::Permissive) {
++        const auto normals = range(s.normal_address, s.normal_stride, 4);
++        const auto uvs = range(s.uv_address, s.uv_stride, 8);
++        job.has[0] = s.normal_address && readable(normals.first, normals.second - normals.first);
++        job.has[1] = s.uv_address && readable(uvs.first, uvs.second - uvs.first);
++        if (job.has[0] || job.has[1]) {
++            job.attributes.assign(size_t(n) * AttributeCount, 0.0f);
++            for (u32 v = 0; v < n; ++v) {
++                float* out = &job.attributes[size_t(v) * AttributeCount];
++                if (job.has[0]) {
++                    u8 b[4];
++                    std::memcpy(b, reinterpret_cast<const void*>(s.normal_address + (first + v) * s.normal_stride), 4);
++                    for (u32 c = 0; c < 3; ++c) {
++                        out[c] = (float(b[c]) - 127.5f) / 127.5f;
++                    }
++                }
++                if (job.has[1]) {
++                    s16 t[4];
++                    std::memcpy(t, reinterpret_cast<const void*>(s.uv_address + (first + v) * s.uv_stride), 8);
++                    for (u32 c = 0; c < 4; ++c) {
++                        out[3 + c] = float(t[c]) / 2048.0f;
++                    }
++                }
++            }
++            read += u64(n) * 12;
++        }
++    }
++    entry.index_hash = SampleHash(entry.index_begin, entry.index_end);
++    entry.vertex_hash = SampleHash(entry.vertex_begin, entry.vertex_end);
++    entry.generation = next_generation++;
++    entry.state = Entry::State::Queued;
++    entries.emplace(key, entry);
++    ++queued;
++    frame_copy_bytes += read;
++    const u64 ns = NowNs() - begin;
++    totals.read_ns += ns;
++    totals.read_bytes += read;
++    ++totals.reads;
++    window.read_ns += ns;
++    window.read_bytes += read;
++    {
++        std::lock_guard lock{mutex};
++        jobs.push_back(std::move(job));
++    }
++    wake.notify_one();
++    return nullptr;
++}
++
++u32 Ds3LodGen::Pick(const Mesh& mesh, std::span<const std::array<double, 3>> c, const std::array<float, 3>& camera,
++                    const std::array<float, 16>& clip, float xscale, float yscale) const {
++    if (c.size() != 8 || mesh.num_levels == 0) {
++        return 0; // several boxes (matrices) or none: the original
++    }
++    // The object-to-world scale along the box's edges (corner bits: x 1, y 2, z 4), against the mesh's extent.
++    const double largest = std::max({mesh.extent[0], mesh.extent[1], mesh.extent[2]});
++    double s = 0.0;
++    for (u32 a = 0; a < 3; ++a) {
++        if (!(double(mesh.extent[a]) > 1e-4 * largest)) {
++            continue;
++        }
++        const auto& e = c[1u << a];
++        const double dx = e[0] - c[0][0], dy = e[1] - c[0][1], dz = e[2] - c[0][2];
++        s = std::max(s, std::sqrt(dx * dx + dy * dy + dz * dz) / double(mesh.extent[a]));
++    }
++    if (!(s > 0.0) || !std::isfinite(s)) {
++        return 0;
++    }
++    const auto length = [&](u32 row) {
++        return std::sqrt(double(clip[row]) * clip[row] + double(clip[row + 1]) * clip[row + 1] +
++                         double(clip[row + 2]) * clip[row + 2]);
++    };
++    const double rx = length(0), ry = length(4), rw = length(12);
++    double w_near = std::numeric_limits<double>::infinity();
++    for (const auto& corner : c) {
++        const double x = corner[0] - camera[0], y = corner[1] - camera[1], z = corner[2] - camera[2];
++        const double w = clip[12] * x + clip[13] * y + clip[14] * z + clip[15];
++        if (!(w > NearW)) {
++            return 0; // at or behind the eye plane
++        }
++        w_near = std::min(w_near, w);
++    }
++    // Pixels per object unit at the nearest corner (|ndc| <= 1 on screen).
++    const double per_unit =
++        s * std::max(std::abs(double(xscale)) * (rx + rw), std::abs(double(yscale)) * (ry + rw)) / w_near;
++    for (u32 k = mesh.num_levels; k >= 1; --k) {
++        if (per_unit * double(mesh.levels[k - 1].error) <= double(max_px)) {
++            return k;
++        }
++    }
++    return 0;
++}
++
++void Ds3LodGen::NoteDraw(u64 indices_before, u64 indices_after, u64 invocations_before, u64 invocations_after,
++                         u32 instances_swapped, u32 runs, u64 ns) noexcept {
++    ++window.draws;
++    window.indices_before += indices_before;
++    window.indices_after += indices_after;
++    window.invocations_before += invocations_before;
++    window.invocations_after += invocations_after;
++    if (instances_swapped) {
++        ++window.swapped;
++        window.instances_swapped += instances_swapped;
++    }
++    window.multi_run += runs > 1 ? 1 : 0;
++    window.ns += ns;
++}
++
++void Ds3LodGen::BeginDraw(u32 new_frame) {
++    if (new_frame == frame) {
++        return;
++    }
++    frame = new_frame;
++    frame_copy_bytes = 0;
++    if (window.first_frame == 0) {
++        window.first_frame = frame;
++    }
++    std::vector<Result> results;
++    {
++        std::lock_guard lock{mutex};
++        results.swap(done);
++    }
++    for (auto& result : results) {
++        queued -= queued ? 1 : 0;
++        Install(result, frame);
++    }
++    if (frame - window.first_frame >= LineFrames) {
++        if (unmaps_pending.load(std::memory_order_acquire)) {
++            ProcessUnmaps();
++        }
++        EvictIdle(frame);
++        PrintLine(frame);
++        window = {};
++        window.first_frame = frame;
++    }
++}
++
++void Ds3LodGen::PrintLine(u32 at) {
++    const double frames = double(std::max<u32>(at - window.first_frame, 1));
++    const auto per_frame = [&](u64 v) { return double(v) / frames; };
++    const auto percent = [](u64 part, u64 whole) { return whole ? 100.0 * double(part) / double(whole) : 0.0; };
++    u32 ready = 0, rejected = 0;
++    for (const auto& [key, e] : entries) {
++        ready += e.state == Entry::State::Ready ? 1 : 0;
++        rejected += e.state == Entry::State::Rejected ? 1 : 0;
++    }
++    char reasons[256];
++    int at_char = 0;
++    reasons[0] = 0;
++    for (u32 r = 0; r < ReasonCount && at_char < int(sizeof(reasons)); ++r) {
++        if (totals.rejected_by[r]) {
++            at_char += std::snprintf(reasons + at_char, sizeof(reasons) - size_t(at_char), "%s%s %llu",
++                                     at_char ? ", " : "", ReasonNames[r],
++                                     static_cast<unsigned long long>(totals.rejected_by[r]));
++        }
++    }
++    const auto& sk = window.skipped;
++    const auto& si = window.skipped_indices;
++    const auto ix = [&](Skip k) { return per_frame(si[u32(k)]) / 1e6; };
++    const auto dr = [&](Skip k) { return per_frame(sk[u32(k)]); };
++    std::printf(
++        "LOD gen: last %u frames (DS3_LOD_GEN=%u, mode %s, <= %.2f px): meshes made %llu (%llu levels; %u held, "
++        "%u refused now; refused so far %llu: %s), queued %u; memory %.1f of %llu MB (evicted %llu, source changed "
++        "%llu, unmapped %llu); per frame: draws with levels %.1f, %s %.1f (%.1f instances; %.1f in runs), indices "
++        "%.3f M -> %.3f M (-%.1f%%), vertex-shader invocations by estimate %.3f M -> %.3f M (-%.3f M, -%.1f%%); "
++        "not swapped: characters %.1f (%.3f M indices), under %u indices %.1f (%.3f M), state %.1f (%.3f M), "
++        "inputs %.1f (%.3f M), not ready %.1f (%.3f M), bounds %.1f (%.3f M); CPU %.1f us a draw with levels; "
++        "worker %llu meshes in %.0f ms (all: %llu meshes, %.0f ms, the largest %.0f ms); reads %.2f MB in %.1f ms\n",
++        u32(at - window.first_frame), u32(mode), SimplifyName(simplify), double(max_px),
++        static_cast<unsigned long long>(totals.meshes), static_cast<unsigned long long>(totals.levels), ready,
++        rejected, static_cast<unsigned long long>(totals.rejected), at_char ? reasons : "none", queued,
++        double(used_bytes) / double(1 << 20), static_cast<unsigned long long>(cap_bytes >> 20),
++        static_cast<unsigned long long>(totals.evicted), static_cast<unsigned long long>(totals.invalidated),
++        static_cast<unsigned long long>(totals.unmapped), per_frame(window.draws),
++        mode == Mode::Draw ? "swapped" : "would be swapped", per_frame(window.swapped),
++        per_frame(window.instances_swapped), per_frame(window.multi_run), per_frame(window.indices_before) / 1e6,
++        per_frame(window.indices_after) / 1e6,
++        100.0 - percent(window.indices_after, window.indices_before) - (window.indices_before ? 0.0 : 100.0),
++        per_frame(window.invocations_before) / 1e6, per_frame(window.invocations_after) / 1e6,
++        per_frame(window.invocations_before - std::min(window.invocations_before, window.invocations_after)) / 1e6,
++        100.0 - percent(window.invocations_after, window.invocations_before) -
++            (window.invocations_before ? 0.0 : 100.0),
++        dr(Skip::Character), ix(Skip::Character), min_indices, dr(Skip::Small), ix(Skip::Small), dr(Skip::State),
++        ix(Skip::State), dr(Skip::Inputs), ix(Skip::Inputs), dr(Skip::NotReady), ix(Skip::NotReady),
++        dr(Skip::Bounds), ix(Skip::Bounds), window.draws ? double(window.ns) / double(window.draws) / 1e3 : 0.0,
++        static_cast<unsigned long long>(window.worker_meshes), double(window.worker_ns) / 1e6,
++        static_cast<unsigned long long>(totals.worker_meshes), double(totals.worker_ns) / 1e6,
++        double(totals.worker_max_ns) / 1e6, double(window.read_bytes) / double(1 << 20),
++        double(window.read_ns) / 1e6);
++}
++
++} // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
+new file mode 100644
+index 0000000..7933fc8
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
+@@ -0,0 +1,274 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0220): DS3_LOD_GEN, generated levels of detail for Dark Souls III's static world meshes (the DS3 repo's
++// docs/design/ds3_geometry_reduction.md section 6b, whole-draw levels). At the heavy view the G-buffer is bound by
++// the per-vertex front end (about 1.1 ms per million vertex-shader invocations on the Thor), and about half of its
++// vertices sit in draws with a vertex or more per covered pixel. A far draw is drawn with a coarser index list over
++// the game's own vertex buffer: only the index buffer of the draw changes (no vertex data, shader or constant).
++//
++// Which meshes (the owner's rule): static world meshes only, the world G-buffer draws (5 colour targets and a depth,
++// LESS or LESS_EQUAL with depth writes, triangle lists, no stores) of vs 612549bc (the map pieces) and vs fd44ce67
++// (the instanced objects) with at least DS3_LOD_GEN_MIN_INDICES indices. Never characters or skinned meshes: no other
++// vertex shader, and never ps 9ff7883f (the player character's) whatever the vertex shader.
++//
++// The levels (a worker thread, at first sight). The render thread reads the mesh once from the game's memory (its
++// indices; position, normal and UV of the vertices they use; within a per-frame budget) and queues it; the worker
++// simplifies it with meshoptimizer v1.3 (gpu/third_party/meshoptimizer, MIT) at errors of 1/2000, 1/500 and 1/125 of
++// the mesh's extent (0.5, 2 and 8 pixels when the mesh spans 1000), each from the original; a level is kept when it
++// has at most 85% of the indices of the last one kept. Each level is a new index list over the original vertices
++// (16-bit when they fit), all of a mesh's levels in one host-visible index buffer. DS3_LOD_GEN_MODE:
++//   - attr (the default): meshopt_simplifyWithAttributes with meshopt_SimplifyPermissive (collapses may cross UV and
++//     normal seams), the normal (attribute 1, 8_8_8_8 uint, (n - 127.5) / 127.5) and both UV sets (attribute 4,
++//     16_16_16_16 sint; the game's values lie in 0..2047: 1/2048 a unit) weighted so that an error of 0.05 in the
++//     normal or 1/1024 in a UV costs as much as the level's whole geometric error: a seam collapses only where that
++//     is small;
++//   - strict: the same attributes without meshopt_SimplifyPermissive (seams are kept);
++//   - permissive: positions only, meshopt_SimplifyPermissive (the offline trial's -81%).
++// Map pieces keep their open borders (meshopt_SimplifyLockBorder: no cracks against their neighbours); the instanced
++// objects are whole objects, their borders free and small disconnected parts pruned (meshopt_SimplifyPrune).
++//
++// The choice per draw (per instance of an instanced draw): its boxes' corners through this frame's matrices
++// (CullBounds::WorldCorners, the cached boxes), the camera and clip rows of buffer 2 and the viewport registers: a
++// level's error e (object units, meshoptimizer's result error, which includes the attribute error) moves a point
++// at clip w by at most e s (|row x or y| + |row w|) |viewport scale| / w pixels (s: the object-to-world scale along
++// the box's edges; |ndc| <= 1 on screen). The nearest corner's w gives the bound; the coarsest level within
++// DS3_LOD_GEN_PX (1.0) pixels of the game's viewport is drawn. A corner within 0.5 units of the eye plane (or behind
++// it), a mesh with boxes for several matrices, or bounds not ready: the original. An instanced draw whose instances
++// want different levels is drawn as up to 8 runs of instances in their order (more: the finest level for all).
++//
++// Lifetime and memory: the levels are freed when they were not drawn for 1800 frames (an area unloaded), when the
++// game unmaps their source (Rasterizer::UnmapMemory), or when every 120 frames a sampled hash of the source indices
++// and positions (and their mapping, and that the GPU writes neither) no longer matches: the mesh is read again at
++// its next sight. Their memory is capped by DS3_LOD_GEN_MB (64): a new mesh past it evicts levels not drawn for 300
++// frames, oldest first, else it waits (tried again 1800 frames later). Freed through Scheduler::DeferOperation.
++//
++// Switches (read once): DS3_LOD_GEN=0 off (the default), 1 draw the levels, 2 make them and choose, count what
++// would change, draw the originals; DS3_LOD_GEN_PX (1.0), DS3_LOD_GEN_MODE (attr|strict|permissive),
++// DS3_LOD_GEN_MIN_INDICES (900), DS3_LOD_GEN_MB (64). Lines: the start's "LOD gen: DS3_LOD_GEN=n ...", each mesh
++// as made ("LOD gen: mesh vs .. address/count: levels indices@error ... in t ms (worker); memory m of cap MB",
++// the first 40, then every 100th), and every 600 frames "LOD gen: last 600 frames ..." (meshes and levels made,
++// memory, draws and vertices swapped per frame, the vertex-shader invocations saved by estimate: instances times
++// the distinct vertices a level uses, against the original's; the worker's and the reads' time).
++//
++// Not exact (why it is opt-in): other triangles give other silhouettes, interpolation and lightmap sampling, within
++// the pixel error by meshoptimizer's own error measure; a switch between levels can pop. The game's other passes
++// (shadows, the 1080p depth pass) keep the original meshes.
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <condition_variable>
++#include <deque>
++#include <functional>
++#include <mutex>
++#include <span>
++#include <thread>
++#include <unordered_map>
++#include <vector>
++
++#include "common/types.h"
++#include "video_core/renderer_vulkan/vk_common.h"
++
++struct VmaAllocation_T;
++
++namespace Vulkan {
++
++class Instance;
++class Scheduler;
++
++class Ds3LodGen {
++public:
++    enum class Mode : u8 { Off = 0, Draw = 1, Measure = 2 };
++    enum class Simplify : u8 { Attr, Strict, Permissive };
++    /// DS3_LOD_GEN (read once).
++    [[nodiscard]] static Mode Setting() noexcept;
++
++    static constexpr u32 MaxLevels = 3;
++    static constexpr u32 MaxRuns = 8;
++    static constexpr u32 NoReason = ~0u;
++
++    Ds3LodGen(const Instance& instance, Scheduler& scheduler, Mode mode);
++    ~Ds3LodGen();
++    Ds3LodGen(const Ds3LodGen&) = delete;
++    Ds3LodGen& operator=(const Ds3LodGen&) = delete;
++
++    [[nodiscard]] Mode GetMode() const noexcept {
++        return mode;
++    }
++    [[nodiscard]] u32 MinIndices() const noexcept {
++        return min_indices;
++    }
++
++    /// A mesh as its draw binds it, in the game's memory (vertex = index + vertex_offset).
++    struct Source {
++        u64 vs;
++        VAddr index_address;
++        u32 count;
++        u32 index_size; ///< 2 or 4
++        bool restart;   ///< primitive restart enabled
++        u32 vertex_offset;
++        u32 vertex_limit; ///< vertices readable in every stream
++        VAddr position_address; ///< float x, y, z
++        u32 position_stride;
++        VAddr normal_address; ///< 0: none; 8_8_8_8 uint, x y z
++        u32 normal_stride;
++        VAddr uv_address; ///< 0: none; 16_16_16_16 sint, two UV sets
++        u32 uv_stride;
++    };
++    struct Level {
++        u32 count;    ///< indices
++        u32 distinct; ///< vertices they use
++        float error;  ///< object units
++        u64 offset;   ///< bytes into the mesh's buffer
++    };
++    /// A mesh's levels, ready to draw.
++    struct Mesh {
++        vk::Buffer buffer;
++        vk::IndexType type;
++        u32 distinct;                 ///< vertices the original indices use
++        std::array<float, 3> extent;  ///< of those vertices, per object axis
++        std::array<Level, MaxLevels> levels;
++        u32 num_levels;
++    };
++
++    /// Every draw first, with BbStats' frame number: a new frame installs the worker's meshes, frees what is due and
++    /// every 600 frames prints the line.
++    void BeginDraw(u32 frame);
++    /// An eligible draw's mesh: its levels when ready, else null (at first sight it is read, within the frame's
++    /// budget, and queued for the worker). `readable(address, bytes)`: mapped and not written by the GPU.
++    const Mesh* Find(const Source& source, u32 frame, const std::function<bool(VAddr, u64)>& readable);
++    /// The level (0: the original, 1..num_levels) for one instance: its box's 8 world-space corners (CullBounds::
++    /// WorldCorners; `corners.size()` other than 8: several boxes, the original), the camera and clip rows of its view
++    /// (rows x, y, z, w applied to position - camera) and the viewport's x and y scale.
++    [[nodiscard]] u32 Pick(const Mesh& mesh, std::span<const std::array<double, 3>> corners,
++                           const std::array<float, 3>& camera, const std::array<float, 16>& clip, float xscale,
++                           float yscale) const;
++
++    /// The draws, for the line.
++    enum class Skip : u8 { Character, Small, State, Inputs, NotReady, Bounds, Count };
++    void NoteSkipped(Skip why, u64 indices) noexcept {
++        ++window.skipped[u32(why)];
++        window.skipped_indices[u32(why)] += indices;
++    }
++    /// An eligible draw with ready levels: indices and invocations (by estimate) as submitted and as drawn (or as
++    /// they would be drawn, DS3_LOD_GEN=2), instances drawn at a generated level, and its CPU time.
++    void NoteDraw(u64 indices_before, u64 indices_after, u64 invocations_before, u64 invocations_after,
++                  u32 instances_swapped, u32 runs, u64 ns) noexcept;
++
++    /// The game unmapped memory (any thread): levels made from it go.
++    void NoteUnmap(VAddr address, u64 size);
++
++private:
++    struct Key {
++        VAddr index_address;
++        VAddr position_address;
++        u32 count;
++        u32 vertex_offset;
++        u32 position_stride;
++        u32 index_size;
++        bool operator==(const Key&) const = default;
++    };
++    struct KeyHash {
++        size_t operator()(const Key& k) const noexcept;
++    };
++    struct Entry {
++        enum class State : u8 { Queued, Ready, Rejected } state = State::Queued;
++        Mesh mesh{};
++        VmaAllocation_T* allocation = nullptr;
++        u64 bytes = 0;
++        u64 vs = 0;
++        u32 generation = 0;
++        u32 last_used = 0;
++        u32 checked = 0;     ///< frame of the last check of its source
++        u32 retry_frame = 0; ///< Rejected: read again from this frame (0: never)
++        VAddr index_begin = 0, index_end = 0, vertex_begin = 0, vertex_end = 0;
++        u64 index_hash = 0, vertex_hash = 0;
++    };
++    struct Job {
++        Key key;
++        u64 vs;
++        u32 generation;
++        bool map_piece;
++        u32 vmin;
++        u32 vertices;
++        std::vector<u32> indices;   ///< relative to vmin
++        std::vector<float> positions;
++        std::vector<float> attributes; ///< AttributeCount per vertex, or none
++        std::array<bool, 2> has;       ///< normal, UV
++    };
++    struct Result {
++        Key key;
++        u64 vs;
++        u32 generation;
++        u32 vertices;
++        u32 distinct;
++        std::array<float, 3> extent;
++        std::array<std::vector<u32>, MaxLevels> levels; ///< as the draw indexes (vmin added)
++        std::array<float, MaxLevels> errors;
++        std::array<u32, MaxLevels> distinct_levels;
++        u32 num_levels = 0;
++        bool fits16 = false;
++        u32 rejected = NoReason;
++        u64 ns = 0;
++    };
++    static constexpr u32 AttributeCount = 7; ///< normal x y z, UV 0 u v, UV 1 u v
++
++    void Worker();
++    void Build(const Job& job, Result& out) const;
++    void Install(Result& result, u32 frame);
++    void Free(Entry& entry);
++    void EvictIdle(u32 frame);
++    void ProcessUnmaps();
++    void PrintLine(u32 frame);
++    static u64 SampleHash(VAddr begin, VAddr end) noexcept;
++    void Reject(Entry& entry, u32 frame, u32 retry_after, u32 reason);
++    bool MakeRoom(u64 bytes, u32 frame);
++
++    const Instance& instance;
++    Scheduler& scheduler;
++    const Mode mode;
++    Simplify simplify = Simplify::Attr;
++    float max_px = 1.0f;
++    u32 min_indices = 900;
++    u64 cap_bytes = 64ull << 20;
++    u64 copy_budget = 4ull << 20; ///< source bytes read per frame (at least one mesh)
++
++    std::unordered_map<Key, Entry, KeyHash> entries;
++    u64 used_bytes = 0;
++    u32 frame = 0;
++    u64 frame_copy_bytes = 0;
++    u32 next_generation = 1;
++    u32 queued = 0;
++
++    // The worker.
++    std::mutex mutex;
++    std::condition_variable wake;
++    std::deque<Job> jobs;
++    std::vector<Result> done;
++    bool stop = false;
++    std::thread thread;
++
++    // Unmapped ranges (any thread).
++    std::mutex unmap_mutex;
++    std::vector<std::pair<VAddr, VAddr>> unmaps;
++    std::atomic<bool> unmaps_pending{false};
++
++    // Totals and the 600-frame window.
++    struct Totals {
++        u64 meshes = 0, levels = 0, rejected = 0, evicted = 0, invalidated = 0, unmapped = 0, over_cap = 0;
++        u64 worker_ns = 0, worker_max_ns = 0, worker_meshes = 0;
++        u64 read_ns = 0, read_bytes = 0, reads = 0;
++        u64 meshes_printed = 0;
++        std::array<u64, 8> rejected_by{};
++    } totals;
++    struct Window {
++        u32 first_frame = 0;
++        u64 draws = 0, swapped = 0, instances_swapped = 0, multi_run = 0;
++        u64 indices_before = 0, indices_after = 0, invocations_before = 0, invocations_after = 0;
++        u64 ns = 0;
++        std::array<u64, u32(Skip::Count)> skipped{};
++        std::array<u64, u32(Skip::Count)> skipped_indices{};
++        u64 worker_ns = 0, worker_meshes = 0, read_ns = 0, read_bytes = 0;
++    } window;
++};
++
++} // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 6c60398..0bddef4 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -50,6 +50,7 @@
+ #include "video_core/renderer_vulkan/vk_ds3_geometry_stats.h"
+ #include "video_core/renderer_vulkan/vk_ds3_depth1080.h"
+ #include "video_core/renderer_vulkan/vk_ds3_hidden.h"
++#include "video_core/renderer_vulkan/vk_ds3_lod_gen.h"
+ #include "bbport_settings.h"
+ #include "bbport_overlay.h" // 0202: the FPS counter's upscaler label (Ds3UpscaleFollow)
+ #include <sys/stat.h>
+@@ -112,6 +113,10 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
+     if (const auto hidden = Ds3HiddenSkip::Setting(); hidden != Ds3HiddenSkip::Mode::Off && CullBounds::Get()) {
+         ds3_hidden = std::make_unique<Ds3HiddenSkip>(instance, scheduler, hidden);
+     }
++    // DS3 port (0220): DS3_LOD_GEN=1|2 (vk_ds3_lod_gen.h), on the bounds above.
++    if (const auto lod = Ds3LodGen::Setting(); lod != Ds3LodGen::Mode::Off && CullBounds::Get()) {
++        ds3_lod = std::make_unique<Ds3LodGen>(instance, scheduler, lod);
++    }
+     if (DrawPipeWanted()) {
+         constant_ring = std::make_unique<ConstantRing>(instance, scheduler);
+         draw_pipe = std::make_unique<DrawPipe>(&RunDrawPacket, this);
+@@ -2457,7 +2462,7 @@ CullDraw Rasterizer::EvaluateCull(const GraphicsPipeline* pipeline, const Render
+         const auto* geometry = Ds3GeometryStats::Get();
+         want_bounds =
+             geometry && geometry->SizeFrame(BbStats::frame_number.load(std::memory_order_relaxed));
+-        if (!want_bounds && !ds3_hidden) {
++        if (!want_bounds && !ds3_hidden && !ds3_lod) { // 0220: DS3_LOD_GEN wants them as the hidden skip
+             return cull;
+         }
+     }
+@@ -2578,8 +2583,8 @@ CullDraw Rasterizer::EvaluateCull(const GraphicsPipeline* pipeline, const Render
+                          (instance.IsDepthClipEnableSupported() ? CullViewClipExt : 0));
+     cull.view_flags = view.view_flags;
+     // 0219: the inputs for DS3_HIDDEN_SKIP's test of this draw (Ds3HiddenDraw, right after this; the matrices are
+-    // read from the game's memory there, before the merge check).
+-    if (ds3_hidden) {
++    // read from the game's memory there, before the merge check). 0220: and for DS3_LOD_GEN's choice (Ds3LodDraw).
++    if (ds3_hidden || ds3_lod) {
+         ds3_hidden_mesh = mesh;
+         ds3_hidden_view = view;
+         ds3_hidden_inputs = true;
+@@ -3043,6 +3048,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+             Ds3HiddenSnapshot(pipeline);
+         }
+     }
++    // DS3 port (0220, DS3_LOD_GEN; vk_ds3_lod_gen.h): a new frame installs the worker's levels; no plan yet.
++    ds3_lod_num_runs = 0;
++    if (ds3_lod) {
++        ds3_lod->BeginDraw(BbStats::frame_number.load(std::memory_order_relaxed));
++    }
+     // bbport (BB_PREUPLOAD): once a frame, guest GPU memory the CPU wrote and then left alone is
+     // uploaded ahead of its use, BB_PREUPLOAD_MB (16) at most per frame.
+     if (const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
+@@ -3176,6 +3186,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+         if (!cull.skip) {
+             Ds3GeometryNote(pipeline, draw_prepared, is_indexed, index_offset, instance_base, cull);
+         }
++        // DS3 port (0220, DS3_LOD_GEN; vk_ds3_lod_gen.h): a static world mesh's generated level, chosen here (it
++        // reads the game's memory) and bound with the index buffer below.
++        if (ds3_lod && !cull.skip && !cull.proxy && is_indexed) {
++            Ds3LodDraw(pipeline, draw_prepared, index_offset, instance_base, cull);
++        }
+     }
+     // DS3 port (0204): the frame's camera from a G-buffer draw's constants; before the merge check below
+     // (it reads the game's memory, as the bounds above).
+@@ -3191,6 +3206,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     if (buffer_cache.ArenaMerges() != merges) {
+         RebaseMergedBindings(true, is_indexed);
+     }
++    // DS3 port (0220, DS3_LOD_GEN=1): one generated level for the whole draw: its index list in the draw's place
++    // (every re-emit below reads index_bind; the draw's own is put back after the draw). Runs of instances at
++    // several levels keep the draw's own here and bind each run's list as they draw (below).
++    const auto ds3_lod_own = index_bind;
++    const bool ds3_lod_swap = is_indexed && ds3_lod_num_runs == 1 && ds3_lod_runs[0].buffer;
++    if (ds3_lod_swap) {
++        index_bind = {ds3_lod_runs[0].buffer, ds3_lod_runs[0].offset, ds3_lod_runs[0].type};
++    }
+     const u64 merges_emitted = buffer_cache.ArenaMerges();
+     const u64 tick_emitted = scheduler.CurrentTick(); // DS3 port: see below
+     EmitVertexBuffers();
+@@ -3394,6 +3417,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+ 
+     const vk::Pipeline handle = pipeline->Handle();
+     const u32 num_indices = regs.num_indices;
++    const u32 drawn_indices = ds3_lod_swap ? ds3_lod_runs[0].count : num_indices; // 0220: a generated level's
+     const u32 num_instances = regs.num_instances.NumInstances();
+     const u32 first_vertex = vertex_offset;
+     const u32 first_instance = instance_offset + instance_base;
+@@ -3404,13 +3428,36 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+         .program = {vs_info.ProgramBase(), ps_info ? ps_info->ProgramBase() : 0},
+         .count = {num_indices, num_instances, 0},
+     };
+-    if (!no_effect) {
++    if (!no_effect && is_indexed && ds3_lod_num_runs > 1) {
++        // DS3 port (0220, DS3_LOD_GEN=1): an instanced draw as runs of its instances in their order, each with its
++        // level's index list (a null buffer: the draw's own), the draw's own bound again after them.
++        const OcclusionStatsDraw occ{state, regs}; // DS3 port: BB_OCCLUSION_STATS
++        const auto runs = ds3_lod_runs;
++        const u32 num_runs = ds3_lod_num_runs;
++        const auto own = index_bind;
++        scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
++            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
++            occ.Begin(cmdbuf);
++            for (u32 r = 0; r < num_runs; ++r) {
++                const auto& run = runs[r];
++                if (run.buffer) {
++                    cmdbuf.bindIndexBuffer(run.buffer, run.offset, run.type);
++                } else {
++                    cmdbuf.bindIndexBuffer(own.handle, own.offset, own.type);
++                }
++                cmdbuf.drawIndexed(run.buffer ? run.count : num_indices, run.instances, 0, s32(first_vertex),
++                                   first_instance + run.first);
++            }
++            cmdbuf.bindIndexBuffer(own.handle, own.offset, own.type);
++            occ.End(cmdbuf);
++        });
++    } else if (!no_effect) {
+         const OcclusionStatsDraw occ{state, regs}; // DS3 port: BB_OCCLUSION_STATS
+         scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
+             cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+             occ.Begin(cmdbuf);
+             if (is_indexed) {
+-                cmdbuf.drawIndexed(num_indices, num_instances, 0, s32(first_vertex),
++                cmdbuf.drawIndexed(drawn_indices, num_instances, 0, s32(first_vertex),
+                                    first_instance);
+             } else {
+                 cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
+@@ -3418,6 +3465,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+             occ.End(cmdbuf);
+         });
+     }
++    if (ds3_lod_swap) {
++        // 0220: the draw's own index buffer again (moved if arenas merged since).
++        index_bind = ds3_lod_own;
++        std::tie(index_bind.handle, index_bind.offset) = buffer_cache.LiveArena(index_bind.handle, index_bind.offset);
++    }
++    ds3_lod_num_runs = 0;
+     ds3_depth1080_view = false; // 0212: its viewport and scissor are set (UpdateDynamicState above)
+     if (!empty_draw) {
+         // DS3 port: BB_GPU_PROFILE_ALL (a DS3_FRUSTUM_SKIP draw as a skipped one).
+@@ -7792,6 +7845,9 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
+     if (auto* cull = CullBounds::Get()) { // DS3 port: its cached meshes (vk_cull_bounds.h)
+         cull->NoteWrite(addr, size);
+     }
++    if (ds3_lod) { // DS3 port (0220): levels made from the range go (vk_ds3_lod_gen.h)
++        ds3_lod->NoteUnmap(addr, size);
++    }
+     BbUma::Dynamic::Forget(addr, size); // bbport BB_UMA: the traps go with the mapping
+     buffer_cache.NotePreuploadMapping(addr, size, false);
+     buffer_cache.UnmapInPlace(addr, size);
+@@ -9429,6 +9485,173 @@ bool Rasterizer::Ds3HiddenDraw(const GraphicsPipeline* pipeline, const PreparedD
+     return verdict == Verdict::Hidden && hidden.GetMode() == Ds3HiddenSkip::Mode::Skip;
+ }
+ 
++void Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw* prepared, u32 index_offset,
++                            u32 instance_base, const CullDraw& cull) {
++    // DS3 port (0220, DS3_LOD_GEN; vk_ds3_lod_gen.h): world G-buffer draws (5 colour targets and a depth) of the
++    // static world shaders only: vs 612549bc (map pieces) and fd44ce67 (instanced objects).
++    auto& lod = *ds3_lod;
++    const auto& regs = Regs();
++    if (std::popcount(pipeline->GetGraphicsKey().mrt_mask) != 5 || !db_desc.first) {
++        return;
++    }
++    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
++    const bool map_piece = vs.pgm_hash == 0x612549bcull;
++    if (!map_piece && vs.pgm_hash != 0xfd44ce67ull) {
++        return;
++    }
++    using Skip = Ds3LodGen::Skip;
++    const u32 instances = std::max<u32>(regs.num_instances.NumInstances(), 1);
++    const u64 indices = u64(regs.num_indices) * instances;
++    // Never a character (the owner's rule): their pixel shader even on a static vertex shader.
++    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++    if (ps && ps->pgm_hash == 0x9ff7883full) {
++        lod.NoteSkipped(Skip::Character, indices);
++        return;
++    }
++    if (regs.num_indices < lod.MinIndices()) {
++        lod.NoteSkipped(Skip::Small, indices);
++        return;
++    }
++    // Triangle lists that test and write their own depth (LESS / LESS_EQUAL) and store nothing else.
++    const auto op = LiverpoolToVK::CompareOp(regs.depth_control.depth_func);
++    if (regs.primitive_type != AmdGpu::PrimitiveType::TriangleList ||
++        (cull.blockers & (CullDepthOff | CullNoDepthWrite | CullStores | CullStages)) ||
++        (op != vk::CompareOp::eLess && op != vk::CompareOp::eLessOrEqual)) {
++        lod.NoteSkipped(Skip::State, indices);
++        return;
++    }
++    const auto begin = std::chrono::steady_clock::now();
++    // Its inputs: EvaluateCull's for a map piece (one matrix base), the per-instance bases for the instanced objects.
++    CullBounds::MeshInputs mesh{};
++    CullBounds::ViewInputs view{};
++    if (map_piece) {
++        if (!ds3_hidden_inputs) {
++            lod.NoteSkipped(Skip::Inputs, indices);
++            return;
++        }
++        mesh = ds3_hidden_mesh;
++        view = ds3_hidden_view;
++        ds3_instance_bases.assign(1, view.matrix_base);
++    } else {
++        const auto offsets = GetDrawOffsets(regs, vs, pipeline->GetFetchShader());
++        if (Ds3InstanceInputs(pipeline, prepared, index_offset, offsets.second + instance_base, instances, mesh,
++                              view) != CullResult::Ok ||
++            ds3_instance_bases.size() != instances) {
++            lod.NoteSkipped(Skip::Inputs, indices);
++            return;
++        }
++    }
++    // The mesh for the simplifier: the indices and positions as the bounds read them, the normal (attribute 1,
++    // 8_8_8_8) and the UVs (attribute 4, 16_16_16_16 sint) as bound.
++    Ds3LodGen::Source source{};
++    source.vs = vs.pgm_hash;
++    source.index_address = mesh.index_address;
++    source.count = mesh.count;
++    source.index_size = mesh.index_size;
++    source.restart = mesh.restart;
++    source.vertex_offset = mesh.vertex_offset;
++    source.vertex_limit = mesh.vertex_limit;
++    source.position_address = mesh.position_address;
++    source.position_stride = mesh.position_stride;
++    const auto& fetch = pipeline->GetFetchShader();
++    for (u32 i = 0; fetch && i < fetch->attributes.size() && i < cull_vsharps.size(); ++i) {
++        const auto& sharp = cull_vsharps[i];
++        const u32 semantic = fetch->attributes[i].semantic;
++        if (semantic == 1 && sharp.GetDataFmt() == AmdGpu::DataFormat::Format8_8_8_8 && sharp.GetStride() >= 4) {
++            source.normal_address = sharp.base_address;
++            source.normal_stride = sharp.GetStride();
++        } else if (semantic == 4 && sharp.GetDataFmt() == AmdGpu::DataFormat::Format16_16_16_16 &&
++                   sharp.GetNumberFmt() == AmdGpu::NumberFormat::Sint && sharp.GetStride() >= 8) {
++            source.uv_address = sharp.base_address;
++            source.uv_stride = sharp.GetStride();
++        }
++    }
++    const auto readable = [this](VAddr address, u64 bytes) {
++        return address != 0 && bytes != 0 && memory->IsValidGpuMapping(address, 0) &&
++               memory->ClampRangeSize(address, bytes) == bytes && !buffer_cache.IsRegionGpuModified(address, bytes);
++    };
++    const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
++    const Ds3LodGen::Mesh* levels = lod.Find(source, frame, readable);
++    if (!levels) {
++        lod.NoteSkipped(Skip::NotReady, indices);
++        return;
++    }
++    // Its boxes' corners through this frame's matrices (the cached boxes: a stale one only misjudges a level).
++    const auto gpu_written = [this](VAddr address, u64 bytes) {
++        return buffer_cache.IsRegionGpuModified(address, bytes);
++    };
++    ds3_lod_corners.clear();
++    u32 per_base = 0;
++    const u32 bases = u32(ds3_instance_bases.size());
++    if (CullBounds::Get()->WorldCorners(mesh, view, ds3_instance_bases, frame, false, gpu_written,
++                                        ds3_lod_corners, per_base) != CullResult::Ok ||
++        per_base == 0 || ds3_lod_corners.size() != size_t(bases) * per_base) {
++        lod.NoteSkipped(Skip::Bounds, indices);
++        return;
++    }
++    const auto& vp = regs.viewports[0];
++    const auto& ctl = regs.viewport_control;
++    const float xscale = ctl.xscale_enable ? vp.xscale : 1.0f;
++    const float yscale = ctl.yscale_enable ? vp.yscale : 1.0f;
++    // A level per instance (a map piece: one for all its instances), in runs of the instances' order; more runs
++    // than the plan holds: the finest level for all.
++    struct Run {
++        u32 level, first, count;
++    };
++    std::array<Run, std::tuple_size_v<decltype(ds3_lod_runs)>> runs{};
++    u32 num_runs = 0;
++    u32 finest = ~0u;
++    bool too_many = false;
++    const std::span<const std::array<double, 3>> corners{ds3_lod_corners};
++    for (u32 b = 0; b < bases; ++b) {
++        const u32 level = lod.Pick(*levels, corners.subspan(size_t(b) * per_base, per_base), view.camera,
++                                   view.projection, xscale, yscale);
++        finest = std::min(finest, level);
++        const u32 first = map_piece ? 0 : b;
++        const u32 count = map_piece ? instances : 1;
++        if (num_runs && runs[num_runs - 1].level == level) {
++            runs[num_runs - 1].count += count;
++        } else if (num_runs < runs.size()) {
++            runs[num_runs++] = {level, first, count};
++        } else {
++            too_many = true;
++        }
++    }
++    if (too_many) {
++        num_runs = 1;
++        runs[0] = {finest, 0, instances};
++    }
++    u64 indices_after = 0, invocations_after = 0;
++    u32 swapped = 0;
++    for (u32 r = 0; r < num_runs; ++r) {
++        const auto& run = runs[r];
++        if (run.level == 0) {
++            indices_after += u64(regs.num_indices) * run.count;
++            invocations_after += u64(levels->distinct) * run.count;
++        } else {
++            const auto& level = levels->levels[run.level - 1];
++            indices_after += u64(level.count) * run.count;
++            invocations_after += u64(level.distinct) * run.count;
++            swapped += run.count;
++        }
++    }
++    if (swapped && lod.GetMode() == Ds3LodGen::Mode::Draw) {
++        for (u32 r = 0; r < num_runs; ++r) {
++            const auto& run = runs[r];
++            if (run.level == 0) {
++                ds3_lod_runs[r] = {vk::Buffer{}, 0, vk::IndexType::eUint32, 0, run.first, run.count};
++            } else {
++                const auto& level = levels->levels[run.level - 1];
++                ds3_lod_runs[r] = {levels->buffer, level.offset, levels->type, level.count, run.first, run.count};
++            }
++        }
++        ds3_lod_num_runs = num_runs;
++    }
++    lod.NoteDraw(indices, indices_after, u64(levels->distinct) * instances, invocations_after, swapped, num_runs,
++                 u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin)
++                         .count()));
++}
++
+ const char* Rasterizer::Ds3PrepareMotion(u32 w, u32 h, Ds3MotionInputs& out, bool gsr2) {
+     if (!ds3_temporal) {
+         return "no camera seen yet";
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 03c4aa4..8e479b9 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -705,6 +705,25 @@ private:
+     /// The test of a draw after the frustum skip: true when it is left out (DS3_HIDDEN_SKIP=1 and hidden).
+     bool Ds3HiddenDraw(const GraphicsPipeline* pipeline, const PreparedDraw* prepared, bool is_indexed,
+                        u32 index_offset, u32 instance_base, const CullDraw& cull);
++    /// DS3 port (0220, DS3_LOD_GEN; vk_ds3_lod_gen.h): generated levels of detail (made when the switch is on, with
++    /// the bounds; EvaluateCull keeps a map piece draw's inputs in ds3_hidden_mesh/view for it too). A draw's plan:
++    /// runs of its instances in order, each with its index list (a null buffer: the draw's own); none: the original.
++    std::unique_ptr<class Ds3LodGen> ds3_lod;
++    struct Ds3LodRun {
++        vk::Buffer buffer;
++        u64 offset;
++        vk::IndexType type;
++        u32 count;
++        u32 first;
++        u32 instances;
++    };
++    std::array<Ds3LodRun, 8> ds3_lod_runs{};
++    u32 ds3_lod_num_runs = 0;
++    std::vector<std::array<double, 3>> ds3_lod_corners;
++    /// Chooses a world G-buffer draw's levels (after the hidden skip, before the merge check: it reads the game's
++    /// memory) into ds3_lod_runs; DrawRecord draws them with DS3_LOD_GEN=1.
++    void Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw* prepared, u32 index_offset,
++                    u32 instance_base, const CullDraw& cull);
+     /// At the stretch: the scene depth, its view and this frame's reprojection (Ds3StretchView).
+     struct Ds3MotionInputs;
+     /// Null when they are ready (0206: with GSR 2's pipelines, `gsr2`), else why not.
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 3b7f1ad..0f3feb3 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -841,6 +841,13 @@ fi
+ if [ -n "${DS3_HIDDEN_SKIP:-}" ] && [ "${DS3_HIDDEN_SKIP}" != 0 ]; then
+     echo "Hidden skip: DS3_HIDDEN_SKIP=$DS3_HIDDEN_SKIP ($([ "$DS3_HIDDEN_SKIP" = 1 ] && echo "hidden world draws left out" || echo "measured only, nothing left out"))"
+ fi
++# DS3 port (0220): DS3_LOD_GEN=1|2 (bionic-local.sh or the environment; off by default, vk_ds3_lod_gen.h): generated
++# levels of detail for the static world meshes (vs 612549bc, fd44ce67; never characters), drawn far away (1) or only
++# made and counted (2); DS3_LOD_GEN_PX (1.0), DS3_LOD_GEN_MODE (attr|strict|permissive), DS3_LOD_GEN_MIN_INDICES
++# (900), DS3_LOD_GEN_MB (64); "LOD gen:" lines in the game's log.
++if [ -n "${DS3_LOD_GEN:-}" ] && [ "${DS3_LOD_GEN}" != 0 ]; then
++    echo "LOD gen: DS3_LOD_GEN=$DS3_LOD_GEN ($([ "$DS3_LOD_GEN" = 1 ] && echo "levels drawn" || echo "measured only, the originals drawn")), mode ${DS3_LOD_GEN_MODE:-attr}, ${DS3_LOD_GEN_PX:-1.0} px, from ${DS3_LOD_GEN_MIN_INDICES:-900} indices, ${DS3_LOD_GEN_MB:-64} MB"
++fi
+ 
+ # The Bionic libraries only: the app's own environment has no library path.
+ LD_LIBRARY_PATH="$bionic/lib"; export LD_LIBRARY_PATH

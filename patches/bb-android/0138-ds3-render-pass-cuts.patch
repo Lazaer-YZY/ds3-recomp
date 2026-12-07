@@ -1,0 +1,951 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_common.h b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_common.h
+index ff89b44..3ef6f30 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_common.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_common.h
+@@ -57,6 +57,11 @@ public:
+         return is_compute;
+     }
+ 
++    /// DS3 port: descriptors are pushed (a dispatch can then be recorded into a prepass).
++    bool UsesPushDescriptors() const {
++        return uses_push_descriptors;
++    }
++
+     using DescriptorWrites = std::vector<vk::WriteDescriptorSet>;
+     /// `image_infos` and `buffer_infos`: the arrays the writes point into, if known (their
+     /// descriptors are then copied for the recording thread in one piece each).
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 9db9059..064a139 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -107,10 +107,44 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
+         runtime.FlushBarriers();
+         buffer_cache.SubmitPendingArenaBinds(info);
+     });
++    scheduler.CountPasses(BbStats::enabled); // DS3 port: PrintPassStats
+ }
+ 
+ Rasterizer::~Rasterizer() = default;
+ 
++namespace {
++/// DS3 port: DS3_SKIP_EMPTY_PASS=1 (run-bionic.sh sets it for Dark Souls III; default off): a draw
++/// with no effect (DrawHasNoEffect) begins no render pass. Without it, it begins an empty one of the
++/// largest framebuffer size, ending the open pass (DS3: about 9 a frame, 16384x16384, each costing
++/// the pass it ended a store and a reload of its attachments).
++bool SkipEmptyPasses() {
++    static const bool on = [] {
++        const char* env = std::getenv("DS3_SKIP_EMPTY_PASS");
++        const bool enabled = env && env[0] == '1';
++        std::printf("GPU: draws without effect %s (DS3_SKIP_EMPTY_PASS=%d)\n",
++                    enabled ? "begin no render pass" : "begin an empty render pass",
++                    enabled ? 1 : 0);
++        return enabled;
++    }();
++    return on;
++}
++
++/// DS3 port: DS3_HOIST_DISPATCH=1 (run-bionic.sh sets it for Dark Souls III; default off):
++/// Rasterizer::HoistDispatch.
++bool DispatchHoistOn() {
++    static const bool on = [] {
++        const char* env = std::getenv("DS3_HOIST_DISPATCH");
++        const bool enabled = env && env[0] == '1';
++        std::printf("GPU: dispatches inside render passes %s (DS3_HOIST_DISPATCH=%d)\n",
++                    enabled ? "go in front of the pass when they cannot conflict with it"
++                            : "end the pass",
++                    enabled ? 1 : 0);
++        return enabled;
++    }();
++    return on;
++}
++} // namespace
++
+ bool Rasterizer::HonestLabels() {
+     static const bool on = [] {
+         const char* env = std::getenv("BB_HONEST_LABELS");
+@@ -1705,6 +1739,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+             return (env ? std::strtoull(env, nullptr, 10) : 16ull) << 20;
+         }();
+         buffer_cache.Preupload(budget);
++        if (BbStats::enabled) {
++            PrintPassStats(); // DS3 port: every 5 s
++        }
+     }
+     const auto& regs = Regs();
+     // bbport: the pass copying a finished frame to a display buffer; the previous draw's
+@@ -1758,6 +1795,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     }
+     const auto state = BeginRendering(pipeline);
+     Ds3NoteDraw(pipeline, state, ds3_view_draw, false); // DS3 port: the view stretch
++    // DS3 port (DS3_SKIP_EMPTY_PASS): a draw without effect is not recorded (below), and it begins
++    // no render pass either: an open one stays open. The rest of it is kept (its bindings and
++    // their barriers, binding flags, statistics).
++    const bool no_effect = DrawHasNoEffect(pipeline, state);
++    const bool no_pass = no_effect && SkipEmptyPasses();
+ 
+     if (!inputs_resolved) {
+         ResolveVertexBuffers(pipeline, draw_prepared);
+@@ -1919,14 +1961,19 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+         }
+     }
+     UpdateDynamicState(pipeline, is_indexed);
+-    MarkPass(pipeline, state);
+-    scheduler.BeginRendering(state);
+-    // bbport: the push constants after the pass has begun: what starting it records may be a
+-    // compute dispatch (occlusion results, GPU profiler marks) with push constants of its own,
+-    // and the driver keeps one set for compute and graphics (RADV, Turnip): a clip-disabled draw
+-    // then got integers as its viewport transform (single frames shifted by half the screen or in
+-    // a corner; upstream bloodborne_pc 0.6).
+-    {
++    if (no_pass) {
++        ++pass_counts.empty_skipped;
++        pass_counts.empty_kept_open += scheduler.IsRendering() ? 1 : 0;
++    } else {
++        NotePassBegin(state);
++        MarkPass(pipeline, state);
++        scheduler.BeginRendering(state);
++        NotePassAttachments(state);
++        // bbport: the push constants after the pass has begun: what starting it records may be a
++        // compute dispatch (occlusion results, GPU profiler marks) with push constants of its own,
++        // and the driver keeps one set for compute and graphics (RADV, Turnip): a clip-disabled
++        // draw then got integers as its viewport transform (single frames shifted by half the
++        // screen or in a corner; upstream bloodborne_pc 0.6).
+         BB_SECTION(PipelineBind);
+         pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
+                                 {buffer_infos.data(), buffer_infos.size()});
+@@ -1948,7 +1995,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+         .program = {vs_info.ProgramBase(), ps_info ? ps_info->ProgramBase() : 0},
+         .count = {num_indices, num_instances, 0},
+     };
+-    if (!DrawHasNoEffect(pipeline, state)) {
++    if (!no_effect) {
+         scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
+             cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+             if (is_indexed) {
+@@ -2040,6 +2087,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
+     }
+     const auto state = BeginRendering(pipeline);
+     Ds3NoteDraw(pipeline, state, ds3_view_draw, true); // DS3 port: the view stretch
++    // DS3 port (DS3_SKIP_EMPTY_PASS): as in DrawRecord.
++    const bool no_effect = DrawHasNoEffect(pipeline, state);
++    const bool no_pass = no_effect && SkipEmptyPasses();
+ 
+     // DS3 port: the vertex and index buffers, the arguments and the count are all resolved before
+     // any of their binds is recorded (below): resolving one may merge arenas or submit (a
+@@ -2097,11 +2147,18 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
+         draw_jitter = upscaler->Jitter();
+     }
+     UpdateDynamicState(pipeline, is_indexed);
+-    MarkPass(pipeline, state);
+-    scheduler.BeginRendering(state);
+-    // bbport: after the pass has begun (as in Draw).
+-    pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
+-                            {buffer_infos.data(), buffer_infos.size()});
++    if (no_pass) {
++        ++pass_counts.empty_skipped;
++        pass_counts.empty_kept_open += scheduler.IsRendering() ? 1 : 0;
++    } else {
++        NotePassBegin(state);
++        MarkPass(pipeline, state);
++        scheduler.BeginRendering(state);
++        NotePassAttachments(state);
++        // bbport: after the pass has begun (as in Draw).
++        pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
++                                {buffer_infos.data(), buffer_infos.size()});
++    }
+ 
+     ASSERT(stride == (is_indexed ? sizeof(VkDrawIndexedIndirectCommand)
+                                  : sizeof(VkDrawIndirectCommand)));
+@@ -2120,7 +2177,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
+         .address = indirect.args,
+         .count = {max_count, stride, 0},
+     };
+-    if (!DrawHasNoEffect(pipeline, state)) {
++    if (!no_effect) {
+         scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
+             cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+             if (is_indexed) {
+@@ -2280,6 +2337,36 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+         RebaseMergedBindings(false, false);
+     }
+ 
++    // DS3 port (BB_FRAME_STATS): per compute shader, how many and why they need barriers
++    // (PrintPassStats).
++    if (BbStats::enabled) {
++        auto& per_shader = DispatchPassStatsFor(cs.pgm_hash);
++        ++per_shader.total;
++        if (needs_barrier) {
++            ++(!runtime.PendingImageBarriers().empty() ? per_shader.barrier_image
++               : runtime.GlobalWritePending()          ? per_shader.barrier_global
++                                                       : per_shader.barrier_buffer);
++        }
++    }
++    // DS3 port (DS3_HOIST_DISPATCH): inside a render pass the dispatch goes in front of the pass
++    // when it cannot conflict with it; the pass stays open (HoistDispatch). No profiler mark (it
++    // would land inside the pass) and no breadcrumb: the prepass has neither.
++    if (scheduler.IsRendering()) {
++        if (HoistDispatch(pipeline, cs, cs_program)) {
++            if (FrameCapture::Active()) {
++                FrameCapture::Dispatch(cs.pgm_hash, cs_program.dim_x, cs_program.dim_y,
++                                       cs_program.dim_z);
++            }
++            DebugState.IncDispatch();
++            ResetBindings(true, true);
++            scheduler.KickRecording();
++            return;
++        }
++        if (pending_break_hash == 0) {
++            pending_break_hash = cs.pgm_hash; // it ends the pass (statistics: NotePassBegin)
++        }
++    }
++
+     if (needs_barrier) {
+         runtime.FlushBarriers();
+     }
+@@ -2310,6 +2397,311 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+     scheduler.KickRecording();
+ }
+ 
++// ---- DS3 port: stage 1 render pass cuts (docs/analysis/ds3_path_to_40fps.md) ----
++//
++// The G-buffer pass of Dark Souls III was broken by a compute dispatch between its draws (Vulkan
++// has no dispatches inside a render pass): on a tiler every break stores and reloads all six
++// attachments. A dispatch whose inputs and outputs the pass's draws so far do not touch can run in
++// front of the pass instead (the copy hoisting's prepass, Scheduler::TryHoist): the draws recorded
++// before it cannot see the difference, the draws after it see its results as they would have.
++//
++// What it is checked against: every buffer range the pass's draws read or wrote (ResetBindings),
++// every image they used (ResetBindings: sampled, storage, and the attachments, NotePassAttachments,
++// as texture cache slots: a scene proxy or an upscaler redirect counts as its native image), and
++// memory the pass reached by address (then nothing it writes goes in front). The dispatch's own
++// image barriers (layout changes and write hazards, which BindTextures queued) go into the prepass
++// in front of it; a layout change counts as a write of the image. A barrier pending for an image
++// it does not bind keeps it in the stream. Its buffer hazards with work before the pass are covered
++// by the prepass's opening barrier, and its writes by the prepass's closing barrier: its bindings
++// are not tracked for barriers afterwards (ResetBindings with `hoisted`), which is what lets the
++// draws after it in the pass read its results without a barrier (one that would end the pass).
++
++Rasterizer::DispatchPassStats& Rasterizer::DispatchPassStatsFor(u64 hash) {
++    DispatchPassStats* fewest = &dispatch_pass_stats[0];
++    for (auto& entry : dispatch_pass_stats) {
++        if (entry.hash == hash) {
++            return entry;
++        }
++        if (entry.total < fewest->total) {
++            fewest = &entry;
++        }
++    }
++    *fewest = {};
++    fewest->hash = hash;
++    return *fewest;
++}
++
++bool Rasterizer::HoistDispatch(const ComputePipeline* pipeline, const Shader::Info& cs,
++                               const AmdGpu::ComputeProgram& program) {
++    if (!DispatchHoistOn()) {
++        if (BbStats::enabled) {
++            ++pass_counts.in_pass;
++            ++pass_counts.refused[RefuseOff];
++            auto& per_shader = DispatchPassStatsFor(cs.pgm_hash);
++            ++per_shader.in_pass;
++            ++per_shader.refused[RefuseOff];
++        }
++        return false;
++    }
++    auto& per_shader = DispatchPassStatsFor(cs.pgm_hash);
++    ++per_shader.in_pass;
++    ++pass_counts.in_pass;
++    const auto refuse = [&](DispatchRefusal why) {
++        ++per_shader.refused[why];
++        ++pass_counts.refused[why];
++        return false;
++    };
++    // The copy shader keeps its stores in the game's memory (force_writes_in_place): left alone.
++    if ((Game::BufferCopyShader() != 0 && cs.pgm_hash == Game::BufferCopyShader()) ||
++        !pipeline->UsesPushDescriptors()) {
++        return refuse(RefuseOther);
++    }
++    if (draw_global_access) {
++        return refuse(RefuseGlobal); // DMA: any memory by address
++    }
++    using HoistAccess = Scheduler::HoistAccess;
++    boost::container::small_vector<HoistAccess, 32> reads, writes;
++    for (const auto& bound : bound_buffers) {
++        if (!bound.buffer) {
++            return refuse(RefuseGlobal); // a paged binding: any buffer of the game's memory
++        }
++        const HoistAccess access{bound.buffer, bound.offset, bound.offset + bound.size};
++        reads.push_back(access);
++        if (bound.is_written) {
++            writes.push_back(access);
++        }
++    }
++    for (const auto& note : hoist_notes) {
++        const HoistAccess access{note.buffer, note.offset, note.offset + note.size};
++        reads.push_back(access);
++        if (note.is_written) {
++            writes.push_back(access);
++        }
++    }
++    for (u32 i = 0; i < bound_images.size(); ++i) {
++        const HoistAccess access{Scheduler::HoistImageKey(bound_images[i].index), 0, 1};
++        reads.push_back(access);
++        if ((bound_written_mask >> i) & 1) {
++            writes.push_back(access);
++        }
++    }
++    // The image barriers BindTextures queued go into the prepass in front of the dispatch: only
++    // when all are for its own images. A layout change is a write of the image (the pass may use it
++    // in neither layout); the other barriers order it after earlier writes, which happened before
++    // the pass (the pass's own uses are checked above).
++    const auto barriers = runtime.PendingImageBarriers();
++    for (const auto& barrier : barriers) {
++        bool own = false;
++        for (u32 i = 0; i < bound_images.size() && !own; ++i) {
++            if (texture_cache.GetImage(bound_images[i]).GetImage() != barrier.image) {
++                continue;
++            }
++            own = true;
++            if (barrier.oldLayout != barrier.newLayout) {
++                writes.push_back({Scheduler::HoistImageKey(bound_images[i].index), 0, 1});
++            }
++        }
++        if (!own) {
++            return refuse(RefuseBarrier);
++        }
++    }
++    // The descriptor writes point into image_infos and buffer_infos: copied in one piece each
++    // (as Pipeline::BindResources does), all in one prepass chunk with the command.
++    const auto within = [](const auto* p, u32 count, const auto& array) {
++        return p >= array.data() && p + count <= array.data() + array.size();
++    };
++    for (const auto& write : set_writes) {
++        if (write.pTexelBufferView ||
++            (write.pImageInfo && !within(write.pImageInfo, write.descriptorCount, image_infos)) ||
++            (write.pBufferInfo && !within(write.pBufferInfo, write.descriptorCount, buffer_infos))) {
++            return refuse(RefuseOther);
++        }
++    }
++    const size_t bytes = barriers.size_bytes() + set_writes.size() * sizeof(vk::WriteDescriptorSet) +
++                         image_infos.size() * sizeof(vk::DescriptorImageInfo) +
++                         buffer_infos.size() * sizeof(vk::DescriptorBufferInfo) +
++                         sizeof(Shader::PushData) + 512;
++    if (bytes > RecordChunk::Capacity / 4) {
++        return refuse(RefuseOther);
++    }
++    Scheduler::HoistResult result;
++    if (!scheduler.TryHoist(reads, writes, true, &result)) {
++        using V = Scheduler::HoistVerdict;
++        switch (result.verdict) {
++        case V::NotDeferred:
++        case V::WindowClosed:
++            return refuse(RefuseWindow);
++        case V::TooManyRanges:
++            return refuse(RefuseRanges);
++        case V::PassGlobal:
++            return refuse(RefusePassGlobal);
++        case V::WriteConflict:
++            return refuse(result.image ? RefuseWriteImage : RefuseWriteBuffer);
++        case V::ReadConflict:
++            return refuse(result.image ? RefuseReadImage : RefuseReadBuffer);
++        default:
++            return refuse(RefuseOff); // BB_HOIST_COPIES=0
++        }
++    }
++    // Into the prepass, after TryHoist's barriers: the image barriers, the push constants and the
++    // descriptors (pushed: nothing of the pass's draws is disturbed, they come after the prepass and
++    // set their own), the pipeline and the dispatch.
++    const Shader::PushData push = DispatchPushData();
++    const vk::PipelineLayout layout = pipeline->GetLayout();
++    const vk::Pipeline handle = pipeline->Handle();
++    const u32 x = program.dim_x, y = program.dim_y, z = program.dim_z;
++    scheduler.ReserveHoisted(bytes);
++    const auto image_barriers = scheduler.RecordHoistedData(barriers);
++    const auto descriptor_writes =
++        scheduler.RecordHoistedData(std::span<const vk::WriteDescriptorSet>{set_writes});
++    const auto images = scheduler.RecordHoistedData(
++        std::span<const vk::DescriptorImageInfo>{image_infos.data(), image_infos.size()});
++    const auto buffers = scheduler.RecordHoistedData(
++        std::span<const vk::DescriptorBufferInfo>{buffer_infos.data(), buffer_infos.size()});
++    auto* patched = const_cast<vk::WriteDescriptorSet*>(descriptor_writes.data());
++    for (size_t i = 0; i < descriptor_writes.size(); ++i) {
++        auto& write = patched[i];
++        if (write.pImageInfo) {
++            write.pImageInfo = images.data() + (write.pImageInfo - image_infos.data());
++        }
++        if (write.pBufferInfo) {
++            write.pBufferInfo = buffers.data() + (write.pBufferInfo - buffer_infos.data());
++        }
++    }
++    scheduler.RecordHoisted([image_barriers, descriptor_writes, layout, handle, push, x, y,
++                             z](vk::CommandBuffer cmdbuf) {
++        if (!image_barriers.empty()) {
++            cmdbuf.pipelineBarrier2({
++                .imageMemoryBarrierCount = static_cast<u32>(image_barriers.size()),
++                .pImageMemoryBarriers = image_barriers.data(),
++            });
++        }
++        cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(push), &push);
++        if (!descriptor_writes.empty()) {
++            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0,
++                                        descriptor_writes);
++        }
++        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
++        cmdbuf.dispatch(x, y, z);
++    });
++    runtime.DropPendingImageBarriers(); // recorded above
++    ++per_shader.hoisted;
++    ++pass_counts.hoisted;
++    return true;
++}
++
++void Rasterizer::NotePassAttachments(const RenderState& state) {
++    if (!DispatchHoistOn() || !scheduler.HoistWindowOpen() ||
++        scheduler.HoistWindowId() == pass_attachments_window) {
++        return;
++    }
++    pass_attachments_window = scheduler.HoistWindowId();
++    for (u32 cb = 0; cb < state.num_color_attachments && cb < cb_descs.size(); ++cb) {
++        if (cb_descs[cb].first && state.color_attachments[cb].image_view) {
++            scheduler.NoteDrawBuffer(Scheduler::HoistImageKey(cb_descs[cb].first.index), 0, 1, true);
++        }
++    }
++    const auto& ds = state.depth_stencil_attachment;
++    if (db_desc.first && (ds.has_depth || ds.has_stencil)) {
++        scheduler.NoteDrawBuffer(Scheduler::HoistImageKey(db_desc.first.index), 0, 1, true);
++    }
++}
++
++void Rasterizer::NotePassBegin(const RenderState& state) {
++    if (pending_break_hash == 0 || !scheduler.WillBeginRendering(state)) {
++        return;
++    }
++    if (scheduler.WouldRebeginEnded(state)) {
++        ++pass_counts.breaks_after_dispatch;
++        auto* slot = &break_hashes[0];
++        for (auto& entry : break_hashes) {
++            if (entry.first == pending_break_hash) {
++                slot = &entry;
++                break;
++            }
++            if (entry.second < slot->second) {
++                slot = &entry;
++            }
++        }
++        if (slot->first != pending_break_hash) {
++            *slot = {pending_break_hash, 0};
++        }
++        ++slot->second;
++    }
++    pending_break_hash = 0;
++}
++
++void Rasterizer::PrintPassStats() {
++    const auto now = std::chrono::steady_clock::now();
++    if (pass_stats_time == std::chrono::steady_clock::time_point{}) {
++        pass_stats_time = now;
++        pass_stats_frame = BbStats::frame_number.load(std::memory_order_relaxed);
++        return;
++    }
++    if (now - pass_stats_time < std::chrono::seconds(5)) {
++        return;
++    }
++    const u32 frame_now = BbStats::frame_number.load(std::memory_order_relaxed);
++    const double frames = std::max<double>(1.0, double(frame_now - pass_stats_frame));
++    const double seconds = std::chrono::duration<double>(now - pass_stats_time).count();
++    pass_stats_time = now;
++    pass_stats_frame = frame_now;
++    const u64 begun = Scheduler::passes_begun.load(std::memory_order_relaxed);
++    const u64 rebegun = Scheduler::passes_rebegun.load(std::memory_order_relaxed);
++    const u64 resumed = Scheduler::passes_resumed.load(std::memory_order_relaxed);
++    const auto& c = pass_counts;
++    const auto per = [&](u64 n) { return double(n) / frames; };
++    const auto& r = c.refused;
++    std::printf("Render passes (%.0f s, per frame): %.1f begun, %.1f of them the pass just ended "
++                "begun again (%.1f after a dispatch ended it), %.1f resumed after a cut; empty "
++                "passes avoided %.1f (%.1f kept the open pass open); dispatches in an open pass "
++                "%.1f, hoisted in front of it %.1f; ended it: off %.1f, window closed %.1f, "
++                "ranges %.1f, global %.1f, pass global %.1f, writes buffer/image the pass used "
++                "%.1f/%.1f, reads buffer/image the pass wrote %.1f/%.1f, foreign barrier %.1f, "
++                "other %.1f\n",
++                seconds, per(begun - pass_stats_begun), per(rebegun - pass_stats_rebegun),
++                per(c.breaks_after_dispatch), per(resumed - pass_stats_resumed),
++                per(c.empty_skipped), per(c.empty_kept_open), per(c.in_pass), per(c.hoisted),
++                per(r[RefuseOff]), per(r[RefuseWindow]), per(r[RefuseRanges]),
++                per(r[RefuseGlobal]), per(r[RefusePassGlobal]), per(r[RefuseWriteBuffer]),
++                per(r[RefuseWriteImage]), per(r[RefuseReadBuffer]), per(r[RefuseReadImage]),
++                per(r[RefuseBarrier]), per(r[RefuseOther]));
++    auto shaders = dispatch_pass_stats;
++    std::ranges::sort(shaders, [](const auto& a, const auto& b) { return a.total > b.total; });
++    for (const auto& s : shaders) {
++        if (s.total == 0 || per(s.total) < 0.5) {
++            continue;
++        }
++        std::string why;
++        static constexpr std::array<const char*, RefusalCount> names = {
++            "off", "window", "ranges", "global", "pass-global", "writes-buffer",
++            "writes-image", "reads-buffer", "reads-image", "foreign-barrier", "other"};
++        for (u32 i = 0; i < RefusalCount; ++i) {
++            if (s.refused[i]) {
++                why += fmt::format(" {} {:.1f}", names[i], per(s.refused[i]));
++            }
++        }
++        std::printf("  dispatch cs %016llx: %.1f/frame; barrier in front: image %.1f, after a "
++                    "paged write %.1f, buffer %.1f; in an open pass %.1f, hoisted %.1f, ended "
++                    "it:%s\n",
++                    static_cast<unsigned long long>(s.hash), per(s.total), per(s.barrier_image),
++                    per(s.barrier_global), per(s.barrier_buffer), per(s.in_pass), per(s.hoisted),
++                    why.empty() ? " -" : why.c_str());
++    }
++    for (const auto& [hash, breaks] : break_hashes) {
++        if (breaks) {
++            std::printf("  pass broken by dispatch cs %016llx: %.1f/frame\n",
++                        static_cast<unsigned long long>(hash), per(breaks));
++        }
++    }
++    pass_stats_begun = begun;
++    pass_stats_rebegun = rebegun;
++    pass_stats_resumed = resumed;
++    pass_counts = {};
++    dispatch_pass_stats = {};
++    break_hashes = {};
++}
++
+ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+     RENDERER_TRACE;
+     // bbport: handed to the recording thread like direct dispatches.
+@@ -2353,6 +2745,12 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
+         RebaseMergedBindings(false, false);
+     }
+ 
++    if (scheduler.IsRendering() && pending_break_hash == 0) {
++        // DS3 port: it ends the pass (statistics: NotePassBegin); never hoisted (its arguments may
++        // be GPU-written in the pass, and its group counts are checked by the GPU first).
++        pending_break_hash = pipeline->GetStage(Shader::SwStage::Compute).pgm_hash;
++    }
++
+     if (needs_barrier) {
+         runtime.FlushBarriers();
+     }
+@@ -3038,10 +3436,33 @@ void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
+     index_bind = {buffer->Handle(), offset, index_type};
+ }
+ 
+-void Rasterizer::ResetBindings(bool is_compute) {
++void Rasterizer::ResetBindings(bool is_compute, bool hoisted) {
++    // DS3 port: the images this draw used, for the dispatches hoisted in front of its pass
++    // (HoistDispatch): written when the shader stores to them or they are its targets.
++    if (!is_compute && DispatchHoistOn() && scheduler.HoistWindowOpen()) {
++        for (u32 i = 0; i < bound_images.size(); ++i) {
++            const auto id = bound_images[i];
++            const bool written = ((bound_written_mask >> i) & 1) ||
++                                 texture_cache.GetImage(id).binding.is_target;
++            scheduler.NoteDrawBuffer(Scheduler::HoistImageKey(id.index), 0, 1, written);
++        }
++    }
++    bound_written_mask = 0;
+     for (auto& image_id : bound_images) {
+         texture_cache.GetImage(image_id).binding = {};
+     }
++    // DS3 port: a dispatch hoisted in front of the pass (HoistDispatch): the prepass's barriers
++    // order it against everything before and after it in the stream. Noting its ranges as the
++    // pass's would refuse the next one in vain; tracking them for barriers would end the pass at
++    // the next draw reading its results.
++    if (hoisted) {
++        hoist_notes.clear();
++        draw_global_access = false;
++        bound_images.clear();
++        bound_buffers.clear();
++        needs_barrier = false;
++        return;
++    }
+     // bbport: what this draw read and wrote, for the copies hoisted in front of its pass.
+     if (scheduler.HoistWindowOpen()) {
+         for (const auto [buffer, offset, size, is_written] : bound_buffers) {
+@@ -3837,6 +4258,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
+             }
+ 
+             bound_images.emplace_back(image_id);
++            if (is_storage) { // DS3 port: dispatch hoisting (HoistDispatch)
++                bound_written_mask |= u64(1) << (bound_images.size() - 1);
++            }
+ 
+             auto& image = texture_cache.GetImage(image_id);
+             auto& image_view = texture_cache.FindTexture(
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 69277b9..7583f68 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -450,7 +450,68 @@ private:
+     void ResolveIndexBuffer(u32 index_offset);
+     void EmitIndexBuffer();
+ 
+-    void ResetBindings(bool is_compute);
++    /// `hoisted` (DS3 port): the dispatch went into the prepass (HoistDispatch), whose barriers
++    /// order it against everything in the stream: its bindings are neither noted for the pass nor
++    /// tracked for barriers.
++    void ResetBindings(bool is_compute, bool hoisted = false);
++
++    // ---- DS3 port: stage 1 render pass cuts (docs/analysis/ds3_path_to_40fps.md) ----
++    /// DS3_HOIST_DISPATCH=1 (run-bionic.sh sets it for Dark Souls III; off otherwise): a dispatch
++    /// recorded while a render pass is open goes in front of the pass (Scheduler::TryHoist) when it
++    /// cannot conflict with the pass's draws, instead of ending the pass: the G-buffer pass was
++    /// broken once per tile compute dispatch. Checked against the pass: every buffer range and
++    /// image (attachments, sampled, storage) its draws used; the dispatch's pending image barriers
++    /// (its own images only) go into the prepass with it. True: recorded there.
++    bool HoistDispatch(const ComputePipeline* pipeline, const Shader::Info& cs,
++                       const AmdGpu::ComputeProgram& program);
++    /// The images of the open pass's attachments, for HoistDispatch (once per hoist window).
++    void NotePassAttachments(const RenderState& state);
++    /// Before a draw's scheduler.BeginRendering: a pass a dispatch ended, begun again (statistics).
++    void NotePassBegin(const RenderState& state);
++    /// BB_FRAME_STATS: the pass statistics, every 5 s (once a frame from DrawRecord).
++    void PrintPassStats();
++    /// Why a dispatch in an open pass ended it (PrintPassStats).
++    enum DispatchRefusal : u32 {
++        RefuseOff,         ///< DS3_HOIST_DISPATCH off
++        RefuseWindow,      ///< no hoist window: a submission, cut or wait closed it (or direct mode)
++        RefuseRanges,      ///< the pass touched too many separate ranges to track
++        RefuseGlobal,      ///< the dispatch reaches memory by address (paged bindings, DMA)
++        RefusePassGlobal,  ///< it writes buffers and the pass reached memory by address
++        RefuseWriteBuffer, ///< it writes a buffer range the pass's draws read or wrote
++        RefuseWriteImage,  ///< it writes (or changes the layout of) an image the pass used
++        RefuseReadBuffer,  ///< it reads a buffer range the pass's draws wrote
++        RefuseReadImage,   ///< it reads an image the pass wrote (an attachment)
++        RefuseBarrier,     ///< an image barrier pending for an image it does not bind
++        RefuseOther,       ///< the copy shader, no push descriptors, too much descriptor data
++        RefusalCount,
++    };
++    struct DispatchPassStats {
++        u64 hash = 0;
++        u64 total = 0;   ///< direct dispatches (not HLE)
++        u64 in_pass = 0; ///< recorded while a render pass was open
++        u64 hoisted = 0;
++        /// Dispatches that needed a barrier in front (FlushBarriers): with an image barrier, after
++        /// a paged write (any buffer), else for a buffer range written (or read, if it writes)
++        /// since the last barrier.
++        u64 barrier_image = 0, barrier_global = 0, barrier_buffer = 0;
++        std::array<u64, RefusalCount> refused{};
++    };
++    /// The compute shaders dispatched most since the last print (the rarest replaced).
++    std::array<DispatchPassStats, 8> dispatch_pass_stats{};
++    DispatchPassStats& DispatchPassStatsFor(u64 hash);
++    struct PassCounts {
++        u64 empty_skipped = 0;   ///< no-effect draws that began no pass (DS3_SKIP_EMPTY_PASS)
++        u64 empty_kept_open = 0; ///< of them, with a pass open (which stayed open)
++        u64 in_pass = 0, hoisted = 0;
++        u64 breaks_after_dispatch = 0; ///< the pass a dispatch ended begun again by the next draw
++        std::array<u64, RefusalCount> refused{};
++    } pass_counts{};
++    std::array<std::pair<u64, u64>, 4> break_hashes{}; ///< (hash, breaks) of the most frequent
++    u64 pending_break_hash = 0;        ///< the dispatch that ended the open pass (break attribution)
++    u64 pass_attachments_window = ~0ull; ///< Scheduler::HoistWindowId of NotePassAttachments
++    u32 pass_stats_frame = 0;            ///< BbStats::frame_number at the last print
++    std::chrono::steady_clock::time_point pass_stats_time{};
++    u64 pass_stats_begun = 0, pass_stats_rebegun = 0, pass_stats_resumed = 0;
+     /// DS3 port: arenas that own their memory were merged (BufferCache::ArenaMerges changed) while
+     /// this packet resolved its buffers: the bindings resolved so far (descriptors, bound and noted
+     /// ranges; the vertex and index binds when asked) move to the arenas over their ranges now.
+@@ -550,6 +611,9 @@ private:
+     boost::container::static_vector<vk::DescriptorImageInfo, Shader::NUM_IMAGES> image_infos;
+     boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS> buffer_infos;
+     boost::container::static_vector<VideoCore::ImageId, Shader::NUM_IMAGES> bound_images;
++    /// DS3 port: bit i: the shader writes bound_images[i] (storage); for dispatch hoisting.
++    static_assert(Shader::NUM_IMAGES <= 64);
++    u64 bound_written_mask = 0;
+     struct BoundBuffer {
+         const VideoCore::Buffer* buffer;
+         u64 offset;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h
+index 184dfda..30756cc 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h
+@@ -107,6 +107,22 @@ public:
+ 
+     void FlushBarriers();
+ 
++    /// DS3 port: the image barriers waiting for the next FlushBarriers (a dispatch hoisted in front
++    /// of the render pass takes those of its own images into the prepass, Rasterizer::HoistDispatch).
++    std::span<const vk::ImageMemoryBarrier2> PendingImageBarriers() {
++        BeforeImageAccess();
++        return {image_barriers.data(), image_barriers.size()};
++    }
++    /// DS3 port: a paged write since the last FlushBarriers (every buffer access needs a barrier).
++    bool GlobalWritePending() const {
++        return global_write;
++    }
++    /// DS3 port: forgets them (after they were recorded elsewhere); the memory barrier stays pending.
++    void DropPendingImageBarriers() {
++        BeforeImageAccess();
++        image_barriers.clear();
++    }
++
+     /// bbport: runs before this thread changes image state (layouts, pending image
+     /// barriers): the rasterizer joins its texture binding helper there (BindHelper).
+     void SetImageAccessHook(void (*hook)(void*), void* context) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+index 16371f2..54c3f8a 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -189,6 +189,14 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
+     if (!is_rendering && render_state == new_state && pass_end_caller) {
+         TracePassBreak(pass_end_caller);
+     }
++    if (count_passes) { // DS3 port: passes_begun and the like
++        passes_begun.fetch_add(1, std::memory_order_relaxed);
++        if (resume) {
++            passes_resumed.fetch_add(1, std::memory_order_relaxed);
++        } else if (!is_rendering && render_state == new_state) {
++            passes_rebegun.fetch_add(1, std::memory_order_relaxed);
++        }
++    }
+     resume_rendering = false;
+     EndRendering();
+     CarrySuspend(false);
+@@ -608,9 +616,11 @@ void Scheduler::OpenHoistWindow() {
+         RetireChunk();
+     }
+     hoist_open = true;
++    ++hoist_window_id;
+     hoist_split = full_chunks.size();
+     hoist_bytes0 = segment_bytes;
+     prepass_started = false;
++    prepass_compute = false;
+     pass_global_read = pass_global_write = pass_overflow = false;
+     pass_reads.Clear();
+     pass_writes.Clear();
+@@ -659,6 +669,7 @@ void Scheduler::CloseHoistWindow() {
+                            std::make_move_iterator(prepass_full.end()));
+         prepass_full.clear();
+         prepass_started = false;
++        prepass_compute = false;
+         if (HoistStatsEnabled()) {
+             hoist_windows_spliced.fetch_add(1, std::memory_order_relaxed);
+         }
+@@ -672,45 +683,78 @@ void Scheduler::CloseHoistWindow() {
+     }
+ }
+ 
+-bool Scheduler::TryHoist(std::span<const HoistAccess> reads, std::span<const HoistAccess> writes) {
++bool Scheduler::TryHoist(std::span<const HoistAccess> reads, std::span<const HoistAccess> writes,
++                         bool compute, HoistResult* result) {
++    // DS3 port: the copy statistics leave dispatches out (the rasterizer counts those).
++    const auto fallback = [&](HoistFallback reason, HoistVerdict why, bool image = false) {
++        if (!compute) {
++            CountFallback(reason);
++        }
++        if (result) {
++            *result = {why, image};
++        }
++        return false;
++    };
+     // Outside a pass nothing ends (and the copy is recorded in stream order as it always was).
+     if (!is_rendering || !HoistEnabled()) {
++        if (result) {
++            *result = {HoistVerdict::Off, false};
++        }
+         return false;
+     }
+     if (!IsRecordingDeferred()) {
+-        CountFallback(HoistNotDeferred);
+-        return false;
++        return fallback(HoistNotDeferred, HoistVerdict::NotDeferred);
+     }
+     if (!hoist_open) {
+-        CountFallback(HoistWindowClosed);
+-        return false;
++        return fallback(HoistWindowClosed, HoistVerdict::WindowClosed);
+     }
+     ProducerScope producer{*this, "TryHoist"};
+     if (pass_overflow) {
+-        CountFallback(HoistTooManyRanges);
+-        return false;
++        return fallback(HoistTooManyRanges, HoistVerdict::TooManyRanges);
+     }
+     // The copy moves in front of the draws already in the pass: it must not change what they
+     // read or write (its destination), nor read what they write (its source).
++    // DS3 port: image keys (HoistImageKey) are never reached by address: the pass's global
++    // accesses do not concern them.
+     for (const HoistAccess& write : writes) {
+-        if (pass_global_read || pass_global_write ||
+-            pass_reads.Overlaps(write.buffer, write.start, write.end) ||
++        const bool image = IsHoistImageKey(write.buffer);
++        if (!image && (pass_global_read || pass_global_write)) {
++            return fallback(HoistDstReadByPass, HoistVerdict::PassGlobal);
++        }
++        if (pass_reads.Overlaps(write.buffer, write.start, write.end) ||
+             pass_writes.Overlaps(write.buffer, write.start, write.end)) {
+-            CountFallback(HoistDstReadByPass);
+-            return false;
++            return fallback(HoistDstReadByPass, HoistVerdict::WriteConflict, image);
+         }
+     }
+     for (const HoistAccess& read : reads) {
+-        if (pass_global_write || pass_writes.Overlaps(read.buffer, read.start, read.end)) {
+-            CountFallback(HoistSrcWrittenByPass);
+-            return false;
++        const bool image = IsHoistImageKey(read.buffer);
++        if (!image && pass_global_write) {
++            return fallback(HoistSrcWrittenByPass, HoistVerdict::PassGlobal);
++        }
++        if (pass_writes.Overlaps(read.buffer, read.start, read.end)) {
++            return fallback(HoistSrcWrittenByPass, HoistVerdict::ReadConflict, image);
+         }
+     }
++    // DS3 port: compute shaders read through sampled images, storage and uniforms: the barriers
++    // in front of a hoisted dispatch make earlier writes visible to all of them.
++    constexpr vk::AccessFlags2 ComputeAccess =
++        CopyAccess | vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite |
++        vk::AccessFlagBits2::eUniformRead;
+     if (!prepass_started) {
+         // Everything before the pass is done with the memory the copies touch.
+         prepass_started = true;
++        prepass_compute = compute;
+         RecordHoisted([barrier = PrepassBarrier(vk::PipelineStageFlagBits2::eAllCommands, AllAccess,
+-                                                CopyStages, CopyAccess)](vk::CommandBuffer cmdbuf) {
++                                                CopyStages, compute ? ComputeAccess : CopyAccess)](
++                          vk::CommandBuffer cmdbuf) {
++            cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
++        });
++    } else if (compute && !prepass_compute) {
++        // DS3 port: the first dispatch after hoisted copies: everything before it (the pass's
++        // predecessors and the copies) is done, for compute reads of every kind.
++        prepass_compute = true;
++        RecordHoisted([barrier = PrepassBarrier(vk::PipelineStageFlagBits2::eAllCommands, AllAccess,
++                                                CopyStages, ComputeAccess)](vk::CommandBuffer cmdbuf) {
+             cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+         });
+     }
+@@ -725,8 +769,10 @@ bool Scheduler::TryHoist(std::span<const HoistAccess> reads, std::span<const Hoi
+         conflict = conflict || prepass_writes.Overlaps(read.buffer, read.start, read.end);
+     }
+     if (conflict) {
++        // DS3 port: with a dispatch in the prepass, for compute reads of every kind too.
+         RecordHoisted([barrier = PrepassBarrier(CopyStages, CopyWrites, CopyStages,
+-                                                CopyAccess)](vk::CommandBuffer cmdbuf) {
++                                                prepass_compute ? ComputeAccess : CopyAccess)](
++                          vk::CommandBuffer cmdbuf) {
+             cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+         });
+         prepass_reads.Clear();
+@@ -738,9 +784,12 @@ bool Scheduler::TryHoist(std::span<const HoistAccess> reads, std::span<const Hoi
+     for (const HoistAccess& write : writes) {
+         prepass_writes.Add(write.buffer, write.start, write.end);
+     }
+-    if (HoistStatsEnabled()) {
++    if (HoistStatsEnabled() && !compute) {
+         hoisted_commands.fetch_add(1, std::memory_order_relaxed);
+     }
++    if (result) {
++        *result = {HoistVerdict::Hoisted, false};
++    }
+     return true;
+ }
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+index 5e13e87..9a45110 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+@@ -972,11 +972,71 @@ public:
+         }
+     }
+ 
++    /// DS3 port: why TryHoist took a command out of the pass or not (dispatch hoisting statistics).
++    enum class HoistVerdict : u8 {
++        Hoisted,
++        Off,             ///< BB_HOIST_COPIES=0, or no render pass open
++        NotDeferred,     ///< recording is not deferred (direct mode)
++        WindowClosed,    ///< a submission, cut or wait closed the pass's window
++        TooManyRanges,   ///< the pass touched too many separate ranges to track
++        PassGlobal,      ///< it writes memory and the pass reached memory by address
++        WriteConflict,   ///< it writes what the pass's draws read or wrote
++        ReadConflict,    ///< it reads what the pass's draws wrote
++    };
++    struct HoistResult {
++        HoistVerdict verdict = HoistVerdict::Off;
++        bool image = false; ///< the conflict was over an image (HoistImageKey)
++    };
++    /// DS3 port: a key in HoistAccess::buffer for an image (texture cache slot `index`) instead of a
++    /// buffer: odd, so it never equals a VideoCore::Buffer's address. Images are never reached by
++    /// address, so the pass's global accesses do not concern them.
++    static const void* HoistImageKey(u32 index) noexcept {
++        return reinterpret_cast<const void*>((uintptr_t(index) << 1) | 1);
++    }
++    static bool IsHoistImageKey(const void* key) noexcept {
++        return (reinterpret_cast<uintptr_t>(key) & 1) != 0;
++    }
++
+     /// Tries to take a command that reads `reads` and writes `writes` out of the pass: true when
+     /// the caller should record it with RecordHoisted()/RecordHoistedData() instead of ending
+     /// the pass. False: nothing was done; the caller ends the pass as before (which closes the
+     /// window, so nothing recorded later can move in front of what is recorded now).
+-    bool TryHoist(std::span<const HoistAccess> reads, std::span<const HoistAccess> writes);
++    /// DS3 port: `compute`: a compute dispatch (Rasterizer::HoistDispatch, DS3_HOIST_DISPATCH): the
++    /// prepass's barriers then also make earlier writes visible to compute shader reads of every
++    /// kind (sampled images, storage, uniforms), and the copy statistics leave it out. `result`:
++    /// why (optional).
++    bool TryHoist(std::span<const HoistAccess> reads, std::span<const HoistAccess> writes,
++                  bool compute = false, HoistResult* result = nullptr);
++
++    /// DS3 port: room for `bytes` of RecordHoistedData() and the command after them in one prepass
++    /// chunk (the data has to live in the chunk of the command using it, as RecordData's).
++    void ReserveHoisted(size_t bytes) {
++        ProducerScope producer{*this, "ReserveHoisted"};
++        if (RecordChunk::Capacity - PrepassChunk().Size() < bytes + 1024) {
++            RetirePrepassChunk();
++        }
++    }
++
++    /// DS3 port: a number that changes whenever a hoist window opens (the rasterizer notes the
++    /// pass's attachments once per window).
++    [[nodiscard]] u64 HoistWindowId() const noexcept {
++        return hoist_window_id;
++    }
++
++    /// DS3 port: whether BeginRendering(state) would begin the render pass just ended again (a pass
++    /// break; not the resumption after a cut).
++    [[nodiscard]] bool WouldRebeginEnded(const RenderState& state) const {
++        return !is_rendering && !resume_rendering && render_state == state;
++    }
++
++    /// DS3 port: render pass statistics (BB_FRAME_STATS prints them every 5 s with the rasterizer's,
++    /// Rasterizer::PrintPassStats): passes begun, of them the pass just ended begun again (a break)
++    /// and passes resumed after a cut of the command stream. The game's scheduler only.
++    static inline std::atomic<u64> passes_begun{0}, passes_rebegun{0}, passes_resumed{0};
++    /// Counted by this scheduler (the game's; the presenter's has its own passes).
++    void CountPasses(bool on) noexcept {
++        count_passes = on;
++    }
+ 
+     /// Records `func(vk::CommandBuffer)` into the prepass (after a successful TryHoist).
+     template <typename Func>
+@@ -1375,6 +1435,11 @@ private:
+     std::unique_ptr<RecordChunk> prepass_chunk;
+     std::vector<std::unique_ptr<RecordChunk>> prepass_full;
+     bool prepass_started = false; ///< the opening barrier is recorded
++    /// DS3 port: a dispatch was hoisted into the prepass: its opening barrier covers compute shader
++    /// reads of every kind, and so do the barriers between conflicting hoisted commands.
++    bool prepass_compute = false;
++    u64 hoist_window_id = 0;   ///< DS3 port: HoistWindowId()
++    bool count_passes = false; ///< DS3 port: CountPasses()
+     HoistRanges pass_reads, pass_writes;       ///< what the draws of the pass read / wrote
+     bool pass_global_read = false, pass_global_write = false;
+     bool pass_overflow = false;                ///< too many ranges: nothing more is hoisted
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 12f5d99..3ec4931 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -613,6 +613,13 @@ if [ "$game_kind" = ds3 ] && [ "${1:-game}" = game ]; then
+         *) echo "Scene: ds3_scene_res=$ds3_scene is not 1280x720 or 960x540: the game's 1920x1080" ;;
+     esac
+ fi
++# DS3 port: render pass cuts for Dark Souls III (Bloodborne keeps its passes; vk_rasterizer.cpp): a draw
++# without effect begins no render pass (DS3_SKIP_EMPTY_PASS), and a dispatch inside a render pass goes in
++# front of the pass when it cannot conflict with it (DS3_HOIST_DISPATCH). bionic-local.sh can set either to 0.
++if [ "$game_kind" = ds3 ]; then
++    export DS3_SKIP_EMPTY_PASS="${DS3_SKIP_EMPTY_PASS:-1}" DS3_HOIST_DISPATCH="${DS3_HOIST_DISPATCH:-1}"
++    echo "Render passes: empty passes skipped $DS3_SKIP_EMPTY_PASS, dispatches hoisted $DS3_HOIST_DISPATCH (DS3_SKIP_EMPTY_PASS, DS3_HOIST_DISPATCH)"
++fi
+ 
+ # The Bionic libraries only: the app's own environment has no library path.
+ LD_LIBRARY_PATH="$bionic/lib"; export LD_LIBRARY_PATH

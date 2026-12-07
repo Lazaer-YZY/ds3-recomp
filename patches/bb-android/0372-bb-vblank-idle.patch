@@ -1,0 +1,218 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Tue, 01 Dec 2026 21:00:00 +0800
+Subject: [PATCH] DS3 port (0372): BB_VBLANK_IDLE=1 (off by default): no vblank tick while nothing reads or waits for vblanks; a queued flip is presented at its slot and the vblank status kept from the clock; the first vblank call ends it; a line a minute
+
+---
+diff --git a/gpu/shadps4/core/libraries/videoout/driver.cpp b/gpu/shadps4/core/libraries/videoout/driver.cpp
+index 636bb01..97f9ae6 100644
+--- a/gpu/shadps4/core/libraries/videoout/driver.cpp
++++ b/gpu/shadps4/core/libraries/videoout/driver.cpp
+@@ -1330,6 +1330,51 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
+     request_cv.notify_one();
+ }
+ 
++namespace {
++/// DS3 port (0372): BB_VBLANK_IDLE=1 (default off), audit #15. The vblank thread ticks at BB_VBLANK_HZ (480 Hz
++/// whenever the frame hooks are on) at any frame cap, to wake vblank waiters and trigger vblank events. A game that
++/// reads or waits for no vblank (DS3 imports sceVideoOutAddFlipEvent, but no vblank event, wait or status call)
++/// needs no tick: with the switch, while nothing has asked for vblanks, the port is open, flips are immediate
++/// (a frame limit, or the uncapped presets) and the game set no flip rate, the thread sleeps until a flip is queued
++/// (at least every frame period, at most 1/60 s apart) and presents it at its slot, as the ticking loop does;
++/// the vblank status is kept from the clock (CatchUpVblank). The first vblank call ends it for good.
++bool VblankIdleOn() {
++    static const bool on = [] {
++        const char* e = std::getenv("BB_VBLANK_IDLE");
++        return e && e[0] == '1' && e[1] == 0;
++    }();
++    return on;
++}
++} // namespace
++
++void VideoOutDriver::NoteVblankConsumer(const char* what) {
++    if (!VblankIdleOn() || vblank_consumer.load(std::memory_order_relaxed) != nullptr) {
++        return;
++    }
++    const char* none = nullptr;
++    if (!vblank_consumer.compare_exchange_strong(none, what, std::memory_order_acq_rel)) {
++        return;
++    }
++    // The present thread checks the flag under `mutex` before it sleeps: after this lock it sleeps or has seen it.
++    { std::scoped_lock lk{mutex}; }
++    request_cv.notify_all();
++}
++
++void VideoOutDriver::CatchUpVblank(VideoOutPort* port) {
++    if (!vblank_lazy || vblank_tick.count() <= 0) {
++        return;
++    }
++    const auto now = std::chrono::steady_clock::now();
++    const auto ticks = (now - vblank_base) / vblank_tick;
++    if (ticks <= 0) {
++        return;
++    }
++    port->vblank_status.count += u64(ticks);
++    vblank_base += vblank_tick * ticks;
++    port->vblank_status.process_time = Libraries::Kernel::sceKernelGetProcessTime();
++    port->vblank_status.tsc = Libraries::Kernel::sceKernelReadTsc();
++}
++
+ void VideoOutDriver::PresentThread(std::stop_token token) {
+     const std::chrono::nanoseconds vblank_period(1000000000 /
+                                                  EmulatorSettings.GetVblankFrequency());
+@@ -1375,7 +1420,85 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
+     // next vblank tick.
+     const bool immediate_flips = frame_limit != 0 || EmulatorSettings.IsUncappedVblank();
+ 
++    // DS3 port (0372): BB_VBLANK_IDLE (see VblankIdleOn). Wakes at least this often while idle.
++    const bool vblank_idle = VblankIdleOn();
++    const auto idle_wait = std::max<std::chrono::nanoseconds>(frame_period, std::chrono::nanoseconds(16666667));
++    vblank_tick = vblank_period;
++    u64 idle_flips = 0, idle_timeouts = 0;
++    auto idle_log = std::chrono::steady_clock::now() + std::chrono::seconds(60);
++    bool idle_said = false;
++    if (vblank_idle) {
++        std::printf("VideoOut: vblank idle on (BB_VBLANK_IDLE=1): no %u Hz tick while nothing reads or waits for "
++                    "vblanks; a queued flip is presented at its slot, the thread wakes at least every %.1f ms; a "
++                    "line a minute\n",
++                    EmulatorSettings.GetVblankFrequency(), idle_wait.count() / 1e6);
++    }
++    // DS3 port (0372): true when this pass may sleep until a flip instead of ticking (vo_mutex taken here).
++    const auto idle_now = [&]() -> bool {
++        const char* consumer = vblank_consumer.load(std::memory_order_acquire);
++        bool idle = vblank_idle && !consumer && immediate_flips && main_port.flip_rate == 0 &&
++                    main_port.is_open && !DebugState.IsGuestThreadsPaused() && !ImGui::Core::MustKeepDrawing();
++        std::scoped_lock lock{main_port.vo_mutex};
++        idle = idle && main_port.vblank_events.empty() && main_port.vblank_waiters == 0;
++        if (idle && !vblank_lazy) {
++            vblank_lazy = true;
++            vblank_base = std::chrono::steady_clock::now();
++        } else if (!idle && vblank_lazy) {
++            CatchUpVblank(&main_port);
++            vblank_lazy = false;
++            if (consumer && !idle_said) {
++                idle_said = true;
++                std::printf("VideoOut: vblank idle off from now on (BB_VBLANK_IDLE): the game called %s; vblank "
++                            "%u Hz\n",
++                            consumer, EmulatorSettings.GetVblankFrequency());
++            }
++        }
++        return idle;
++    };
++
+     while (!token.stop_requested()) {
++        if (vblank_idle && idle_now()) {
++            // DS3 port (0372): sleep until a flip is queued (or a vblank consumer appears), then present it at its
++            // slot, as the ticking loop's inner wait does.
++            bool have = false;
++            {
++                std::unique_lock lk{mutex};
++                request_cv.wait_until(lk, std::chrono::steady_clock::now() + idle_wait, [&] {
++                    return !requests.empty() || vblank_consumer.load(std::memory_order_relaxed) != nullptr;
++                });
++                have = !requests.empty();
++            }
++            if (have) {
++                if (std::chrono::steady_clock::now() < next_flip) {
++                    std::this_thread::sleep_until(next_flip);
++                }
++                const auto now = std::chrono::steady_clock::now();
++                const auto request = receive_request();
++                if (request) {
++                    next_flip = next_slot(next_flip, now);
++                    Flip(request);
++                    FRAME_END;
++                    ++idle_flips;
++                }
++            } else {
++                ++idle_timeouts;
++            }
++            {
++                std::scoped_lock lock{main_port.vo_mutex};
++                CatchUpVblank(&main_port);
++            }
++            BbWakeOne::Tick();
++            if (std::chrono::steady_clock::now() >= idle_log) {
++                idle_log = std::chrono::steady_clock::now() + std::chrono::seconds(60);
++                std::printf("VideoOut (BB_VBLANK_IDLE): %llu wakes in 60 s (%llu flips, %llu with none queued) "
++                            "instead of %u vblank ticks a second; vblank count from the clock\n",
++                            (unsigned long long)(idle_flips + idle_timeouts), (unsigned long long)idle_flips,
++                            (unsigned long long)idle_timeouts, EmulatorSettings.GetVblankFrequency());
++                std::fflush(stdout);
++                idle_flips = idle_timeouts = 0;
++            }
++            continue;
++        }
+         timer.Start();
+         const auto tick_deadline = std::chrono::steady_clock::now() + vblank_period;
+ 
+diff --git a/gpu/shadps4/core/libraries/videoout/driver.h b/gpu/shadps4/core/libraries/videoout/driver.h
+index 6ea9d14..672b954 100644
+--- a/gpu/shadps4/core/libraries/videoout/driver.h
++++ b/gpu/shadps4/core/libraries/videoout/driver.h
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <chrono>
+ #include <deque>
+ #include <functional>
+ 
+@@ -101,6 +102,13 @@ public:
+ 
+     bool SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop = false);
+ 
++    /// DS3 port (0372) BB_VBLANK_IDLE: a guest call reads or waits for vblanks (`what`): the vblank thread ticks
++    /// again from now on. Call without vo_mutex held.
++    void NoteVblankConsumer(const char* what);
++    /// DS3 port (0372): vo_mutex held. While the vblank thread does not tick, brings the vblank status (count,
++    /// process time, TSC) up to now, as the ticks would have.
++    void CatchUpVblank(VideoOutPort* port);
++
+ private:
+     struct Request {
+         Vulkan::Frame* frame;
+@@ -136,6 +144,11 @@ private:
+ 
+     std::mutex mutex;
+     std::condition_variable request_cv; ///< bbport: a flip was queued (immediate flips)
++    /// DS3 port (0372) BB_VBLANK_IDLE: the first guest call that reads or waits for vblanks (null: none yet).
++    std::atomic<const char*> vblank_consumer{nullptr};
++    bool vblank_lazy = false;                         ///< under vo_mutex: no ticks, status from the clock
++    std::chrono::steady_clock::time_point vblank_base; ///< under vo_mutex: the time of the status's count
++    std::chrono::nanoseconds vblank_tick{0};          ///< the vblank period the status counts in
+     VideoOutPort main_port{};
+     std::jthread present_thread;
+     std::queue<Request> requests;
+diff --git a/gpu/shadps4/core/libraries/videoout/video_out.cpp b/gpu/shadps4/core/libraries/videoout/video_out.cpp
+index c97228e..cffa456 100644
+--- a/gpu/shadps4/core/libraries/videoout/video_out.cpp
++++ b/gpu/shadps4/core/libraries/videoout/video_out.cpp
+@@ -107,6 +107,7 @@ s32 PS4_SYSV_ABI sceVideoOutAddVblankEvent(Kernel::OrbisKernelEqueue eq, s32 han
+     event.event.fflags = 0;
+     event.event.data = 0;
+     event.data = port;
++    driver->NoteVblankConsumer("sceVideoOutAddVblankEvent"); // DS3 port (0372)
+     equeue->AddEvent(event);
+ 
+     port->vblank_events.push_back(eq);
+@@ -297,7 +298,9 @@ s32 PS4_SYSV_ABI sceVideoOutGetVblankStatus(int handle, SceVideoOutVblankStatus*
+         return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
+     }
+ 
++    driver->NoteVblankConsumer("sceVideoOutGetVblankStatus"); // DS3 port (0372)
+     std::unique_lock lock{port->vo_mutex};
++    driver->CatchUpVblank(port); // DS3 port (0372): BB_VBLANK_IDLE, the count from the clock until ticks resume
+     *status = port->vblank_status;
+     return ORBIS_OK;
+ }
+@@ -411,7 +414,9 @@ s32 PS4_SYSV_ABI sceVideoOutWaitVblank(s32 handle) {
+         return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
+     }
+ 
++    driver->NoteVblankConsumer("sceVideoOutWaitVblank"); // DS3 port (0372)
+     std::unique_lock lock{port->vo_mutex};
++    driver->CatchUpVblank(port); // DS3 port (0372)
+     const auto prev_counter = port->vblank_status.count;
+     ++port->vblank_waiters; // DS3 port (0368): BB_WAKE_ONE skips the vblank wake with no waiter
+     port->vblank_cv.wait(lock, [&]() { return prev_counter != port->vblank_status.count; });

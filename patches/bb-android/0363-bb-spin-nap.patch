@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Tue, 01 Dec 2026 08:59:57 +0800
+Subject: [PATCH] DS3 port (0363): BB_SPIN_NAP=1 (off by default): long waits in the guest spin barrier (+0x2133070) sleep 20 -> 200 us a hit instead of spinning; GuestHook form; a line a minute
+
+---
+diff --git a/src/probe.c b/src/probe.c
+index 837dafc..71ce850 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -1682,7 +1682,91 @@ static uint32_t ds3_spin_hook(void *context, GuestRegsEx *regs) {
+     }
+     return GUEST_HOOK_CONTINUE;
+ }
++/* DS3 port (0363): BB_SPIN_NAP=1 (default off). The same two barrier sites, but a long wait sleeps instead of
++ * spinning: sched_yield frees no core when the waiter's core has nothing else queued (the q80 logs: ~10k yields a
++ * second without effect; docs/analysis/spin_wait_census_2026-12-01.md section 2.3). Per thread: a hit more than
++ * 100 us after the thread's previous hit starts a new barrier wait (a streak); the first 50 us of a streak spin as
++ * compiled (a normal barrier is short); after that each hit sleeps (clock_nanosleep, CLOCK_MONOTONIC, absolute)
++ * for 20 us, doubling up to 200 us, until the streak ends. The instruction then runs as compiled and reads the
++ * shared word again: the guest sees only later returns, and no wake-up can be lost (nobody wakes the barrier: the
++ * workers write the count). The hook is the GuestHook form (general registers only): no ymm copy per hit, unlike
++ * 0242's GuestHookEx. A line a minute (thread "bb:SpinNapLog") counts the naps. */
++static __thread uint64_t ds3_nap_last_ns, ds3_nap_streak_ns;
++static __thread uint32_t ds3_nap_us;
++static __thread int ds3_nap_napping;
++static uint64_t ds3_nap_hits, ds3_nap_count, ds3_nap_ns, ds3_nap_streaks, ds3_nap_long, ds3_nap_max_us;
++static uint64_t ds3_nap_mono_ns(void) {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
++}
++static void ds3_spin_nap_hook(GuestRegs *regs) {
++    (void)regs; /* rip stays the site: the instruction runs as compiled */
++    __atomic_fetch_add(&ds3_nap_hits, 1, __ATOMIC_RELAXED);
++    const uint64_t now = ds3_nap_mono_ns();
++    if (now - ds3_nap_last_ns > 100000u) { /* a new barrier wait */
++        ds3_nap_streak_ns = now;
++        ds3_nap_us = 20;
++        ds3_nap_napping = 0;
++        __atomic_fetch_add(&ds3_nap_streaks, 1, __ATOMIC_RELAXED);
++    }
++    ds3_nap_last_ns = now;
++    if (now - ds3_nap_streak_ns < 50000u) return;
++    if (!ds3_nap_napping) { ds3_nap_napping = 1; __atomic_fetch_add(&ds3_nap_long, 1, __ATOMIC_RELAXED); }
++    const uint64_t wake = now + (uint64_t)ds3_nap_us * 1000u;
++    const struct timespec until = {.tv_sec = (time_t)(wake / 1000000000u), .tv_nsec = (long)(wake % 1000000000u)};
++    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, NULL) == EINTR) {}
++    const uint64_t after = ds3_nap_mono_ns();
++    ds3_nap_last_ns = after; /* the nap itself does not end the streak */
++    if (ds3_nap_us < 200) ds3_nap_us = ds3_nap_us * 2 > 200 ? 200 : ds3_nap_us * 2;
++    __atomic_fetch_add(&ds3_nap_count, 1, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&ds3_nap_ns, after - now, __ATOMIC_RELAXED);
++    const uint64_t streak_us = (after - ds3_nap_streak_ns) / 1000u;
++    if (streak_us > __atomic_load_n(&ds3_nap_max_us, __ATOMIC_RELAXED)) __atomic_store_n(&ds3_nap_max_us, streak_us, __ATOMIC_RELAXED);
++}
++static void *ds3_spin_nap_log(void *unused) {
++    (void)unused;
++    pthread_setname_np(pthread_self(), "bb:SpinNapLog");
++    uint64_t last = ds3_nap_mono_ns();
++    for (;;) {
++        const struct timespec minute = {60, 0};
++        nanosleep(&minute, NULL);
++        const uint64_t now = ds3_nap_mono_ns();
++        const double s = (double)(now - last) / 1e9;
++        last = now;
++        const uint64_t hits = __atomic_exchange_n(&ds3_nap_hits, 0, __ATOMIC_RELAXED);
++        const uint64_t naps = __atomic_exchange_n(&ds3_nap_count, 0, __ATOMIC_RELAXED);
++        const uint64_t ns = __atomic_exchange_n(&ds3_nap_ns, 0, __ATOMIC_RELAXED);
++        const uint64_t streaks = __atomic_exchange_n(&ds3_nap_streaks, 0, __ATOMIC_RELAXED);
++        const uint64_t longs = __atomic_exchange_n(&ds3_nap_long, 0, __ATOMIC_RELAXED);
++        const uint64_t max_us = __atomic_exchange_n(&ds3_nap_max_us, 0, __ATOMIC_RELAXED);
++        printf("CPU: spin nap (BB_SPIN_NAP): %" PRIu64 " naps in %.0f s (%.1f/s), %.1f ms/s napped; %" PRIu64
++               " barrier waits (%.1f/s), %" PRIu64 " of them over 50 us; %" PRIu64 " hook hits (%.0f/s); longest napped wait %.2f ms\n",
++               naps, s, naps / s, ns / (s * 1e6), streaks, streaks / s, longs, hits, hits / s, max_us / 1e3);
++        fflush(stdout);
++    }
++    return NULL;
++}
++static void ds3_spin_nap(uint64_t image_size) {
++    if (getenv("BB_SPIN_YIELD")) printf("CPU: BB_SPIN_NAP=1 is set: BB_SPIN_YIELD is ignored\n");
++    int set = 0;
++    for (size_t i = 0; i < sizeof(ds3_spin_sites) / sizeof(*ds3_spin_sites); ++i) {
++        const uint32_t at = ds3_spin_sites[i].at;
++        if (image_size < (uint64_t)at + ds3_spin_sites[i].code_len || memcmp(image + at, ds3_spin_sites[i].code, ds3_spin_sites[i].code_len))
++            printf("CPU: BB_SPIN_NAP=1: the barrier's %s at +%#x is not the expected code (another build of the game?): not hooked\n", ds3_spin_sites[i].what, at);
++        else if (guest_cpu_hook((uintptr_t)image + at, ds3_spin_sites[i].len, ds3_spin_nap_hook)) ++set;
++        else printf("CPU: BB_SPIN_NAP=1: no native hook slot at +%#x (the library was built without data/ds3_patches/hooks-ds3-spin.txt): not hooked\n", at);
++    }
++    printf("CPU: spin barrier nap %s (BB_SPIN_NAP=1: a barrier wait at +0x2133070 longer than 50 us sleeps 20 -> 200 us a "
++           "hit instead of spinning; %d of 2 sites hooked)\n", set ? "on" : "off", set);
++    if (set) {
++        pthread_t thread;
++        if (!pthread_create(&thread, NULL, ds3_spin_nap_log, NULL)) pthread_detach(thread);
++    }
++}
+ static void ds3_spin_yield(uint64_t image_size) {
++    const char *nap = getenv("BB_SPIN_NAP"); /* DS3 port (0363) */
++    if (nap && !strcmp(nap, "1")) { ds3_spin_nap(image_size); return; }
+     const char *env = getenv("BB_SPIN_YIELD");
+     if (!env || strcmp(env, "1")) return;
+     const char *every = getenv("BB_SPIN_YIELD_EVERY");
+-- 
+2.43.0

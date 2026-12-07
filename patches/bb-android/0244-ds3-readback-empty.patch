@@ -1,0 +1,67 @@
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index 517e117..b2c191c 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -346,6 +346,28 @@ bool MappedReadbacks() {
+     }();
+     return enabled;
+ }
++// DS3 port (0244): DS3_READBACK_EMPTY=1 - a readback whose window holds no GPU-written bytes
++// clears the window's GPU-modified mark, as a download that found bytes does after writing them
++// back (the end of DownloadMemory). The empty return skipped that, so a page could keep the mark
++// with nothing behind it: in DS3's play the page at 0x106b900000 (below the 1080p display
++// buffer; the copy shader writes there during loads) did, it stayed out of the hot pages and was
++// protected again by every arena upload, and each guest write there (GXRenderThread, ~35 a second
++// in the Thor's first-area walk) faulted, handed an empty readback to the GPU command thread and
++// waited ~2.5 ms for its turn: 400-815 ms per 5 s. The bytes a binding writes are noted in
++// gpu_modified_ranges when it is bound, on the GPU command thread, which also runs the readback,
++// so an empty window has no GPU write in flight either. Default off.
++bool EmptyReadbackClears() {
++    static const bool enabled = [] {
++        const char* env = std::getenv("DS3_READBACK_EMPTY");
++        const bool on = env && env[0] == '1';
++        std::printf("Empty readbacks: %s (DS3_READBACK_EMPTY=1: a readback that finds no "
++                    "GPU-written bytes clears its window's GPU-modified mark)\n",
++                    on ? "on" : "off");
++        return on;
++    }();
++    return enabled;
++}
++std::atomic<u64> empty_readbacks{0}, empty_readbacks_cleared{0}, full_readbacks{0};
+ std::atomic<u64> mapped_readbacks{0}, mapped_readback_bytes{0}, mapped_readback_refused{0},
+     mapped_readback_waited{0};
+ std::mutex twins_mutex;
+@@ -1309,9 +1331,33 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
+         };
+         gpu_modified_ranges.TakeInRange(address, size, add_download);
+     });
++    // DS3 port (0244): readbacks with and without bytes, every 300 frames (also with the switch off).
++    const auto report_empty = [] {
++        if (!BbStats::enabled) {
++            return;
++        }
++        static std::atomic<u32> report_frame{0};
++        const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
++        u32 last = report_frame.load(std::memory_order_relaxed);
++        if (frame - last >= 300 && report_frame.compare_exchange_strong(last, frame)) {
++            std::printf("Empty readbacks (300 frames): %llu found no GPU-written bytes, %llu of them "
++                        "cleared the mark (DS3_READBACK_EMPTY); %llu downloaded bytes\n",
++                        (unsigned long long)empty_readbacks.exchange(0),
++                        (unsigned long long)empty_readbacks_cleared.exchange(0),
++                        (unsigned long long)full_readbacks.exchange(0));
++        }
++    };
+     if (total_size_bytes == 0) {
++        empty_readbacks.fetch_add(1, std::memory_order_relaxed);
++        if (EmptyReadbackClears()) {
++            memory_tracker->UnmarkRegionAsGpuModified(device_addr, size);
++            empty_readbacks_cleared.fetch_add(1, std::memory_order_relaxed);
++        }
++        report_empty();
+         return;
+     }
++    full_readbacks.fetch_add(1, std::memory_order_relaxed);
++    report_empty();
+     const auto write_range = [&](VAddr guest, const u8* src, u64 bytes) {
+         BbFreeCheck::Check(guest, bytes, src, BbFreeCheck::BufferDownload);
+         memory->TryWriteBacking(std::bit_cast<u8*>(guest), src, bytes);

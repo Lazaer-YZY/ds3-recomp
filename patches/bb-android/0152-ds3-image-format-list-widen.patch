@@ -1,0 +1,204 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 4f5eb85..b47c08e 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -5044,6 +5044,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+         signature = MakeBeginSignature(pipeline);
+         const auto& regs = Regs();
+         bool usable = begin_memo.valid && scheduler.IsRenderingWith(begin_memo.state) &&
++                      begin_memo.scene_generation == scene_targets->Generation() &&
+                       !regs.depth_render_control.depth_clear_enable &&
+                       !regs.depth_render_control.stencil_clear_enable &&
+                       signature == begin_memo.signature;
+@@ -5077,7 +5078,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+         if (!clears) {
+             // Recomputed after the full path: it may have started the scene (scene_started).
+             begin_memo = {true, MakeBeginSignature(pipeline), state, push_data.scene_size,
+-                          target_scale, ui_placement};
++                          target_scale, ui_placement, scene_targets->Generation()};
+         }
+     }
+     return state;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 4d48512..44c3997 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -338,6 +338,7 @@ private:
+         u32 scene_size = 0;
+         std::array<float, 2> target_scale{};
+         UiPlacement ui_placement;
++        u64 scene_generation = 0; ///< SceneTargets::Generation of the proxy views in `state`
+     } begin_memo;
+     u64 begin_memo_hits = 0, begin_memo_misses = 0;
+     void Resolve();
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp
+index a53796c..cabdb0f 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp
+@@ -490,6 +490,72 @@ SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level, bool cl
+     if (!entry->state.valid) Fill(*entry, original, cleared);
+     return *entry;
+ }
++void SceneTargets::WidenFor(Entry& e, const VideoCore::Image& original, vk::Format view_format) {
++    if (original.info.props.is_depth || VideoCore::ViewFormatListed(e.image, view_format)) {
++        return;
++    }
++    scheduler.EndRendering();
++    // The list with this format too; a full list means any format (no list, as without the
++    // switch).
++    auto formats = e.image.view_formats;
++    if (formats.size() < formats.capacity()) {
++        formats.push_back(view_format);
++    } else {
++        formats.clear();
++    }
++    auto ci = e.image.image_ci;
++    ci.pNext = nullptr;
++    VideoCore::UniqueImage wide(instance.GetDevice(), instance.GetAllocator());
++    wide.Create(ci, formats);
++    const bool copy = e.layout != vk::ImageLayout::eUndefined;
++    if (copy) {
++        Transition(e, vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eTransferSrcOptimal,
++                   vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
++    }
++    const vk::Image src = e.image;
++    const vk::Image dst = wide;
++    const vk::Extent3D extent = ci.extent;
++    scheduler.Record([src, dst, extent, copy](vk::CommandBuffer cmd) {
++        const vk::ImageMemoryBarrier2 barrier{
++            .srcStageMask = vk::PipelineStageFlagBits2::eNone,
++            .srcAccessMask = vk::AccessFlagBits2::eNone,
++            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
++            .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
++            .oldLayout = vk::ImageLayout::eUndefined,
++            .newLayout = vk::ImageLayout::eTransferDstOptimal,
++            .image = dst,
++            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
++        };
++        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
++        if (copy) {
++            const vk::ImageCopy region{
++                .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
++                .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
++                .extent = extent,
++            };
++            cmd.copyImage(src, vk::ImageLayout::eTransferSrcOptimal, dst,
++                          vk::ImageLayout::eTransferDstOptimal, region);
++        }
++    });
++    static u32 told = 0;
++    if (told++ < 32) {
++        std::printf("Image format list: the %ux%u %s scene proxy is made again to list %s too "
++                    "(%zu formats)\n",
++                    extent.width, extent.height, vk::to_string(ci.format).c_str(),
++                    vk::to_string(view_format).c_str(), formats.size());
++    }
++    // Command buffers recorded so far may still use the old image and its views.
++    struct Old {
++        VideoCore::UniqueImage image;
++        std::vector<std::pair<VideoCore::ImageViewInfo, vk::UniqueImageView>> views;
++    };
++    auto holder = std::make_shared<Old>(Old{std::move(e.image), std::move(e.views)});
++    scheduler.DeferOperation([holder] {});
++    e.image = std::move(wide);
++    e.views.clear();
++    e.layout = vk::ImageLayout::eTransferDstOptimal;
++    ++generation; // views of the old image may be memoized (texture sets, the begin memo)
++}
+ vk::ImageView SceneTargets::View(Entry& e, const VideoCore::Image& original,
+                                  const VideoCore::ImageViewInfo& info) {
+     for (const auto& [key,view] : e.views) if (key == info) return *view;
+@@ -511,6 +577,7 @@ SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
+                                                const VideoCore::ImageViewInfo& info, bool cleared) {
+     auto& original = *lookup(id, 0);
+     auto& e = Get(id, info.range.base.level, cleared);
++    WidenFor(e, original, info.format);
+     const bool depth = original.info.props.is_depth;
+     const auto layout = depth ? vk::ImageLayout::eDepthStencilAttachmentOptimal
+                               : vk::ImageLayout::eColorAttachmentOptimal;
+@@ -553,6 +620,7 @@ std::optional<SceneTargets::Target> SceneTargets::SampleProxy(
+         return std::nullopt;
+     }
+     auto& e = *entries.find(Key(image.image_uid, level))->second;
++    WidenFor(e, image, info.format);
+     const auto layout = PrepareSample(image, level);
+     return Target{e.image, View(e, image, info), layout, e.image.image_ci.usage};
+ }
+@@ -578,6 +646,7 @@ std::optional<SceneTargets::Target> SceneTargets::FetchProxy(const VideoCore::Im
+         e.image.image_ci.extent.height != expected.height) {
+         return std::nullopt;
+     }
++    WidenFor(e, image, info.format);
+     const auto layout = PrepareSample(image, 0);
+     ++counts.fetches;
+     return Target{e.image, View(e, image, info), layout, e.image.image_ci.usage};
+@@ -587,6 +656,7 @@ SceneTargets::Target SceneTargets::Read(VideoCore::ImageId id,
+                                        vk::PipelineStageFlags2 stages, vk::AccessFlags2 access) {
+     auto& original = *lookup(id, 0);
+     auto& e = Get(id);
++    WidenFor(e, original, info.format);
+     Transition(e, original.aspect_mask, vk::ImageLayout::eGeneral, stages, access);
+     return {e.image, View(e, original, info), e.layout, e.image.image_ci.usage};
+ }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.h b/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.h
+index 75f8c56..dab9921 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.h
+@@ -100,6 +100,11 @@ private:
+     /// A proxy that is not current takes the native content, unless `cleared` (DS3 port).
+     void Fill(Entry&, VideoCore::Image&, bool cleared);
+     vk::ImageView View(Entry&, const VideoCore::Image&, const VideoCore::ImageViewInfo&);
++    /// DS3 port (BB_IMAGE_FORMAT_LIST): the game reuses a target's memory under another data
++    /// format (an A2B10G10R10 view of an RGBA8 target). A proxy asked for a view outside its
++    /// format list is made again with that format in the list, keeping its content. Call it
++    /// before anything takes the proxy's image handle.
++    void WidenFor(Entry&, const VideoCore::Image&, vk::Format view_format);
+     void Copy(Entry&, VideoCore::Image&, bool to_native);
+     // Depth/stencil formats without blit support (D32S8 on RADV) are resampled by a
+     // fullscreen draw writing gl_FragDepth and, with stencil export, the stencil value.
+diff --git a/gpu/shadps4/video_core/texture_cache/image.cpp b/gpu/shadps4/video_core/texture_cache/image.cpp
+index 410e052..b850341 100644
+--- a/gpu/shadps4/video_core/texture_cache/image.cpp
++++ b/gpu/shadps4/video_core/texture_cache/image.cpp
+@@ -299,6 +299,26 @@ vk::Format ListedViewFormat(const UniqueImage& image, vk::Format view_format,
+     return listed;
+ }
+ 
++bool ViewFormatListed(const UniqueImage& image, vk::Format view_format) {
++    const auto& list = image.view_formats;
++    if (list.empty() || std::ranges::find(list, view_format) != list.end()) {
++        return true;
++    }
++    const auto listed = [&](vk::Format format) {
++        return std::ranges::find(list, format) != list.end();
++    };
++    switch (view_format) {
++    case vk::Format::eB8G8R8A8Unorm:
++        return listed(vk::Format::eR8G8B8A8Unorm);
++    case vk::Format::eB8G8R8A8Srgb:
++        return listed(vk::Format::eR8G8B8A8Srgb);
++    case vk::Format::eA2R10G10B10UnormPack32:
++        return listed(vk::Format::eA2B10G10R10UnormPack32);
++    default:
++        return false;
++    }
++}
++
+ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
+              Common::SlotVector<ImageView>& slot_image_views_, const ImageInfo& info_)
+     : guest_begin{info_.guest_address}, guest_end{info_.guest_address + info_.guest_size},
+diff --git a/gpu/shadps4/video_core/texture_cache/image.h b/gpu/shadps4/video_core/texture_cache/image.h
+index 85d353b..46f0a5d 100644
+--- a/gpu/shadps4/video_core/texture_cache/image.h
++++ b/gpu/shadps4/video_core/texture_cache/image.h
+@@ -107,6 +107,10 @@ void NoteViewFormat(const UniqueImage& image, vk::Format view_format);
+ vk::Format ListedViewFormat(const UniqueImage& image, vk::Format view_format,
+                             vk::ComponentMapping& mapping);
+ 
++/// bbport: whether a view of `image` in `view_format` is covered by its list (no list, a listed
++/// format, or the BGRA order of one, which ListedViewFormat exchanges).
++bool ViewFormatListed(const UniqueImage& image, vk::Format view_format);
++
+ struct Image {
+     explicit Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime,
+                    Common::SlotVector<ImageView>& slot_image_views, const ImageInfo& info);

@@ -1,0 +1,85 @@
+diff --git a/src/runtime_hud.c b/src/runtime_hud.c
+index 5fa715d..7c8b591 100755
+--- a/src/runtime_hud.c
++++ b/src/runtime_hud.c
+@@ -4,8 +4,13 @@
+  * module +0x18, every link checked the same way) and watches three regions of the game's heap:
+  *   D  the data module (SprjChrDataModule), 0x200 bytes: HP +0xd8 and FP +0xe4 are known, stamina is expected near;
+  *   P  the PlayerIns object, 0x2000 bytes: equipment state, the lock-on target, the module pointers;
+- *   G  the PlayerGameData candidate, the object at PlayerIns +0x18d0 (the PC's +0x1fa0 less the 0x6d0 by which the
+- *      module bag moved), 0x1000 bytes, when it has a vtable in the image's read-only data: souls, level, covenant.
++ *   G  the PlayerGameData candidate, the object at PlayerIns +0x18c8 (0274; DS3_HUD_PROBE_GAMEDATA=<hex offset> sets
++ *      another), 0x1000 bytes, when it has a vtable in the image's read-only data: equipment, souls, level, covenant.
++ *      Round 1 (0273) guessed +0x18d0, which is empty; +0x18c8 holds an object of its own heap region, and none of
++ *      the equipment swaps changed a word of PlayerIns, so the equipment state is elsewhere: this candidate.
++ * Also (0274), once per player object: the head of the SoloParamRepository singleton (its instance at the .bss slot
++ * +0x4ae5258, which 18 of its FD4Singleton assert sites load) as a snapshot, with the objects it points to, for
++ * the param lookups (item -> icon id) of build step 6.
+  * Method (the skill's "one thing changed"): for the first 15 s after the player is found nobody touches the pad
+  * (the probe route starts with an idle) and every 32-bit word that changes then is muted (timers, animation). After
+  * that, every 200 ms each word is compared with its last value; changes are merged per word over one second and
+@@ -39,7 +44,7 @@ void runtime_memory_read_backing(uintptr_t address, void *data, uint64_t size);
+ 
+ enum {
+     WorldChrManSlot = 0x4ac8b50, PlayerAt = 0x80, ModulesAt = 0x18c0, DataAt = 0x18, OwnerAt = 0x8,
+-    GameDataGuessAt = 0x18d0,
++    SoloParamSlot = 0x4ae5258, SoloParamBytes = 0x400,
+     RoStart = 0x4740000, RoEnd = 0x49b8000,
+     TickMs = 200, IdleMs = 500, FlushMs = 1000, BaselineMs = 15000, SnapshotMs = 60000, LinesPerFlush = 80,
+     NREG = 3, MaxWords = 0x2000 / 4
+@@ -54,6 +59,7 @@ static const struct { uint32_t at; uint8_t len; uint8_t code[17]; } hud_sites[]
+ static unsigned char *hud_image;
+ static uint64_t hud_size;
+ static int hud_pipe[2] = {-1, -1};
++static uint32_t GameDataGuessAt = 0x18c8;
+ 
+ static uint64_t ms_now(clockid_t id) {
+     struct timespec t;
+@@ -188,6 +194,30 @@ static void list_bag(uint64_t bag) {
+     }
+ }
+ 
++static void dump_solo_param(double t) {
++    uint64_t inst = 0;
++    static unsigned char b[SoloParamBytes];
++    if (!static_read(SoloParamSlot, &inst, 8) || !inst) { printf("HUD probe: SoloParamRepository: no instance\n"); return; }
++    if (!heap_read(inst, b, sizeof(b))) { printf("HUD probe: SoloParamRepository %#" PRIx64 " not readable\n", inst); return; }
++    printf("HUD probe: snapshot t %.3f S at %#" PRIx64 " (%#x bytes; SoloParamRepository, vtable +%#" PRIx64 ")\n", t,
++           inst, SoloParamBytes, object_vt(inst));
++    for (uint32_t o = 0; o < SoloParamBytes; o += 32) {
++        char hex[100];
++        int k = 0;
++        for (uint32_t j = 0; j < 32; ++j) k += snprintf(hex + k, sizeof(hex) - (size_t)k, "%02x", b[o + j]);
++        printf("HUD probe: S+%04x %s\n", o, hex);
++    }
++    for (uint32_t o = 0; o + 8 <= SoloParamBytes; o += 8) {
++        uint64_t p, head[8];
++        memcpy(&p, b + o, 8);
++        const uint64_t vt = object_vt(p);
++        if (vt && heap_read(p, head, sizeof(head)))
++            printf("HUD probe: pointer S+%#x -> %#" PRIx64 " (vtable +%#" PRIx64 "): %016" PRIx64 " %016" PRIx64 " %016"
++                   PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 "\n", o, p, vt, head[1], head[2],
++                   head[3], head[4], head[5], head[6], head[7]);
++    }
++}
++
+ static void *hud_probe_thread(void *arg) {
+     (void)arg;
+     cpu_set_t little;
+@@ -222,6 +252,7 @@ static void *hud_probe_thread(void *arg) {
+             found_at = t;
+             for (int k = 0; k < NREG; ++k) regions[k].valid = 0;
+             list_bag(c.modules);
++            dump_solo_param(tb);
+             fflush(stdout);
+         }
+         int lines = 0;
+@@ -305,6 +336,8 @@ void runtime_hud_start(unsigned char *image, uint64_t size) {
+     }
+     hud_image = image;
+     hud_size = size;
++    const char *g = getenv("DS3_HUD_PROBE_GAMEDATA");
++    if (g && *g) GameDataGuessAt = (uint32_t)strtoul(g, NULL, 16) & ~7u;
+     printf("HUD probe: on (DS3_HUD_PROBE=1, logging only): D data module 0x200, P PlayerIns 0x2000, G [P+%#x] 0x1000;"
+            " %d-ms ticks, changes merged per second; baseline 15 s\n", GameDataGuessAt, TickMs);
+     fflush(stdout);

@@ -1,0 +1,1217 @@
+From 344d09705081674aeddbad94e8232ac922849dc4 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Wed, 2 Dec 2026 18:05:07 +0800
+Subject: [PATCH] DS3 port (0414): DS3_COPY_DEST_IMAGE=1|2, image-less copy
+ destinations served by a private shadow image (off by default)
+
+Lever #12 / item 7, after Fable's design review (docs/analysis/fable_copy_dest_design.md, verdict go). A copy by
+cs 12b159b3 of one GPU-written image's whole memory into memory where no image is (TextureCache::Ds3CopyImageOver:
+NoDestination; at the vista RGBA8 720p and RGBA16F 640x360 once a frame, q171t) is taken from the source image into
+a private shadow image (TextureCache::Ds3ShadowCopy: never registered, its own profiler label "copy to a shadow (in
+place of the copy shader)"). =1: the destination is marked GPU-written exactly as the dispatch's own written binding
+marks it (BufferCache::ObtainBuffer with is_written), the dispatch is left out, and the shadow is tiled into the
+range's VRAM copy ("copy-dest shadow tiled into memory") by BufferCache::Ds3Materialise, called first in every
+buffer-cache entry point before the range is served: ObtainBuffer (every binding class, vertex, index, indirect,
+DMA, the copy-shader HLE), ObtainBufferForImage, ObtainSnapshot, CommandWriteTarget/Mirror, ReadMemory's flush,
+DownloadMemory, Ds3ReadBackForHash, UpdateGpuWritten and SynchronizeDmaBuffers (a shader that reaches memory by
+address). The next copy of the same pair overwrites a pending shadow without materialising it. A shadow's range keeps
+its VRAM block (EvictVramBlock) and refuses the faulting-thread twin (TryTwinLocally); an unmap reads it back first
+and then forgets it. =2 (verify): the dispatch runs as before, the shadow is made beside it, the entry points that
+would materialise are counted, and every 64 frames the shadow tiled into scratch is compared with what the dispatch
+wrote (both detiled; texel and padding bytes apart).
+Refused (the dispatch runs as before, counted by reason): in place or layer memory (copy mode only), memory shared
+with the GPU (BB_UMA), in place, overlapping ranges, not the source's whole guest size (no pieces, no depth planes),
+a command write pending over either range, the source over another shadow's range, no or two GPU-written images at
+the source, not 2D with one level, layer and sample, not tiled or small, depth or stencil, proxy/home/display or a
+metadata surface, any image over the destination, table full (8 shadows, 32 MB), backed off (8 materialisations in
+64 frames: 600 frames), unmapped meanwhile. No copy for 600 frames: materialised and freed.
+Log: a start-up line; the first 12 shadow copies, materialisations, verify mismatches; every 5 s a "Copy dest image
+(DS3_COPY_DEST_IMAGE=N) in 5 s:" line. DS3_RANGE_WATCH names "copy-dest" events. Copy census site CopyDestShadow.
+The pending-write rule looks only at packets before this dispatch's (Rasterizer::Ds3PendingWriteBefore): PendingWriteOverlaps also counts the dispatch's own written binding, noted by stage A under the packet stage B is running, and refused every copy (q248t).
+Unset or 0: nothing (a cached env read on the NoDestination path, one relaxed load in each entry point).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../video_core/buffer_cache/buffer_cache.cpp  | 696 ++++++++++++++++++
+ .../video_core/buffer_cache/buffer_cache.h    |  57 ++
+ .../renderer_vulkan/vk_rasterizer.cpp         |  38 +
+ .../renderer_vulkan/vk_rasterizer.h           |   3 +
+ .../texture_cache/texture_cache.cpp           | 136 ++++
+ .../video_core/texture_cache/texture_cache.h  |  16 +
+ gpu/shim/ds3_copy_census.h                    |   3 +-
+ gpu/shim/ds3_range_watch.h                    |   3 +
+ 8 files changed, 951 insertions(+), 1 deletion(-)
+
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index 8359919..a6f2a37 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -854,6 +854,172 @@ static bool WantNonSparseArenas(const Vulkan::Instance& instance) {
+     return !instance.HasSparseBuffers();
+ }
+ 
++// ---- DS3 port (0414): DS3_COPY_DEST_IMAGE (image-less copy destinations; default off) ----
++// docs/analysis/fable_copy_dest_design.md. At the vista cs 12b159b3 copies two GPU-written images (RGBA8 720p, RGBA16F
++// 640x360) into memory where no image is, once a frame (q171t). Through memory that is the source written back into
++// its memory (an image download and its tile dispatch) and the copy dispatch: ~0.5-0.7 ms a frame. Nothing was seen
++// reading those destinations. Level 1 copies the source image into a private shadow image instead (never registered
++// in the texture cache), marks the destination's memory GPU-written exactly as the dispatch's own binding would
++// (ObtainBuffer with is_written: tracker pages, gpu_modified_ranges, write ticks, residency), and leaves the dispatch
++// out. The shadow's bytes reach the destination's VRAM copy (tiled as SynchronizeMemoryFromImage tiles an image into
++// its memory) only when something reaches the range through the buffer cache: the entry points call Ds3Materialise
++// first (ObtainBuffer for every binding class, ObtainBufferForImage, ObtainSnapshot, the command writes, CPU
++// readbacks and downloads, the hash readback, UpdateGpuWritten, a shader that reaches memory by address). The one
++// assumption: nothing reads the range's arena bytes or guest bytes without passing one of them while the range is
++// marked GPU-modified (every CPU fast path in the rasterizer tests IsRegionGpuModified first). Level 2 (verify) keeps
++// the dispatch, makes the shadow too, counts the entry points that would have materialised, and every 64 frames, at
++// the next copy of the pair and when nothing wrote the range since, compares the shadow tiled into scratch with what
++// the dispatch wrote (detiled, texel and padding bytes counted apart).
++// Rules: at most 8 shadows and 32 MB; whole copies of the source's guest size only (no pieces, no depth planes);
++// copy mode only (in place and layer memory refused: "mode"); not over memory shared with the GPU (BB_UMA); the two
++// ranges apart; no command write pending over either; the source not over another shadow's range; a shadow's range
++// keeps its VRAM block (EvictVramBlock) and refuses the faulting-thread twin (TryTwinLocally). The next copy of the
++// same pair overwrites a pending shadow without materialising it (the whole range is written again). Materialised
++// and then freed: no copy for 600 frames, its slot needed (table full). A pair whose range was materialised 8 times
++// in 64 frames by readers is refused for 600 frames (backed off: a reader every frame makes the lever a loss).
++// Inherited from DS3_DEPTH_IMAGE_COPY=2 (0260/0268): with the dispatch left out, the source's memory is not
++// written back from its image either (the download the dispatch's texel binding of the source makes).
++// The 5 s line: "Copy dest image (DS3_COPY_DEST_IMAGE=N) in 5 s: ...".
++namespace {
++constexpr u32 Ds3CopyDestSlots = 8;
++constexpr u64 Ds3CopyDestCap = 32ull << 20;
++constexpr u64 Ds3CopyDestIdleFrames = 600;
++constexpr u64 Ds3CopyDestBackOffFrames = 600;
++constexpr u64 Ds3CopyDestWindowFrames = 64;
++constexpr u32 Ds3CopyDestWindowCount = 8;
++constexpr u64 Ds3CopyDestVerifyFrames = 64;
++
++const char* Ds3CopyDestWhyName(Ds3CopyDestWhy why) {
++    switch (why) {
++    case Ds3CopyDestWhy::Done:
++        return "done";
++    case Ds3CopyDestWhy::Mode:
++        return "mode (in place or layer memory)";
++    case Ds3CopyDestWhy::UmaShared:
++        return "memory shared with the GPU";
++    case Ds3CopyDestWhy::InPlace:
++        return "in place";
++    case Ds3CopyDestWhy::Overlap:
++        return "the ranges overlap";
++    case Ds3CopyDestWhy::Size:
++        return "size (not the source's whole guest size)";
++    case Ds3CopyDestWhy::PendingWrite:
++        return "a command write pending";
++    case Ds3CopyDestWhy::SourcePending:
++        return "the source over a shadow's range";
++    case Ds3CopyDestWhy::BackedOff:
++        return "backed off";
++    case Ds3CopyDestWhy::Full:
++        return "table full";
++    case Ds3CopyDestWhy::NoSource:
++        return "no GPU-written image at the source";
++    case Ds3CopyDestWhy::SourceAlias:
++        return "two such images at the source";
++    case Ds3CopyDestWhy::Layout:
++        return "layout (not 2D, one level, layer and sample)";
++    case Ds3CopyDestWhy::Tiling:
++        return "not tiled, or small";
++    case Ds3CopyDestWhy::Depth:
++        return "depth or stencil";
++    case Ds3CopyDestWhy::Special:
++        return "proxy, home, display or metadata";
++    case Ds3CopyDestWhy::DestinationImage:
++        return "an image over the destination";
++    case Ds3CopyDestWhy::Unmapped:
++        return "unmapped meanwhile";
++    default:
++        return "?";
++    }
++}
++
++const char* Ds3CopyDestByName(Ds3CopyDestBy by) {
++    static constexpr std::array<const char*, u32(Ds3CopyDestBy::Count)> names{
++        "buffer read",   "buffer write",  "image upload",        "snapshot",     "command write", "CPU readback",
++        "download",      "hash readback", "GPU-written update",  "DMA shader",   "idle",          "table full",
++    };
++    return u32(by) < names.size() ? names[u32(by)] : "?";
++}
++
++/// A reader or writer outside the lever (not its own housekeeping).
++bool Ds3CopyDestByAccess(Ds3CopyDestBy by) {
++    return by != Ds3CopyDestBy::Idle && by != Ds3CopyDestBy::TableFull;
++}
++
++/// Accesses after which verify's compare no longer sees the dispatch's bytes alone.
++bool Ds3CopyDestByWrites(Ds3CopyDestBy by) {
++    return by == Ds3CopyDestBy::BufferWrite || by == Ds3CopyDestBy::CommandWrite ||
++           by == Ds3CopyDestBy::GpuWrittenUpdate || by == Ds3CopyDestBy::DmaShader ||
++           by == Ds3CopyDestBy::CpuReadback || by == Ds3CopyDestBy::Download;
++}
++
++u64 Ds3CopyDestFrame() {
++    return BbStats::frame_number.load(std::memory_order_relaxed);
++}
++} // namespace
++
++int Ds3CopyDestLevel() {
++    static const int level = [] {
++        const char* env = std::getenv("DS3_COPY_DEST_IMAGE");
++        const int want = env && env[0] >= '0' && env[0] <= '2' && env[1] == '\0' ? env[0] - '0' : 0;
++        if (want != 0) {
++            std::printf("Copy dest image (0414): DS3_COPY_DEST_IMAGE=%d: a copy by cs 12b159b3 of a GPU-written "
++                        "image's whole memory into memory where no image is %s (at most %u shadows, %llu MB; needs "
++                        "DS3_DEPTH_IMAGE_COPY=2, its default)\n",
++                        want,
++                        want == 1 ? "is an image copy into a private shadow in place of the dispatch; the "
++                                    "memory gets the shadow's bytes when something reaches it through the "
++                                    "buffer cache"
++                                  : "runs as before and is also copied into a shadow (verify: the entry points "
++                                    "that would materialise are counted; the shadow tiled is compared with what "
++                                    "the dispatch wrote every 64 frames)",
++                        Ds3CopyDestSlots, (unsigned long long)(Ds3CopyDestCap >> 20));
++        }
++        return want;
++    }();
++    return level;
++}
++
++/// One destination served by a shadow.
++struct Ds3CopyDestEntry {
++    bool used = false;
++    bool busy = false; ///< the copy path holds its shadow (between its two locks)
++    u32 generation = 0;
++    VAddr src = 0, dst = 0;
++    u64 size = 0;
++    std::unique_ptr<Image> shadow;
++    s32 slot = -1;               ///< its armed range (ds3_armed_lo/hi), -1: not armed
++    bool pending = false;        ///< level 1: the range's newest bytes are in the shadow only
++    bool verify = false;         ///< level 2: the shadow holds what the dispatch wrote
++    bool verify_await = false;   ///< level 2: the dispatch's own written binding not seen yet
++    bool verify_written = false; ///< level 2: something wrote the range since (not compared)
++    bool verify_read = false;    ///< level 2: an access was counted for this copy
++    u64 last_copy_frame = 0, last_verify_frame = 0;
++    u64 window_frame = 0; ///< level 1: materialisations by accesses in the window from here
++    u32 window_count = 0;
++    u64 backed_off_until = 0;
++};
++
++/// The lever's table and its counters (under `mutex`; the pins and refused twins from other paths: atomics).
++struct Ds3CopyDest {
++    std::mutex mutex;
++    std::array<Ds3CopyDestEntry, Ds3CopyDestSlots> entries{};
++    u64 copies = 0, copy_bytes = 0, made = 0, reused = 0;
++    u64 dropped_overwritten = 0, dropped_unmapped = 0, freed_idle = 0, evicted_full = 0, backed_off = 0;
++    u64 lost = 0;
++    std::array<u64, u32(Ds3CopyDestWhy::Count)> refused{};
++    std::array<u64, u32(Ds3CopyDestBy::Count)> materialised{};
++    std::array<u64, u32(Ds3CopyDestBy::Count)> verify_access{};
++    u64 verify_made = 0, verify_compared = 0, verify_matched = 0, verify_mismatched = 0;
++    u64 verify_texel_bytes = 0, verify_padding_bytes = 0, verify_not_compared = 0;
++    std::atomic<u64> pinned{0};
++    u32 printed_second = 0;
++    u32 copy_lines = 0, materialise_lines = 0, mismatch_lines = 0, lost_lines = 0;
++};
++
++static void Ds3CountPinned(Ds3CopyDest& cd) {
++    cd.pinned.fetch_add(1, std::memory_order_relaxed);
++}
++
+ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
+                          Vulkan::Runtime& runtime_, AmdGpu::Liverpool* liverpool_,
+                          TextureCache& texture_cache_, PageManager& tracker)
+@@ -1250,6 +1416,12 @@ bool BufferCache::TryTwinLocally(VAddr addr, u64 size, bool assume_locks, SetCpu
+     // As ReadMemory's twin branch: the GPU bytes on the faulting page(s) and their newest tick.
+     const VAddr page_begin = Common::AlignDown(addr, TRACKER_BYTES_PER_PAGE);
+     const VAddr page_end = Common::AlignUp(addr + size, TRACKER_BYTES_PER_PAGE);
++    // DS3 port (0414, DS3_COPY_DEST_IMAGE): the GPU's data for a shadow's range is not in the arena yet, and a
++    // guest thread cannot tile it there: the fault goes to the thread that owns the caches (ReadMemory).
++    if (Ds3ShadowArmed(page_begin, page_end - page_begin)) {
++        fault_twins_other.fetch_add(1, std::memory_order_relaxed);
++        return false;
++    }
+     u64 tick = 0, gpu_bytes = 0;
+     gpu_modified_ranges.ForEachInRange(page_begin, page_end - page_begin,
+                                        [&](VAddr start, VAddr end) {
+@@ -1382,6 +1554,9 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
+         pthread_getname_np(pthread_self(), requester.data(), requester.size());
+     }
+     const auto flush_request = [this, device_addr, size, is_write, requester] {
++        // DS3 port (0414, DS3_COPY_DEST_IMAGE): on the thread that owns the caches: a pending shadow over the
++        // faulting range is tiled into the arena before anything below looks at its GPU data.
++        Ds3Materialise(device_addr, size, Ds3CopyDestBy::CpuReadback);
+         readback_requester = requester.data();
+         readback_is_write = is_write;
+         const u32 first_block = device_addr >> block_shift;
+@@ -1639,6 +1814,9 @@ bool BufferCache::ReadbackMapped(VAddr arena_base, const vk::BufferCopy* copies,
+ }
+ 
+ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size) {
++    // DS3 port (0414, DS3_COPY_DEST_IMAGE): GPU data pending in a shadow over the range is tiled into the arena
++    // first (and its write tick moves to that tile, so the readback below waits for it).
++    Ds3Materialise(device_addr, size, Ds3CopyDestBy::Download);
+     boost::container::small_vector<vk::BufferCopy, 1> copies;
+     u64 total_size_bytes = 0;
+     const VAddr arena_base = arena->cpu_addr;
+@@ -1909,6 +2087,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
+                                                         bool is_written, bool is_texel_buffer,
+                                                         bool force_resident) {
+     BB_SECTION(ObtainBuffer);
++    // DS3 port (0414, DS3_COPY_DEST_IMAGE): a shadow pending over the range reaches its memory first (every shader
++    // buffer class, vertex, index and indirect arguments, DMA sources and destinations, the copy-shader HLE).
++    Ds3Materialise(device_addr, size, is_written ? Ds3CopyDestBy::BufferWrite : Ds3CopyDestBy::BufferRead);
+     if (is_written) {
+         GpuWriteGeneration::Bump(device_addr, size); // DS3 port: DS3_COPY_HLE2=2
+         // DS3 port (0246): DS3_GPU_WRITE_WATCH: who writes the watched range (every written
+@@ -2123,6 +2304,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
+ 
+ std::optional<std::pair<const Buffer*, u64>> BufferCache::CommandWriteMirror(VAddr device_addr,
+                                                                            u32 size) {
++    Ds3Materialise(device_addr, size, Ds3CopyDestBy::CommandWrite); // DS3 port (0414)
+     if (!LayerMode() || size == 0) {
+         return std::nullopt;
+     }
+@@ -2142,6 +2324,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::CommandWriteMirror(VAd
+ 
+ std::optional<std::pair<const Buffer*, u64>> BufferCache::CommandWriteTarget(VAddr device_addr,
+                                                                            u32 size) {
++    Ds3Materialise(device_addr, size, Ds3CopyDestBy::CommandWrite); // DS3 port (0414)
+     if (!GuestInPlace() || size == 0) {
+         return std::nullopt;
+     }
+@@ -2172,6 +2355,9 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::CommandWriteTarget(VAd
+ }
+ 
+ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_addr, u32 size) {
++    // DS3 port (0414, DS3_COPY_DEST_IMAGE): an image made over a shadow's range (FindImage, RefreshImage) uploads
++    // what the copy put there.
++    Ds3Materialise(device_addr, size, Ds3CopyDestBy::ImageUpload);
+     // DS3 port (0132): an image refresh (TextureCache::RefreshImage) holds no staging yet: the
+     // load-time throttle may wait here, also before a snapshot (no SynchronizeMemory below then).
+     // 0136: checked ahead for what the refresh stages, at most twice the image (its snapshot and
+@@ -2256,6 +2442,7 @@ void BufferCache::PaceImage(double seconds) {
+ }
+ 
+ std::pair<const Buffer*, u64> BufferCache::ObtainSnapshot(VAddr device_addr, u32 size) {
++    Ds3Materialise(device_addr, size, Ds3CopyDestBy::Snapshot); // DS3 port (0414)
+     BbTexHome::BeforeAccess(device_addr, size); // bbport BB_TEX_HOME: copied on the copy threads
+     const auto staging = staging_pool.Request(size, VideoCore::MemoryType::HostUncached,
+                                               instance.StorageMinAlignment());
+@@ -2339,6 +2526,7 @@ bool BufferCache::Ds3GpuDataPending(VAddr addr, u64 size) {
+ }
+ 
+ bool BufferCache::Ds3ReadBackForHash(VAddr addr, u64 size) {
++    Ds3Materialise(addr, size, Ds3CopyDestBy::HashReadBack); // DS3 port (0414)
+     // DS3 port (0268): see the declaration. Copy mode: DownloadMemory over the range's tracker pages, so that the
+     // pages it marks as no longer GPU-modified hold no GPU bytes it left out (GPU bytes past the range on a shared
+     // page come along: written back, as any readback of that page would). It waits for the newest write it takes
+@@ -2369,6 +2557,9 @@ void BufferCache::ProcessFaultBuffer() {
+ }
+ 
+ void BufferCache::SynchronizeDmaBuffers() {
++    // DS3 port (0414, DS3_COPY_DEST_IMAGE): such a shader may read any address, with no binding of its own: every
++    // pending shadow reaches its memory first.
++    Ds3Materialise(0, ~u64{0}, Ds3CopyDestBy::DmaShader);
+     // A shader of this submission reaches memory by address (the BDA page table): the copies
+     // are not returned in it (ReturnQueuedCopies, CompactResidency).
+     dma_tick = scheduler.CurrentTick();
+@@ -3140,6 +3331,15 @@ bool BufferCache::EvictVramBlock(u64 block, bool idle) {
+     if (non_sparse_arenas) {
+         return false; // an arena's memory is its own: no block leaves it
+     }
++    // DS3 port (0414, DS3_COPY_DEST_IMAGE): a shadow's range keeps its VRAM copy (the shadow is tiled there later;
++    // a tile into a block being unbound would land nowhere). Such a block holds GPU data, which the callers that
++    // return idle copies leave alone anyway (CopyHasGpuData).
++    if (Ds3ShadowArmed(VAddr(block) << block_shift, block_size)) {
++        if (ds3_copy_dest) {
++            Ds3CountPinned(*ds3_copy_dest);
++        }
++        return false;
++    }
+     const auto old = resident_ranges.Find(block);
+     if (old == resident_ranges.end() || in_place_blocks.Contains(block) ||
+         !residency_chunks.contains(static_cast<VkDeviceMemory>(old->memory))) {
+@@ -5361,6 +5561,7 @@ void BufferCache::DropShadows(VAddr addr, u64 size) {
+ 
+ bool BufferCache::UpdateGpuWritten(VAddr addr, std::span<const u8> data) {
+     const u64 size = data.size();
++    Ds3Materialise(addr, size, Ds3CopyDestBy::GpuWrittenUpdate); // DS3 port (0414): before bytes land in VRAM
+     if (!GuestInPlace() || WriteTracking() || size == 0 || ((addr | size) & 3) != 0 ||
+         IsAnyInPlace(addr, size) || !memory_tracker->IsRegionGpuModified(addr, size)) {
+         return false;
+@@ -6726,3 +6927,498 @@ void FaultSites::ReportTwins(double window_s) noexcept {
+     }
+ }
+ } // namespace VideoCore
++
++// ---- DS3 port (0414): DS3_COPY_DEST_IMAGE (see Ds3CopyDestLevel above) ----
++namespace VideoCore {
++
++bool BufferCache::Ds3ShadowArmed(VAddr addr, u64 size) const {
++    if (ds3_armed_count.load(std::memory_order_acquire) == 0 || size == 0) {
++        return false;
++    }
++    const VAddr end = addr + size < addr ? ~VAddr{0} : addr + size;
++    for (u32 i = 0; i < Ds3CopyDestSlots; ++i) {
++        const u64 hi = ds3_armed_hi[i].load(std::memory_order_acquire);
++        if (hi == 0) {
++            continue;
++        }
++        const u64 lo = ds3_armed_lo[i].load(std::memory_order_acquire);
++        if (addr < hi && lo < end) {
++            return true;
++        }
++    }
++    return false;
++}
++
++void BufferCache::Ds3Arm(Ds3CopyDestEntry& entry) {
++    if (entry.slot >= 0) {
++        return;
++    }
++    for (u32 i = 0; i < Ds3CopyDestSlots; ++i) {
++        if (ds3_armed_hi[i].load(std::memory_order_relaxed) == 0) {
++            ds3_armed_lo[i].store(entry.dst, std::memory_order_relaxed);
++            ds3_armed_hi[i].store(entry.dst + entry.size, std::memory_order_release);
++            ds3_armed_count.fetch_add(1, std::memory_order_seq_cst);
++            entry.slot = s32(i);
++            return;
++        }
++    }
++    // Never: one slot per entry.
++}
++
++void BufferCache::Ds3Disarm(Ds3CopyDestEntry& entry) {
++    if (entry.slot < 0) {
++        return;
++    }
++    ds3_armed_hi[entry.slot].store(0, std::memory_order_release);
++    ds3_armed_lo[entry.slot].store(0, std::memory_order_relaxed);
++    ds3_armed_count.fetch_sub(1, std::memory_order_seq_cst);
++    entry.slot = -1;
++}
++
++void BufferCache::Ds3FreeEntry(Ds3CopyDestEntry& entry) {
++    Ds3Disarm(entry);
++    texture_cache.Ds3FreeShadow(std::move(entry.shadow));
++    const u32 generation = entry.generation + 1;
++    entry = Ds3CopyDestEntry{};
++    entry.generation = generation;
++}
++
++void BufferCache::Ds3MaterialiseEntry(Ds3CopyDestEntry& entry, Ds3CopyDestBy by) {
++    auto& cd = *ds3_copy_dest;
++    Ds3Disarm(entry);
++    entry.pending = false;
++    const u64 first = entry.dst >> block_shift;
++    const u64 last = (entry.dst + entry.size - 1) >> block_shift;
++    // The range was made resident by the copy's binding (Ds3CopyToShadow) and keeps its blocks while armed
++    // (EvictVramBlock). Should it not be resident, the bytes would land nowhere: said, never hidden.
++    if (!entry.shadow || (!non_sparse_arenas && !resident_ranges.Contains(first, last + 1))) {
++        ++cd.lost;
++        if (cd.lost_lines < 12) {
++            ++cd.lost_lines;
++            std::printf("Copy dest image: LOST (%u of 12): the shadow of %#llx+%llu could not be tiled into its "
++                        "memory (%s; by %s)\n",
++                        cd.lost_lines, (unsigned long long)entry.dst, (unsigned long long)entry.size,
++                        entry.shadow ? "the range is not resident" : "no shadow", Ds3CopyDestByName(by));
++        }
++        return;
++    }
++    const Buffer* arena = GetArena(first, last);
++    texture_cache.Ds3TileShadow(*entry.shadow, arena, arena->Offset(entry.dst),
++                                "copy-dest shadow tiled into memory");
++    // The bytes are in the arena from this point of the stream: a readback waits for this tick, not for the copy's.
++    WriteTicks().Note(entry.dst, entry.size, scheduler.CurrentTick());
++    DropShadows(entry.dst, entry.size);
++    ++cd.materialised[u32(by)];
++    Ds3RangeWatch::Note("copy-dest materialised", 0, entry.dst, entry.size, u32(by));
++    if (cd.materialise_lines < 12) {
++        ++cd.materialise_lines;
++        std::printf("Copy dest image: materialised (%u of 12): %#llx+%llu (copied from %#llx) by %s, frame %llu\n",
++                    cd.materialise_lines, (unsigned long long)entry.dst, (unsigned long long)entry.size,
++                    (unsigned long long)entry.src, Ds3CopyDestByName(by),
++                    (unsigned long long)Ds3CopyDestFrame());
++    }
++}
++
++void BufferCache::Ds3MaterialiseSlow(VAddr addr, u64 size, Ds3CopyDestBy by) {
++    if (!ds3_copy_dest || !Ds3ShadowArmed(addr, size)) {
++        return;
++    }
++    auto& cd = *ds3_copy_dest;
++    std::scoped_lock lk{cd.mutex};
++    const VAddr end = addr + size < addr ? ~VAddr{0} : addr + size;
++    const u64 frame = Ds3CopyDestFrame();
++    for (auto& entry : cd.entries) {
++        if (!entry.used || entry.slot < 0 || !(addr < entry.dst + entry.size && entry.dst < end)) {
++            continue;
++        }
++        if (entry.pending) {
++            Ds3MaterialiseEntry(entry, by);
++            // A reader every frame makes the lever a loss (a shadow copy and a tile in place of the copy): after 8
++            // in 64 frames the pair goes back to the dispatch for 600 frames.
++            if (Ds3CopyDestByAccess(by)) {
++                if (frame - entry.window_frame >= Ds3CopyDestWindowFrames) {
++                    entry.window_frame = frame;
++                    entry.window_count = 0;
++                }
++                if (++entry.window_count >= Ds3CopyDestWindowCount) {
++                    entry.backed_off_until = frame + Ds3CopyDestBackOffFrames;
++                    entry.window_count = 0;
++                    ++cd.backed_off;
++                    texture_cache.Ds3FreeShadow(std::move(entry.shadow));
++                    std::printf("Copy dest image: %#llx+%llu backed off for %llu frames (materialised %u times in "
++                                "%llu frames, last by %s)\n",
++                                (unsigned long long)entry.dst, (unsigned long long)entry.size,
++                                (unsigned long long)Ds3CopyDestBackOffFrames, Ds3CopyDestWindowCount,
++                                (unsigned long long)Ds3CopyDestWindowFrames, Ds3CopyDestByName(by));
++                }
++            }
++        } else if (entry.verify) {
++            // Verify: the dispatch's own binding of its destination comes first (written, covering the range).
++            if (entry.verify_await && by == Ds3CopyDestBy::BufferWrite && addr <= entry.dst &&
++                entry.dst + entry.size <= end) {
++                entry.verify_await = false;
++                continue;
++            }
++            entry.verify_written |= Ds3CopyDestByWrites(by);
++            if (!entry.verify_read) {
++                entry.verify_read = true;
++                ++cd.verify_access[u32(by)];
++                Ds3RangeWatch::Note("copy-dest reader (verify)", 0, entry.dst, entry.size, u32(by));
++            }
++        }
++    }
++}
++
++void BufferCache::Ds3VerifyEntry(Ds3CopyDestEntry& entry) {
++    // The shadow tiled into scratch and the range's arena bytes (the dispatch's), both detiled, read back and
++    // compared on the CPU. A wait for the GPU: once every 64 frames per pair, at the copy (a dispatch's place).
++    auto& cd = *ds3_copy_dest;
++    const ImageInfo& info = entry.shadow->info;
++    const u64 bytes = info.guest_size;
++    const u64 first = entry.dst >> block_shift;
++    const u64 last = (entry.dst + entry.size - 1) >> block_shift;
++    if (bytes != entry.size || (!non_sparse_arenas && !resident_ranges.Contains(first, last + 1))) {
++        ++cd.verify_not_compared;
++        return;
++    }
++    auto& tiler = texture_cache.GetTileManager();
++    const Buffer* arena = GetArena(first, last);
++    const auto tiled = staging_pool.Request(bytes, MemoryType::DeviceLocal);
++    texture_cache.Ds3TileShadow(*entry.shadow, tiled.buffer, tiled.offset, "copy-dest shadow tiled (verify)");
++    const auto [shadow_linear, shadow_offset] = tiler.DetileImage(tiled.buffer, tiled.offset, info);
++    const auto [arena_linear, arena_offset] = tiler.DetileImage(arena, arena->Offset(entry.dst), info);
++    const auto host = staging_pool.Request(bytes * 2, MemoryType::HostCached);
++    const vk::BufferCopy shadow_copy{shadow_offset, host.offset, bytes};
++    const vk::BufferCopy arena_copy{arena_offset, host.offset + bytes, bytes};
++    runtime.CopyBuffer(shadow_linear, host.buffer, std::span{&shadow_copy, 1});
++    runtime.CopyBuffer(arena_linear, host.buffer, std::span{&arena_copy, 1});
++    scheduler.Finish();
++    host.buffer->Invalidate(host.offset, bytes * 2);
++    const u8* a = host.mapped;
++    const u8* b = host.mapped + bytes;
++    const u32 bpp = std::max(info.num_bits / 8, 1u);
++    const u64 row = std::max<u64>(u64(info.mips_layout[0].pitch) * bpp, 1);
++    u64 texel = 0, padding = 0, first_bad = ~u64{0};
++    for (u64 i = 0; i < bytes; ++i) {
++        if (a[i] == b[i]) {
++            continue;
++        }
++        const u64 y = i / row, x = (i % row) / bpp;
++        (x < info.size.width && y < info.size.height ? texel : padding) += 1;
++        first_bad = std::min(first_bad, i);
++    }
++    ++cd.verify_compared;
++    if (texel == 0 && padding == 0) {
++        ++cd.verify_matched;
++        return;
++    }
++    ++cd.verify_mismatched;
++    cd.verify_texel_bytes += texel;
++    cd.verify_padding_bytes += padding;
++    if (cd.mismatch_lines < 12) {
++        ++cd.mismatch_lines;
++        std::printf("Copy dest image: verify MISMATCH (%u of 12): %#llx+%llu (copied from %#llx, %ux%u %s pitch %u): "
++                    "%llu texel bytes and %llu padding bytes differ from what the dispatch wrote, the first at "
++                    "+%#llx (row %llu)\n",
++                    cd.mismatch_lines, (unsigned long long)entry.dst, (unsigned long long)entry.size,
++                    (unsigned long long)entry.src, info.size.width, info.size.height,
++                    vk::to_string(info.pixel_format).c_str(), info.mips_layout[0].pitch, (unsigned long long)texel,
++                    (unsigned long long)padding, (unsigned long long)first_bad,
++                    (unsigned long long)(first_bad / row));
++    }
++}
++
++Ds3CopyDestWhy BufferCache::Ds3CopyToShadow(VAddr src, VAddr dst, u64 size, bool pending_write) {
++    using W = Ds3CopyDestWhy;
++    const int level = Ds3CopyDestLevel();
++    const bool verify = level == 2;
++    if (!ds3_copy_dest) {
++        ds3_copy_dest = std::make_unique<Ds3CopyDest>();
++    }
++    auto& cd = *ds3_copy_dest;
++    const u64 frame = Ds3CopyDestFrame();
++    const auto refuse = [&](W why) {
++        std::scoped_lock lk{cd.mutex};
++        ++cd.refused[u32(why)];
++        return why;
++    };
++    // Housekeeping first: shadows with no copy for 600 frames are materialised (when pending) and freed, as are
++    // pairs whose back-off is over.
++    {
++        std::scoped_lock lk{cd.mutex};
++        for (auto& entry : cd.entries) {
++            if (!entry.used || entry.busy || frame - entry.last_copy_frame <= Ds3CopyDestIdleFrames ||
++                entry.backed_off_until > frame) {
++                continue;
++            }
++            if (entry.pending) {
++                Ds3MaterialiseEntry(entry, Ds3CopyDestBy::Idle);
++            }
++            ++cd.freed_idle;
++            Ds3FreeEntry(entry);
++        }
++    }
++    // The buffer cache's side of the rules.
++    if (GuestInPlace()) {
++        return refuse(W::Mode); // in place and layer memory: copy mode only
++    }
++    if (size == 0 || size > Ds3CopyDestCap || size > 0xffffffffull) {
++        return refuse(W::Size);
++    }
++    if (src < dst + size && dst < src + size) {
++        return refuse(W::Overlap);
++    }
++    if (IsAnyInPlace(dst, size)) {
++        return refuse(W::InPlace);
++    }
++    if (UmaActive() && UmaAnyShared(dst, size)) {
++        return refuse(W::UmaShared);
++    }
++    if (pending_write) {
++        return refuse(W::PendingWrite);
++    }
++    if (Ds3ShadowArmed(src, size)) {
++        // The dispatch's texel binding of the source would materialise that shadow and then write the source
++        // image over it (SynchronizeMemoryFromImage): left to it.
++        return refuse(W::SourcePending);
++    }
++    // The texture cache's side (its lock only, never ours with it: RefreshImage holds its lock and reaches
++    // Ds3Materialise through ObtainBufferForImage).
++    ImageId source{};
++    if (const W why = texture_cache.Ds3ShadowCheck(src, dst, size, source); why != W::Done) {
++        return refuse(why);
++    }
++    std::unique_ptr<Image> shadow;
++    u32 index = 0, generation = 0;
++    {
++        std::scoped_lock lk{cd.mutex};
++        Ds3CopyDestEntry* entry = nullptr;
++        u64 bytes = 0;
++        for (auto& candidate : cd.entries) {
++            if (!candidate.used) {
++                continue;
++            }
++            bytes += candidate.shadow ? candidate.shadow->GetHostImageSize() : 0;
++            if (candidate.dst == dst && candidate.size == size && !candidate.busy) {
++                entry = &candidate;
++            }
++        }
++        if (entry && entry->backed_off_until > frame) {
++            ++cd.refused[u32(W::BackedOff)];
++            return W::BackedOff;
++        }
++        if (!entry) {
++            // Room: a free slot under the cap, else the least recently copied shadow idle for 64 frames gives
++            // its slot up (materialised first when pending).
++            const auto free_slot = [&]() -> Ds3CopyDestEntry* {
++                if (bytes + size > Ds3CopyDestCap) {
++                    return nullptr;
++                }
++                for (auto& candidate : cd.entries) {
++                    if (!candidate.used) {
++                        return &candidate;
++                    }
++                }
++                return nullptr;
++            };
++            entry = free_slot();
++            while (!entry) {
++                Ds3CopyDestEntry* oldest = nullptr;
++                for (auto& candidate : cd.entries) {
++                    if (candidate.used && !candidate.busy &&
++                        frame - candidate.last_copy_frame >= Ds3CopyDestWindowFrames &&
++                        (!oldest || candidate.last_copy_frame < oldest->last_copy_frame)) {
++                        oldest = &candidate;
++                    }
++                }
++                if (!oldest) {
++                    ++cd.refused[u32(W::Full)];
++                    return W::Full;
++                }
++                if (oldest->pending) {
++                    Ds3MaterialiseEntry(*oldest, Ds3CopyDestBy::TableFull);
++                }
++                bytes -= oldest->shadow ? std::min<u64>(bytes, oldest->shadow->GetHostImageSize()) : 0;
++                ++cd.evicted_full;
++                Ds3FreeEntry(*oldest);
++                entry = free_slot();
++            }
++            entry->used = true;
++            entry->dst = dst;
++            entry->size = size;
++            entry->window_frame = frame;
++        }
++        if (entry->pending) {
++            // The copy writes the whole range again: what the shadow held for it is never read (the common case).
++            Ds3Disarm(*entry);
++            entry->pending = false;
++            ++cd.dropped_overwritten;
++            Ds3RangeWatch::Note("copy-dest dropped (overwritten)", 0, entry->dst, entry->size, 0);
++        }
++        if (entry->verify) {
++            if (entry->verify_written || entry->verify_await) {
++                ++cd.verify_not_compared;
++            } else if (entry->shadow && frame - entry->last_verify_frame >= Ds3CopyDestVerifyFrames) {
++                Ds3VerifyEntry(*entry);
++                entry->last_verify_frame = frame;
++            }
++            Ds3Disarm(*entry);
++            entry->verify = false;
++        }
++        entry->src = src;
++        entry->last_copy_frame = frame;
++        entry->busy = true;
++        shadow = std::move(entry->shadow);
++        index = u32(entry - cd.entries.data());
++        generation = entry->generation;
++    }
++    // The image copy where the dispatch was (its own profiler label: TextureCache::Ds3ShadowCopy).
++    const bool made = texture_cache.Ds3ShadowCopy(source, dst, shadow, verify);
++    {
++        std::scoped_lock lk{cd.mutex};
++        auto& entry = cd.entries[index];
++        if (!entry.used || entry.generation != generation) {
++            // Forgotten meanwhile (the range was unmapped): nothing kept, and the dispatch runs as before.
++            texture_cache.Ds3FreeShadow(std::move(shadow));
++            ++cd.refused[u32(W::Unmapped)];
++            return W::Unmapped;
++        }
++        entry.busy = false;
++        entry.shadow = std::move(shadow);
++        ++(made ? cd.made : cd.reused);
++        Ds3Arm(entry);
++        if (verify) {
++            entry.verify = true;
++            entry.verify_await = true;
++            entry.verify_written = false;
++            entry.verify_read = false;
++            ++cd.verify_made;
++        }
++        Ds3RangeWatch::Note(verify ? "copy-dest shadow copy (verify, beside the dispatch)"
++                                   : "copy-dest shadow copy (in place of the dispatch)",
++                            0x12b159b3ull, dst, size, u32(level));
++        if (cd.copy_lines < 12) {
++            ++cd.copy_lines;
++            const auto& info = entry.shadow->info;
++            std::printf("Copy dest image: %s (%u of 12): %#llx (%ux%u %s, tile %u) over %#llx, %llu bytes, shadow "
++                        "%s, frame %llu\n",
++                        verify ? "shadow beside the dispatch (verify)" : "shadow in place of the dispatch",
++                        cd.copy_lines, (unsigned long long)src, info.size.width, info.size.height,
++                        vk::to_string(info.pixel_format).c_str(), u32(info.tile_mode), (unsigned long long)dst,
++                        (unsigned long long)size, made ? "made" : "reused", (unsigned long long)frame);
++        }
++    }
++    if (verify) {
++        return W::Done; // the dispatch runs and writes the range itself
++    }
++    // Level 1: the range marked as the dispatch's written binding marks it (copy mode: the tracker's pages
++    // GPU-modified, gpu_modified_ranges, write ticks, the arena block resident, CPU-written bytes uploaded first,
++    // twins and watches as for any GPU write). The entry is armed but not pending yet: the hook in ObtainBuffer
++    // leaves it alone, and materialises any other shadow over the range (written again from here).
++    (void)ObtainBuffer(dst, u32(size), true);
++    {
++        std::scoped_lock lk{cd.mutex};
++        auto& entry = cd.entries[index];
++        if (entry.used && entry.generation == generation && entry.slot >= 0) {
++            entry.pending = true;
++            ++cd.copies;
++            cd.copy_bytes += size;
++        }
++    }
++    return W::Done;
++}
++
++void BufferCache::Ds3ForgetShadows(VAddr addr, u64 size) {
++    if (!ds3_copy_dest || size == 0) {
++        return;
++    }
++    auto& cd = *ds3_copy_dest;
++    std::scoped_lock lk{cd.mutex};
++    for (auto& entry : cd.entries) {
++        if (!entry.used || !(addr < entry.dst + entry.size && entry.dst < addr + size)) {
++            continue;
++        }
++        if (entry.busy) {
++            // The copy path holds its shadow: a new generation makes it give the shadow up (and run the dispatch).
++            Ds3Disarm(entry);
++            const u32 generation = entry.generation + 1;
++            entry = Ds3CopyDestEntry{};
++            entry.generation = generation;
++            continue;
++        }
++        if (entry.pending) {
++            ++cd.dropped_unmapped; // not tiled (no readback reached it): the memory is gone
++            Ds3RangeWatch::Note("copy-dest dropped (unmapped)", 0, entry.dst, entry.size, 0);
++        }
++        Ds3FreeEntry(entry);
++    }
++}
++
++void BufferCache::Ds3CopyDestReport() {
++    if (!ds3_copy_dest) {
++        return;
++    }
++    auto& cd = *ds3_copy_dest;
++    const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
++    std::scoped_lock lk{cd.mutex};
++    if (now - cd.printed_second < 5) {
++        return;
++    }
++    cd.printed_second = now;
++    u32 shadows = 0, pending = 0;
++    u64 bytes = 0;
++    for (const auto& entry : cd.entries) {
++        if (entry.used && entry.shadow) {
++            ++shadows;
++            bytes += entry.shadow->GetHostImageSize();
++        }
++        pending += entry.used && entry.pending ? 1 : 0;
++    }
++    const auto by_list = [](const std::array<u64, u32(Ds3CopyDestBy::Count)>& counts) {
++        std::string out;
++        for (u32 i = 0; i < counts.size(); ++i) {
++            if (counts[i] != 0) {
++                out += fmt::format("{}{} {}", out.empty() ? "" : ", ", Ds3CopyDestByName(Ds3CopyDestBy(i)), counts[i]);
++            }
++        }
++        return out.empty() ? std::string{"none"} : out;
++    };
++    std::string refused;
++    for (u32 i = 1; i < cd.refused.size(); ++i) {
++        if (cd.refused[i] != 0) {
++            refused += fmt::format("{}{} {}", refused.empty() ? "" : ", ", Ds3CopyDestWhyName(Ds3CopyDestWhy(i)),
++                                   cd.refused[i]);
++        }
++    }
++    u64 materialised = 0;
++    for (const u64 n : cd.materialised) {
++        materialised += n;
++    }
++    std::printf("Copy dest image (DS3_COPY_DEST_IMAGE=%d) in 5 s: %u shadows (%.1f MB, %u pending), copies %llu "
++                "(%.1f MiB) served by a shadow, shadows made %llu, reused %llu; materialised %llu [%s]; dropped "
++                "overwritten %llu, unmapped %llu; freed idle %llu, table full %llu; refused [%s]; backed off %llu; "
++                "blocks kept in VRAM %llu; lost %llu; verify: shadows %llu, first access [%s], compared %llu "
++                "matched %llu mismatched %llu (texel bytes %llu / padding bytes %llu), not compared (written "
++                "since) %llu\n",
++                Ds3CopyDestLevel(), shadows, double(bytes) / 1e6, pending, (unsigned long long)cd.copies,
++                double(cd.copy_bytes) / (1024.0 * 1024.0), (unsigned long long)cd.made,
++                (unsigned long long)cd.reused, (unsigned long long)materialised, by_list(cd.materialised).c_str(),
++                (unsigned long long)cd.dropped_overwritten, (unsigned long long)cd.dropped_unmapped,
++                (unsigned long long)cd.freed_idle, (unsigned long long)cd.evicted_full,
++                refused.empty() ? "none" : refused.c_str(), (unsigned long long)cd.backed_off,
++                (unsigned long long)cd.pinned.exchange(0, std::memory_order_relaxed), (unsigned long long)cd.lost,
++                (unsigned long long)cd.verify_made, by_list(cd.verify_access).c_str(),
++                (unsigned long long)cd.verify_compared, (unsigned long long)cd.verify_matched,
++                (unsigned long long)cd.verify_mismatched, (unsigned long long)cd.verify_texel_bytes,
++                (unsigned long long)cd.verify_padding_bytes, (unsigned long long)cd.verify_not_compared);
++    cd.copies = cd.copy_bytes = cd.made = cd.reused = 0;
++    cd.dropped_overwritten = cd.dropped_unmapped = cd.freed_idle = cd.evicted_full = cd.backed_off = 0;
++    cd.lost = 0;
++    cd.refused = {};
++    cd.materialised = {};
++    cd.verify_access = {};
++    cd.verify_made = cd.verify_compared = cd.verify_matched = cd.verify_mismatched = 0;
++    cd.verify_texel_bytes = cd.verify_padding_bytes = cd.verify_not_compared = 0;
++}
++
++} // namespace VideoCore
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.h b/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
+index a842613..0142ed5 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
+@@ -54,6 +54,25 @@ namespace VideoCore {
+ class TextureCache;
+ class MemoryTracker;
+ class PageManager;
++struct Ds3CopyDest;      // DS3 port (0414), buffer_cache.cpp
++struct Ds3CopyDestEntry; // DS3 port (0414), buffer_cache.cpp
++
++/// DS3 port (0414): DS3_COPY_DEST_IMAGE (image-less copy destinations; default 0, off). A copy by cs 12b159b3 of one
++/// GPU-written image's memory into memory where no image is (TextureCache::Ds3CopyImageOver: NoDestination) is taken
++/// from the source image into a private shadow image instead of running the dispatch (1), or beside it (2: verify).
++/// Needs DS3_DEPTH_IMAGE_COPY=2 (its default). docs/analysis/fable_copy_dest_design.md. Read once.
++int Ds3CopyDestLevel();
++/// DS3 port (0414): why a copy into image-less memory was not served by a shadow (the 5 s line names them).
++enum class Ds3CopyDestWhy : u8 {
++    Done, Mode, UmaShared, InPlace, Overlap, Size, PendingWrite, SourcePending, BackedOff, Full, NoSource,
++    SourceAlias, Layout, Tiling, Depth, Special, DestinationImage, Unmapped, Count
++};
++/// DS3 port (0414): the buffer cache entry point that reached a shadow's range first (the 5 s line), and the two
++/// reasons the lever materialises on its own (Idle: no copy for 600 frames; TableFull: its slot was needed).
++enum class Ds3CopyDestBy : u8 {
++    BufferRead, BufferWrite, ImageUpload, Snapshot, CommandWrite, CpuReadback, Download, HashReadBack,
++    GpuWrittenUpdate, DmaShader, Idle, TableFull, Count
++};
+ 
+ /// DS3 port (0246, DS3_GPU_WRITE_WATCH): the shader whose buffer binding is being obtained on this
+ /// thread (set by the rasterizer around a shader's written bindings and the copy-shader HLE, 0
+@@ -257,6 +276,32 @@ public:
+     /// submission is waited for. True: nothing is pending over the range now.
+     bool Ds3ReadBackForHash(VAddr addr, u64 size);
+ 
++    // ---- DS3 port (0414): DS3_COPY_DEST_IMAGE (Ds3CopyDestLevel above; buffer_cache.cpp) ----
++    /// A copy of the whole of the GPU-written image at `src` (`size` bytes, its guest size) into memory where no
++    /// image is: the source image copied into a private shadow (TextureCache::Ds3ShadowCopy), and at level 1 the
++    /// range marked GPU-written exactly as the dispatch's own binding marks it (ObtainBuffer with is_written: the
++    /// tracker's pages, gpu_modified_ranges, write ticks, residency); its bytes reach the range's VRAM copy only
++    /// when something reaches the range through the buffer cache (Ds3Materialise). Done: the caller leaves the
++    /// dispatch out (level 1) or runs it (2, verify). Else why not: the dispatch runs as before.
++    /// `pending_write`: a command write over either range has not run yet (Rasterizer::PendingWriteOverlaps).
++    /// On the thread that owns the caches, where the dispatch would be recorded.
++    Ds3CopyDestWhy Ds3CopyToShadow(VAddr src, VAddr dst, u64 size, bool pending_write);
++    /// Before a reader or writer of [addr, addr + size) is served: a shadow pending there is tiled into the
++    /// range's VRAM copy first (level 1), or the access is counted (level 2). While nothing is armed: one relaxed
++    /// load. Threads that may record (the cache owner's), never a guest thread.
++    void Ds3Materialise(VAddr addr, u64 size, Ds3CopyDestBy by) {
++        if (ds3_armed_count.load(std::memory_order_relaxed) == 0) [[likely]] {
++            return;
++        }
++        Ds3MaterialiseSlow(addr, size, by);
++    }
++    /// Whether an armed shadow covers part of [addr, addr + size). Lock-free, any thread.
++    [[nodiscard]] bool Ds3ShadowArmed(VAddr addr, u64 size) const;
++    /// The game unmapped [addr, addr + size) (any thread, after the unmap's readback): shadows there go.
++    void Ds3ForgetShadows(VAddr addr, u64 size);
++    /// The 5 s line (thread that owns the caches).
++    void Ds3CopyDestReport();
++
+     /// Processes the fault buffer.
+     void ProcessFaultBuffer();
+ 
+@@ -956,6 +1001,18 @@ private:
+     u64 max_arena_bytes{}; ///< the largest sparse buffer the driver was seen to create
+     u32 blocks_per_arena_page{};
+     u32 blocks_per_arena_page_shift{};
++    /// DS3 port (0414, DS3_COPY_DEST_IMAGE): the shadows (made at the first copy the lever takes), and the ranges
++    /// armed by them for the lock-free test of every entry point (Ds3ShadowArmed): hi 0 is a free slot.
++    std::unique_ptr<Ds3CopyDest> ds3_copy_dest;
++    std::atomic<u32> ds3_armed_count{0};
++    std::array<std::atomic<u64>, 8> ds3_armed_lo{};
++    std::array<std::atomic<u64>, 8> ds3_armed_hi{};
++    void Ds3MaterialiseSlow(VAddr addr, u64 size, Ds3CopyDestBy by);
++    void Ds3MaterialiseEntry(Ds3CopyDestEntry& entry, Ds3CopyDestBy by);
++    void Ds3VerifyEntry(Ds3CopyDestEntry& entry);
++    void Ds3Arm(Ds3CopyDestEntry& entry);
++    void Ds3Disarm(Ds3CopyDestEntry& entry);
++    void Ds3FreeEntry(Ds3CopyDestEntry& entry);
+     /// bbport BB_UMA: the demotion thread; last, so it stops first.
+     std::mutex uma_demoter_mutex;
+     std::condition_variable_any uma_demoter_wake;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 3cab0e1..db66ac0 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1220,6 +1220,20 @@ bool Rasterizer::Ds3DepthCopyBefore(const Shader::Info& cs, const AmdGpu::Comput
+     u64 image_size = 0;
+     VideoCore::TextureCache::ImageCopyInfo info{};
+     const IC why = texture_cache.Ds3CopyImageOver(piece.src, piece.dst, 0, Mode::Check, &image_size, &info);
++    // DS3 port (0414, DS3_COPY_DEST_IMAGE; buffer_cache.h): no image at the destination: the source image copied
++    // into a private shadow, and at 1 the dispatch left out (the range's memory gets the bytes when something
++    // reaches it through the buffer cache); at 2 the dispatch runs too (verify). Only whole copies of the source's
++    // guest size; anything else, or any doubt, runs the dispatch as before and is counted on the 5 s line.
++    if (why == IC::NoDestination && VideoCore::Ds3CopyDestLevel() != 0) {
++        buffer_cache.Ds3CopyDestReport();
++        const bool pending_write =
++            Ds3PendingWriteBefore(piece.dst, piece.size) || Ds3PendingWriteBefore(piece.src, piece.size);
++        const auto served = buffer_cache.Ds3CopyToShadow(piece.src, piece.dst, piece.size, pending_write);
++        if (served == VideoCore::Ds3CopyDestWhy::Done && VideoCore::Ds3CopyDestLevel() == 1) {
++            Ds3DepthCopyReport(texture_cache);
++            return true; // the dispatch is left out, as for the depth image copy in place of it
++        }
++    }
+     if (why != IC::Done) {
+         ++st.left[u32(why)];
+         Ds3DepthCopyNoteRefusal(why, "check", piece.size, info); // DS3 port (0263)
+@@ -2543,6 +2557,27 @@ bool Rasterizer::PendingWriteOverlaps(VAddr address, u64 size) {
+     return packet != 0 && !draw_pipe->ReachedPacket(packet);
+ }
+ 
++bool Rasterizer::Ds3PendingWriteBefore(VAddr address, u64 size) {
++    // DS3 port (0414, DS3_COPY_DEST_IMAGE): PendingWriteOverlaps counts the running dispatch's own written
++    // bindings: stage A notes them (CollectRingBindings) under the number of the packet it is building, and while
++    // stage B runs that packet consumed_packets is one less, so ReachedPacket says "not run" (q248t: every copy
++    // refused). What matters here is a write that comes before this dispatch in the stream and has not run.
++    if (!draw_pipe || size == 0) {
++        return false;
++    }
++    // This dispatch's packet: the one stage B runs, or on stage A (after a drain) the next one it would commit.
++    const u64 self = DrawPipe::OnStageB() ? draw_pipe->RunningPacket() : draw_pipe->NextPacket();
++    if (draw_pipe->ReachedPacket(self - 1)) {
++        // Every earlier packet has run (packets run in order), so a write noted before this one is done; what the
++        // table holds from this packet on is the dispatch's own write or later packets' (they run after it, and
++        // their bindings meet the buffer cache's entry points). The per-granule table keeps only the newest
++        // number, which is why this test does not look at it.
++        return false;
++    }
++    // Not expected (an earlier packet not run yet): the old test, conservative (it may count our own write).
++    return PendingWriteOverlaps(address, size);
++}
++
+ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
+                            boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out) {
+     const PreparedStage* prepared_stage = nullptr;
+@@ -9502,6 +9537,9 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
+     buffer_cache.DropTwins(addr, size);
+     DrainDrawPipe();
+     buffer_cache.InvalidateMemory(addr, size);
++    // DS3 port (0414, DS3_COPY_DEST_IMAGE): the readback above tiled any pending shadow there into the arena and
++    // wrote it back (the memory may be mapped again); the shadows over the range go.
++    buffer_cache.Ds3ForgetShadows(addr, size);
+     texture_cache.UnmapMemory(addr, size);
+     {
+         std::scoped_lock lock{mapped_ranges_mutex};
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 201bed1..9b785c5 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -1106,6 +1106,9 @@ private:
+     bool scene_debug_frame = false; ///< BB_SCENE_DEBUG: this frame's passes are printed
+     u32 preupload_frame = ~0u; ///< bbport: frame of the last background pre-upload
+     bool PendingWriteOverlaps(VAddr address, u64 size);
++    /// DS3 port (0414, DS3_COPY_DEST_IMAGE): a GPU write over the range by a packet before the one running (or
++    /// about to be committed) that has not run: PendingWriteOverlaps without the running dispatch's own write.
++    bool Ds3PendingWriteBefore(VAddr address, u64 size);
+     /// bbport (BB_FAULT_DRAIN): before a write fault of the GPU command thread changes the caches
+     /// for [addr, addr + size): waits for the draw recording thread only when a queued packet may
+     /// read those pages (else it would upload the bytes the CPU is about to write). Other threads
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index 50267c2..c2df258 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -925,6 +925,142 @@ TextureCache::ImageCopy TextureCache::Ds3CopyImageOver(VAddr src, VAddr dst, u64
+     return R::Done;
+ }
+ 
++// ---- DS3 port (0414): DS3_COPY_DEST_IMAGE (BufferCache::Ds3CopyToShadow; buffer_cache.cpp has the whole rule) ----
++namespace {
++/// Two images of one layout in memory (what the tiler and an image copy take): a shadow made for one pair is
++/// reused for the next copy of it only when its source still has this layout.
++bool Ds3ShadowLayoutEqual(const ImageInfo& a, const ImageInfo& b) {
++    return a.pixel_format == b.pixel_format && a.type == b.type && a.size.width == b.size.width &&
++           a.size.height == b.size.height && a.size.depth == b.size.depth && a.pitch == b.pitch &&
++           a.guest_size == b.guest_size && a.num_bits == b.num_bits && a.tile_mode == b.tile_mode &&
++           a.array_mode == b.array_mode && a.bank_swizzle == b.bank_swizzle && a.alt_tile == b.alt_tile &&
++           a.micro_tiled_mips == b.micro_tiled_mips && a.props.is_tiled == b.props.is_tiled &&
++           a.props.is_pow2 == b.props.is_pow2 && a.mips_layout[0].pitch == b.mips_layout[0].pitch &&
++           a.mips_layout[0].height == b.mips_layout[0].height && a.mips_layout[0].size == b.mips_layout[0].size &&
++           a.mips_layout[0].offset == b.mips_layout[0].offset && a.resources.levels == b.resources.levels &&
++           a.resources.layers == b.resources.layers && a.num_samples == b.num_samples;
++}
++} // namespace
++
++Ds3CopyDestWhy TextureCache::Ds3ShadowCheck(VAddr src, VAddr dst, u64 size, ImageId& source_id) {
++    using W = Ds3CopyDestWhy;
++    std::scoped_lock lock{mutex};
++    // The source, as Ds3CopyImageOver finds it (the image a read of its memory downloads first): one only.
++    u32 sources = 0;
++    ForEachImageInRegion(src, 1, [&](ImageId image_id, Image& image) {
++        if (image.info.guest_address == src && image.info.skip_levels == 0 && image.SafeToDownload()) {
++            source_id = image_id;
++            ++sources;
++        }
++    });
++    if (sources == 0) {
++        return W::NoSource;
++    }
++    if (sources > 1) {
++        return W::SourceAlias;
++    }
++    // No image of any kind over the destination's range (Ds3CopyImageOver looked at its start only), nor a
++    // metadata surface there (SynchronizeMemoryFromImage fills those itself).
++    bool destination_image = false;
++    ForEachImageInRegion(dst, size, [&](ImageId, Image&) { destination_image = true; });
++    if (destination_image) {
++        return W::DestinationImage;
++    }
++    if (IsMeta(dst)) {
++        return W::Special;
++    }
++    const Image& source = slot_images[source_id];
++    const ImageInfo& s = source.info;
++    // v1: the whole copy only (TileImage writes the whole guest size): no pieces, no depth planes.
++    if (size != s.guest_size || s.guest_size == 0) {
++        return W::Size;
++    }
++    const bool two_d = s.type == AmdGpu::ImageType::Color2D || s.type == AmdGpu::ImageType::Color2DArray;
++    if (!two_d || s.props.is_volume || s.props.is_block || s.resources.levels != 1 || s.resources.layers != 1 ||
++        s.num_samples != 1 || s.skip_levels != 0 || s.size.depth != 1) {
++        return W::Layout;
++    }
++    if (!s.props.is_tiled || s.size.width < 64 || s.size.height < 64 || s.num_bits < 8) {
++        return W::Tiling;
++    }
++    if (s.props.is_depth || s.props.has_stencil) {
++        return W::Depth;
++    }
++    const bool homed = homes_count.load(std::memory_order_relaxed) != 0 && TexHomeTicketOf(source_id) != 0;
++    if (source.scene_proxy || source.ds3_direct_stale || homed ||
++        False(source.flags & ImageFlagBits::Registered)) {
++        return W::Special;
++    }
++    return W::Done;
++}
++
++bool TextureCache::Ds3ShadowCopy(ImageId source_id, VAddr dst, std::unique_ptr<Image>& shadow, bool verify) {
++    std::scoped_lock lock{mutex};
++    Image& source = slot_images[source_id];
++    // The shadow holds the destination's bytes: its info is the source's at the destination's address (the
++    // profiler labels and the census name it there). Nothing looks it up by that address: it is not registered.
++    ImageInfo info = source.info;
++    info.guest_address = dst;
++    bool made = false;
++    if (!shadow || !Ds3ShadowLayoutEqual(shadow->info, info)) {
++        Ds3FreeShadow(std::move(shadow));
++        shadow = std::make_unique<Image>(instance, runtime, slot_image_views, info);
++        made = true;
++    }
++    shadow->info.guest_address = dst;
++    const Ds3PassAudit::CallerScope audit_caller{"Ds3ShadowCopy"};
++    const Ds3CopyCensus::Scope census_site{Ds3CopyCensus::Site::CopyDestShadow};
++    // A GPU profile label of its own (BB_GPU_PROFILE), the one before it resumed after.
++    scheduler.EndRendering();
++    runtime.BeforeImageAccess();
++    const Vulkan::Runtime::TransferMark mark{runtime,
++                                             verify ? "copy to a shadow (verify, beside the copy shader)"
++                                                    : "copy to a shadow (in place of the copy shader)",
++                                             source};
++    runtime.CopyImage(&source, shadow.get()); // one format and layout: vkCmdCopyImage
++    WatchImage(source, verify ? "copied into a copy-dest shadow beside the copy shader (DS3_COPY_DEST_IMAGE=2)"
++                              : "copied into a copy-dest shadow in place of the copy shader (DS3_COPY_DEST_IMAGE)");
++    return made;
++}
++
++void TextureCache::Ds3TileShadow(Image& shadow, const Buffer* buffer, u64 offset, const char* label) {
++    // As SynchronizeMemoryFromImage: level 0 (one level and layer: Ds3ShadowCheck), the colour aspect.
++    const auto& mip = shadow.info.mips_layout[0];
++    std::array<vk::BufferImageCopy, 1> copies{vk::BufferImageCopy{
++        .bufferOffset = mip.offset,
++        .bufferRowLength = mip.pitch,
++        .bufferImageHeight = mip.height,
++        .imageSubresource{
++            .aspectMask = shadow.aspect_mask & ~vk::ImageAspectFlagBits::eStencil,
++            .mipLevel = 0,
++            .baseArrayLayer = 0,
++            .layerCount = 1,
++        },
++        .imageOffset = {0, 0, 0},
++        .imageExtent = {shadow.info.size.width, shadow.info.size.height, 1},
++    }};
++    runtime.BeforeImageAccess();
++    scheduler.EndRendering();
++    const Ds3PassAudit::CallerScope audit_caller{"Ds3TileShadow"};
++    const Vulkan::Runtime::TransferMark mark{runtime, label, shadow};
++    tile_manager.TileImage(shadow, copies, buffer, offset);
++}
++
++void TextureCache::Ds3FreeShadow(std::unique_ptr<Image> shadow) {
++    if (!shadow) {
++        return;
++    }
++    // As DeleteImage: its views and the image once the GPU is past what was recorded so far.
++    scheduler.DeferOperation([this, image = std::move(shadow)]() mutable {
++        for (auto& backing : image->backing_images) {
++            for (const ImageViewId image_view_id : backing.image_view_ids) {
++                slot_image_views.erase(image_view_id);
++            }
++        }
++        image.reset();
++    });
++}
++
+ void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
+     // bbport BB_TEX_HOME: homes in the range back first, without the lock (from a guest thread the GPU
+     // command thread does it, and it may need the lock meanwhile). The memory may stay allocated and
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.h b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+index fa3c990..7d81f3c 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.h
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+@@ -40,6 +40,7 @@ namespace VideoCore {
+ 
+ class BufferCache;
+ class PageManager;
++enum class Ds3CopyDestWhy : u8; // DS3 port (0414), buffer_cache.h
+ 
+ /// DS3 port (0263, DS3_DEPTH_COPY_SEED; texture_cache.cpp): how TextureCache::Ds3CopyImageOver's Skip seeds a
+ /// destination's missing hash. 0: never (0260: refused, the memory copy stays); 1 (the default): only while no GPU
+@@ -232,6 +233,21 @@ public:
+     static constexpr u64 Ds3PlanesPad = 256 * 1024;
+     ImageCopy Ds3CopyImageOver(VAddr src, VAddr dst, u64 size, ImageCopyMode mode,
+                                u64* image_size = nullptr, ImageCopyInfo* info = nullptr);
++    /// DS3 port (0414, DS3_COPY_DEST_IMAGE; BufferCache::Ds3CopyToShadow): whether a copy of `size` bytes from
++    /// `src` into `dst`, where no image starts (Ds3CopyImageOver: NoDestination), can be taken from the source
++    /// image into a private shadow: one GPU-written image at `src` (as Ds3CopyImageOver finds it), the copy its
++    /// whole guest size, tiled, 2D, one level, layer and sample, colour, not a proxy, home or display image, and
++    /// no image of any kind (nor a metadata surface) over [dst, dst + size). `source`: the image found.
++    Ds3CopyDestWhy Ds3ShadowCheck(VAddr src, VAddr dst, u64 size, ImageId& source);
++    /// The source image copied into `shadow` (an image of its layout, made, or made again when the layout
++    /// differs: true), under a profiler label of its own. The shadow is never registered: no page table entry, no
++    /// tracking, overlap resolution, collector or home; the caller keeps it.
++    bool Ds3ShadowCopy(ImageId source, VAddr dst, std::unique_ptr<Image>& shadow, bool verify);
++    /// The shadow tiled into `buffer` at `offset` in its guest layout, as BufferCache::SynchronizeMemoryFromImage
++    /// tiles an image into its memory, under the profiler label `label`. Without the cache's lock.
++    void Ds3TileShadow(Image& shadow, const Buffer* buffer, u64 offset, const char* label);
++    /// The shadow freed once the GPU is past the work recorded so far (any thread).
++    void Ds3FreeShadow(std::unique_ptr<Image> shadow);
+     /// DS3 port (0268): refreshes since the last call that uploaded a destination Skip wrote
+     /// (Image::ds3_skip_written: its memory older than it) from its memory, not for a GPU write
+     /// into that memory (GpuDirty). The rule is that none does (DS3_DEPTH_IMAGE_COPY's 5 s line).
+diff --git a/gpu/shim/ds3_copy_census.h b/gpu/shim/ds3_copy_census.h
+index 08089b1..ad71804 100644
+--- a/gpu/shim/ds3_copy_census.h
++++ b/gpu/shim/ds3_copy_census.h
+@@ -65,6 +65,7 @@ enum class Site : std::uint8_t {
+     ExpandImage,         ///< TextureCache::ExpandImage (CopyImage into a larger image)
+     FilledClear,         ///< TextureCache's clear of a filled image (DS3_COPY_HLE2_CLEAR: ClearImageAsUpload)
+     Presenter,           ///< the presenter's clear and blit of the presentation image
++    CopyDestShadow,      ///< DS3 port (0414): TextureCache::Ds3ShadowCopy (DS3_COPY_DEST_IMAGE: an image-less copy)
+     Count,
+ };
+ 
+@@ -72,7 +73,7 @@ inline const char* SiteName(Site site) {
+     static constexpr std::array<const char*, std::size_t(Site::Count)> names{
+         "Other",          "Resolve",      "DepthStencilCopy",    "ComputeImageCopy", "ComputeImageClear",
+         "EliminateFastClear", "DmaImageCopy", "CopyShaderImageOver", "DepthOverlap",  "OverlapRebuild",
+-        "ExpandImage",    "FilledClear",  "Presenter",
++        "ExpandImage",    "FilledClear",  "Presenter",        "CopyDestShadow",
+     };
+     return names[std::size_t(site)];
+ }
+diff --git a/gpu/shim/ds3_range_watch.h b/gpu/shim/ds3_range_watch.h
+index fa89cce..0abc3ee 100644
+--- a/gpu/shim/ds3_range_watch.h
++++ b/gpu/shim/ds3_range_watch.h
+@@ -5,6 +5,9 @@
+ // access). For the copy destinations with no image (lever plan item 7, step 0): who reads them, if anyone.
+ // The first 48 events of each range are printed with the frame number; every 5 s a table of the distinct
+ // (range, what, shader, address, size) seen and how often. Nothing is done when the variable is unset.
++// DS3 port (0414, DS3_COPY_DEST_IMAGE): also "copy-dest shadow copy", "copy-dest materialised" (detail: the entry
++// point, Ds3CopyDestBy), "copy-dest reader (verify)" and "copy-dest dropped": a reader of a shadow's range that
++// shows here with no materialised line before it bypassed the buffer cache's entry points.
+ #pragma once
+ 
+ #include <atomic>
+-- 
+2.43.0
+

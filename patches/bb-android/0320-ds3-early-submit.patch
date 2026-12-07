@@ -1,0 +1,182 @@
+From ecb6a04263722f7050af63929f9925c468d1425b Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Mon, 30 Nov 2026 11:10:13 +0800
+Subject: [PATCH] DS3 port (0320): DS3_EARLY_SUBMIT=1 (off by default): when
+ the guest blocks for the previous frame (gnmdriver WaitPreviousFrame, at its
+ third submission), what it handed over before is submitted to the GPU as soon
+ as it is decoded, instead of at the next fence or the frame's end. The GPU
+ then runs it behind the previous frame instead of idling until the guest
+ wakes (1.14-1.24 ms idle a frame at the vista, q118; BB_SUBMIT_AHEAD 3/4
+ changed nothing, q125: the ahead part was recorded but not submitted). Same
+ queue order, only earlier; a 'Early submit' line per stats window
+
+---
+ .../core/libraries/gnmdriver/gnmdriver.cpp    | 12 ++++++
+ .../core/libraries/videoout/driver.cpp        |  5 +++
+ gpu/shadps4/video_core/amdgpu/liverpool.cpp   | 37 +++++++++++++++++--
+ gpu/shadps4/video_core/amdgpu/liverpool.h     | 13 +++++++
+ gpu/shim/bbport_toggles.h                     |  2 +
+ 5 files changed, 66 insertions(+), 3 deletions(-)
+
+diff --git a/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp b/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp
+index 3f2ff22..17318aa 100644
+--- a/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp
++++ b/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp
+@@ -194,6 +194,18 @@ static void WaitPreviousFrameAtSubmit() {
+ }
+ 
+ static void WaitPreviousFrame() {
++    // DS3 port (0320) DS3_EARLY_SUBMIT: about to block, so what was handed over before goes to the
++    // GPU now (it queues behind the previous frame). Asked outside m_wait_idle (lock order).
++    if (AmdGpu::Liverpool::EarlySubmitEnabled()) {
++        bool behind;
++        {
++            std::unique_lock lock{m_wait_idle};
++            behind = frames_retired < u64(frames_submitted);
++        }
++        if (behind) {
++            liverpool->RequestEarlySubmit();
++        }
++    }
+     std::unique_lock lock{m_wait_idle};
+     if (frames_retired >= u64(frames_submitted)) {
+         return;
+diff --git a/gpu/shadps4/core/libraries/videoout/driver.cpp b/gpu/shadps4/core/libraries/videoout/driver.cpp
+index 58d7e36..6dfc1bd 100644
+--- a/gpu/shadps4/core/libraries/videoout/driver.cpp
++++ b/gpu/shadps4/core/libraries/videoout/driver.cpp
+@@ -1129,6 +1129,11 @@ void VideoOutDriver::Flip(const Request& req) {
+                         (unsigned long long)BbStats::eop_written.load(),
+                         (long long)(BbStats::eop_decoded.load() - BbStats::eop_written.load()),
+                         BbStats::gpu_labels.exchange(0) / double(frames));
++            if (const u64 early = BbStats::early_submits.exchange(0)) {
++                std::printf("Early submit (DS3_EARLY_SUBMIT): %.2f submissions/frame sent when the "
++                            "guest waited for the previous frame\n",
++                            early / double(frames));
++            }
+             if (const u64 early = BbStats::idle_flushes.exchange(0)) {
+                 std::printf("Honest labels: %.1f submissions/frame sent early (GPU idle)\n",
+                             early / double(frames));
+diff --git a/gpu/shadps4/video_core/amdgpu/liverpool.cpp b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+index e14f8e8..bb217ec 100644
+--- a/gpu/shadps4/video_core/amdgpu/liverpool.cpp
++++ b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+@@ -114,6 +114,18 @@ static std::span<const u32> NextPacket(std::span<const u32> span, size_t offset)
+     return span.subspan(offset);
+ }
+ 
++bool Liverpool::EarlySubmitEnabled() {
++    static const bool on = [] {
++        const char* env = std::getenv("DS3_EARLY_SUBMIT");
++        const bool v = env && env[0] == '1';
++        std::printf("Gnm: DS3_EARLY_SUBMIT=%d (0320: what the guest handed over is submitted when "
++                    "it waits for the previous frame)\n",
++                    v ? 1 : 0);
++        return v;
++    }();
++    return on;
++}
++
+ Liverpool::Liverpool() : guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
+     num_counter_pairs = Libraries::Kernel::sceKernelIsNeoMode() ? 16 : 8;
+     process_thread = std::jthread{std::bind_front(&Liverpool::Process, this)};
+@@ -161,6 +173,25 @@ void Liverpool::Process(std::stop_token stoken) {
+ 
+     while (!stoken.stop_requested()) {
+         BbThreads::KeepPinned(); // BB_GPUCOMM_CPUS after Android moved the app between cpusets
++        // DS3 port (0320) DS3_EARLY_SUBMIT: what was handed over is decoded here (the loop below
++        // ran dry): submit it now, while the guest waits for the previous frame.
++        if (early_submit.load(std::memory_order_acquire)) {
++            {
++                std::scoped_lock lk{submit_mutex};
++                early_submit = false;
++            }
++            if (rasterizer) {
++                BbStats::early_submits.fetch_add(1, std::memory_order_relaxed);
++                if (rasterizer->PipeSignals()) {
++                    // In order on the recording thread, after the draws decoded before it.
++                    static constexpr u8 none = 0;
++                    rasterizer->RunInOrder(
++                        [](Vulkan::Rasterizer& r, const u8*) { r.Flush(); }, &none, 0);
++                } else {
++                    rasterizer->Flush();
++                }
++            }
++        }
+         // BB_HONEST_LABELS: fences (and GPU idle) wait for work not submitted yet. Submitted once
+         // this thread has had nothing to do for 0.2 ms: the guest may be waiting for them.
+         // BB_PIPE_SIGNALS: signals may still be on their way to the recording thread (tasks).
+@@ -172,7 +203,7 @@ void Liverpool::Process(std::stop_token stoken) {
+                 return env ? std::strtoll(env, nullptr, 10) : 200ll;
+             }());
+             const bool work = submit_cv.wait_for(lk, idle_wait, [this] {
+-                return num_commands || num_submits || submit_done;
++                return num_commands || num_submits || submit_done || early_submit;
+             });
+             if (!work) {
+                 lk.unlock();
+@@ -206,7 +237,7 @@ void Liverpool::Process(std::stop_token stoken) {
+                 static const u64 spin_cycles = BbCpu::MicrosToCycles(spin_time.count());
+                 const auto spin_until = idle_start + spin_time;
+                 const u64 spin_until_cycles = BbCpu::Cycles() + spin_cycles;
+-                for (u32 spins = 1; !(num_commands || num_submits || submit_done) &&
++                for (u32 spins = 1; !(num_commands || num_submits || submit_done || early_submit) &&
+                                     !stoken.stop_requested();
+                      ++spins) {
+                     BbCpu::Pause();
+@@ -218,7 +249,7 @@ void Liverpool::Process(std::stop_token stoken) {
+             }
+             std::unique_lock lk{submit_mutex};
+             Common::CondvarWait(submit_cv, lk, stoken,
+-                                [this] { return num_commands || num_submits || submit_done; });
++                                [this] { return num_commands || num_submits || submit_done || early_submit; });
+             BbStats::gpu_idle_ns.fetch_add(
+                 std::chrono::duration_cast<std::chrono::nanoseconds>(
+                     std::chrono::steady_clock::now() - idle_start).count(),
+diff --git a/gpu/shadps4/video_core/amdgpu/liverpool.h b/gpu/shadps4/video_core/amdgpu/liverpool.h
+index 4a85067..73cd7e1 100644
+--- a/gpu/shadps4/video_core/amdgpu/liverpool.h
++++ b/gpu/shadps4/video_core/amdgpu/liverpool.h
+@@ -135,6 +135,18 @@ public:
+         submit_cv.notify_one();
+     }
+ 
++    /// DS3 port (0320) DS3_EARLY_SUBMIT=1: the guest is about to wait for the previous frame
++    /// (gnmdriver WaitPreviousFrame). What it handed over before is submitted to the GPU as soon
++    /// as it is decoded, instead of at the next fence or the frame's end, so the GPU runs it
++    /// behind the previous frame rather than idling until the guest wakes. Queue order is kept:
++    /// the work only goes out earlier, in the same order (a PS4 runs it at once too).
++    static bool EarlySubmitEnabled();
++    void RequestEarlySubmit() noexcept {
++        std::scoped_lock lk{submit_mutex};
++        early_submit = true;
++        submit_cv.notify_one();
++    }
++
+     void WaitGpuIdle() noexcept {
+         std::unique_lock lk{submit_mutex};
+         submit_cv.wait(lk, [this] { return num_submits == 0; });
+@@ -357,6 +369,7 @@ private:
+     u64 submissions_total = 0;
+     std::atomic<u32> num_commands{};
+     std::atomic<bool> submit_done{};
++    std::atomic<bool> early_submit{}; ///< DS3 port (0320): set and cleared under submit_mutex
+     std::mutex submit_mutex;
+     std::condition_variable_any submit_cv;
+     std::queue<Common::UniqueFunction<void>> command_queue{};
+diff --git a/gpu/shim/bbport_toggles.h b/gpu/shim/bbport_toggles.h
+index b6f1328..7b94305 100644
+--- a/gpu/shim/bbport_toggles.h
++++ b/gpu/shim/bbport_toggles.h
+@@ -168,6 +168,8 @@ inline std::atomic<std::uint64_t> late_vram_writes{0}; ///< labels and the like
+ inline std::atomic<std::uint64_t> shadow_copies{0}, shadow_bytes{0};
+ /// BB_HONEST_LABELS: submissions sent early because the GPU had finished everything before them.
+ inline std::atomic<std::uint64_t> idle_flushes{0};
++/// DS3 port (0320) DS3_EARLY_SUBMIT: submissions sent when the guest began waiting for a frame.
++inline std::atomic<std::uint64_t> early_submits{0};
+ /// EOP fences with data: decoded, and their labels written (a growing gap: lost fences, guest leaks).
+ inline std::atomic<std::uint64_t> eop_decoded{0}, eop_written{0}, gpu_labels{0};
+ /// sceGnmAreSubmitsAllowed calls, and those that answered no (submission lock held).
+-- 
+2.43.0
+

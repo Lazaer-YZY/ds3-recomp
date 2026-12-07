@@ -1,0 +1,1072 @@
+diff --git a/gpu/shadps4/core/libraries/videoout/driver.cpp b/gpu/shadps4/core/libraries/videoout/driver.cpp
+index 071b5b0..a01602f 100644
+--- a/gpu/shadps4/core/libraries/videoout/driver.cpp
++++ b/gpu/shadps4/core/libraries/videoout/driver.cpp
+@@ -551,7 +551,11 @@ static void PrintMemorySplit() {
+                     "%llu; armed %llu in %llu regions, trap faults %llu, "
+                     "announced writes %llu), "
+                     "freeze faults %llu, io waits %llu, promote %.1f ms total / %.1f ms max, granule "
+-                    "buffer bindings %llu (%llu MiB; verdict memo %llu hits / %llu misses), uma image "
++                    "buffer bindings %llu (%llu MiB; verdict memo %llu hits / %llu misses [0255: "
++                    "DS3_UMA_MEMO2=%d; misses: empty %llu, collision %llu, generation %llu, epoch "
++                    "%llu, region epoch %llu, demoting %llu; refusal hits %llu, not memoised %llu; "
++                    "epoch bumps: dynamic-write %llu, verify %llu, unmap %llu, written-arena %llu, "
++                    "demotion %llu, image %llu]), uma image "
+                     "writes %llu, verify %llu checked / %llu mismatches, DMA into shared: %llu "
+                     "(%.1f MiB; cpu %llu, gpu %llu), demotions %llu (%llu MiB; released %llu, "
+                     "idle-dynamic %llu, idle %llu; non-zero pages kept %llu MiB; retries %llu, given "
+@@ -586,6 +590,22 @@ static void PrintMemorySplit() {
+                     (unsigned long long)(uma.direct_bytes.load() >> 20),
+                     (unsigned long long)uma.memo_hits.load(),
+                     (unsigned long long)uma.memo_misses.load(),
++                    // DS3 port (0255): the misses by reason and the epoch bumps by source.
++                    BbUma::memo2_state.load(std::memory_order_relaxed),
++                    (unsigned long long)uma.memo_miss_empty.load(),
++                    (unsigned long long)uma.memo_miss_collision.load(),
++                    (unsigned long long)uma.memo_miss_generation.load(),
++                    (unsigned long long)uma.memo_miss_epoch.load(),
++                    (unsigned long long)uma.memo_miss_region.load(),
++                    (unsigned long long)uma.memo_miss_demoting.load(),
++                    (unsigned long long)uma.memo_refusal_hits.load(),
++                    (unsigned long long)uma.memo_unstored.load(),
++                    (unsigned long long)uma.epoch_bumps[0].load(),
++                    (unsigned long long)uma.epoch_bumps[1].load(),
++                    (unsigned long long)uma.epoch_bumps[2].load(),
++                    (unsigned long long)uma.epoch_bumps[3].load(),
++                    (unsigned long long)uma.epoch_bumps[4].load(),
++                    (unsigned long long)uma.epoch_bumps[5].load(),
+                     (unsigned long long)uma.image_writes.load(),
+                     (unsigned long long)uma.verify_checked.load(),
+                     (unsigned long long)uma.verify_mismatches.load(),
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index a88d89c..31be7e6 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -1141,6 +1141,9 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
+     // go back to the memfd (UmaDemoterLoop). UMA is decided by now (the probes ran above).
+     // The runtime gets the granule allocator after this (BbGuestMemory::Install): the table is sized
+     // for the largest direct memory the runtime takes (BB_DMEM_MB, 16 GiB).
++    if (UmaActive()) {
++        (void)BbUma::Memo2(); // DS3 port (0255): DS3_UMA_MEMO2, its start-up line
++    }
+     if (UmaActive() && UmaDemoteEnabled()) {
+         uma_granule_total = static_cast<std::size_t>((u64{16} << 30) / BbGuestMemory::UmaGranuleBytes());
+         uma_demoted_second = std::make_unique<std::atomic<u32>[]>(uma_granule_total);
+@@ -2068,8 +2071,12 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
+     }
+     // bbport BB_UMA: GPU data is about to be noted over [device_addr, +size) (the only place copy
+     // mode marks pages GPU-modified): in-place verdicts over armed blocks there are taken again.
+-    if (is_written && UmaActive() && BbUma::Dynamic::AnyArmed(device_addr, size)) {
+-        BbUma::NoteVerdictChange();
++    // DS3 port (0255): DS3_UMA_MEMO2=1 bumps only the range's 2 MiB region epochs, and after the
++    // GPU data is noted (below): the memo reads the epochs before it evaluates, so a verdict taken
++    // meanwhile on another thread is stale by its stamp. =0: here, the global epoch, as before.
++    const bool uma_note_written = is_written && UmaActive();
++    if (uma_note_written && !BbUma::Memo2() && BbUma::Dynamic::AnyArmed(device_addr, size)) {
++        BbUma::NoteVerdictChange(BbUma::EpochSource::WrittenArena);
+     }
+     // DS3 port (0246, DS3_TWIN_ON_FAULT): open from before SynchronizeMemory marks the pages
+     // GPU-modified until the bytes and tick are noted below (the end of this function): a guest
+@@ -2091,6 +2098,12 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
+                 WrittenBinding{device_addr, size, scheduler.CurrentTick()};
+         }
+     }
++    // DS3 port (0255): see above. A Direct verdict over this range has every block of it armed
++    // (UmaArm; only MarkRegion and Forget clear the marks, and they bump the same regions), so
++    // AnyArmed finds every range a remembered Direct verdict overlaps.
++    if (uma_note_written && BbUma::Memo2() && BbUma::Dynamic::AnyArmed(device_addr, size)) {
++        BbUma::NoteVerdictChangeRange(BbUma::EpochSource::WrittenArena, device_addr, size);
++    }
+     TraceBinding(device_addr, size, is_written, is_written ? 1 : 4);
+     return {arena, arena->Offset(device_addr)};
+ }
+@@ -4011,6 +4024,26 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::UmaDirect(VAddr device
+     //   Mapping / Cross  the mapping table (phys and mapping bounds; the granule size is fixed);
+     //   Dynamic          the mapping table (marks are dropped only when the mapping changes).
+     // GPU data, image and backoff refusals and promotions are not remembered (evaluated each time).
++    //
++    // DS3 port (0255, DS3_UMA_MEMO2=1, the default): q103 had 3.03 M hits / 6.04 M misses (61% of
++    // the in-place bindings re-ran the verdict: UmaDirect 732 samples, out/analysis/
++    // fable_perdraw_design.md 2a). Two suspects: 1,024 direct-mapped entries against ~3,000+
++    // distinct ranges a frame (every draw's index range is its own key), and one global epoch that
++    // every written arena binding over armed blocks bumps. So: 8,192 entries (4,096 sets of two
++    // ways, LRU), and per-region epochs for the events whose range is known.
++    //
++    // Why the per-region epoch is exact. A remembered Direct verdict depends on (a) the mapping
++    // table: `generation`, unchanged; (b) no dynamic block in the range and (c) every block armed:
++    // the marks change only in Dynamic::MarkRegion (one 2 MiB region), MarkRange and Forget (their
++    // range); (d) no GPU data in the range: copy mode notes it only in ObtainBuffer's arena path,
++    // which bumps the written range when it touches an armed block, and every block under a valid
++    // Direct verdict is armed; (e) no GPU-written image over it and (f) the granule not being
++    // demoted: these two still bump the global epoch, and the hit still asks UmaUse. Every event
++    // that bumped the global epoch before 0255 now bumps either the global epoch or the epochs of
++    // all the 2 MiB regions whose state it changed (BbUma::NoteVerdictChangeRange, after the state
++    // change). An entry stores the global epoch and the sum of its range's region epochs, both read
++    // before its evaluation; the counters only grow, so any bump of any region it covers changes the
++    // sum, and a hit needs both equal. Ranges are guest VA, as the marks and GPU-data tracking are.
+     enum class Verdict : u8 { None, Direct, Mapping, Cross, Dynamic };
+     struct Memo {
+         VAddr address = 0;
+@@ -4020,15 +4053,69 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::UmaDirect(VAddr device
+         u64 generation = 1, epoch = 0;
+         std::pair<const Buffer*, u64> source{};
+         const BbGuestMemory::Chunk* chunk = nullptr; ///< Direct: the granule (UmaUse)
++        u64 regions = 0; ///< DS3 port (0255): BbUma::RegionEpochSum of the range (memo2 only)
+     };
+     thread_local std::array<Memo, 1024> memos{};
++    // DS3 port (0255): 512 KiB a binding thread, on the heap (the library's TLS is initial-exec:
++    // every thread of the process carries every thread_local of it).
++    constexpr std::size_t Memo2Sets = 4096;
++    struct Memo2Table {
++        std::array<std::array<Memo, 2>, Memo2Sets> sets{};
++        std::array<u8, Memo2Sets> mru{}; ///< the way used last
++    };
++    thread_local std::unique_ptr<Memo2Table> memo2_table;
++    const bool memo2 = BbUma::Memo2();
+     static const u64* const generation_ptr = runtime_memory_generation();
+     // Read before anything is evaluated: a change during the evaluation leaves the memo stale.
+     const u64 generation = __atomic_load_n(generation_ptr, __ATOMIC_ACQUIRE);
+     const u64 epoch = BbUma::verdict_epoch.load(std::memory_order_acquire);
+     const bool memo_usable = (generation & 1) == 0; // odd: the table is being changed
+-    Memo& memo = memos[((device_addr >> 4) ^ (u64(size) * 0x9E3779B1u) ^ (is_texel_buffer ? 1 : 0)) %
+-                       memos.size()];
++    const auto same_key = [&](const Memo& m) {
++        return m.verdict != Verdict::None && m.address == device_addr && m.size == size &&
++               m.texel == is_texel_buffer;
++    };
++    Memo* found = nullptr;  ///< this key's entry
++    Memo* victim = nullptr; ///< where this key's verdict goes
++    Memo* ways = nullptr;   ///< memo2: the set
++    u8* mru = nullptr;      ///< memo2: the set's last way used
++    bool set_has_empty = false;
++    if (memo2) {
++        if (!memo2_table) {
++            memo2_table = std::make_unique<Memo2Table>();
++        }
++        const u64 hash = ((device_addr >> 4) ^ (u64(size) << 40) ^ (is_texel_buffer ? 1ull << 63 : 0)) *
++                         0x9E3779B97F4A7C15ull;
++        const std::size_t set = static_cast<std::size_t>(hash >> 52); // 12 bits: 4,096 sets
++        ways = memo2_table->sets[set].data();
++        mru = &memo2_table->mru[set];
++        for (u8 way = 0; way < 2; ++way) {
++            if (same_key(ways[way])) {
++                found = &ways[way];
++            } else if (ways[way].verdict == Verdict::None) {
++                set_has_empty = true;
++            }
++        }
++        victim = found                                ? found
++                 : ways[0].verdict == Verdict::None ? &ways[0]
++                 : ways[1].verdict == Verdict::None ? &ways[1]
++                                                    : &ways[1 - (*mru & 1)];
++    } else {
++        Memo& slot = memos[((device_addr >> 4) ^ (u64(size) * 0x9E3779B1u) ^ (is_texel_buffer ? 1 : 0)) %
++                           memos.size()];
++        found = same_key(slot) ? &slot : nullptr;
++        set_has_empty = slot.verdict == Verdict::None;
++        victim = &slot;
++    }
++    // memo2: the region epochs of the range, read once, before any evaluation (as `epoch`).
++    u64 regions = 0;
++    bool regions_read = false;
++    const auto region_sum = [&] {
++        if (!regions_read) {
++            regions = BbUma::RegionEpochSum(device_addr, size);
++            regions_read = true;
++        }
++        return regions;
++    };
+     const auto bound = [&](const std::pair<const Buffer*, u64>& source) {
+         counters.direct_bindings.fetch_add(1, std::memory_order_relaxed);
+         counters.direct_bytes.fetch_add(size, std::memory_order_relaxed);
+@@ -4039,27 +4126,46 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::UmaDirect(VAddr device
+         TraceBinding(device_addr, size, false, 2);
+         return std::optional<std::pair<const Buffer*, u64>>{source};
+     };
+-    if (memo_usable && memo.address == device_addr && memo.size == size &&
+-        memo.texel == is_texel_buffer && memo.generation == generation) {
+-        switch (memo.verdict) {
++    // DS3 port (0255): why it missed (BbUma::Counters::memo_miss_*).
++    std::atomic<u64>* miss = &counters.memo_miss_empty;
++    if (!memo_usable) {
++        miss = &counters.memo_miss_generation;
++    } else if (!found) {
++        miss = set_has_empty ? &counters.memo_miss_empty : &counters.memo_miss_collision;
++    } else if (found->generation != generation) {
++        miss = &counters.memo_miss_generation;
++    } else {
++        if (mru) {
++            *mru = static_cast<u8>(found - ways);
++        }
++        switch (found->verdict) {
+         case Verdict::Mapping:
++            counters.memo_refusal_hits.fetch_add(1, std::memory_order_relaxed);
+             counters.refused_mapping.fetch_add(1, std::memory_order_relaxed);
+             by_class(0);
+             return std::nullopt;
+         case Verdict::Cross:
++            counters.memo_refusal_hits.fetch_add(1, std::memory_order_relaxed);
+             counters.refused_cross.fetch_add(1, std::memory_order_relaxed);
+             by_class(1);
+             return std::nullopt;
+         case Verdict::Dynamic:
++            counters.memo_refusal_hits.fetch_add(1, std::memory_order_relaxed);
+             counters.refused_dynamic.fetch_add(1, std::memory_order_relaxed);
+             by_class(2);
+             return std::nullopt;
+         case Verdict::Direct:
+             // A granule being demoted refuses (UmaUse): evaluated again below (it may be another
+             // Chunk by now, shared again).
+-            if (memo.epoch == epoch && UmaUse(memo.chunk, 0)) {
++            if (found->epoch != epoch) {
++                miss = &counters.memo_miss_epoch;
++            } else if (memo2 && found->regions != region_sum()) {
++                miss = &counters.memo_miss_region;
++            } else if (!UmaUse(found->chunk, 0)) {
++                miss = &counters.memo_miss_demoting;
++            } else {
+                 counters.memo_hits.fetch_add(1, std::memory_order_relaxed);
+-                return bound(memo.source); // its blocks are armed (UmaArm on the first verdict)
++                return bound(found->source); // its blocks are armed (UmaArm on the first verdict)
+             }
+             break;
+         case Verdict::None:
+@@ -4067,10 +4173,29 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::UmaDirect(VAddr device
+         }
+     }
+     counters.memo_misses.fetch_add(1, std::memory_order_relaxed);
++    miss->fetch_add(1, std::memory_order_relaxed);
++    if (memo2 && memo_usable) {
++        (void)region_sum(); // the stamp, before the evaluation below
++    }
++    // DS3 port (0255): evaluations that remember nothing (counted when this returns).
++    struct Unstored {
++        bool stored = false;
++        bool usable = false;
++        ~Unstored() {
++            if (!stored && usable) {
++                BbUma::counters.memo_unstored.fetch_add(1, std::memory_order_relaxed);
++            }
++        }
++    } unstored{false, memo_usable};
+     const auto remember = [&](Verdict verdict, std::pair<const Buffer*, u64> source = {},
+                               const BbGuestMemory::Chunk* chunk = nullptr) {
+         if (memo_usable && !(verdict == Verdict::Direct && is_texel_buffer)) {
+-            memo = {device_addr, size, is_texel_buffer, verdict, generation, epoch, source, chunk};
++            *victim = {device_addr, size, is_texel_buffer, verdict, generation, epoch,
++                       source,      chunk, memo2 ? regions : 0};
++            if (mru) {
++                *mru = static_cast<u8>(victim - ways);
++            }
++            unstored.stored = true;
+         }
+     };
+     // One direct mapping and one granule: the granule's buffer holds the whole range.
+@@ -4495,7 +4620,7 @@ void BufferCache::UmaDemoterLoop(std::stop_token stop) {
+                 // Busy every time (kernel I/O there, too many aliases): shared it stays, bound in
+                 // place again; not tried for a minute.
+                 it->chunk->demoting.store(false, std::memory_order_seq_cst);
+-                BbUma::NoteVerdictChange();
++                BbUma::NoteVerdictChange(BbUma::EpochSource::Demotion); // 0255: global (a granule)
+                 skip_until[g] = now + 60;
+                 counters.demote_given_up.fetch_add(1, std::memory_order_relaxed);
+                 it = pending.erase(it);
+@@ -4548,7 +4673,9 @@ void BufferCache::UmaDemoterLoop(std::stop_token stop) {
+             // of the last one (UmaUse) and the submission after it, which may still record a packet
+             // bound before (the draw pipe binds ahead of recording).
+             chunk->demoting.store(true, std::memory_order_seq_cst);
+-            BbUma::NoteVerdictChange();
++            // DS3 port (0255): global: the granule may be mapped at several VAs (aliases), and a
++            // demotion is rare (11 in the q103 session).
++            BbUma::NoteVerdictChange(BbUma::EpochSource::Demotion);
+             const u64 last_tick = chunk->last_tick.load(std::memory_order_seq_cst);
+             pending.push_back({chunk, static_cast<u64>(g) * granule, last_tick + 2, reason, 0});
+         }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+index 03d9631..e83a408 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+@@ -25,6 +25,10 @@
+ #include <cstring>
+ #include <mutex>
+ #include <unordered_map>
++#include <array>            // DS3 port (0255)
++#include <initializer_list> // DS3 port (0255)
++#include <type_traits>      // DS3 port (0255)
++#include <vector>           // DS3 port (0255)
+ 
+ // DS3 port (0247): DS3_BIND_ELIDE=count|1 - graphics pipeline binds of the pipeline a command
+ // buffer already has bound. The renderer binds the pipeline for every draw, and Turnip's
+@@ -36,7 +40,14 @@
+ // what a command buffer has bound is forgotten at its begin and end, at every render pass begin
+ // and end, and at vkCmdExecuteCommands, so a bind this cannot see (a library holding the driver's
+ // own pointers: the overlay, FidelityFX) can only cost a skip inside one render pass, where those
+-// libraries do not draw between the game's draws. Default off (no hooks).
++// libraries do not draw between the game's draws.
++// DS3 port (0255): default on (=0: off, no hooks; =count: count only). Measured on the Thor (q96,
++// APK 0248, the native-720p vista, A/B/A/B against =count): of ~830 graphics binds a frame 38%
++// (~320) repeat the pipeline bound, and skipping them took the G-buffer 13.10 -> 12.93 ms
++// (-0.17 ms, ~0.5 us each) and busy 30.1 -> 29.9 ms; the CPU review puts it at VkRecorder
++// -0.6 us/draw (out/analysis/cpu_perdraw_hw540.md Q12, fable_perdraw_design.md item 3). It is
++// also what lets a later push skip save GPU work at all: Turnip reloads descriptors at every
++// pipeline bind (tu_CmdBindPipeline sets TU_CMD_DIRTY_DESC_SETS).
+ namespace Ds3BindElide {
+ namespace {
+ std::mutex mutex;
+@@ -45,24 +56,115 @@ bool skip = false;
+ std::atomic<u64> binds{0}, same{0};
+ // DS3 port (0248): what the last push descriptor set and push constants of a command buffer held
+ // (a hash of their content), to count how many pushes repeat it. Counted only, never skipped.
++// 0255: also the descriptor hash with the ring buffers' offsets left out (desc_norm_hash).
+ struct PushMemo {
+     VkPipelineLayout desc_layout = VK_NULL_HANDLE;
+     u64 desc_hash = 0;
++    u64 desc_norm_hash = 0;
+     VkPipelineLayout const_layout = VK_NULL_HANDLE;
+     u64 const_hash = 0;
+ };
+ std::unordered_map<VkCommandBuffer, PushMemo> pushes;
+ std::atomic<u64> desc_pushes{0}, desc_writes{0}, desc_count{0}, desc_same{0};
++std::atomic<u64> desc_same_norm{0}, desc_ring{0}; // 0255
+ std::atomic<u64> const_pushes{0}, const_bytes{0}, const_same{0};
+ PFN_vkCmdPushDescriptorSetKHR real_push_desc = nullptr;
+ PFN_vkCmdPushConstants real_push_const = nullptr;
+ 
+-u64 Fnv(u64 h, const void* data, size_t size) {
+-    const auto* b = static_cast<const unsigned char*>(data);
+-    for (size_t i = 0; i < size; ++i) {
+-        h = (h ^ b[i]) * 1099511628211ull;
++// DS3 port (0255, M0 measurement 1 of fable_perdraw_design.md section 3): q96 found that no push
++// repeats the previous one (~890 pushes a frame, 14.7 descriptors each). The suspect is the
++// constant ring: every ring copy is bound at a new offset (vk_rasterizer.cpp BindBuffers). The
++// stable-descriptor design (3-M1) would bind the ring whole and pass the offsets in push constants,
++// so a push that differs only in ring offsets would repeat: those are counted here. Up to four ring
++// buffers, registered by the rasterizer at start-up (NoteRingBuffer).
++std::array<std::atomic<VkBuffer>, 4> rings{};
++bool IsRing(VkBuffer buffer) {
++    for (const auto& ring : rings) {
++        const VkBuffer r = ring.load(std::memory_order_relaxed);
++        if (r == VK_NULL_HANDLE) {
++            return false;
++        }
++        if (r == buffer) {
++            return true;
++        }
+     }
+-    return h;
++    return false;
++}
++
++// 0255: field by field, a word at a time (0248 hashed the structs bytewise, padding included).
++inline u64 Mix(u64 h, u64 v) {
++    h = (h ^ v) * 0x100000001b3ull;
++    return h ^ (h >> 29);
++}
++template <typename T>
++u64 Word(T value) {
++    if constexpr (std::is_pointer_v<T>) {
++        return static_cast<u64>(reinterpret_cast<uintptr_t>(value));
++    } else {
++        return static_cast<u64>(value);
++    }
++}
++
++// DS3 port (0255, M0 measurement 2): DS3_PUSH_COST_TEST=2 re-pushes the draw's own set. The last
++// graphics push and push constants of each command buffer, copied whole (pointers into the copy).
++struct SavedPush {
++    bool valid = false;
++    VkPipelineLayout layout = VK_NULL_HANDLE;
++    uint32_t set = 0;
++    std::vector<VkWriteDescriptorSet> writes;
++    std::vector<VkDescriptorImageInfo> images;
++    std::vector<VkDescriptorBufferInfo> buffers;
++    std::vector<VkBufferView> views;
++    VkPipelineLayout const_layout = VK_NULL_HANDLE;
++    VkShaderStageFlags const_stages = 0;
++    uint32_t const_offset = 0;
++    std::vector<uint8_t> const_bytes;
++};
++std::unordered_map<VkCommandBuffer, SavedPush> saved;
++int cost_test = 0; ///< PushCostTest(), set before the hooks
++std::atomic<u64> test_draws{0}, test_gbuffer{0}, test_ineligible{0}, test_repushed{0},
++    test_repush_missed{0};
++
++void SaveDescriptors(SavedPush& s, VkPipelineLayout layout, uint32_t set, uint32_t count,
++                     const VkWriteDescriptorSet* writes) {
++    s.valid = false;
++    s.layout = layout;
++    s.set = set;
++    s.writes.assign(writes, writes + count);
++    s.images.clear();
++    s.buffers.clear();
++    s.views.clear();
++    for (uint32_t i = 0; i < count; ++i) {
++        const VkWriteDescriptorSet& w = writes[i];
++        if (w.pNext) {
++            return; // inline uniform blocks and the like: not copied, not re-pushed
++        }
++        if (w.pImageInfo) {
++            s.images.insert(s.images.end(), w.pImageInfo, w.pImageInfo + w.descriptorCount);
++        }
++        if (w.pBufferInfo) {
++            s.buffers.insert(s.buffers.end(), w.pBufferInfo, w.pBufferInfo + w.descriptorCount);
++        }
++        if (w.pTexelBufferView) {
++            s.views.insert(s.views.end(), w.pTexelBufferView, w.pTexelBufferView + w.descriptorCount);
++        }
++    }
++    size_t image = 0, buffer = 0, view = 0;
++    for (VkWriteDescriptorSet& w : s.writes) {
++        if (w.pImageInfo) {
++            w.pImageInfo = s.images.data() + image;
++            image += w.descriptorCount;
++        }
++        if (w.pBufferInfo) {
++            w.pBufferInfo = s.buffers.data() + buffer;
++            buffer += w.descriptorCount;
++        }
++        if (w.pTexelBufferView) {
++            w.pTexelBufferView = s.views.data() + view;
++            view += w.descriptorCount;
++        }
++    }
++    s.valid = true;
+ }
+ std::atomic<s64> last_report_ns{0};
+ PFN_vkCmdBindPipeline real_bind = nullptr;
+@@ -76,10 +178,21 @@ PFN_vkCmdBeginRenderPass2 real_begin_pass2 = nullptr, real_begin_pass2_khr = nul
+ PFN_vkCmdEndRenderPass real_end_pass = nullptr;
+ PFN_vkCmdEndRenderPass2 real_end_pass2 = nullptr, real_end_pass2_khr = nullptr;
+ 
++u64 Fnv(u64 h, const void* data, size_t size) {
++    const auto* b = static_cast<const unsigned char*>(data);
++    for (size_t i = 0; i < size; ++i) {
++        h = (h ^ b[i]) * 1099511628211ull;
++    }
++    return h;
++}
++
+ void Forget(VkCommandBuffer cmdbuf) {
+     std::scoped_lock lk{mutex};
+     bound.erase(cmdbuf);
+     pushes.erase(cmdbuf);
++    if (cost_test == 2) {
++        saved.erase(cmdbuf); // 0255: a pass's first draw pushes again (after the pass begins)
++    }
+ }
+ 
+ void Report() {
+@@ -101,55 +214,99 @@ void Report() {
+     std::printf("Pipeline binds (%.1f s): %llu graphics binds, %llu of them the pipeline already "
+                 "bound (%s)\n",
+                 double(now - last) / 1e9, (unsigned long long)n, (unsigned long long)m,
+-                skip ? "skipped: DS3_BIND_ELIDE=1" : "counted only: DS3_BIND_ELIDE=count");
+-    // DS3 port (0248): the per-draw pushes, counted.
++                skip ? "skipped: DS3_BIND_ELIDE=1" : "counted only");
++    // DS3 port (0248): the per-draw pushes, counted. 0255: also the pushes that would repeat the
++    // previous one with the ring buffers' offsets left out ("ring-normalised"), and the ring
++    // descriptors per push.
+     const u64 dp = desc_pushes.exchange(0), dw = desc_writes.exchange(0), dc = desc_count.exchange(0),
+-              ds = desc_same.exchange(0), cp = const_pushes.exchange(0), cb = const_bytes.exchange(0),
+-              cs = const_same.exchange(0);
+-    std::printf("Pushes (%.1f s): %llu descriptor-set pushes (%.1f writes, %.1f descriptors each), "
+-                "%llu the same as the command buffer's previous; %llu constant pushes (%.0f bytes "
+-                "each), %llu the same as the previous\n",
++              ds = desc_same.exchange(0), dn = desc_same_norm.exchange(0),
++              dr = desc_ring.exchange(0), cp = const_pushes.exchange(0),
++              cb = const_bytes.exchange(0), cs = const_same.exchange(0);
++    std::printf("Pushes (%.1f s): %llu descriptor-set pushes (%.1f writes, %.1f descriptors each, "
++                "%.1f of them ring buffers), %llu the same as the command buffer's previous, %llu "
++                "the same ring-normalised (%.1f%%); %llu constant pushes (%.0f bytes each), %llu the "
++                "same as the previous\n",
+                 double(now - last) / 1e9, (unsigned long long)dp, dp ? double(dw) / dp : 0.0,
+-                dp ? double(dc) / dp : 0.0, (unsigned long long)ds, (unsigned long long)cp,
++                dp ? double(dc) / dp : 0.0, dp ? double(dr) / dp : 0.0, (unsigned long long)ds,
++                (unsigned long long)dn, dp ? 100.0 * double(dn) / dp : 0.0, (unsigned long long)cp,
+                 cp ? double(cb) / cp : 0.0, (unsigned long long)cs);
++    // DS3 port (0255): DS3_PUSH_COST_TEST.
++    if (cost_test != 0) {
++        const u64 td = test_draws.exchange(0), tg = test_gbuffer.exchange(0),
++                  ti = test_ineligible.exchange(0), tr = test_repushed.exchange(0),
++                  tm = test_repush_missed.exchange(0);
++        std::printf("Push cost test (%.1f s, DS3_PUSH_COST_TEST=%d): %llu extra degenerate draws "
++                    "(%llu in the G-buffer), %llu draws not eligible; re-pushed %llu, no push to "
++                    "repeat %llu\n",
++                    double(now - last) / 1e9, cost_test, (unsigned long long)td,
++                    (unsigned long long)tg, (unsigned long long)ti, (unsigned long long)tr,
++                    (unsigned long long)tm);
++    }
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL PushDescriptors(VkCommandBuffer cmdbuf, VkPipelineBindPoint point,
+                                            VkPipelineLayout layout, uint32_t set, uint32_t count,
+                                            const VkWriteDescriptorSet* writes) {
++    // h: every field; n: the same with a ring buffer's offset left out (0255).
+     u64 h = 14695981039346656037ull;
+-    u64 descriptors = 0;
+-    h = Fnv(h, &point, sizeof(point));
+-    h = Fnv(h, &set, sizeof(set));
++    h = Mix(h, Word(point));
++    h = Mix(h, Word(set));
++    u64 n = h;
++    u64 descriptors = 0, ring_descriptors = 0;
+     for (uint32_t i = 0; i < count; ++i) {
+         const VkWriteDescriptorSet& w = writes[i];
+-        h = Fnv(h, &w.dstBinding, sizeof(w.dstBinding));
+-        h = Fnv(h, &w.dstArrayElement, sizeof(w.dstArrayElement));
+-        h = Fnv(h, &w.descriptorCount, sizeof(w.descriptorCount));
+-        h = Fnv(h, &w.descriptorType, sizeof(w.descriptorType));
++        const u64 header = Word(w.dstBinding) | Word(w.dstArrayElement) << 16 |
++                           Word(w.descriptorCount) << 32 | Word(w.descriptorType) << 48;
++        h = Mix(h, header);
++        n = Mix(n, header);
+         descriptors += w.descriptorCount;
+         if (w.pImageInfo) {
+-            h = Fnv(h, w.pImageInfo, sizeof(VkDescriptorImageInfo) * w.descriptorCount);
++            for (uint32_t d = 0; d < w.descriptorCount; ++d) {
++                const VkDescriptorImageInfo& info = w.pImageInfo[d];
++                for (const u64 v : {Word(info.sampler), Word(info.imageView), Word(info.imageLayout)}) {
++                    h = Mix(h, v);
++                    n = Mix(n, v);
++                }
++            }
+         }
+         if (w.pBufferInfo) {
+-            h = Fnv(h, w.pBufferInfo, sizeof(VkDescriptorBufferInfo) * w.descriptorCount);
++            for (uint32_t d = 0; d < w.descriptorCount; ++d) {
++                const VkDescriptorBufferInfo& info = w.pBufferInfo[d];
++                const bool ring = info.buffer != VK_NULL_HANDLE && IsRing(info.buffer);
++                ring_descriptors += ring ? 1 : 0;
++                h = Mix(Mix(Mix(h, Word(info.buffer)), Word(info.offset)), Word(info.range));
++                n = Mix(Mix(n, Word(info.buffer)), Word(info.range));
++                if (!ring) {
++                    n = Mix(n, Word(info.offset));
++                }
++            }
+         }
+         if (w.pTexelBufferView) {
+-            h = Fnv(h, w.pTexelBufferView, sizeof(VkBufferView) * w.descriptorCount);
++            for (uint32_t d = 0; d < w.descriptorCount; ++d) {
++                h = Mix(h, Word(w.pTexelBufferView[d]));
++                n = Mix(n, Word(w.pTexelBufferView[d]));
++            }
+         }
+     }
+-    bool repeat;
++    bool repeat, repeat_norm;
+     {
+         std::scoped_lock lk{mutex};
+         PushMemo& memo = pushes[cmdbuf];
+         repeat = memo.desc_layout == layout && memo.desc_hash == h;
++        repeat_norm = memo.desc_layout == layout && memo.desc_norm_hash == n;
+         memo.desc_layout = layout;
+         memo.desc_hash = h;
++        memo.desc_norm_hash = n;
++        if (cost_test == 2 && point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
++            SaveDescriptors(saved[cmdbuf], layout, set, count, writes);
++        }
+     }
+     desc_pushes.fetch_add(1, std::memory_order_relaxed);
+     desc_writes.fetch_add(count, std::memory_order_relaxed);
+     desc_count.fetch_add(descriptors, std::memory_order_relaxed);
+     desc_same.fetch_add(repeat ? 1 : 0, std::memory_order_relaxed);
++    desc_same_norm.fetch_add(repeat_norm ? 1 : 0, std::memory_order_relaxed);
++    desc_ring.fetch_add(ring_descriptors, std::memory_order_relaxed);
+     real_push_desc(cmdbuf, point, layout, set, count, writes);
+ }
+ 
+@@ -167,6 +324,14 @@ VKAPI_ATTR void VKAPI_CALL PushConstants(VkCommandBuffer cmdbuf, VkPipelineLayou
+         repeat = memo.const_layout == layout && memo.const_hash == h;
+         memo.const_layout = layout;
+         memo.const_hash = h;
++        if (cost_test == 2 && (stages & VK_SHADER_STAGE_ALL_GRAPHICS) != 0) { // 0255
++            SavedPush& s = saved[cmdbuf];
++            s.const_layout = layout;
++            s.const_stages = stages;
++            s.const_offset = offset;
++            const auto* bytes = static_cast<const uint8_t*>(values);
++            s.const_bytes.assign(bytes, bytes + size);
++        }
+     }
+     const_pushes.fetch_add(1, std::memory_order_relaxed);
+     const_bytes.fetch_add(size, std::memory_order_relaxed);
+@@ -252,15 +417,83 @@ VKAPI_ATTR void VKAPI_CALL EndPass2Khr(VkCommandBuffer cmdbuf, const VkSubpassEn
+ }
+ } // namespace
+ 
++int PushCostTest() {
++    // DS3 port (0255, M0 measurement 2 of fable_perdraw_design.md section 3): the GPU cost of a
++    // draw and of a descriptor push, which no counter shows. 1: every eligible graphics draw is
++    // followed by one degenerate draw (3 equal indices: zero area, no fragment, so no colour, depth
++    // or stencil write) under the same state; 2: the same after pushing the draw's descriptor set
++    // and push constants again unchanged (Turnip builds a new set at a new address and reloads
++    // it). The G-buffer time of off, 1 and 2 over the G-buffer draw count gives the per-draw and
++    // per-push GPU cost (the design's bound: <= ~5 us of the ~10 us a direct draw costs).
++    static const int mode = [] {
++        const char* env = std::getenv("DS3_PUSH_COST_TEST");
++        const int value = env && (env[0] == '1' || env[0] == '2') ? env[0] - '0' : 0;
++        std::printf("Push cost test (DS3_PUSH_COST_TEST=%d): %s\n", value,
++                    value == 0   ? "off"
++                    : value == 1 ? "an extra degenerate draw after every eligible graphics draw"
++                                 : "the draw's descriptor set and push constants pushed again, "
++                                   "then an extra degenerate draw");
++        std::fflush(stdout);
++        return value;
++    }();
++    return mode;
++}
++
++void NoteRingBuffer(VkBuffer buffer) {
++    if (buffer == VK_NULL_HANDLE) {
++        return;
++    }
++    for (auto& ring : rings) {
++        VkBuffer expected = VK_NULL_HANDLE;
++        if (ring.compare_exchange_strong(expected, buffer) || expected == buffer) {
++            return;
++        }
++    }
++}
++
++bool Repush(VkCommandBuffer cmdbuf, VkPipelineLayout layout) {
++    if (cost_test != 2 || !real_push_desc || !real_push_const) {
++        return false;
++    }
++    std::scoped_lock lk{mutex};
++    const auto it = saved.find(cmdbuf);
++    if (it == saved.end() || !it->second.valid || it->second.layout != layout ||
++        it->second.const_layout != layout) {
++        test_repush_missed.fetch_add(1, std::memory_order_relaxed);
++        return false;
++    }
++    // Straight to the driver: not counted as the game's pushes, and the saved copy stays as is.
++    const SavedPush& s = it->second;
++    real_push_desc(cmdbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, s.layout, s.set,
++                   static_cast<uint32_t>(s.writes.size()), s.writes.data());
++    real_push_const(cmdbuf, s.const_layout, s.const_stages, s.const_offset,
++                    static_cast<uint32_t>(s.const_bytes.size()), s.const_bytes.data());
++    test_repushed.fetch_add(1, std::memory_order_relaxed);
++    return true;
++}
++
++void NoteCostTestDraw(bool drawn, bool gbuffer) {
++    if (drawn) {
++        test_draws.fetch_add(1, std::memory_order_relaxed);
++        test_gbuffer.fetch_add(gbuffer ? 1 : 0, std::memory_order_relaxed);
++    } else {
++        test_ineligible.fetch_add(1, std::memory_order_relaxed);
++    }
++}
++
+ template <typename Dispatcher>
+ void Install(Dispatcher& d) {
++    // DS3 port (0255): on by default; =0 off, =count counts only, =1 on.
+     const char* env = std::getenv("DS3_BIND_ELIDE");
+-    const bool on = env && env[0] == '1';
++    const bool off = env && env[0] == '0';
+     const bool count = env && std::strcmp(env, "count") == 0;
+-    std::printf("Pipeline bind elision: %s (DS3_BIND_ELIDE=count: count graphics binds of the "
+-                "pipeline already bound; =1: also skip them)\n",
+-                on ? "on" : count ? "counting" : "off");
+-    if (!on && !count) {
++    const bool on = !off && !count;
++    cost_test = PushCostTest();
++    std::printf("Pipeline bind elision: %s (DS3_BIND_ELIDE=1, the default since 0255: skip "
++                "graphics binds of the pipeline already bound; =count: count them only; =0: off)%s\n",
++                on ? "on" : count ? "counting" : "off",
++                off && cost_test != 0 ? "; hooks kept for DS3_PUSH_COST_TEST" : "");
++    if (off && cost_test == 0) {
+         return;
+     }
+     skip = on;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
+index 3e37a7d..120e4fe 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
+@@ -21,6 +21,21 @@ struct WindowSystemInfo;
+ 
+ VK_DEFINE_HANDLE(VmaAllocator)
+ 
++// DS3 port (0255): what the rasterizer asks of the device dispatcher's hooks (vk_instance.cpp).
++namespace Ds3BindElide {
++/// DS3_PUSH_COST_TEST (0: off, the default; 1 or 2), read once with its start-up line.
++int PushCostTest();
++/// A buffer whose binding offset changes with every binding (the constant ring, the stream
++/// buffer): the push counter also hashes its descriptors without the offset.
++void NoteRingBuffer(VkBuffer buffer);
++/// DS3_PUSH_COST_TEST=2: the command buffer's last graphics descriptor push and its push
++/// constants again, unchanged, when both were made with `layout`; false (nothing pushed) otherwise.
++bool Repush(VkCommandBuffer cmdbuf, VkPipelineLayout layout);
++/// DS3_PUSH_COST_TEST: a graphics draw recorded with (`drawn`) or without its extra degenerate
++/// draw; `gbuffer`: a G-buffer draw (5+ colour targets and depth).
++void NoteCostTestDraw(bool drawn, bool gbuffer);
++} // namespace Ds3BindElide
++
+ namespace Vulkan {
+ 
+ class Instance {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 41d0b2f..1a4d893 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -140,6 +140,13 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
+             static_cast<Scheduler*>(scheduler)->ReleaseHeldSignals();
+         }, &scheduler);
+     }
++    // DS3 port (0255): the buffers bound at a new offset for every binding (constant ring copies,
++    // stream copies and uniform blocks), for the push counter's ring-normalised repeats
++    // (vk_instance.cpp, M0 measurement 1).
++    if (constant_ring) {
++        Ds3BindElide::NoteRingBuffer(static_cast<VkBuffer>(constant_ring->Handle()));
++    }
++    Ds3BindElide::NoteRingBuffer(static_cast<VkBuffer>(buffer_cache.GetStreamBuffer().Handle()));
+     // bbport: this thread joins the texture binding helper before it changes image state.
+     runtime.SetImageAccessHook(&JoinBindHelper, this);
+     // bbport: a program not whole in the CPU's view (a copy into place by the GPU): what the GPU
+@@ -3735,6 +3742,16 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+         });
+     } else if (!no_effect) {
+         const OcclusionStatsDraw occ{state, regs}; // DS3 port: BB_OCCLUSION_STATS
++        // DS3 port (0255, DS3_PUSH_COST_TEST=1|2; vk_instance.cpp PushCostTest): after the draw, one
++        // degenerate draw under its state (2: after its set and constants are pushed again), inside
++        // the same breadcrumb, outside its occlusion query. Indices 0,0,0 from a zero buffer with
++        // the draw's vertex offset: three equal vertices, zero area, no fragment.
++        const PushCostDraw cost =
++            Ds3BindElide::PushCostTest() != 0
++                ? PushCostTestDraw(pipeline, is_indexed,
++                                   std::popcount(pipeline->GetGraphicsKey().mrt_mask) >= 5 &&
++                                       db_desc.first)
++                : PushCostDraw{};
+         scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
+             cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+             occ.Begin(cmdbuf);
+@@ -3745,8 +3762,21 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+                 cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
+             }
+             occ.End(cmdbuf);
++            if (cost.mode != 0) {
++                if (cost.mode == 2) {
++                    Ds3BindElide::Repush(static_cast<VkCommandBuffer>(cmdbuf),
++                                         static_cast<VkPipelineLayout>(cost.layout));
++                }
++                cmdbuf.bindIndexBuffer(cost.zeros, 0, cost.own.type);
++                cmdbuf.drawIndexed(3, 1, 0, s32(first_vertex), first_instance);
++                cmdbuf.bindIndexBuffer(cost.own.handle, cost.own.offset, cost.own.type);
++            }
+         });
+     }
++    if (Ds3BindElide::PushCostTest() != 0 && !no_effect &&
++        (cluster_culled || (is_indexed && ds3_lod_num_runs > 1))) {
++        Ds3BindElide::NoteCostTestDraw(false, false); // 0255: cluster-culled or LOD runs: none
++    }
+     if (ds3_lod_swap) {
+         // 0220: the draw's own index buffer again (moved if arenas merged since).
+         index_bind = ds3_lod_own;
+@@ -5673,6 +5703,57 @@ void Rasterizer::EmitIndexBuffer() {
+     });
+ }
+ 
++// DS3 port (0255, DS3_PUSH_COST_TEST=1|2): whether this draw gets the extra degenerate draw, and
++// what it needs. It must not change the picture, so only where three equal vertices draw nothing
++// and run nothing with an effect: an indexed draw on the plain path (its own index buffer is bound
++// again after), triangle list, strip or fan filled (points, lines, rect and quad lists, polygon
++// modes and geometry or tessellation stages could turn equal vertices into pixels), and a vertex
++// shader that writes no buffer or image (the vertex runs once more; the pixel shader never runs).
++Rasterizer::PushCostDraw Rasterizer::PushCostTestDraw(const GraphicsPipeline* pipeline,
++                                                      bool plain_indexed, bool gbuffer) {
++    PushCostDraw cost{};
++    const int mode = Ds3BindElide::PushCostTest();
++    if (mode == 0) {
++        return cost;
++    }
++    const auto& key = pipeline->GetGraphicsKey();
++    const auto stages = pipeline->GetStages();
++    const auto stage = [&](Shader::SwStage s) { return stages[static_cast<u32>(s)]; };
++    bool eligible = plain_indexed && index_bind.handle &&
++                    (key.prim_type == AmdGpu::PrimitiveType::TriangleList ||
++                     key.prim_type == AmdGpu::PrimitiveType::TriangleStrip ||
++                     key.prim_type == AmdGpu::PrimitiveType::TriangleFan) &&
++                    key.polygon_mode == AmdGpu::PolygonMode::Fill &&
++                    !stage(Shader::SwStage::Geometry) &&
++                    !stage(Shader::SwStage::TessellationControl) &&
++                    !stage(Shader::SwStage::TessellationEval);
++    if (eligible) {
++        const Shader::Info* vs = stage(Shader::SwStage::Vertex);
++        eligible = vs && !vs->has_storage_images &&
++                   std::none_of(vs->buffers.begin(), vs->buffers.end(),
++                                [](const auto& b) { return b.is_written; }) &&
++                   std::none_of(vs->images.begin(), vs->images.end(),
++                                [](const auto& i) { return i.is_written; });
++    }
++    if (eligible && !push_cost_zeros) {
++        push_cost_zeros = std::make_unique<VideoCore::Buffer>(
++            instance, 0, 256, VideoCore::MemoryType::Stream, "ds3 push cost test indices");
++        if (!push_cost_zeros->mapped_data.empty()) {
++            std::memset(push_cost_zeros->mapped_data.data(), 0, push_cost_zeros->mapped_data.size());
++            push_cost_zeros->Flush(0, push_cost_zeros->mapped_data.size());
++        }
++    }
++    eligible = eligible && !push_cost_zeros->mapped_data.empty();
++    Ds3BindElide::NoteCostTestDraw(eligible, gbuffer);
++    if (eligible) {
++        cost.mode = mode;
++        cost.zeros = push_cost_zeros->Handle();
++        cost.layout = pipeline->GetLayout();
++        cost.own = index_bind;
++    }
++    return cost;
++}
++
+ void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
+     BB_SECTION(ResolveIndexBuffer);
+     const auto& regs = Regs();
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index dcdf20b..bf7a61c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -906,6 +906,16 @@ private:
+         u64 offset;
+         vk::IndexType type;
+     } index_bind{};
++    /// DS3 port (0255, DS3_PUSH_COST_TEST=1|2): what a draw's extra degenerate draw needs (mode 0:
++    /// none). PushCostTestDraw decides it and counts the draw.
++    struct PushCostDraw {
++        int mode = 0;
++        vk::Buffer zeros{};         ///< three zero indices of any type
++        vk::PipelineLayout layout{}; ///< the draw's (mode 2 re-pushes its set and constants)
++        IndexBind own{};            ///< the draw's index buffer, bound again after
++    };
++    PushCostDraw PushCostTestDraw(const GraphicsPipeline* pipeline, bool plain_indexed, bool gbuffer);
++    std::unique_ptr<VideoCore::Buffer> push_cost_zeros;
+     /// The direct draw whose vertex/index buffers BindResources may resolve early.
+     struct DrawInputs {
+         const GraphicsPipeline* pipeline;
+diff --git a/gpu/shadps4/video_core/texture_cache/image.h b/gpu/shadps4/video_core/texture_cache/image.h
+index aefb1bb..a14f002 100644
+--- a/gpu/shadps4/video_core/texture_cache/image.h
++++ b/gpu/shadps4/video_core/texture_cache/image.h
+@@ -207,7 +207,9 @@ public:
+     void NoteGpuWritten() {
+         if (!uma_gpu_noted) {
+             uma_gpu_noted = true;
+-            BbUma::NoteVerdictChange();
++            // DS3 port (0255): global still (OverlapsGpuImage looks at the image's registered
++            // range and usage, not classified per range yet); once per image.
++            BbUma::NoteVerdictChange(BbUma::EpochSource::ImageWritten);
+         }
+     }
+     ImageId depth_id{};
+diff --git a/gpu/shim/bbport_uma.cpp b/gpu/shim/bbport_uma.cpp
+index 8c02767..567853e 100644
+--- a/gpu/shim/bbport_uma.cpp
++++ b/gpu/shim/bbport_uma.cpp
+@@ -387,7 +387,8 @@ Marked MarkRegion(u64 region) {
+     counters.dynamic_blocks.fetch_add(static_cast<u64>(std::popcount(fresh)),
+                                       std::memory_order_relaxed);
+     counters.dynamic_regions.fetch_add(1, std::memory_order_relaxed);
+-    NoteVerdictChange();
++    // DS3 port (0255): only this region's marks changed (dynamic set, armed cleared, both above).
++    NoteVerdictChangeRange(EpochSource::DynamicWrite, region << RegionShift, RegionBytes);
+     return marked;
+ }
+ 
+@@ -418,7 +419,8 @@ void MarkRange(u64 address, u64 size) {
+         }
+     }
+     if (any) {
+-        NoteVerdictChange();
++        // DS3 port (0255): the regions marked are those of the range (all of them bumped).
++        NoteVerdictChangeRange(EpochSource::Verify, address, size);
+     }
+ }
+ 
+@@ -435,11 +437,102 @@ void Forget(u64 address, u64 size) {
+         return true;
+     });
+     if (changed) {
+-        NoteVerdictChange();
++        // DS3 port (0255): marks of the range's blocks only.
++        NoteVerdictChangeRange(EpochSource::Unmap, address, size);
+     }
+ }
+ } // namespace Dynamic
+ 
++// ---------------------------------------------------------------------------------------------
++// DS3 port (0255): UmaDirect's memo, epochs per 2 MiB region of guest VA (DS3_UMA_MEMO2)
++// ---------------------------------------------------------------------------------------------
++//
++// Why per region of guest VA and not per granule (BbGuestMemory::Chunk): every input of a Direct
++// verdict that an epoch guards is kept by guest VA (the Dynamic marks, copy mode's GPU-modified
++// pages, the written binding's range), and an alias of the same granule at another VA has its own
++// state there. The fault handler knows the VA region it marked and nothing else, and a VA -> granule
++// lookup (the runtime's table) has no place in it. The 2 MiB regions are the Dynamic regions: the
++// fault path marks and lifts whole regions, so a finer epoch would drop nothing less.
++
++namespace {
++constexpr u64 RegionLimit = u64{1} << 40;                    ///< as the Dynamic tables
++constexpr u64 RegionCount = RegionLimit >> Dynamic::RegionShift; ///< 2^19
++constexpr u64 OverflowSlot = RegionCount; ///< every region at or above the limit shares this one
++constexpr u64 MaxBumpRegions = 4096;      ///< 8 GiB; wider: the global epoch
++std::atomic<std::atomic<u64>*> region_epochs{nullptr};
++
++std::atomic<u64>* RegionEpochTable(bool create) {
++    std::atomic<u64>* table = region_epochs.load(std::memory_order_acquire);
++    if (table || !create) {
++        return table;
++    }
++    // Reserved, committed page by page as regions are bumped or read (4 MiB of address space).
++    const std::size_t bytes = (RegionCount + 1) * sizeof(u64);
++    void* mem = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
++                     -1, 0);
++    if (mem == MAP_FAILED) {
++        return nullptr;
++    }
++    std::atomic<u64>* expected = nullptr;
++    if (!region_epochs.compare_exchange_strong(expected, static_cast<std::atomic<u64>*>(mem),
++                                               std::memory_order_acq_rel)) {
++        munmap(mem, bytes);
++        return expected;
++    }
++    return static_cast<std::atomic<u64>*>(mem);
++}
++u64 RegionSlot(u64 region) {
++    return region < RegionCount ? region : OverflowSlot;
++}
++} // namespace
++
++bool Memo2() {
++    static const bool on = [] {
++        const char* env = std::getenv("DS3_UMA_MEMO2");
++        const bool enabled = !(env && env[0] == '0');
++        if (enabled) {
++            (void)RegionEpochTable(true); // before the first bump in the fault handler
++        }
++        int expected = -1;
++        memo2_state.compare_exchange_strong(expected, enabled ? 1 : 0, std::memory_order_acq_rel);
++        std::printf("UMA verdict memo (DS3_UMA_MEMO2=%d): %s\n", enabled ? 1 : 0,
++                    enabled ? "8192 entries, 2-way, epochs per 2 MiB region of guest VA (0255)"
++                            : "1024 entries, direct-mapped, one global epoch (as before 0255)");
++        std::fflush(stdout);
++        return enabled;
++    }();
++    return on;
++}
++
++void BumpRegions(u64 address, u64 size) {
++    std::atomic<u64>* table = RegionEpochTable(true);
++    const u64 first = address >> Dynamic::RegionShift;
++    const u64 last = (address + (size ? size : 1) - 1) >> Dynamic::RegionShift;
++    if (!table || last < first || last - first >= MaxBumpRegions) {
++        verdict_epoch.fetch_add(1, std::memory_order_acq_rel);
++        return;
++    }
++    for (u64 region = first; region <= last; ++region) {
++        table[RegionSlot(region)].fetch_add(1, std::memory_order_acq_rel);
++    }
++}
++
++u64 RegionEpochSum(u64 address, u64 size) {
++    std::atomic<u64>* table = RegionEpochTable(true);
++    if (!table) {
++        return 0; // the bumps go to the global epoch (BumpRegions)
++    }
++    const u64 first = address >> Dynamic::RegionShift;
++    const u64 last = (address + (size ? size : 1) - 1) >> Dynamic::RegionShift;
++    // Every region of the range, however wide (a Direct verdict is at most one granule, 4-5 regions;
++    // only misses of wide refusals pay more).
++    u64 sum = 0;
++    for (u64 region = first; region <= last; ++region) {
++        sum += table[RegionSlot(region)].load(std::memory_order_acquire);
++    }
++    return sum;
++}
++
+ // ---------------------------------------------------------------------------------------------
+ // The kernel's mapping count
+ // ---------------------------------------------------------------------------------------------
+diff --git a/gpu/shim/bbport_uma.h b/gpu/shim/bbport_uma.h
+index bc6d338..5526a6d 100644
+--- a/gpu/shim/bbport_uma.h
++++ b/gpu/shim/bbport_uma.h
+@@ -82,6 +82,26 @@ struct Counters {
+     std::atomic<std::uint64_t> refused_maps_cap{0};
+     std::atomic<std::uint64_t> memo_hits{0};         ///< UmaDirect verdicts reused (no lookups)
+     std::atomic<std::uint64_t> memo_misses{0};       ///< ... evaluated
++    // DS3 port (0255): why the memo missed (q103: 3.03 M hits / 6.04 M misses, 61% of the in-place
++    // bindings re-ran the whole verdict; out/analysis/fable_perdraw_design.md 2a). Each miss counts
++    // once, by what its slot held: nothing (empty), another key (collision), this key under an old
++    // mapping table (generation; also a table being changed), under an old verdict_epoch (epoch),
++    // under an old epoch of its 2 MiB regions (region, DS3_UMA_MEMO2 only), or a granule being
++    // demoted (demoting).
++    std::atomic<std::uint64_t> memo_miss_empty{0};
++    std::atomic<std::uint64_t> memo_miss_collision{0};
++    std::atomic<std::uint64_t> memo_miss_generation{0};
++    std::atomic<std::uint64_t> memo_miss_epoch{0};
++    std::atomic<std::uint64_t> memo_miss_region{0};
++    std::atomic<std::uint64_t> memo_miss_demoting{0};
++    /// Remembered refusals reused (mapping, cross-granule, dynamic): neither hits nor misses above.
++    std::atomic<std::uint64_t> memo_refusal_hits{0};
++    /// Evaluations whose verdict is never remembered (GPU data, image, backoff, promotion, maps cap,
++    /// demoting, a texel buffer bound in place): their next lookup misses again.
++    std::atomic<std::uint64_t> memo_unstored{0};
++    /// Epoch bumps by source (EpochSource); see NoteVerdictChange.
++    static constexpr std::size_t EpochSources = 6;
++    std::array<std::atomic<std::uint64_t>, EpochSources> epoch_bumps{};
+     std::atomic<std::uint64_t> direct_bindings{0};   ///< bound through a shared granule's buffer
+     std::atomic<std::uint64_t> direct_bytes{0};      ///< their bytes
+     std::atomic<std::uint64_t> image_writes{0};      ///< images re-tiled over shared granules
+@@ -114,8 +134,53 @@ inline Counters counters;
+ /// armed block, an image became GPU-written. UmaDirect's per-thread memo compares it (any thread,
+ /// the fault handler included).
+ inline std::atomic<std::uint64_t> verdict_epoch{0};
+-inline void NoteVerdictChange() {
++
++/// DS3 port (0255): what bumped the epoch (Counters::epoch_bumps, the UMA log line).
++enum class EpochSource : std::uint8_t {
++    DynamicWrite, ///< a CPU write in an armed 2 MiB region (trap fault, announced write): MarkRegion
++    Verify,       ///< BB_UMA_VERIFY saw bytes change under the GPU: MarkRange
++    Unmap,        ///< the mapping changed (map or unmap): the marks forgotten, Forget
++    WrittenArena, ///< a written binding over armed blocks took the arena path (GPU data noted)
++    Demotion,     ///< a granule began demotion, or its demotion was given up
++    ImageWritten, ///< an image became GPU-written (TextureCache::OverlapsGpuImage changes)
++};
++
++/// DS3 port (0255): DS3_UMA_MEMO2 (default 1; =0: the memo as before 0255, 1,024 direct-mapped
++/// entries under one global epoch). 1: 8,192 entries, two-way set-associative, and the events
++/// whose range is known bump only the epochs of the 2 MiB regions of guest VA they touch
++/// (BumpRegions); the memo then compares the global epoch and the sum of its range's region epochs.
++/// Read once (env), with its start-up line; it also reserves the region table.
++bool Memo2();
++/// -1 until Memo2() has read the switch, then 0 or 1. Bumps read it (the fault handler too, where
++/// the switch is never read): unknown bumps both, so either memo stays exact.
++inline std::atomic<int> memo2_state{-1};
++
++/// Every 2 MiB region of guest VA (the Dynamic regions) of [address, address + size): its epoch + 1.
++/// Lock-free (any thread, the fault handler included). Without the table, or over more than 4,096
++/// regions, it bumps verdict_epoch instead (a superset: still exact).
++void BumpRegions(std::uint64_t address, std::uint64_t size);
++/// The sum of the region epochs of [address, address + size), acquire loads. The counters only grow,
++/// so the sum changes whenever any of them was bumped.
++std::uint64_t RegionEpochSum(std::uint64_t address, std::uint64_t size);
++
++/// An event without a range (or not classified per range): every memoised verdict is taken again.
++inline void NoteVerdictChange(EpochSource source) {
+     verdict_epoch.fetch_add(1, std::memory_order_acq_rel);
++    counters.epoch_bumps[static_cast<std::size_t>(source)].fetch_add(1, std::memory_order_relaxed);
++}
++/// DS3 port (0255): an event whose effect on UmaDirect's verdicts is confined to the guest VA range
++/// [address, address + size). Call it after the state change it announces (the memo reads the
++/// epochs before it evaluates). DS3_UMA_MEMO2=1: the range's region epochs; =0: the global epoch;
++/// not read yet: both.
++inline void NoteVerdictChangeRange(EpochSource source, std::uint64_t address, std::uint64_t size) {
++    const int mode = memo2_state.load(std::memory_order_acquire);
++    if (mode != 0) {
++        BumpRegions(address, size);
++    }
++    if (mode != 1) {
++        verdict_epoch.fetch_add(1, std::memory_order_acq_rel);
++    }
++    counters.epoch_bumps[static_cast<std::size_t>(source)].fetch_add(1, std::memory_order_relaxed);
+ }
+ 
+ /// BB_UMA_VERIFY=N: every Nth in-place read binding is hashed when recorded and again when the

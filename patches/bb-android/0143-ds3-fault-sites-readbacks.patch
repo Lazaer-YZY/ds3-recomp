@@ -1,0 +1,183 @@
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index ad486e8..62bc810 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -27,6 +27,7 @@
+ #include "video_core/buffer_cache/buffer_cache.h"
+ #include "video_core/buffer_cache/memory_tracker.h"
+ #include "video_core/buffer_cache/page_generation.h"
++#include "video_core/fault_sites.h"
+ #include "video_core/renderer_vulkan/vk_draw_pipe.h"
+ #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+@@ -1088,11 +1089,16 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
+             memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+         }
+     };
++    // DS3 port (stage 2): its time, waits included, for the fault site that needed it.
++    const auto start = std::chrono::steady_clock::now();
+     if (assume_locks) {
+         flush_request();
+     } else {
+         liverpool->SendCommand<true>(std::move(flush_request));
+     }
++    FaultSites::NoteReadback(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                     std::chrono::steady_clock::now() - start)
++                                     .count()));
+ }
+ 
+ bool BufferCache::LayerReadTrapHit(VAddr address, bool assume_locks) {
+diff --git a/gpu/shadps4/video_core/fault_sites.h b/gpu/shadps4/video_core/fault_sites.h
+new file mode 100644
+index 0000000..e923450
+--- /dev/null
++++ b/gpu/shadps4/video_core/fault_sites.h
+@@ -0,0 +1,18 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include "common/types.h"
++
++// DS3 port (stage 2): readbacks per guest fault site, for the "Write fault sites" report
++// (PageManager::ReportFaultSites, BB_FRAME_STATS). A write fault on a page holding GPU-written
++// data reads that data back first (BufferCache::ReadMemory, waiting for the GPU when its write is
++// still queued): the report then tells a site whose faults are cheap (CPU-only pages, which hot
++// pages can absorb) from one whose faults each cost a readback (GPU data beside the CPU's bytes).
++// A header of its own: the page manager's is included nearly everywhere.
++namespace VideoCore::FaultSites {
++
++/// A readback that took `ns` (with its wait for the GPU command thread): counted for the fault
++/// this thread is handling, else as a readback outside faults (announced writes, the GPU thread).
++void NoteReadback(u64 ns) noexcept;
++
++} // namespace VideoCore::FaultSites
+diff --git a/gpu/shadps4/video_core/page_manager.cpp b/gpu/shadps4/video_core/page_manager.cpp
+index a945098..4bd233b 100644
+--- a/gpu/shadps4/video_core/page_manager.cpp
++++ b/gpu/shadps4/video_core/page_manager.cpp
+@@ -29,6 +29,7 @@
+ #include "../../../src/guest_cpu.h"
+ #include <unistd.h>
+ #include "core/signals.h"
++#include "video_core/fault_sites.h"
+ #include "video_core/page_manager.h"
+ #include "video_core/renderer_vulkan/vk_rasterizer.h"
+ 
+@@ -73,9 +74,15 @@ struct FaultSite {
+     std::atomic<u64> caller{0};
+     std::atomic<u64> count{0};
+     std::atomic<u64> last_address{0};
++    /// DS3 port (stage 2, FaultSites::NoteReadback): readbacks its faults needed, and their time.
++    std::atomic<u64> readbacks{0}, readback_ns{0};
+ };
+ std::array<FaultSite, 512> fault_sites;
+ std::atomic<u64> fault_sites_dropped{0};
++/// DS3 port (stage 2): the site of the fault this thread is handling (nullptr: none, or not in
++/// the table), and readbacks outside faults.
++thread_local FaultSite* current_fault_site = nullptr;
++std::atomic<u64> other_readbacks{0}, other_readback_ns{0};
+ constexpr u64 GuestImage = 0x800000000ull, GuestImageEnd = 0x810000000ull;
+ constexpr u64 HostSite = 1ull << 63;
+ constexpr u64 ReadSite = 1ull << 62; ///< a read fault (BB_READBACKS=2 protects GPU data from reads)
+@@ -115,6 +122,7 @@ u64 NoteFaultSite(void* context, VAddr address) {
+     const int in_guest = guest_cpu_signal_regs(context, &regs);
+     const u64* g = regs.gpr;
+     current_fault_rip = 0;
++    current_fault_site = nullptr;
+     const u64 rip = in_guest == GUEST_CPU_IN_GUEST ? regs.rip : u64(guest_cpu_host_pc(context));
+     const bool guest_code = rip >= GuestImage && rip < GuestImageEnd;
+     u64 caller = 0;
+@@ -158,6 +166,7 @@ u64 NoteFaultSite(void* context, VAddr address) {
+             site.caller.store(caller ? caller - GuestImage : 0, std::memory_order_relaxed);
+             site.last_address.store(address, std::memory_order_relaxed);
+             site.count.fetch_add(1, std::memory_order_relaxed);
++            current_fault_site = &site;
+             return rip;
+         }
+     }
+@@ -166,6 +175,16 @@ u64 NoteFaultSite(void* context, VAddr address) {
+ }
+ } // namespace
+ 
++void FaultSites::NoteReadback(u64 ns) noexcept {
++    if (FaultSite* site = current_fault_site) {
++        site->readbacks.fetch_add(1, std::memory_order_relaxed);
++        site->readback_ns.fetch_add(ns, std::memory_order_relaxed);
++        return;
++    }
++    other_readbacks.fetch_add(1, std::memory_order_relaxed);
++    other_readback_ns.fetch_add(ns, std::memory_order_relaxed);
++}
++
+ static void ReportImageFaultSites() {
+     bool any = false;
+     for (auto& site : image_fault_sites) {
+@@ -213,15 +232,18 @@ void PageManager::NoteImageFault(VAddr image_address, u64 image_size, u32 width,
+ 
+ void PageManager::ReportFaultSites() {
+     struct Row {
+-        u64 rip, caller, count, address;
++        u64 rip, caller, count, address, readbacks, readback_ns;
+     };
+     std::array<Row, 512> rows{};
+     std::size_t n = 0;
+     u64 total = 0;
+     for (auto& site : fault_sites) {
+         const u64 count = site.count.exchange(0, std::memory_order_relaxed);
++        const u64 readbacks = site.readbacks.exchange(0, std::memory_order_relaxed);
++        const u64 readback_ns = site.readback_ns.exchange(0, std::memory_order_relaxed);
+         if (count != 0) {
+-            rows[n++] = {site.rip.load(), site.caller.load(), count, site.last_address.load()};
++            rows[n++] = {site.rip.load(), site.caller.load(), count, site.last_address.load(),
++                         readbacks, readback_ns};
+             total += count;
+         }
+     }
+@@ -235,8 +257,16 @@ void PageManager::ReportFaultSites() {
+         std::printf("%s %s (from +%#llx) %llu at %#llx", i ? ";" : ":",
+                     SiteName(rows[i].rip).c_str(), (unsigned long long)rows[i].caller,
+                     (unsigned long long)rows[i].count, (unsigned long long)rows[i].address);
++        // DS3 port (stage 2): faults on GPU-written data cost a readback each.
++        if (rows[i].readbacks != 0) {
++            std::printf(" (%llu readbacks, %.1f ms)", (unsigned long long)rows[i].readbacks,
++                        rows[i].readback_ns / 1e6);
++        }
+     }
+-    std::printf("\n");
++    const u64 other = other_readbacks.exchange(0, std::memory_order_relaxed);
++    const u64 other_ns = other_readback_ns.exchange(0, std::memory_order_relaxed);
++    std::printf("; readbacks outside faults (announced writes, GPU thread): %llu, %.1f ms\n",
++                (unsigned long long)other, other_ns / 1e6);
+ }
+ 
+ // bbport: with the game's memory in place (no write tracking), the pages under images are
+@@ -557,6 +587,12 @@ struct PageManager::Impl {
+         }
+         const auto addr = reinterpret_cast<VAddr>(fault_address);
+         const u64 rip = NoteFaultSite(context, addr);
++        // DS3 port (stage 2): readbacks count for this fault only, however the handler returns.
++        const struct SiteScope {
++            ~SiteScope() {
++                current_fault_site = nullptr;
++            }
++        } site_scope;
+         // bbport: the draw recording thread handles its faults inline too (vk_draw_pipe.h).
+         const auto is_gpu_thread = rasterizer->IsGpuSideThread();
+         if (is_gpu_thread) {
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 3283738..3b05603 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -634,6 +634,12 @@ if [ "$game_kind" = ds3 ]; then
+     # what wrote them).
+     export DS3_DMA_IMAGE_COPY="${DS3_DMA_IMAGE_COPY:-1}"
+     echo "DMA image copies: $DS3_DMA_IMAGE_COPY (DS3_DMA_IMAGE_COPY)"
++    # Stage 2: the hot page set (region_manager.h: 256 KiB windows that take write faults 3 frames in a row stay
++    # writable and are uploaded once per epoch) holds 32 MiB instead of 8: DS3 filled 8 MiB and refused ~17
++    # windows a second, while ~1,100 faults a second came from one store (the pool allocator's free at
++    # 0x7adff0 writing its link into per-frame GPU data). BB_HOT_PAGES_MB=8: as before.
++    export BB_HOT_PAGES_MB="${BB_HOT_PAGES_MB:-32}"
++    echo "Hot pages: cap $BB_HOT_PAGES_MB MiB (BB_HOT_PAGES_MB)"
+ fi
+ 
+ # The Bionic libraries only: the app's own environment has no library path.

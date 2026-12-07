@@ -1,0 +1,424 @@
+bb-android 0433: the app side of the main screen's HUD hide (issue #17): the CTRL row, the one ctrl-live.state writer,
+HudScreen's request and its renewal; plus the runtime's renewal check. Design: docs/design/hide_hud_17.md sections 9.4, 11.
+
+What:
+- CtrlSettings: bbport.ini ctrl_hud_hide (1 default, as DS2; 0 keeps the game's HUD), and the one writer of
+  ctrl-live.state: every write (an Apply's or the start's detail lines, HudScreen's request) writes the whole file under
+  one lock, so a live toggle never drops a detail line and an Apply keeps DS3_HUD_HIDE (the Fable review of 0432,
+  finding 2). setHudHide(base, on) for HudScreen; writeLive(base, s) as before plus the request line.
+- CtrlDialog: under Game -> Second screen, "Hide it on the main screen" (only with a second screen; greyed while "Show
+  the HUD on the second screen" is unticked); Apply sets the key and HudScreen applies it at once.
+- HudScreen: DS3_HUD_HIDE=1 while the HUD is shown there (a Presentation, or the activity host with its surface) and the
+  key is on; 0 when it is dismissed, the display goes, the app pauses, or the key is turned off. Writes on a thread of
+  their own. HudSurface renews files/bbport/hud-hide.alive about once a second while it draws live values (a player)
+  and deletes it when it stops (review finding 4).
+- MainActivity: with a real second screen and the HUD row on, the game gets DS3_HUD_HIDE=0 (the start value) and
+  DS3_HUD_HIDE_ALIVE=<files/bbport/hud-hide.alive>; the host's hudHideOn/setHudHide.
+- src/runtime_hud.c (after 0432): with DS3_HUD_HIDE_ALIVE set, the live file's DS3_HUD_HIDE line counts from the start
+  on, and the hide also needs the renewal file's time within 5 s ("off (the second screen's renewal stopped)"): a second
+  screen that went away without saying so (a crash, the AYN "lower screen off" case) brings the main HUD back. Without
+  it (tests' bionic-local.sh, older apps): 0432's rules unchanged.
+Default: on where a second screen shows the HUD (bbport.ini ctrl_hud=1, opt-in today); nothing changes elsewhere.
+run-bionic.sh: unchanged (the app's environment reaches the game as DS3_HUD_FILE does).
+AOT: nothing new (0432's slot; with an older library the runtime logs "no native hook slot" and nothing is hidden).
+Tests that set DS3_HUD_HIDE=1 in bionic-local.sh with ctrl_hud=1 on the Thor: also `unset DS3_HUD_HIDE_ALIVE`, or the
+app's request and renewal decide.
+Applies after 0432 (and 0381, 0428: the tree as build_0436.sh sees it).
+
+diff --git a/src/runtime_hud.c b/src/runtime_hud.c
+index 8cd8a9f..24926f7 100755
+--- a/src/runtime_hud.c
++++ b/src/runtime_hud.c
+@@ -1137,6 +1137,13 @@ static uint32_t hide_span;          /* the last listed byte + 1 */
+ static uint64_t hide_s;             /* S while hiding, else 0: the hook's one load */
+ static int hide_start_value;        /* DS3_HUD_HIDE at start */
+ static char hide_path[512];         /* DS3_CTRL_LIVE, empty: no live file */
++/* 0433: DS3_HUD_HIDE_ALIVE=<path>, the app's renewal file (HudSurface touches it about once a second while the second
++ * screen draws live values, HudScreen deletes it when the screen goes). Set: the request also needs the file's time
++ * within HideAliveS seconds, so a second screen that went away without saying so (a crash, the AYN "lower screen off"
++ * case) brings the main HUD back within that time; and the live file's line counts from the start on. Unset (tests,
++ * older apps): 0432's rules. */
++static char hide_alive[512];
++enum { HideAliveS = 5 };
+ static uint64_t hide_frames, hide_refused, hide_r14_misses;
+ static int hide_said_r14, hide_said_refused;
+ 
+@@ -1210,6 +1217,16 @@ static int hide_stamp(uint64_t out[4]) {
+     out[3] = (uint64_t)st.st_mtim.tv_nsec;
+     return 1;
+ }
++/* 0433: the renewal file exists and was touched within HideAliveS seconds (wall clock; a time up to 60 s ahead, a
++ * clock step, counts as fresh). */
++static int hide_alive_fresh(void) {
++    struct stat st;
++    struct timespec t;
++    if (stat(hide_alive, &st) != 0 || clock_gettime(CLOCK_REALTIME, &t) != 0) return 0;
++    const int64_t age_ms = ((int64_t)t.tv_sec - (int64_t)st.st_mtim.tv_sec) * 1000 +
++                           ((int64_t)t.tv_nsec - (int64_t)st.st_mtim.tv_nsec) / 1000000;
++    return age_ms >= -60000 && age_ms <= HideAliveS * 1000;
++}
+ /* The live file's request: 0/1 from its DS3_HUD_HIDE line, the start value without the line; `keep` when the file is
+  * gone, not readable or its value is not valid. */
+ static int hide_file_request(int keep) {
+@@ -1242,6 +1259,13 @@ static void *hide_thread(void *arg) {
+     uint64_t seen[4], file_ms = 0, on_frames = 0, on_ms = 0;
+     if (hide_path[0]) hide_stamp(seen); /* the content of the start: the start value applies */
+     int want = hide_start_value, misses = 0, silent_said = 0;
++    /* 0433: with the app's renewal file the request is the live file's line from the start on (a stale 1 cannot hide
++     * anything: the renewal file must be fresh too); the app writes the line before and after the start. */
++    if (hide_path[0] && hide_alive[0]) {
++        want = hide_file_request(want);
++        printf("HUD hide: the app's request at start: %s; it must be renewed (%s, every %d s at most)\n", want ? "on" : "off",
++               hide_alive, HideAliveS);
++    }
+     for (;;) {
+         const uint64_t now = ms_now(CLOCK_MONOTONIC);
+         if (hide_path[0] && now - file_ms >= HideFileMs) {
+@@ -1262,6 +1286,7 @@ static void *hide_thread(void *arg) {
+         uint64_t s = 0;
+         Chain c;
+         if (!want) why = "not requested";
++        else if (hide_alive[0] && !hide_alive_fresh()) why = "the second screen's renewal stopped"; /* 0433 */
+         else if (read_chain(&c)) misses = 0;
+         else if (++misses >= 2 || !old) why = c.why ? c.why : "no player"; /* on: needs a good tick; off: two bad ones */
+         if (!why) {
+@@ -1329,6 +1354,9 @@ static void hud_hide_start(unsigned char *image, uint64_t size, const char *star
+     const char *live = getenv("DS3_CTRL_LIVE");
+     if (live && *live && strlen(live) < sizeof(hide_path)) strcpy(hide_path, live);
+     else if (live && *live) puts("HUD hide: DS3_CTRL_LIVE is too long: the start value stays");
++    const char *alive = getenv("DS3_HUD_HIDE_ALIVE"); /* 0433 */
++    if (alive && *alive && strlen(alive) < sizeof(hide_alive)) strcpy(hide_alive, alive);
++    else if (alive && *alive) puts("HUD hide: DS3_HUD_HIDE_ALIVE is too long: no renewal check");
+     const uintptr_t site = (uintptr_t)image + fe_site_at + 5;
+     if (!guest_cpu_hook_slot(site, 7, hide_hook, NULL)) {
+         printf("HUD hide: no native hook slot at +%#x (a native code library built without hooks-ds3-fe.txt): off\n",
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java b/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
+index da44a9d..eb02e5b 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
+@@ -89,6 +89,9 @@ final class CtrlDialog {
+         boolean hudOn();
+         /** true: shown now (the game passed its state file at start), false: from the next start. */
+         boolean setHud(boolean on);
++        /** DS3 port (0433, issue #17): the main screen hides what the second screen shows (bbport.ini ctrl_hud_hide). */
++        boolean hudHideOn();
++        void setHudHide(boolean on);
+         /** The dialog opened (true) or closed (false: back to the immersive game). */
+         void opened(boolean open);
+     }
+@@ -497,12 +500,18 @@ final class CtrlDialog {
+         // --- Game.
+         String folder = host.gameFolder();
+         // DS3 port (0315): the second screen (DS2's "companion" row): only where there is one.
+-        CheckBox hud = null;
++        CheckBox hud = null, hudHide = null;
+         if (host.secondScreen()) {
+             header(game, "Second screen");
+             hud = option(game, "Show the HUD on the second screen", host.hudOn());
++            // DS3 port (0433, issue #17): as DS2, on by default; greyed while the row above is unticked.
++            hudHide = option(game, "Hide it on the main screen", host.hudHideOn());
++            hint(game, "Bars, items and souls move to the second screen. Boss bars, prompts and messages stay.");
++            final CheckBox hideRow = hudHide;
++            hideRow.setEnabled(hud.isChecked());
++            hud.setOnCheckedChangeListener((b, checked) -> hideRow.setEnabled(checked));
+         }
+-        final CheckBox hudBox = hud;
++        final CheckBox hudBox = hud, hudHideBox = hudHide;
+         Button folderButton = button(game, "Game folder: " + (folder == null ? "not chosen" : new File(folder).getName()));
+         Button backups = button(game, "Save backups");
+         Button restart = button(game, "Restart game");
+@@ -749,6 +758,7 @@ final class CtrlDialog {
+             if (vibration.isChecked() != host.vibrationOn()) host.setVibration(vibration.isChecked());
+             if (hudBox != null && hudBox.isChecked() != host.hudOn() && !host.setHud(hudBox.isChecked()))
+                 Toast.makeText(activity, "Second screen: from the next start of the game.", Toast.LENGTH_SHORT).show();
++            if (hudHideBox != null && hudHideBox.isChecked() != host.hudHideOn()) host.setHudHide(hudHideBox.isChecked()); // 0433
+             // The detail choices reach the running game through ctrl-live.state (probe.c follows it).
+             boolean live = true;
+             try { CtrlSettings.writeLive(host.base(), s); }
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java b/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
+index 89447cc..76d8dec 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
+@@ -79,6 +79,10 @@ import java.util.Map;
+  *                       its one table. Auto by the GPU (Device.presetAuto): an Adreno 6xx Low, 7xx Medium, 8xx High, any
+  *                       other GPU "other" (the safe values: the game's own scene, 30 FPS pacing, no generated levels). A
+  *                       single setting not at Auto wins over the preset; next start
++ *   ctrl_hud_hide       1 (default, as DS2) / 0 (0433; issue #17): while the second screen shows the HUD, the main screen
++ *                       hides the parts it draws (bars, the shortcut cross, souls, the covenant emblem; bb-android 0432).
++ *                       Only on a device with a second screen (the CTRL row and HudScreen's request exist only there).
++ *                       At once: HudScreen writes DS3_HUD_HIDE=1/0 into ctrl-live.state through setHudHide below
+  * Before each start the app writes files/bbport/ctrl-settings.sh from them (run-bionic.sh sources it before
+  * bionic-local.sh, so a test's own value there wins) and ctrl-live.state, the detail choices, which the game
+  * process follows while it runs (DS3_CTRL_LIVE in probe.c; the renderer follows DS3_UPSCALER and DS3_SHARPNESS in
+@@ -543,7 +547,50 @@ final class CtrlSettings {
+         SafeWrite.write(launchFile(base), sh.toString());
+     }
+ 
+-    /** ctrl-live.state: the detail variables, one NAME=value line each (probe.c's DS3_CTRL_LIVE). */
++    // ---- DS3 port (0433): ctrl_hud_hide and the one writer of ctrl-live.state ----
++    static final String HUD_HIDE_KEY = "ctrl_hud_hide";
++    /** bbport.ini's ctrl_hud_hide: anything but "0" is on (the default). */
++    static boolean hudHideOn(String value) { return !"0".equals(value); }
++    /** The runtime's renewal file (DS3_HUD_HIDE_ALIVE): HudSurface touches it while it draws live values. */
++    static File hudHideAliveFile(File base) { return new File(base, "hud-hide.alive"); }
++
++    // ctrl-live.state has several readers in the game process (src/probe.c, the renderer's upscaler, anti-aliasing and
++    // mesh simplification, runtime_hud.c's hide): each applies the whole file at every change, and a name missing from it
++    // puts the game's or the start's own value back. So the file is only ever written whole, here, under one lock: the
++    // detail lines of the last Apply (or of the start) and HudScreen's DS3_HUD_HIDE line. A live toggle never drops a
++    // detail line, and an Apply keeps the hide request (the review of 0432, finding 2).
++    private static final Object LIVE_LOCK = new Object();
++    private static String liveDetails;   // the detail lines last written by this process; null: none yet
++    private static boolean liveHudHide;  // HudScreen's request
++
++    /** HudScreen's request (DS3_HUD_HIDE=1 while the second screen shows the HUD and ctrl_hud_hide is on, else 0), with
++     *  the detail lines as they stand. Blocks (a file write): call it off the UI thread. */
++    static void setHudHide(File base, boolean on) throws java.io.IOException {
++        synchronized (LIVE_LOCK) {
++            if (liveDetails != null && liveHudHide == on) return;
++            liveHudHide = on;
++            if (liveDetails == null) liveDetails = detailsOnDisk(base);
++            writeLiveLocked(base);
++        }
++    }
++
++    /** The detail lines of the file as it stands (before this process wrote it: a start made by an earlier app process). */
++    private static String detailsOnDisk(File base) {
++        String text = null;
++        try { text = SafeWrite.readText(liveFile(base)); } catch (java.io.IOException ignored) { }
++        StringBuilder kept = new StringBuilder();
++        if (text != null)
++            for (String line : text.split("\n"))
++                if (!line.isEmpty() && !line.startsWith("DS3_HUD_HIDE=")) kept.append(line).append('\n');
++        return kept.toString();
++    }
++
++    private static void writeLiveLocked(File base) throws java.io.IOException {
++        SafeWrite.write(liveFile(base), liveDetails + "DS3_HUD_HIDE=" + (liveHudHide ? "1" : "0") + "\n");
++    }
++
++    /** ctrl-live.state: the detail variables, one NAME=value line each (probe.c's DS3_CTRL_LIVE); 0433: with HudScreen's
++     *  DS3_HUD_HIDE line, through the one writer above. */
+     static void writeLive(File base, CtrlSettings s) throws java.io.IOException {
+         StringBuilder text = new StringBuilder();
+         for (String[] v : s.detailVars()) text.append(v[0]).append('=').append(v[1]).append('\n');
+@@ -561,7 +608,10 @@ final class CtrlSettings {
+                 if (!"auto".equals(s.lodGenMb)) text.append("DS3_LOD_GEN_MB=").append(s.lodGenMb).append('\n');
+             }
+         }
+-        SafeWrite.write(liveFile(base), text.toString());
++        synchronized (LIVE_LOCK) {
++            liveDetails = text.toString();
++            writeLiveLocked(base);
++        }
+     }
+ 
+     private static String quote(String text) { return "'" + text.replace("'", "'\\''") + "'"; }
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/HudScreen.java b/tools/android/frontend/src/com/lazaer/ds3/HudScreen.java
+index 8b41455..c35ce2b 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/HudScreen.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/HudScreen.java
+@@ -46,10 +46,22 @@ final class HudScreen implements DisplayManager.DisplayListener {
+     private HudActivity hostActivity;
+     private int hostDisplay = -1;
+     private boolean topNoted;
++    // DS3 port (0433, issue #17): the main screen's HUD hide. While this screen shows the HUD (a Presentation or the
++    // activity host with its surface) and bbport.ini ctrl_hud_hide is on, DS3_HUD_HIDE=1 goes into ctrl-live.state
++    // (CtrlSettings.setHudHide, the file's one writer); 0 when it is dismissed, the display goes, the app pauses or the
++    // setting is turned off. The surface renews hud-hide.alive while it draws live values (HudSurface.renew), and the
++    // runtime hides only while that file is fresh. Writes on a thread of their own, in order.
++    private final File base;
++    private final java.util.function.Supplier<Boolean> hideEnabled;
++    private final java.util.concurrent.ExecutorService io = java.util.concurrent.Executors.newSingleThreadExecutor();
++    private Boolean hideAsked; // the last request written (null: none yet)
+ 
+     HudScreen(Activity activity, File stateFile, java.util.function.Supplier<String> gameDir, java.util.function.Supplier<Boolean> enabled,
+-              java.util.function.Supplier<String> host, java.util.function.Consumer<String> note) {
++              java.util.function.Supplier<String> host, java.util.function.Consumer<String> note, File base,
++              java.util.function.Supplier<Boolean> hideEnabled) {
+         this.activity = activity;
++        this.base = base;
++        this.hideEnabled = hideEnabled;
+         this.host = host;
+         this.displays = (DisplayManager) activity.getSystemService(Activity.DISPLAY_SERVICE);
+         this.stateFile = stateFile;
+@@ -78,6 +90,7 @@ final class HudScreen implements DisplayManager.DisplayListener {
+         resumed = false;
+         if (displays != null) displays.unregisterDisplayListener(this);
+         dismiss();
++        syncHide(); // 0433: the main screen's parts come back
+     }
+ 
+     /** The app holds the game (SIGSTOP): the last values stay with "Paused". */
+@@ -86,8 +99,29 @@ final class HudScreen implements DisplayManager.DisplayListener {
+         if (surface != null) surface.setPaused(p);
+     }
+ 
+-    /** Applies the setting at once (the CTRL menu calls this). */
++    /** Applies the settings at once (the CTRL menu calls this). */
+     void update() {
++        updateScreen();
++        syncHide();
++    }
++
++    /** 0433: writes the hide request when it changes (see the fields' comment). */
++    private void syncHide() {
++        final boolean want = surface != null && (presentation != null || hostActivity != null) && hideEnabled.get();
++        if (hideAsked != null && hideAsked == want) return;
++        hideAsked = want;
++        note.accept("HUD: main screen HUD parts " + (want ? "hidden while the second screen shows them" : "shown"));
++        try {
++            io.execute(() -> {
++                try { CtrlSettings.setHudHide(base, want); }
++                catch (java.io.IOException | RuntimeException e) { Log.w(TAG, "hud: hide request: " + e); }
++                if (!want) CtrlSettings.hudHideAliveFile(base).delete();
++            });
++        } catch (java.util.concurrent.RejectedExecutionException ignored) {
++        }
++    }
++
++    private void updateScreen() {
+         boolean want = resumed && (forced != null ? forced : enabled.get());
+         Display display = want && displays != null ? target(activity, displays) : null;
+         if (display == null) { dismiss(); return; }
+@@ -123,9 +157,10 @@ final class HudScreen implements DisplayManager.DisplayListener {
+         try { d = a.getDisplay().getDisplayId(); } catch (RuntimeException ignored) { }
+         if (!resumed || d != hostDisplay || hostActivity != null) return null;
+         hostActivity = a;
+-        surface = new HudSurface(a, stateFile, gameDir.get(), demo);
++        surface = new HudSurface(a, stateFile, gameDir.get(), demo, CtrlSettings.hudHideAliveFile(base));
+         surface.setPaused(paused);
+         Log.i(TAG, "hud: second screen activity up on display " + d);
++        syncHide(); // 0433
+         return surface;
+     }
+ 
+@@ -145,6 +180,7 @@ final class HudScreen implements DisplayManager.DisplayListener {
+         hostActivity = null;
+         surface = null;
+         hostDisplay = -1;
++        syncHide(); // 0433
+     }
+ 
+     private static Display target(Activity activity, DisplayManager dm) {
+@@ -170,7 +206,7 @@ final class HudScreen implements DisplayManager.DisplayListener {
+ 
+     private void show(Display display) {
+         try {
+-            surface = new HudSurface(activity, stateFile, gameDir.get(), demo);
++            surface = new HudSurface(activity, stateFile, gameDir.get(), demo, CtrlSettings.hudHideAliveFile(base));
+             surface.setPaused(paused);
+             presentation = new Screen(activity, display, surface);
+             presentation.show();
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/HudSurface.java b/tools/android/frontend/src/com/lazaer/ds3/HudSurface.java
+index c90e7fe..0fc4692 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/HudSurface.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/HudSurface.java
+@@ -39,9 +39,17 @@ final class HudSurface extends SurfaceView implements SurfaceHolder.Callback {
+     private long statSince, statNanos, statMax;
+     private int statFrames;
+     private volatile boolean paused;
++    // DS3 port (0433): the runtime's renewal file (DS3_HUD_HIDE_ALIVE), touched about once a second while live values
++    // (a player) are drawn, deleted when drawing stops; null: none. The main screen hides its HUD parts only while it is
++    // fresh (src/runtime_hud.c), so a second screen that stops drawing brings them back within seconds.
++    private final File alive;
++    private long aliveTouched; // worker thread only
+ 
+-    HudSurface(Context context, File stateFile, String gameDir, String demo) {
++    HudSurface(Context context, File stateFile, String gameDir, String demo) { this(context, stateFile, gameDir, demo, null); }
++
++    HudSurface(Context context, File stateFile, String gameDir, String demo, File alive) {
+         super(context);
++        this.alive = demo == null ? alive : null;
+         this.stateFile = stateFile;
+         this.demo = demo;
+         getHolder().setFormat(PixelFormat.OPAQUE);
+@@ -87,6 +95,7 @@ final class HudSurface extends SurfaceView implements SurfaceHolder.Callback {
+                 dirty = true;
+             }
+             if (!animating) frame.run();
++            if (alive != null && st.player) renew(); // 0433
+             worker.postDelayed(this, st.player ? POLL_MS : POLL_IDLE_MS);
+         }
+     };
+@@ -113,10 +122,28 @@ final class HudSurface extends SurfaceView implements SurfaceHolder.Callback {
+ 
+     /** Stops drawing and ends the thread (the Presentation is going away). */
+     void stop() {
+-        worker.post(() -> running = false);
++        worker.post(() -> {
++            running = false;
++            if (alive != null) alive.delete(); // 0433: after any renewal (the same thread)
++        });
+         thread.quitSafely();
+     }
+ 
++    /** 0433: the renewal file's time, at most once a second (a file time, no data written). */
++    private void renew() {
++        long now = SystemClock.uptimeMillis();
++        if (aliveTouched != 0 && now - aliveTouched < 1000) return;
++        aliveTouched = now;
++        try {
++            if (!alive.setLastModified(System.currentTimeMillis())) {
++                new java.io.FileOutputStream(alive).close();
++                alive.setLastModified(System.currentTimeMillis());
++            }
++        } catch (java.io.IOException | RuntimeException e) {
++            Log.w(TAG, "hud: renewal file " + alive + ": " + e);
++        }
++    }
++
+     private void present(long now) {
+         if (renderer.getWidth() <= 0 || renderer.getHeight() <= 0) return;
+         float t = fadeStart == 0 ? 1f : Math.min(1f, (now - fadeStart) / (float) FADE_MS);
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+index 43eff7a..66ff9c5 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+@@ -44,6 +44,8 @@ public final class MainActivity extends Activity {
+     private volatile boolean hudFilePassed; // DS3 port (0315): the running game publishes the HUD's state
+     /** DS3 port (0311): the second screen's HUD is opt-in for now (bbport.ini ctrl_hud=1). */
+     private boolean hudEnabled() { return "1".equals(setting("ctrl_hud")); }
++    /** DS3 port (0433, issue #17): the main screen hides what the second screen shows (bbport.ini ctrl_hud_hide, on by default). */
++    private boolean hudHideEnabled() { return CtrlSettings.hudHideOn(setting(CtrlSettings.HUD_HIDE_KEY)); }
+     /** DS3 port (0310): builds the second screen's art from the player's game files once (HudArt.buildIfNeeded: a stamp
+      *  check, nothing loaded; the build takes seconds, once per game folder and art version), in the background at low
+      *  priority. Only on a device with a second screen or with the preview flag: other phones never draw it. */
+@@ -168,7 +170,9 @@ public final class MainActivity extends Activity {
+         // DS3 port (0311): OFF by default until it has been checked on the Thor and the review's fixes are in (the
+         // owner's play builds come from this tree too): bbport.ini ctrl_hud=1 turns it on.
+         // 0317: bbport.ini ctrl_hud_host=activity hosts it in HudActivity instead of a Presentation (design 8.3).
+-        hudScreen=new HudScreen(this,new File(BASE,"hud.shm"),() -> gameDir,() -> hudEnabled(),() -> setting("ctrl_hud_host"),appNotes::add);
++        // 0433: and the main screen's HUD hide request (bbport.ini ctrl_hud_hide; CtrlSettings.setHudHide).
++        hudScreen=new HudScreen(this,new File(BASE,"hud.shm"),() -> gameDir,() -> hudEnabled(),() -> setting("ctrl_hud_host"),appNotes::add,
++            new File(BASE),() -> hudHideEnabled());
+         if (new File(BASE,"hud_preview").isFile())
+             hudPreview=HudSurface.preview(getFilesDir(),new File(BASE,"hud.shm"),gameDir,new File(BASE,"hud_preview.png"));
+         hudArtSetup(); // DS3 port (0310): the HUD art is made once, at setup (a folder chosen before this version)
+@@ -508,6 +512,13 @@ public final class MainActivity extends Activity {
+         // DS3 port (0308): the HUD publisher's file, with a second screen (or the preview flag); it costs ~nothing.
+         hudFilePassed=GameCheck.selectedIsDs3() && ((hudEnabled() && HudScreen.available(this)) || hudPreview!=null);
+         if (hudFilePassed) env.put("DS3_HUD_FILE",BASE+"/hud.shm");
++        // DS3 port (0433): with a real second screen, the main screen's HUD hide (bb-android 0432's hook): start value 0,
++        // then HudScreen's line in ctrl-live.state, honoured only while the surface renews hud-hide.alive. Passed even
++        // with ctrl_hud_hide=0, so turning it on in CTRL works while the game runs (the hook costs a slot call a frame).
++        if (hudFilePassed && hudEnabled() && HudScreen.available(this)) {
++            env.put("DS3_HUD_HIDE","0");
++            env.put("DS3_HUD_HIDE_ALIVE",CtrlSettings.hudHideAliveFile(new File(BASE)).getPath());
++        }
+         for (String pair:extra) { int eq=pair.indexOf('='); env.put(pair.substring(0,eq),pair.substring(eq+1)); }
+         return b.start();
+     }
+@@ -822,6 +833,12 @@ public final class MainActivity extends Activity {
+                 if (hudScreen!=null) hudScreen.update();
+                 return !on || hudFilePassed || game==null;
+             }
++            // DS3 port (0433): the row under it, bbport.ini ctrl_hud_hide; HudScreen writes the request at once.
++            @Override public boolean hudHideOn() { return hudHideEnabled(); }
++            @Override public void setHudHide(boolean on) {
++                new SettingsDialog(MainActivity.this,new File(BASE,"bbport.ini"),MainActivity.this::restartGame).set(CtrlSettings.HUD_HIDE_KEY,on ? "1" : "0");
++                if (hudScreen!=null) hudScreen.update();
++            }
+             @Override public void setVibration(boolean on) {
+                 getSharedPreferences("bloodborne",MODE_PRIVATE).edit().putBoolean("vibration",on).apply();
+                 rumble.setEnabled(on);

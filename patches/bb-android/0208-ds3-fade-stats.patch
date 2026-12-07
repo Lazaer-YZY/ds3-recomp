@@ -1,0 +1,414 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_geometry_stats.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_geometry_stats.cpp
+index 175caea..8f50bd1 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_geometry_stats.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_geometry_stats.cpp
+@@ -23,11 +23,13 @@ void Ds3GeometryStats::Init() {
+         return;
+     }
+     const bool size = Flag("DS3_SIZE_STATS");
+-    if (!size) {
++    const bool fade = Flag("DS3_FADE_STATS"); // 0208
++    if (!size && !fade) {
+         return;
+     }
+     auto* stats = new Ds3GeometryStats();
+     stats->size = size;
++    stats->fade = fade;
+     if (const char* every = std::getenv("DS3_SIZE_STATS_EVERY")) {
+         stats->size_every = u32(std::clamp(std::atol(every), 1l, 600l));
+     }
+@@ -41,6 +43,13 @@ void Ds3GeometryStats::Init() {
+                     stats->size_every, stats->size_every == 1 ? "" : "th",
+                     stats->file.empty() ? "the log" : stats->file.c_str());
+     }
++    if (fade) {
++        std::printf("Fade stats: DS3_FADE_STATS=1 (measurement only): every G-buffer draw of ps 5d7ff7d7 and "
++                    "cdf0da35 (per instance for vs fd44ce67) by its dither fade (record word 67) and "
++                    "opacity (word 31): whether every pixel is killed; a \"Fade stats:\" line every 5 s, the "
++                    "tables to %s\n",
++                    stats->file.empty() ? "the log" : stats->file.c_str());
++    }
+     std::fflush(stdout);
+     instance_ptr = stats;
+ }
+@@ -100,6 +109,59 @@ void Ds3GeometryStats::NoteSize(u64 vs, u64 ps, u64 vertices, const CullResult*
+     w.pairs[{vs, ps}][bucket] += vertices;
+ }
+ 
++void Ds3GeometryStats::NoteFade(const FadeSample& s, u32 frame) {
++    std::scoped_lock lock{mutex};
++    auto& w = fade_window;
++    if (frame != w.last_frame) {
++        w.last_frame = frame;
++        ++w.frames;
++    }
++    const u64 v = s.vertices;
++    w.all.Add(v);
++    w.by_ps[s.ps == 0x5d7ff7d7ull ? 0 : 1].Add(v);
++    w.by_mode[s.mode == 1 ? 0 : 1].Add(v);
++    const float f = s.fade, o = s.opacity, a = s.alpha_ref;
++    w.fade_class[!std::isfinite(f) ? 4 : f < 0.0005f ? 0 : f < 0.5f ? 1 : f < 1.0f ? 2 : 3].Add(v);
++    w.opacity_class[!std::isfinite(o) || o < 0.0f ? 4 : o == 0.0f ? 0 : o < 1.0f ? 1 : o == 1.0f ? 2 : 3].Add(v);
++    w.alpha_ref_class[!(a > 0.0f) ? 0 : (std::isfinite(a) && a < 1.0f) ? 1 : 2].Add(v);
++    // F1: mode 1 and 0.999 (t - 0.5) + f < 0.5 for every t in [0, 1] (f < 0.0005, with a margin).
++    // F2: a_ref > 0 and o alpha == 0 for every alpha (o == +-0).
++    const bool f1 = s.mode == 1 && std::isfinite(f) && f <= 0.0004f;
++    const bool f2 = a > 0.0f && o == 0.0f;
++    auto& pair = w.pairs[{s.vs, s.ps}];
++    pair[0] += v;
++    if (f1) {
++        w.f1.Add(v);
++        pair[1] += v;
++    }
++    if (f2) {
++        w.f2.Add(v);
++        pair[2] += v;
++    }
++    if (f1 || f2) {
++        w.killed.Add(v);
++    }
++    if (w.examples.size() < 16) {
++        const bool known = std::ranges::any_of(w.examples, [&](const FadeSample& e) {
++            return e.mode == s.mode && e.ps == s.ps && e.fade == f && e.opacity == o && e.alpha_ref == a;
++        });
++        if (!known) {
++            w.examples.push_back(s);
++        }
++    }
++}
++
++void Ds3GeometryStats::NoteFadeBlocked(u64 vs, u64 ps, u64 vertices, FadeBlock why, u32 frame) {
++    std::scoped_lock lock{mutex};
++    auto& w = fade_window;
++    if (frame != w.last_frame) {
++        w.last_frame = frame;
++        ++w.frames;
++    }
++    w.blocked[why < NumFadeBlocks ? why : FadeBuffers].Add(vertices);
++    w.pairs[{vs, ps}][3] += vertices;
++}
++
+ void Ds3GeometryStats::Tick(u32 frame) {
+     if (first_frame == ~0u) {
+         first_frame = frame;
+@@ -215,6 +277,60 @@ void Ds3GeometryStats::Print(u32 frame) {
+     }
+     size_window = {};
+     size_ns = 0;
++
++    // 0208: DS3_FADE_STATS.
++    auto& fw = fade_window;
++    if (fade && fw.frames != 0) {
++        const double n = double(fw.frames);
++        const auto per = [&](const Count& c) {
++            char text[64];
++            std::snprintf(text, sizeof(text), "%.1f / %.0f", double(c.items) / n, double(c.vertices) / n);
++            return std::string(text);
++        };
++        u64 blocked = 0;
++        for (const auto& c : fw.blocked) {
++            blocked += c.vertices;
++        }
++        std::printf("Fade stats: per frame (%llu frames), draws or instances / vertices: judged %s (ps 5d7ff7d7 "
++                    "%s, ps cdf0da35 %s; mode 1 %s, mode 2 %s); every pixel killed %s (F1, faded: %s; F2, "
++                    "opacity 0: %s); fade word 67 <0.0005 %s, 0.0005-0.5 %s, 0.5-1 %s, >=1 %s, not finite %s; "
++                    "opacity word 31 0 %s, 0-1 %s, 1 %s, >1 %s, <0 or not finite %s; not judged %.0f vertices "
++                    "(buffers %s, image 1 not unorm %s, record %s, record index unknown %s)\n",
++                    static_cast<unsigned long long>(fw.frames), per(fw.all).c_str(), per(fw.by_ps[0]).c_str(),
++                    per(fw.by_ps[1]).c_str(), per(fw.by_mode[0]).c_str(), per(fw.by_mode[1]).c_str(),
++                    per(fw.killed).c_str(), per(fw.f1).c_str(), per(fw.f2).c_str(),
++                    per(fw.fade_class[0]).c_str(), per(fw.fade_class[1]).c_str(),
++                    per(fw.fade_class[2]).c_str(), per(fw.fade_class[3]).c_str(),
++                    per(fw.fade_class[4]).c_str(), per(fw.opacity_class[0]).c_str(),
++                    per(fw.opacity_class[1]).c_str(), per(fw.opacity_class[2]).c_str(),
++                    per(fw.opacity_class[3]).c_str(), per(fw.opacity_class[4]).c_str(),
++                    double(blocked) / n, per(fw.blocked[FadeBuffers]).c_str(),
++                    per(fw.blocked[FadeTexture]).c_str(), per(fw.blocked[FadeRecord]).c_str(),
++                    per(fw.blocked[FadeIndex]).c_str());
++        std::fflush(stdout);
++        FILE* t = tables();
++        std::fprintf(t,
++                     "# fade census (DS3_FADE_STATS; per frame, %llu frames): alpha ref (buffer 4 word 20) "
++                     "<=0 %s, 0-1 %s, >=1 %s; by shader pair, vertices per frame: judged, F1 (every pixel "
++                     "faded out), F2 (opacity 0 with an alpha ref), not judged; vs/ps\n",
++                     static_cast<unsigned long long>(fw.frames), per(fw.alpha_ref_class[0]).c_str(),
++                     per(fw.alpha_ref_class[1]).c_str(), per(fw.alpha_ref_class[2]).c_str());
++        for (const auto& [pair, v] : fw.pairs) {
++            std::fprintf(t, "  %10.0f\t%10.0f\t%10.0f\t%10.0f\t%llx/%llx\n", double(v[0]) / n,
++                         double(v[1]) / n, double(v[2]) / n, double(v[3]) / n,
++                         static_cast<unsigned long long>(pair.first),
++                         static_cast<unsigned long long>(pair.second));
++        }
++        std::fprintf(t, "# fade examples (the first distinct of the window): vs/ps, mode, fade (word 67), "
++                        "opacity (word 31), alpha ref, alpha scale, vertices\n");
++        for (const auto& e : fw.examples) {
++            std::fprintf(t, "  %llx/%llx\t%u\t%.6g\t%.6g\t%.6g\t%.6g\t%llu\n",
++                         static_cast<unsigned long long>(e.vs), static_cast<unsigned long long>(e.ps), e.mode,
++                         double(e.fade), double(e.opacity), double(e.alpha_ref), double(e.alpha_scale),
++                         static_cast<unsigned long long>(e.vertices));
++        }
++    }
++    fade_window = {};
+     if (out) {
+         CloseTables(out);
+     }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_geometry_stats.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_geometry_stats.h
+index c11e766..ca68c85 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_geometry_stats.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_geometry_stats.h
+@@ -18,6 +18,18 @@
+ // pair) go to DS3_GEOMETRY_STATS_FILE (run-bionic.sh: logs/geometry_stats.txt, started empty), else to the log.
+ // The bounds are worked out only on the measured frames (unless BB_CULL_ORACLE or DS3_FRUSTUM_SKIP wants them
+ // on every frame); the CPU time of the measured draws is in the line.
++//
++// DS3 port (0208) DS3_FADE_STATS=1 (item 3): on every frame, each G-buffer draw whose pixel shader can fade it
++// out (ps 5d7ff7d7, ps cdf0da35: decoded from the Thor dump) and what its constants say. Both kill a pixel in
++// their mode 1 (buffer 3 word 8 > 0.0 and buffer 2 word 0 > 0 as a signed integer; else mode 2) when
++// 0.999 (t - 0.5) + f < 0.5, t the alpha of image 1 at FragCoord / 4 (a screen-space dither), f word 67 of a
++// 272-byte record in buffer 1 (record floor(Param0.w + 0.5): 0 for vs 612549bc, cb0[0] + InstanceId for vs
++// fd44ce67, others not known); and in either mode when a_ref > a_scale (t - 0.5) + alpha or (a_ref > 0 and
++// o alpha == 0), a_ref and a_scale words 20 and 21 of buffer 4, o word 31 of the record. So with t in [0, 1]
++// (image 1 Unorm or Srgb) every pixel is killed when F1 (mode 1 and f <= 0.0004) or F2 (a_ref > 0 and o == 0):
++// the draw or instance writes nothing. Counted per draw (record 0) or per instance, with the values' ranges,
++// the first distinct examples and what kept an item from being judged. Every 5 s a "Fade stats:" line; the
++// tables to the same file.
+ #pragma once
+ 
+ #include <array>
+@@ -27,6 +39,7 @@
+ #include <mutex>
+ #include <string>
+ #include <utility>
++#include <vector>
+ 
+ #include "common/types.h"
+ 
+@@ -67,6 +80,30 @@ public:
+     /// Every G-buffer draw: prints the 5-second window when it is over.
+     void Tick(u32 frame);
+ 
++    /// 0208: DS3_FADE_STATS=1.
++    [[nodiscard]] bool Fade() const noexcept {
++        return fade;
++    }
++    /// One draw (record 0) or instance of a fade-capable pixel shader, judged.
++    struct FadeSample {
++        u64 vs = 0, ps = 0;
++        u64 vertices = 0;
++        u32 mode = 2;          ///< 1: the dither fade is on
++        float fade = 1.0f;     ///< record word 67
++        float opacity = 1.0f;  ///< record word 31
++        float alpha_ref = 0.0f, alpha_scale = 0.0f; ///< buffer 4 words 20, 21
++    };
++    void NoteFade(const FadeSample& sample, u32 frame);
++    /// What kept a draw (or instance) of such a shader from being judged.
++    enum FadeBlock : u32 {
++        FadeBuffers, ///< its buffers or image not as decoded (special, too small, unreadable)
++        FadeTexture, ///< image 1 not Unorm or Srgb: t may exceed 1
++        FadeRecord,  ///< a buffer GPU-written, or the record past buffer 1
++        FadeIndex,   ///< its vertex shader's record index is not known
++        NumFadeBlocks,
++    };
++    void NoteFadeBlocked(u64 vs, u64 ps, u64 vertices, FadeBlock why, u32 frame);
++
+ private:
+     Ds3GeometryStats() = default;
+     void Print(u32 frame);
+@@ -116,6 +153,23 @@ private:
+         std::map<std::pair<u64, u64>, std::array<u64, NumBuckets>> pairs; ///< (vs, ps): vertices
+     } size_window;
+     u64 size_ns = 0;
++
++    // 0208: DS3_FADE_STATS.
++    bool fade = false;
++    struct FadeWindow {
++        u64 frames = 0;
++        u32 last_frame = ~0u;
++        Count all;                             ///< judged draws or instances
++        std::array<Count, 2> by_ps{};          ///< 5d7ff7d7, cdf0da35
++        std::array<Count, 2> by_mode{};        ///< mode 1, 2
++        std::array<Count, 5> fade_class{};     ///< f: <0.0005, <0.5, <1, >=1, not finite
++        std::array<Count, 5> opacity_class{};  ///< o: 0, (0, 1), 1, >1, <0 or not finite
++        std::array<Count, 3> alpha_ref_class{}; ///< a_ref: <=0, (0, 1), >=1 or not finite
++        Count f1, f2, killed;                  ///< F1, F2, either
++        std::array<Count, NumFadeBlocks> blocked{};
++        std::map<std::pair<u64, u64>, std::array<u64, 4>> pairs; ///< (vs, ps): all, F1, F2, blocked
++        std::vector<FadeSample> examples;      ///< the first distinct (mode, f, o, a_ref) of the window
++    } fade_window;
+ };
+ 
+ } // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 7c31965..a32f914 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -2772,6 +2772,108 @@ CullResult::Status Rasterizer::Ds3InstanceBounds(const GraphicsPipeline* pipelin
+                                      ds3_instance_bounds);
+ }
+ 
++void Rasterizer::Ds3FadeNote(const GraphicsPipeline* pipeline, const PreparedDraw* prepared,
++                             u32 instance_base, u32 frame) {
++    // DS3 port (0208, DS3_FADE_STATS; vk_ds3_geometry_stats.h): ps 5d7ff7d7 and cdf0da35 read buffers 1-4
++    // and image 1 (the dither); the record index comes from the vertex shader's Param0.w.
++    auto* stats = Ds3GeometryStats::Get();
++    const auto& regs = Regs();
++    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
++    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++    const u32 instances = std::max<u32>(regs.num_instances.NumInstances(), 1);
++    const u64 vertices = u64(regs.num_indices) * instances;
++    const u64 ps_hash = ps ? ps->pgm_hash : 0;
++    const auto blocked = [&](Ds3GeometryStats::FadeBlock why) {
++        stats->NoteFadeBlocked(vs.pgm_hash, ps_hash, vertices, why, frame);
++    };
++    if (!ps || ps->buffers.size() < 5 || ps->images.size() < 2) {
++        return blocked(Ds3GeometryStats::FadeBuffers);
++    }
++    const auto readable = [&](VAddr address, u64 bytes) {
++        return address != 0 && bytes != 0 && memory->IsValidGpuMapping(address, 0) &&
++               memory->ClampRangeSize(address, bytes) == bytes;
++    };
++    // A stage's resources as the draw binds them (BindBuffers, BindTextures: the prepared sharps if any).
++    const auto prepared_stage = [&](const Shader::Info& info) -> const PreparedStage* {
++        const PreparedStage* found = nullptr;
++        if (prepared && !BbToggle::Disabled(BbToggle::PreparedResources)) {
++            for (u32 i = 0; i < prepared->num_stages; ++i) {
++                const auto& candidate = prepared->stages[i];
++                if (&candidate.program->info == &info && candidate.num_images == info.images.size() &&
++                    candidate.num_samplers == info.samplers.size() &&
++                    candidate.num_buffers == info.buffers.size()) {
++                    found = &candidate;
++                }
++            }
++        }
++        return found;
++    };
++    const PreparedStage* prepared_ps = prepared_stage(*ps);
++    std::array<AmdGpu::Buffer, 5> b{};
++    for (u32 i = 1; i < 5; ++i) {
++        if (ps->buffers[i].IsSpecial()) {
++            return blocked(Ds3GeometryStats::FadeBuffers);
++        }
++        b[i] = prepared_ps ? prepared_ps->buffer_sharps[i] : ps->buffers[i].GetSharp(*ps);
++        if (!readable(b[i].base_address, b[i].GetSize())) {
++            return blocked(Ds3GeometryStats::FadeBuffers);
++        }
++        if (buffer_cache.IsRegionGpuModified(b[i].base_address, b[i].GetSize())) {
++            return blocked(Ds3GeometryStats::FadeRecord);
++        }
++    }
++    if (b[1].GetSize() < 272 || b[2].GetSize() < 4 || b[3].GetSize() < 9 * 4 || b[4].GetSize() < 22 * 4) {
++        return blocked(Ds3GeometryStats::FadeBuffers);
++    }
++    const AmdGpu::Image dither = prepared_ps ? prepared_ps->image_sharps[1] : ps->images[1].GetSharp(*ps);
++    if (dither.GetNumberFmt() != AmdGpu::NumberFormat::Unorm &&
++        dither.GetNumberFmt() != AmdGpu::NumberFormat::Srgb) {
++        return blocked(Ds3GeometryStats::FadeTexture);
++    }
++    const auto word = [](const AmdGpu::Buffer& buffer, u64 index, auto zero) {
++        decltype(zero) value{};
++        std::memcpy(&value, reinterpret_cast<const u8*>(buffer.base_address) + index * 4, 4);
++        return value;
++    };
++    Ds3GeometryStats::FadeSample sample{};
++    sample.vs = vs.pgm_hash;
++    sample.ps = ps->pgm_hash;
++    sample.mode = (word(b[2], 0, s32{}) > 0 && word(b[3], 8, 0.0f) > 0.0f) ? 1 : 2;
++    sample.alpha_ref = word(b[4], 20, 0.0f);
++    sample.alpha_scale = word(b[4], 21, 0.0f);
++    const u64 records = b[1].GetSize() / 272;
++    const auto note_record = [&](u64 record, u64 record_vertices) {
++        if (record >= records) {
++            stats->NoteFadeBlocked(vs.pgm_hash, ps_hash, record_vertices, Ds3GeometryStats::FadeRecord,
++                                   frame);
++            return;
++        }
++        sample.vertices = record_vertices;
++        sample.fade = word(b[1], record * 68 + 67, 0.0f);
++        sample.opacity = word(b[1], record * 68 + 31, 0.0f);
++        stats->NoteFade(sample, frame);
++    };
++    if (vs.pgm_hash == 0x612549bcull) {
++        // Param0.w = 0: every instance reads record 0.
++        note_record(0, vertices);
++    } else if (vs.pgm_hash == 0xfd44ce67ull && !vs.buffers.empty() && !vs.buffers[0].IsSpecial()) {
++        // Param0.w = cb0[0] + InstanceId (gl_InstanceIndex: firstInstance + i).
++        const PreparedStage* prepared_vs = prepared_stage(vs);
++        const AmdGpu::Buffer b0 = prepared_vs ? prepared_vs->buffer_sharps[0] : vs.buffers[0].GetSharp(vs);
++        if (!readable(b0.base_address, 4) || b0.GetSize() < 4 ||
++            buffer_cache.IsRegionGpuModified(b0.base_address, 4)) {
++            return blocked(Ds3GeometryStats::FadeRecord);
++        }
++        const auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs, pipeline->GetFetchShader());
++        const u64 first = u64(word(b0, 0, u32{})) + instance_offset + instance_base;
++        for (u32 i = 0; i < instances; ++i) {
++            note_record(first + i, regs.num_indices);
++        }
++    } else {
++        blocked(Ds3GeometryStats::FadeIndex);
++    }
++}
++
+ void Rasterizer::Ds3GeometryNote(const GraphicsPipeline* pipeline, const PreparedDraw* prepared,
+                                  bool is_indexed, u32 index_offset, u32 instance_base,
+                                  const CullDraw& cull) {
+@@ -2781,14 +2883,18 @@ void Rasterizer::Ds3GeometryNote(const GraphicsPipeline* pipeline, const Prepare
+     }
+     const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
+     stats->Tick(frame);
++    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
++    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++    const u64 vs_hash = vs.pgm_hash, ps_hash = ps ? ps->pgm_hash : 0;
++    // 0208: DS3_FADE_STATS, every frame.
++    if (stats->Fade() && (ps_hash == 0x5d7ff7d7ull || ps_hash == 0xcdf0da35ull)) {
++        Ds3FadeNote(pipeline, prepared, instance_base, frame);
++    }
+     if (!stats->SizeFrame(frame)) {
+         return;
+     }
+     const auto begin = std::chrono::steady_clock::now();
+     const auto& regs = Regs();
+-    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
+-    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+-    const u64 vs_hash = vs.pgm_hash, ps_hash = ps ? ps->pgm_hash : 0;
+     const u32 instances = std::max<u32>(regs.num_instances.NumInstances(), 1);
+     const u64 vertices = u64(regs.num_indices) * instances;
+     const auto& vp = regs.viewports[0];
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 8d61082..722dfd2 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -366,6 +366,9 @@ private:
+                                          u32 index_offset, u32 first_instance, u32 instances);
+     std::vector<CullResult> ds3_instance_bounds;
+     std::vector<u32> ds3_instance_bases;
++    /// 0208: a draw of a fade-capable pixel shader (ps 5d7ff7d7, cdf0da35): its fade and opacity per record.
++    void Ds3FadeNote(const GraphicsPipeline* pipeline, const PreparedDraw* prepared, u32 instance_base,
++                     u32 frame);
+ 
+     void UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed) const;
+     void UpdateViewportScissorState() const;
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 2645112..3f1a162 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -786,11 +786,17 @@ if [ -n "${DS3_SKIP_SHADERS:-}${DS3_SKIP_PASS:-}" ]; then
+ fi
+ # DS3 port (0207, measurement only; vk_ds3_geometry_stats.h): the geometry statistics' tables go to
+ # logs/geometry_stats.txt, started empty, unless DS3_GEOMETRY_STATS_FILE names another file.
+-ds3_geometry_switches="${DS3_SIZE_STATS:-}"
+-if [ -n "$ds3_geometry_switches" ] && [ "$ds3_geometry_switches" != 0 ]; then
++ds3_geometry_switches=""
++for ds3_switch in DS3_SIZE_STATS DS3_FADE_STATS; do
++    eval "ds3_value=\${$ds3_switch:-}"
++    if [ -n "$ds3_value" ] && [ "$ds3_value" != 0 ]; then
++        ds3_geometry_switches="$ds3_geometry_switches $ds3_switch=$ds3_value"
++    fi
++done
++if [ -n "$ds3_geometry_switches" ]; then
+     export DS3_GEOMETRY_STATS_FILE="${DS3_GEOMETRY_STATS_FILE:-$base/logs/geometry_stats.txt}"
+     rm -f "$DS3_GEOMETRY_STATS_FILE"
+-    echo "Geometry stats: DS3_SIZE_STATS=${DS3_SIZE_STATS:-} to $DS3_GEOMETRY_STATS_FILE"
++    echo "Geometry stats:$ds3_geometry_switches to $DS3_GEOMETRY_STATS_FILE"
+ fi
+ 
+ # The Bionic libraries only: the app's own environment has no library path.

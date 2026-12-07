@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Tue, 01 Dec 2026 23:30:00 +0800
+Subject: [PATCH] DS3 port (0400, heat lane, issue #20): renderer build class "lto" (BB_BUILD_CLASS=lto in
+ tools/android/build_bionic.sh): ThinLTO, no frame pointers and -fno-semantic-interposition for libbbgpu, in its
+ own build directory out/bionic/gpu-lto; -Wl,-Bsymbolic-functions is already on (0253). The default build keeps
+ its directory and flags unchanged. No LSE or outline-atomics change.
+
+---
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index 23cc6fd..825c206 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -9,7 +9,22 @@ if (NOT CMAKE_BUILD_TYPE)
+     set(CMAKE_BUILD_TYPE RelWithDebInfo)
+ endif()
+ # Frame pointers keep the loader's thread dumps (watchdog, SIGUSR2 sampling) walkable.
+-add_compile_options(-fno-omit-frame-pointer)
++# DS3 port (0400): BB_FRAME_POINTERS=OFF leaves them out (the "lto" renderer build class of
++# tools/android/build_bionic.sh): x29 is a free register again and the prologues are shorter; stacks through
++# libbbgpu.so in those dumps then stop early. BB_NO_SEMANTIC_INTERPOSITION=ON: the compiler may inline and call
++# the library's own exported functions directly, as -Bsymbolic-functions binds them at link time already (below;
++# bb-probe has no copy relocations against libbbgpu's data, which build_0400.sh checks). Both defaults keep the
++# flags of every earlier build.
++option(BB_FRAME_POINTERS "Keep frame pointers in bbgpu (walkable thread dumps)" ON)
++option(BB_NO_SEMANTIC_INTERPOSITION "Compile bbgpu with -fno-semantic-interposition" OFF)
++if (BB_FRAME_POINTERS)
++    add_compile_options(-fno-omit-frame-pointer)
++else()
++    add_compile_options(-fomit-frame-pointer)
++endif()
++if (BB_NO_SEMANTIC_INTERPOSITION)
++    add_compile_options(-fno-semantic-interposition)
++endif()
+ 
+ # bbport: link-time optimization (BB_LTO, default on) and profile-guided optimization
+ # (BB_PGO: off, generate = instrumented build writing into BB_PGO_DIR, use = build with that
+diff --git a/tools/android/build_bionic.sh b/tools/android/build_bionic.sh
+index 403d7c5..906a72d 100644
+--- a/tools/android/build_bionic.sh
++++ b/tools/android/build_bionic.sh
+@@ -43,11 +43,24 @@ run ninja -C "$out/cpu" -j "$J" bbcpu > "$out/cpu-build.log" 2>&1 || { grep -E "
+ 
+ # GPU library: no libvulkan (gpu/shim/vk_driver_loader.cpp dlopens the driver), no X11. glslang
+ # (host program) compiles the host shaders.
++# DS3 port (0400): BB_BUILD_CLASS picks the renderer's build class. Empty (the default): out/bionic/gpu with the
++# flags of every earlier build. "lto": ThinLTO (BB_LTO=ON), no frame pointers, -fno-semantic-interposition
++# (gpu/CMakeLists.txt), in its own directory out/bionic/gpu-lto, so the default directory's cache never changes
++# class. BB_GPU_ONLY=1 ends after libbbgpu/libbbnet20 are built (tools/wsl/bb_apk_rebuild.sh configures the class
++# directory with it). No CPU-feature flags here: an LSE build class would be a separate decision.
++gpu_dir=$out/gpu
++gpu_class=()
++case ${BB_BUILD_CLASS:-} in
++    '') ;;
++    lto) gpu_dir=$out/gpu-lto
++         gpu_class=(-DBB_LTO=ON -DBB_FRAME_POINTERS=OFF -DBB_NO_SEMANTIC_INTERPOSITION=ON) ;;
++    *) echo "Unknown BB_BUILD_CLASS=$BB_BUILD_CLASS (empty or lto)" >&2; exit 1 ;;
++esac
+ export PKG_CONFIG_PATH=$prefix/lib/pkgconfig:$prefix/share/pkgconfig
+ export PKG_CONFIG_LIBDIR=$PKG_CONFIG_PATH
+-if [[ ! -f $out/gpu/build.ninja ]]; then
+-    cmake -S gpu -B "$out/gpu" -G Ninja "${ndk_cmake[@]}" \
+-        -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBB_PGO=off -DBB_LTO=OFF \
++if [[ ! -f $gpu_dir/build.ninja ]]; then
++    cmake -S gpu -B "$gpu_dir" -G Ninja "${ndk_cmake[@]}" \
++        -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBB_PGO=off -DBB_LTO=OFF ${gpu_class[@]+"${gpu_class[@]}"} \
+         "-DCMAKE_FIND_ROOT_PATH=$prefix;$headers" -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH \
+         -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
+         -DCMAKE_PREFIX_PATH="$prefix;$headers" \
+@@ -61,12 +74,13 @@ fi
+ # the prefix, and the protoc that generates the shadNet protocol runs on this PC (the same version as the library).
+ # BB_NET_BBSC: BBSC (seamless co-op, BB_BBSC=1 at run time) is part of the module; an old build directory has the
+ # option cached as OFF.
+-cmake -S gpu -B "$out/gpu" -DBB_NET=ON -DBB_NET_BBSC=ON "-DBB_HOST_PROTOC=$root/host-tools/bin/protoc" "-DBB_CPU_LIB=$PWD/$out/cpu/libbbcpu.so" >/dev/null
+-run ninja -C "$out/gpu" -j "$J" bbgpu bbnet20 > "$out/gpu-build.log" 2>&1 || { grep -v '^\[' "$out/gpu-build.log" | tail -40 >&2; exit 1; }
++cmake -S gpu -B "$gpu_dir" -DBB_NET=ON -DBB_NET_BBSC=ON "-DBB_HOST_PROTOC=$root/host-tools/bin/protoc" "-DBB_CPU_LIB=$PWD/$out/cpu/libbbcpu.so" >/dev/null
++run ninja -C "$gpu_dir" -j "$J" bbgpu bbnet20 > "$gpu_dir-build.log" 2>&1 || { grep -v '^\[' "$gpu_dir-build.log" | tail -40 >&2; exit 1; }
++[[ ${BB_GPU_ONLY:-} == 1 ]] && { echo "Built $gpu_dir/libbbgpu.so (class ${BB_BUILD_CLASS:-default})"; exit 0; }
+ 
+ # bin/ and lib/ side by side, executables find lib/ through $ORIGIN.
+ mkdir -p "$out/bin" "$out/lib"
+-cp -f "$out/cpu/libbbcpu.so" "$out/gpu/libbbgpu.so" "$out/gpu/libbbnet20.so" "$out/lib/"
++cp -f "$out/cpu/libbbcpu.so" "$gpu_dir/libbbgpu.so" "$gpu_dir/libbbnet20.so" "$out/lib/"
+ # Mozilla's CA bundle (build_bionic_deps.sh): the online module's TLS trust (BB_CA_BUNDLE overrides the default
+ # path, <runtime>/share/cacert.pem beside lib/); MPL-2.0, which the bundle's own header names.
+ mkdir -p "$out/share" "$out/licenses"
+-- 
+2.43.0
+

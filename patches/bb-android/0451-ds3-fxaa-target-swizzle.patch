@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Sun, 06 Dec 2026 21:32:48 +0700
+Subject: [PATCH] DS3 port (0451): our FXAA writes through the game's target swizzle: since 0379 the game's antialiasing pass draws into an R8G8B8A8 attachment through the BGRA swizzle (its export swapped by the shader recompiler), and ours wrote the colour unswizzled, so the scene showed red and blue exchanged with DS3_AA_MODE=fxaa (owner report 2026-12-06, Thor, FSR 1 and off alike; the game's own pass correct). Identity: as before; BGRA: a push-constant flag exchanges red and blue in ds3_fxaa.frag; any other swizzle keeps the game's pass (Shape). The first-frame log line names the swizzle.
+
+---
+diff --git a/gpu/shadps4/video_core/host_shaders/ds3_fxaa.frag b/gpu/shadps4/video_core/host_shaders/ds3_fxaa.frag
+index e238f1c..58cf879 100644
+--- a/gpu/shadps4/video_core/host_shaders/ds3_fxaa.frag
++++ b/gpu/shadps4/video_core/host_shaders/ds3_fxaa.frag
+@@ -696,11 +696,15 @@ layout(push_constant) uniform Ds3FxaaParams {
+     float subpix;   // fxaaQualitySubpix
+     float edge;     // fxaaQualityEdgeThreshold
+     float edge_min; // fxaaQualityEdgeThresholdMin
++    uint swap_rb;   // DS3 port (0451): 1 when the game's target writes through the BGRA swizzle (its export swapped)
+ } ds3_params;
+ layout(location = 0) out vec4 ds3_color;
+ 
+ void main() {
+     vec2 pos = gl_FragCoord.xy * ds3_params.rcp_frame;
+-    ds3_color = vec4(FxaaPixelShader(pos, ds3_input, ds3_params.rcp_frame, ds3_params.subpix, ds3_params.edge,
+-                                     ds3_params.edge_min).rgb, 1.0);
++    vec3 color = FxaaPixelShader(pos, ds3_input, ds3_params.rcp_frame, ds3_params.subpix, ds3_params.edge,
++                                 ds3_params.edge_min).rgb;
++    // DS3 port (0451): the game's pass exports through its target's swizzle; with BGRA its red and blue reach the
++    // attachment exchanged, and ours must do the same (without it the scene showed red and blue exchanged).
++    ds3_color = vec4(ds3_params.swap_rb != 0u ? color.bgr : color, 1.0);
+ }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_fxaa.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_fxaa.cpp
+index b7526fb..cf93cfa 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_fxaa.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_fxaa.cpp
+@@ -29,8 +29,9 @@ namespace {
+ struct Params {
+     std::array<float, 2> rcp_frame;
+     float subpix, edge, edge_min;
++    u32 swap_rb; ///< DS3 port (0451): the game's target swizzle is BGRA
+ };
+-static_assert(sizeof(Params) == 20);
++static_assert(sizeof(Params) == 24);
+ 
+ constexpr auto WindowLength = std::chrono::seconds(20);
+ 
+@@ -410,12 +411,14 @@ vk::Pipeline Ds3Fxaa::Get(const PipelineRenderingFormats& formats, vk::ColorComp
+     return *entry.pipeline;
+ }
+ 
+-void Ds3Fxaa::Record(vk::Pipeline pipeline, vk::ImageView input, vk::ImageLayout input_layout, u32 w, u32 h) {
++void Ds3Fxaa::Record(vk::Pipeline pipeline, vk::ImageView input, vk::ImageLayout input_layout, u32 w, u32 h,
++                     bool swap_rb) {
+     const Params params{
+         .rcp_frame = {1.0f / float(w), 1.0f / float(h)},
+         .subpix = subpix,
+         .edge = edge,
+         .edge_min = edge_min,
++        .swap_rb = swap_rb ? 1u : 0u,
+     };
+     scheduler.Record([pipeline, pipeline_layout = *layout, input, input_layout, params, w, h](vk::CommandBuffer cmd) {
+         const vk::DescriptorImageInfo input_info{.imageView = input, .imageLayout = input_layout};
+@@ -435,10 +438,11 @@ void Ds3Fxaa::Record(vk::Pipeline pipeline, vk::ImageView input, vk::ImageLayout
+     scheduler.GetDynamicState().Invalidate();
+ }
+ 
+-void Ds3Fxaa::NoteApplied(u32 w, u32 h, vk::Format format) {
++void Ds3Fxaa::NoteApplied(u32 w, u32 h, vk::Format format, bool swap_rb) {
+     if (applied_total++ == 0) {
+-        std::printf("FXAA: the first frame drawn by ours (%ux%u %s, preset %u)\n", w, h,
+-                    vk::to_string(format).c_str(), preset);
++        std::printf("FXAA: the first frame drawn by ours (%ux%u %s, preset %u; the target's swizzle %s)\n", w, h,
++                    vk::to_string(format).c_str(), preset,
++                    swap_rb ? "BGRA: red and blue exchanged as the game's export does (0451)" : "identity");
+         std::fflush(stdout);
+     }
+     ++applied;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_fxaa.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_fxaa.h
+index a9f21f1..42261e7 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_fxaa.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_fxaa.h
+@@ -77,6 +77,7 @@ public:
+     enum class Reason : u8 {
+         Temporal, ///< GSR 2 runs (it replaces the antialiasing)
+         Shape,    ///< not one 8-bit UNORM colour target written whole by one sampled image (blend, mask, depth, MSAA,
++                  ///< a target swizzle other than identity or BGRA (0451),
+                   ///< another vertex shader, viewport or scissor short of the target)
+         Size,     ///< the sampled image is not the target's size (or not its mip 0)
+         Feedback, ///< the image sampled is a target of the pass
+@@ -107,11 +108,12 @@ public:
+ 
+     /// Records our FXAA into the render pass just begun (w x h, the whole target) from `input` (w x h, sampled in
+     /// `layout` after the caller's barriers). After it the scheduler's dynamic state is invalidated (our pipeline
+-    /// sets its own viewport and scissor).
+-    void Record(vk::Pipeline pipeline, vk::ImageView input, vk::ImageLayout layout, u32 w, u32 h);
++    /// sets its own viewport and scissor). DS3 port (0451): `swap_rb` when the game's target swizzle is BGRA (its
++    /// pixel shader's export is swizzled so; ours exchanges red and blue the same way).
++    void Record(vk::Pipeline pipeline, vk::ImageView input, vk::ImageLayout layout, u32 w, u32 h, bool swap_rb);
+ 
+-    /// Counts for the log: a draw replaced (with its target), or kept for `why`.
+-    void NoteApplied(u32 w, u32 h, vk::Format format);
++    /// Counts for the log: a draw replaced (with its target and swizzle), or kept for `why`.
++    void NoteApplied(u32 w, u32 h, vk::Format format, bool swap_rb);
+     void NoteRefused(Reason why);
+ 
+ private:
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 8cff5ba..78fa249 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -4616,8 +4616,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+             // DS3 port (0262): our pipeline, its descriptor and constants, and its full-screen triangle; the
+             // dynamic state invalidated after it (the next draw sets its own again).
+             ds3_fxaa->Record(ds3_fxaa_pipeline, ds3_fxaa_input.imageView, ds3_fxaa_input.imageLayout, state.width,
+-                             state.height);
+-            ds3_fxaa->NoteApplied(state.width, state.height, pipeline->GetRenderingFormats().colors[0]);
++                             state.height, ds3_fxaa_swap_rb);
++            ds3_fxaa->NoteApplied(state.width, state.height, pipeline->GetRenderingFormats().colors[0],
++                                  ds3_fxaa_swap_rb);
+         } else {
+             pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
+                                     {buffer_infos.data(), buffer_infos.size()});
+@@ -9914,6 +9915,23 @@ bool Rasterizer::Ds3FxaaDraw(const GraphicsPipeline* pipeline, const RenderState
+         target.size.width != w || target.size.height != h) {
+         return refuse(Reason::Size);
+     }
++    // DS3 port (0451): the swizzle the game's pass exports through (key.color_buffers[0].swizzle, applied by the
++    // shader recompiler). Since 0379 the game's antialiasing target is an R8G8B8A8 attachment written through the
++    // BGRA swizzle, and ours wrote the colour unswizzled: red and blue exchanged in the scene. Identity and BGRA are
++    // their own inverses, so the write mask (already swizzled) needs nothing more; any other swizzle keeps the game's.
++    bool swap_rb = false;
++    {
++        using AmdGpu::CompSwizzle;
++        const auto& s = key.color_buffers[0].swizzle;
++        const bool identity = s.r == CompSwizzle::Red && s.g == CompSwizzle::Green && s.b == CompSwizzle::Blue &&
++                              s.a == CompSwizzle::Alpha;
++        const bool bgra = s.r == CompSwizzle::Blue && s.g == CompSwizzle::Green && s.b == CompSwizzle::Red &&
++                          s.a == CompSwizzle::Alpha;
++        if (!identity && !bgra) {
++            return refuse(Reason::Shape);
++        }
++        swap_rb = bgra;
++    }
+     Reason why = Reason::Pipeline;
+     const vk::Pipeline ours = ds3_fxaa->Get(pipeline->GetRenderingFormats(), mask, why);
+     if (!ours) {
+@@ -9921,6 +9939,7 @@ bool Rasterizer::Ds3FxaaDraw(const GraphicsPipeline* pipeline, const RenderState
+     }
+     ds3_fxaa_pipeline = ours;
+     ds3_fxaa_input = *input;
++    ds3_fxaa_swap_rb = swap_rb;
+     return true;
+ }
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 2950e72..2844152 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -678,6 +678,7 @@ private:
+     bool ds3_fxaa_now = false;
+     vk::Pipeline ds3_fxaa_pipeline{};
+     vk::DescriptorImageInfo ds3_fxaa_input{};
++    bool ds3_fxaa_swap_rb = false; ///< DS3 port (0451): the game's target swizzle is BGRA
+     bool Ds3FxaaDraw(const GraphicsPipeline* pipeline, const RenderState& state, const PreparedDraw* prepared);
+     /// DS3 port (0204): the temporal upscaler's camera and motion (vk_ds3_temporal.h), made when first
+     /// wanted; the scene depth (the depth of the G-buffer draw that gave a frame's camera; kept across

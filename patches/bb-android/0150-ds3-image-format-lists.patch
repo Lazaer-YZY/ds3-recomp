@@ -1,0 +1,257 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+index a8ff904..c6ec873 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+@@ -845,7 +845,7 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
+         new_backing = &backing_images.emplace_back();
+         new_backing->num_samples = num_samples;
+         new_backing->image = VideoCore::UniqueImage{instance.GetDevice(), instance.GetAllocator()};
+-        new_backing->image.Create(new_image_ci);
++        new_backing->image.Create(new_image_ci, backing->image.view_formats);
+ 
+         Vulkan::SetObjectName(instance.GetDevice(), new_backing->image.image,
+                               "Image {}x{}x{} {} {} {:#x}:{:#x} L:{} M:{} S:{} (backing)",
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp
+index cde810e..b5804a3 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp
+@@ -483,7 +483,7 @@ SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level, bool cl
+         const auto proxy = ProxySize(original, level);
+         ci.extent = vk::Extent3D{proxy.width, proxy.height, 1};
+         ci.mipLevels = 1;
+-        entry->image.Create(ci);
++        entry->image.Create(ci, original.backing->image.view_formats);
+         tracked.insert(original.image_uid);
+     }
+     recent[recent_next++ % recent.size()] = {key, entry.get()};
+@@ -497,6 +497,7 @@ vk::ImageView SceneTargets::View(Entry& e, const VideoCore::Image& original,
+         ? (info.is_storage ? original.aspect_mask : vk::ImageAspectFlags(vk::ImageAspectFlagBits::eDepth))
+         : vk::ImageAspectFlags(vk::ImageAspectFlagBits::eColor);
+     const auto format = original.info.props.is_depth ? original.backing->image.image_ci.format : info.format;
++    if (!original.info.props.is_depth) VideoCore::NoteViewFormat(e.image, format);
+     auto view = Check(instance.GetDevice().createImageViewUnique({
+         .image = e.image, .viewType = vk::ImageViewType::e2D, .format = format,
+         .components = info.mapping, .subresourceRange = {aspect,0,1,0,1},
+diff --git a/gpu/shadps4/video_core/texture_cache/image.cpp b/gpu/shadps4/video_core/texture_cache/image.cpp
+index 0194562..68ea915 100644
+--- a/gpu/shadps4/video_core/texture_cache/image.cpp
++++ b/gpu/shadps4/video_core/texture_cache/image.cpp
+@@ -2,13 +2,19 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "bbport_toggles.h"
++#include <cstdio>
++#include <cstdlib>
++#include <mutex>
+ #include <ranges>
++#include <string>
++#include <vector>
+ #include "common/assert.h"
+ #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_runtime.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+ #include "video_core/texture_cache/blit_helper.h"
++#include "video_core/texture_cache/host_compatibility.h"
+ #include "video_core/texture_cache/image.h"
+ 
+ #include <vk_mem_alloc.h>
+@@ -101,8 +107,20 @@ void UniqueImage::Destroy() {
+     }
+ }
+ 
+-void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
+-    this->image_ci = image_ci;
++void UniqueImage::Create(const vk::ImageCreateInfo& create_ci, std::span<const vk::Format> formats) {
++    this->image_ci = create_ci;
++    view_formats.assign(formats.begin(),
++                        formats.begin() + std::min(formats.size(), view_formats.capacity()));
++    // bbport: the list goes to the driver only; the stored create info keeps no pointer to it.
++    vk::ImageCreateInfo image_ci = create_ci;
++    vk::ImageFormatListCreateInfo list_ci{
++        .pNext = create_ci.pNext,
++        .viewFormatCount = static_cast<u32>(view_formats.size()),
++        .pViewFormats = view_formats.data(),
++    };
++    if (!view_formats.empty()) {
++        image_ci.pNext = &list_ci;
++    }
+     ASSERT(!image);
+     // bbport: images of BB_VMA_DEDICATED_MB (4) or more get memory of their own, given back to
+     // the driver when they are freed. In shared VMA blocks the texture collector's evictions left
+@@ -139,6 +157,93 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
+     BbStats::vk_image_bytes.fetch_add(size_bytes, std::memory_order_relaxed);
+ }
+ 
++// bbport BB_IMAGE_FORMAT_LIST. Every image is created with MUTABLE_FORMAT, because a guest texture
++// descriptor may name another number format than the image was made with. Without a
++// VkImageFormatListCreateInfo the driver must assume any compatible format. Turnip then gives up
++// UBWC and, on Adreno GPUs where not all formats share one UBWC encoding (the 6xx and the 730/740),
++// also the tiled layout: every colour render target and texture becomes a linear image. With a
++// list of the formats views really take, the driver keeps the tiled layout, and UBWC where the
++// listed formats share an encoding. Depth images are left alone (drivers do not reinterpret them).
++int ImageFormatListMode() {
++    static const int mode = [] {
++        const char* env = std::getenv("BB_IMAGE_FORMAT_LIST");
++        const int value = env ? std::atoi(env) : 0;
++        if (value != 0) {
++            std::printf("Image format list: mode %d\n", value);
++        }
++        return value;
++    }();
++    return mode;
++}
++
++using ViewFormatList = boost::container::static_vector<vk::Format, 8>;
++
++static ViewFormatList MakeViewFormatList(const Vulkan::Instance& instance, vk::Format format,
++                                         vk::FormatFeatureFlags2 features, int mode) {
++    ViewFormatList list;
++    const auto formats = LiverpoolToVK::SurfaceFormats();
++    const auto self = std::ranges::find(formats, format, &LiverpoolToVK::SurfaceFormatInfo::vk_format);
++    if (format == vk::Format::eUndefined || self == formats.end()) {
++        return list; // not a guest surface format: no list, as before
++    }
++    list.push_back(format);
++    for (const auto& other : formats) {
++        if (other.data_format != self->data_format || other.vk_format == vk::Format::eUndefined) {
++            continue;
++        }
++        if (mode >= 2) {
++            using AmdGpu::NumberFormat;
++            const bool sibling = (self->number_format == NumberFormat::Unorm &&
++                                  other.number_format == NumberFormat::Srgb) ||
++                                 (self->number_format == NumberFormat::Srgb &&
++                                  other.number_format == NumberFormat::Unorm);
++            if (!sibling) {
++                continue;
++            }
++        }
++        const vk::Format view_format = instance.GetSupportedFormat(other.vk_format, features);
++        if (view_format == vk::Format::eUndefined || list.size() == list.capacity() ||
++            std::ranges::find(list, view_format) != list.end() ||
++            !IsVulkanFormatCompatible(format, view_format)) {
++            continue;
++        }
++        list.push_back(view_format);
++    }
++    // Once per image format: what the driver is told.
++    static std::mutex mutex;
++    static std::vector<vk::Format> seen;
++    std::scoped_lock lock{mutex};
++    if (std::ranges::find(seen, format) == seen.end()) {
++        seen.push_back(format);
++        std::string names;
++        for (const vk::Format view_format : list) {
++            names += names.empty() ? "" : ", ";
++            names += vk::to_string(view_format);
++        }
++        std::printf("Image format list: %s images list %s\n", vk::to_string(format).c_str(),
++                    names.c_str());
++    }
++    return list;
++}
++
++void NoteViewFormat(const UniqueImage& image, vk::Format view_format) {
++    const auto& list = image.view_formats;
++    if (list.empty() || std::ranges::find(list, view_format) != list.end()) {
++        return;
++    }
++    static std::mutex mutex;
++    static std::vector<std::pair<vk::Format, vk::Format>> seen;
++    std::scoped_lock lock{mutex};
++    const std::pair pair{image.image_ci.format, view_format};
++    if (seen.size() < 256 && std::ranges::find(seen, pair) == seen.end()) {
++        seen.push_back(pair);
++        std::printf("Image format list: OUTSIDE the list: a %s view of a %s image (%ux%u)\n",
++                    vk::to_string(view_format).c_str(),
++                    vk::to_string(image.image_ci.format).c_str(), image.image_ci.extent.width,
++                    image.image_ci.extent.height);
++    }
++}
++
+ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
+              Common::SlotVector<ImageView>& slot_image_views_, const ImageInfo& info_)
+     : guest_begin{info_.guest_address}, guest_end{info_.guest_address + info_.guest_size},
+@@ -211,7 +316,11 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
+     backing = &backing_images.emplace_back();
+     backing->num_samples = info.num_samples;
+     backing->image = UniqueImage{instance.GetDevice(), instance.GetAllocator()};
+-    backing->image.Create(image_ci);
++    ViewFormatList view_formats;
++    if (const int mode = ImageFormatListMode(); mode != 0 && !info.props.is_depth) {
++        view_formats = MakeViewFormatList(instance, supported_format, format_features, mode);
++    }
++    backing->image.Create(image_ci, view_formats);
+ 
+     Vulkan::SetObjectName(instance.GetDevice(), GetImage(),
+                           "Image {}x{}x{} {} {} {:#x}:{:#x} L:{} M:{} S:{}", info.size.width,
+diff --git a/gpu/shadps4/video_core/texture_cache/image.h b/gpu/shadps4/video_core/texture_cache/image.h
+index 1fd94b3..8e6d344 100644
+--- a/gpu/shadps4/video_core/texture_cache/image.h
++++ b/gpu/shadps4/video_core/texture_cache/image.h
+@@ -13,6 +13,7 @@
+ 
+ #include <deque>
+ #include <optional>
++#include <span>
+ #include <boost/container/small_vector.hpp>
+ #include <boost/container/static_vector.hpp>
+ 
+@@ -51,7 +52,7 @@ struct UniqueImage {
+         : allocator{std::exchange(other.allocator, VK_NULL_HANDLE)},
+           allocation{std::exchange(other.allocation, VK_NULL_HANDLE)},
+           image{std::exchange(other.image, VK_NULL_HANDLE)}, image_ci{std::move(other.image_ci)},
+-          size_bytes{std::exchange(other.size_bytes, 0)} {}
++          size_bytes{std::exchange(other.size_bytes, 0)}, view_formats{other.view_formats} {}
+     UniqueImage& operator=(UniqueImage&& other) {
+         if (this == &other) return *this;
+         Destroy();
+@@ -61,10 +62,13 @@ struct UniqueImage {
+         allocation = std::exchange(other.allocation, VK_NULL_HANDLE);
+         image_ci = std::move(other.image_ci);
+         size_bytes = std::exchange(other.size_bytes, 0);
++        view_formats = other.view_formats;
+         return *this;
+     }
+ 
+-    void Create(const vk::ImageCreateInfo& image_ci);
++    /// bbport: `formats` (BB_IMAGE_FORMAT_LIST) are the only formats views of the image take, given
++    /// to the driver as a VkImageFormatListCreateInfo; empty: any compatible format, as before.
++    void Create(const vk::ImageCreateInfo& image_ci, std::span<const vk::Format> formats = {});
+ 
+     void Destroy();
+ 
+@@ -83,8 +87,18 @@ public:
+     vk::Image image{};
+     vk::ImageCreateInfo image_ci{};
+     vk::DeviceSize size_bytes{};
++    /// bbport: the format list it was created with (empty: none). An image made like this one
++    /// (another sample count, a scene proxy) is created with the same list.
++    boost::container::static_vector<vk::Format, 8> view_formats;
+ };
+ 
++/// bbport BB_IMAGE_FORMAT_LIST: 0 (default) no format lists; 1 each colour image lists every
++/// number format of its data format; 2 only its own format and the UNORM/sRGB sibling.
++int ImageFormatListMode();
++
++/// bbport: says once per format pair when a view takes a format outside the image's list.
++void NoteViewFormat(const UniqueImage& image, vk::Format view_format);
++
+ struct Image {
+     explicit Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime,
+                    Common::SlotVector<ImageView>& slot_image_views, const ImageInfo& info);
+diff --git a/gpu/shadps4/video_core/texture_cache/image_view.cpp b/gpu/shadps4/video_core/texture_cache/image_view.cpp
+index fad96c9..ecc3437 100644
+--- a/gpu/shadps4/video_core/texture_cache/image_view.cpp
++++ b/gpu/shadps4/video_core/texture_cache/image_view.cpp
+@@ -131,6 +131,9 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
+             .layerCount = info.range.extent.layers,
+         },
+     };
++    if (!image.info.props.is_depth) {
++        NoteViewFormat(image.backing->image, image_view_ci.format);
++    }
+     if (!IsViewTypeCompatible(info.type, image.info.type)) {
+         LOG_ERROR(Render_Vulkan, "image view type {} is incompatible with image type {}",
+                   magic_enum::enum_name(info.type), magic_enum::enum_name(image.info.type));

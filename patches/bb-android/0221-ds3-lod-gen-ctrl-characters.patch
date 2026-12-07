@@ -1,0 +1,945 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
+index b25bfc8..a46054b 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
+@@ -15,6 +15,7 @@
+ 
+ #include <pthread.h>
+ #include <sys/resource.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ #include <xxhash.h>
+ 
+@@ -39,6 +40,8 @@ constexpr std::array<float, Ds3LodGen::MaxLevels> LevelErrors{1.0f / 2000.0f, 1.
+ /// An attribute error that costs as much as the level's whole geometric error: the normal, a UV (1/2048 a unit).
+ constexpr float NormalError = 0.05f;
+ constexpr float UvError = 1.0f / 1024.0f;
++/// 0221: a bone weight (normalised) error that costs as much as the level's geometric error.
++constexpr float WeightError = 0.05f;
+ /// A level is kept with at most this share of the last kept level's indices.
+ constexpr float KeepShare = 0.85f;
+ constexpr u32 MaxVertices = 1u << 21;
+@@ -119,6 +122,27 @@ Ds3LodGen::Ds3LodGen(const Instance& instance_, Scheduler& scheduler_, Mode mode
+     if (const char* env = std::getenv("DS3_LOD_GEN_MB")) {
+         cap_bytes = std::clamp<u64>(std::strtoull(env, nullptr, 10), 1, 4096) << 20;
+     }
++    // 0221: characters and skinned meshes, their own error limit; the CTRL menu's live file.
++    if (const char* env = std::getenv("DS3_LOD_GEN_CHARACTERS")) {
++        characters = env[0] == '1';
++    }
++    if (const char* env = std::getenv("DS3_LOD_GEN_CHARACTER_PX")) {
++        const float px = std::strtof(env, nullptr);
++        if (std::isfinite(px) && px > 0.0f) {
++            character_px = std::clamp(px, 0.05f, 64.0f);
++        }
++    }
++    start_px = max_px;
++    if (const char* live = std::getenv("DS3_CTRL_LIVE"); live && live[0]) {
++        live_path = live;
++        PollLive(); // the start's content: applied already (its stamp only)
++    }
++    std::printf("LOD gen: characters and skinned meshes %s (DS3_LOD_GEN_CHARACTERS; within %.2f pixels, "
++                "DS3_LOD_GEN_CHARACTER_PX; decoded: vs 77b72e89's skinning, the static shaders under ps 9ff7883f); "
++                "the CTRL menu's level, max error, characters and memory budget %s\n",
++                characters ? "too" : "not simplified", double(character_px),
++                live_path.empty() ? "apply at the next start (no DS3_CTRL_LIVE)"
++                                  : "follow ctrl-live.state while the game runs (on from Off takes a restart)");
+     std::printf("LOD gen: DS3_LOD_GEN=%u (%s): world G-buffer draws of vs 612549bc (map pieces, borders locked) and "
+                 "fd44ce67 (instanced objects, borders free, pruned) with %u indices or more, never ps 9ff7883f; "
+                 "meshoptimizer v1.3, mode %s (DS3_LOD_GEN_MODE), levels at 1/2000, 1/500, 1/125 of a mesh's extent "
+@@ -216,15 +240,58 @@ void Ds3LodGen::Build(const Job& job, Result& out) const {
+     }
+     for (u32 a = 0; a < 3; ++a) {
+         out.extent[a] = used ? hi[a] - lo[a] : 0.0f;
++        out.low[a] = used ? lo[a] : 0.0f;
+     }
+-    const bool attributes = !job.attributes.empty();
++    // 0221: a skinned mesh's 4 weights follow the normal and UVs (normalised by their sum, as vs 77b72e89 does).
++    const bool attributes = !job.attributes.empty() || job.skinned;
++    const u32 attr_count = AttributeCount + (job.skinned ? 4 : 0);
+     std::vector<float> attrs;
+     if (attributes) {
+-        attrs.resize(size_t(used) * AttributeCount);
++        attrs.assign(size_t(used) * attr_count, 0.0f);
++        for (u32 v = 0; v < used; ++v) {
++            float* to = &attrs[size_t(v) * attr_count];
++            if (!job.attributes.empty()) {
++                std::memcpy(to, &job.attributes[size_t(back[v]) * AttributeCount], AttributeCount * sizeof(float));
++            }
++            if (job.skinned) {
++                const float* w = &job.weights[size_t(back[v]) * 4];
++                const float sum = std::max(w[0] + w[1] + w[2] + w[3], 0.001f);
++                for (u32 c = 0; c < 4; ++c) {
++                    to[AttributeCount + c] = w[c] / sum;
++                }
++            }
++        }
++    }
++    // 0221: bone sets are a hard limit: every vertex of a triangle whose vertices differ in their weighted bones is
++    // locked (meshopt_SimplifyVertex_Lock), so only regions of one bone set simplify and joints keep their vertices.
++    std::vector<u8> lock;
++    if (job.skinned) {
++        std::vector<u64> sets(used);
++        std::vector<u16> bones;
+         for (u32 v = 0; v < used; ++v) {
+-            std::memcpy(&attrs[size_t(v) * AttributeCount], &job.attributes[size_t(back[v]) * AttributeCount],
+-                        AttributeCount * sizeof(float));
++            const u16* b = &job.bones[size_t(back[v]) * 4];
++            const float* w = &job.weights[size_t(back[v]) * 4];
++            std::array<u16, 4> set{0xffff, 0xffff, 0xffff, 0xffff};
++            for (u32 c = 0; c < 4; ++c) {
++                if (w[c] > 0.0f) {
++                    set[c] = b[c];
++                    bones.push_back(b[c]);
++                }
++            }
++            std::sort(set.begin(), set.end());
++            sets[v] = u64(set[0]) | u64(set[1]) << 16 | u64(set[2]) << 32 | u64(set[3]) << 48;
++        }
++        lock.assign(used, 0);
++        for (size_t t = 0; t + 2 < indices.size(); t += 3) {
++            const u32 a = indices[t], b = indices[t + 1], c = indices[t + 2];
++            if (sets[a] != sets[b] || sets[b] != sets[c]) {
++                lock[a] = lock[b] = lock[c] = meshopt_SimplifyVertex_Lock;
++            }
+         }
++        std::sort(bones.begin(), bones.end());
++        bones.erase(std::unique(bones.begin(), bones.end()), bones.end());
++        out.bones = std::move(bones);
++        out.skinned = true;
+     }
+     const float scale = meshopt_simplifyScale(positions.data(), used, 12);
+     if (used < 3 || indices.size() < 3 || !(scale > 0.0f) || !std::isfinite(scale)) {
+@@ -232,7 +299,8 @@ void Ds3LodGen::Build(const Job& job, Result& out) const {
+         return;
+     }
+     // Map pieces keep their open borders (their neighbours); the instanced objects are whole objects.
+-    unsigned options = job.map_piece ? meshopt_SimplifyLockBorder : meshopt_SimplifyPrune;
++    // 0221: a skinned mesh keeps its borders too (its parts meet other draws' parts).
++    unsigned options = job.map_piece || job.skinned ? meshopt_SimplifyLockBorder : meshopt_SimplifyPrune;
+     if (simplify != Simplify::Strict) {
+         options |= meshopt_SimplifyPermissive;
+     }
+@@ -247,10 +315,12 @@ void Ds3LodGen::Build(const Job& job, Result& out) const {
+             // An error of NormalError in the normal or UvError in a UV costs as much as the level's geometric error.
+             const float wn = job.has[0] ? target / NormalError : 0.0f;
+             const float wu = job.has[1] ? target / UvError : 0.0f;
+-            const std::array<float, AttributeCount> weights{wn, wn, wn, wu, wu, wu, wu};
++            const float ww = target / WeightError; // 0221
++            const std::array<float, AttributeCount + 4> weights{wn, wn, wn, wu, wu, wu, wu, ww, ww, ww, ww};
+             count = meshopt_simplifyWithAttributes(dst.data(), indices.data(), indices.size(), positions.data(), used,
+-                                                   12, attrs.data(), AttributeCount * sizeof(float), weights.data(),
+-                                                   AttributeCount, nullptr, 0, target, options, &error);
++                                                   12, attrs.data(), attr_count * sizeof(float), weights.data(),
++                                                   attr_count, lock.empty() ? nullptr : lock.data(), 0, target,
++                                                   options, &error);
+         } else {
+             count = meshopt_simplify(dst.data(), indices.data(), indices.size(), positions.data(), used, 12, 0,
+                                      target, options, &error);
+@@ -419,6 +489,9 @@ void Ds3LodGen::Install(Result& r, u32 at) {
+     e.mesh.type = r.fits16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
+     e.mesh.distinct = r.distinct;
+     e.mesh.extent = r.extent;
++    e.mesh.low = r.low;
++    e.mesh.skinned = r.skinned;
++    e.mesh.bones = std::move(r.bones);
+     e.mesh.num_levels = r.num_levels;
+     for (u32 k = 0; k < r.num_levels; ++k) {
+         e.mesh.levels[k] = {u32(r.levels[k].size()), r.distinct_levels[k], r.errors[k], offsets[k]};
+@@ -631,6 +704,35 @@ const Ds3LodGen::Mesh* Ds3LodGen::Find(const Source& s, u32 at, const std::funct
+             read += u64(n) * 12;
+         }
+     }
++    if (s.bone_address) {
++        // 0221: a skinned mesh's bone indices and weights (both needed).
++        const auto bones = range(s.bone_address, s.bone_stride, 4 * s.bone_bytes);
++        const auto weights = range(s.weight_address, s.weight_stride, 4 * s.weight_bytes);
++        if (!s.weight_address || !readable(bones.first, bones.second - bones.first) ||
++            !readable(weights.first, weights.second - weights.first)) {
++            return refuse(Unreadable, RetryAfter);
++        }
++        job.skinned = true;
++        job.bones.resize(size_t(n) * 4);
++        job.weights.resize(size_t(n) * 4);
++        for (u32 v = 0; v < n; ++v) {
++            const auto* b = reinterpret_cast<const u8*>(s.bone_address + (first + v) * s.bone_stride);
++            const auto* w = reinterpret_cast<const u8*>(s.weight_address + (first + v) * s.weight_stride);
++            for (u32 c = 0; c < 4; ++c) {
++                if (s.bone_bytes == 2) {
++                    std::memcpy(&job.bones[size_t(v) * 4 + c], b + c * 2, 2);
++                } else {
++                    job.bones[size_t(v) * 4 + c] = b[c];
++                }
++                if (s.weight_bytes == 4) {
++                    std::memcpy(&job.weights[size_t(v) * 4 + c], w + c * 4, 4);
++                } else {
++                    job.weights[size_t(v) * 4 + c] = float(w[c]) / 255.0f;
++                }
++            }
++        }
++        read += u64(n) * (4 * s.bone_bytes + 4 * s.weight_bytes);
++    }
+     entry.index_hash = SampleHash(entry.index_begin, entry.index_end);
+     entry.vertex_hash = SampleHash(entry.vertex_begin, entry.vertex_end);
+     entry.state = Entry::State::Queued;
+@@ -652,7 +754,7 @@ const Ds3LodGen::Mesh* Ds3LodGen::Find(const Source& s, u32 at, const std::funct
+ }
+ 
+ u32 Ds3LodGen::Pick(const Mesh& mesh, std::span<const std::array<double, 3>> c, const std::array<float, 3>& camera,
+-                    const std::array<float, 16>& clip, float xscale, float yscale) const {
++                    const std::array<float, 16>& clip, float xscale, float yscale, float px) const {
+     if (c.size() != 8 || mesh.num_levels == 0) {
+         return 0; // several boxes (matrices) or none: the original
+     }
+@@ -667,7 +769,13 @@ u32 Ds3LodGen::Pick(const Mesh& mesh, std::span<const std::array<double, 3>> c,
+         const double dx = e[0] - c[0][0], dy = e[1] - c[0][1], dz = e[2] - c[0][2];
+         s = std::max(s, std::sqrt(dx * dx + dy * dy + dz * dz) / double(mesh.extent[a]));
+     }
+-    if (!(s > 0.0) || !std::isfinite(s)) {
++    return PickPoints(mesh, c, s, camera, clip, xscale, yscale, px);
++}
++
++u32 Ds3LodGen::PickPoints(const Mesh& mesh, std::span<const std::array<double, 3>> c, double s,
++                          const std::array<float, 3>& camera, const std::array<float, 16>& clip, float xscale,
++                          float yscale, float px) const {
++    if (mesh.num_levels == 0 || c.empty() || !(s > 0.0) || !std::isfinite(s)) {
+         return 0;
+     }
+     const auto length = [&](u32 row) {
+@@ -688,7 +796,7 @@ u32 Ds3LodGen::Pick(const Mesh& mesh, std::span<const std::array<double, 3>> c,
+     const double per_unit =
+         s * std::max(std::abs(double(xscale)) * (rx + rw), std::abs(double(yscale)) * (ry + rw)) / w_near;
+     for (u32 k = mesh.num_levels; k >= 1; --k) {
+-        if (per_unit * double(mesh.levels[k - 1].error) <= double(max_px)) {
++        if (per_unit * double(mesh.levels[k - 1].error) <= double(px)) {
+             return k;
+         }
+     }
+@@ -716,6 +824,9 @@ void Ds3LodGen::BeginDraw(u32 new_frame) {
+     }
+     frame = new_frame;
+     frame_copy_bytes = 0;
++    if (!live_path.empty() && frame % 30 == 0) {
++        PollLive(); // 0221: the CTRL menu
++    }
+     if (window.first_frame == 0) {
+         window.first_frame = frame;
+     }
+@@ -768,7 +879,7 @@ void Ds3LodGen::PrintLine(u32 at) {
+         "%llu, unmapped %llu); per frame: draws with levels %.1f, %s %.1f (%.1f instances; %.1f in runs), indices "
+         "%.3f M -> %.3f M (-%.1f%%), vertex-shader invocations by estimate %.3f M -> %.3f M (-%.3f M, -%.1f%%); "
+         "not swapped: characters %.1f (%.3f M indices), under %u indices %.1f (%.3f M), state %.1f (%.3f M), "
+-        "inputs %.1f (%.3f M), not ready %.1f (%.3f M), bounds %.1f (%.3f M); CPU %.1f us a draw with levels; "
++        "inputs %.1f (%.3f M), not ready %.1f (%.3f M), bounds %.1f (%.3f M), layout not decoded %.1f (%.3f M); CPU %.1f us a draw with levels; "
+         "worker %llu meshes in %.0f ms (all: %llu meshes, %.0f ms, the largest %.0f ms); reads %.2f MB in %.1f ms\n",
+         u32(at - window.first_frame), u32(mode), SimplifyName(simplify), double(max_px),
+         static_cast<unsigned long long>(totals.meshes), static_cast<unsigned long long>(totals.levels), ready,
+@@ -786,11 +897,84 @@ void Ds3LodGen::PrintLine(u32 at) {
+             (window.invocations_before ? 0.0 : 100.0),
+         dr(Skip::Character), ix(Skip::Character), min_indices, dr(Skip::Small), ix(Skip::Small), dr(Skip::State),
+         ix(Skip::State), dr(Skip::Inputs), ix(Skip::Inputs), dr(Skip::NotReady), ix(Skip::NotReady),
+-        dr(Skip::Bounds), ix(Skip::Bounds), window.draws ? double(window.ns) / double(window.draws) / 1e3 : 0.0,
++        dr(Skip::Bounds), ix(Skip::Bounds), dr(Skip::Layout), ix(Skip::Layout), window.draws ? double(window.ns) / double(window.draws) / 1e3 : 0.0,
+         static_cast<unsigned long long>(window.worker_meshes), double(window.worker_ns) / 1e6,
+         static_cast<unsigned long long>(totals.worker_meshes), double(totals.worker_ns) / 1e6,
+         double(totals.worker_max_ns) / 1e6, double(window.read_bytes) / double(1 << 20),
+         double(window.read_ns) / 1e6);
+ }
+ 
++void Ds3LodGen::SayLayout(u64 vs, const std::string& text) {
++    if (layouts_said.insert(vs).second) {
++        std::printf("LOD gen: vs %08llx (a character's or skinned G-buffer draw) is not simplified: %s\n",
++                    static_cast<unsigned long long>(vs & 0xffffffffull), text.c_str());
++    }
++}
++
++void Ds3LodGen::PollLive() {
++    // 0221: ctrl-live.state (CtrlSettings.java), read when it changed: DS3_LOD_GEN (missing or 0: the originals drawn),
++    // DS3_LOD_GEN_PX, DS3_LOD_GEN_CHARACTERS, DS3_LOD_GEN_CHARACTER_PX, DS3_LOD_GEN_MB. The start's content is only
++    // stamped (the start applied it, or a test's own settings won).
++    struct stat st {};
++    std::array<u64, 2> now{};
++    if (::stat(live_path.c_str(), &st) != 0) {
++        return; // between the app's write and its rename: the next content counts
++    }
++    now = {u64(st.st_mtim.tv_sec) * 1000000000ull + u64(st.st_mtim.tv_nsec), u64(st.st_size)};
++    const bool first = live_stamp == std::array<u64, 2>{};
++    if (now == live_stamp) {
++        return;
++    }
++    live_stamp = now;
++    if (first) {
++        return;
++    }
++    std::string text;
++    if (FILE* file = std::fopen(live_path.c_str(), "rb")) {
++        char buffer[4096];
++        const size_t got = std::fread(buffer, 1, sizeof(buffer) - 1, file);
++        std::fclose(file);
++        text.assign(buffer, got);
++    } else {
++        return;
++    }
++    bool on = false, chars = false;
++    float px = start_px, cpx = character_px;
++    u64 mb = cap_bytes >> 20;
++    size_t at = 0;
++    while (at < text.size()) {
++        size_t end = text.find('\n', at);
++        end = end == std::string::npos ? text.size() : end;
++        const std::string line = text.substr(at, end - at);
++        at = end + 1;
++        const auto value = [&](const char* key) -> const char* {
++            const size_t n = std::strlen(key);
++            return line.compare(0, n, key) == 0 ? line.c_str() + n : nullptr;
++        };
++        if (const char* v = value("DS3_LOD_GEN=")) {
++            on = v[0] == '1' || v[0] == '2';
++        } else if (const char* v = value("DS3_LOD_GEN_PX=")) {
++            const float f = std::strtof(v, nullptr);
++            px = std::isfinite(f) && f > 0.0f ? std::clamp(f, 0.05f, 64.0f) : px;
++        } else if (const char* v = value("DS3_LOD_GEN_CHARACTERS=")) {
++            chars = v[0] == '1';
++        } else if (const char* v = value("DS3_LOD_GEN_CHARACTER_PX=")) {
++            const float f = std::strtof(v, nullptr);
++            cpx = std::isfinite(f) && f > 0.0f ? std::clamp(f, 0.05f, 64.0f) : cpx;
++        } else if (const char* v = value("DS3_LOD_GEN_MB=")) {
++            mb = std::clamp<u64>(std::strtoull(v, nullptr, 10), 1, 4096);
++        }
++    }
++    if (on != live_on || px != max_px || chars != characters || cpx != character_px || (mb << 20) != cap_bytes) {
++        live_on = on;
++        max_px = px;
++        characters = chars;
++        character_px = cpx;
++        cap_bytes = mb << 20;
++        std::printf("LOD gen: the CTRL menu (while the game runs): %s, %.2f px, characters %s (%.2f px), %llu MB\n",
++                    on ? "levels on" : "off (the originals drawn)", double(px), chars ? "too" : "not simplified",
++                    double(cpx), static_cast<unsigned long long>(mb));
++    }
++}
++
+ } // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
+index 7933fc8..8f8e7ed 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
+@@ -61,8 +61,10 @@
+ #include <functional>
+ #include <mutex>
+ #include <span>
++#include <string>
+ #include <thread>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <vector>
+ 
+ #include "common/types.h"
+@@ -113,6 +115,14 @@ public:
+         u32 normal_stride;
+         VAddr uv_address; ///< 0: none; 16_16_16_16 sint, two UV sets
+         u32 uv_stride;
++        /// 0221: a skinned mesh (DS3_LOD_GEN_CHARACTERS): 4 bone indices (1 or 2 bytes each, uint) and 4 weights
++        /// (1 byte unorm or 4 bytes float each) per vertex; bone_address 0: not skinned.
++        VAddr bone_address;
++        u32 bone_stride;
++        u32 bone_bytes;
++        VAddr weight_address;
++        u32 weight_stride;
++        u32 weight_bytes;
+     };
+     struct Level {
+         u32 count;    ///< indices
+@@ -128,6 +138,9 @@ public:
+         std::array<float, 3> extent;  ///< of those vertices, per object axis
+         std::array<Level, MaxLevels> levels;
+         u32 num_levels;
++        std::array<float, 3> low;  ///< 0221: the used vertices' smallest coordinates (low + extent: the largest)
++        bool skinned;              ///< 0221: the bones its weighted vertices use (for a draw's bounds)
++        std::vector<u16> bones;
+     };
+ 
+     /// Every draw first, with BbStats' frame number: a new frame installs the worker's meshes, frees what is due and
+@@ -141,10 +154,32 @@ public:
+     /// (rows x, y, z, w applied to position - camera) and the viewport's x and y scale.
+     [[nodiscard]] u32 Pick(const Mesh& mesh, std::span<const std::array<double, 3>> corners,
+                            const std::array<float, 3>& camera, const std::array<float, 16>& clip, float xscale,
+-                           float yscale) const;
++                           float yscale, float px) const;
++    /// 0221: the same for any world-space points that bound the draw, with the object-to-world scale `s` given.
++    [[nodiscard]] u32 PickPoints(const Mesh& mesh, std::span<const std::array<double, 3>> points, double s,
++                                 const std::array<float, 3>& camera, const std::array<float, 16>& clip, float xscale,
++                                 float yscale, float px) const;
++    /// 0221: the CTRL menu's live choices (ctrl-live.state) and the character switches.
++    [[nodiscard]] bool LiveOn() const noexcept {
++        return live_on;
++    }
++    [[nodiscard]] bool Characters() const noexcept {
++        return characters;
++    }
++    [[nodiscard]] float MaxPx() const noexcept {
++        return max_px;
++    }
++    [[nodiscard]] float CharacterPx() const noexcept {
++        return character_px;
++    }
++    /// 0221: a character's or skinned vertex shader that is not simplified: said once (`WantLayout` first).
++    [[nodiscard]] bool WantLayout(u64 vs) const {
++        return layouts_said.size() < 32 && !layouts_said.contains(vs);
++    }
++    void SayLayout(u64 vs, const std::string& text);
+ 
+     /// The draws, for the line.
+-    enum class Skip : u8 { Character, Small, State, Inputs, NotReady, Bounds, Count };
++    enum class Skip : u8 { Character, Small, State, Inputs, NotReady, Bounds, Layout, Count };
+     void NoteSkipped(Skip why, u64 indices) noexcept {
+         ++window.skipped[u32(why)];
+         window.skipped_indices[u32(why)] += indices;
+@@ -194,6 +229,9 @@ private:
+         std::vector<float> positions;
+         std::vector<float> attributes; ///< AttributeCount per vertex, or none
+         std::array<bool, 2> has;       ///< normal, UV
++        bool skinned = false;          ///< 0221: bones (4 per vertex) and weights (4 per vertex, as read)
++        std::vector<u16> bones;
++        std::vector<float> weights;
+     };
+     struct Result {
+         Key key;
+@@ -208,6 +246,9 @@ private:
+         u32 num_levels = 0;
+         bool fits16 = false;
+         u32 rejected = NoReason;
++        std::array<float, 3> low{};
++        bool skinned = false;
++        std::vector<u16> bones;
+         u64 ns = 0;
+     };
+     static constexpr u32 AttributeCount = 7; ///< normal x y z, UV 0 u v, UV 1 u v
+@@ -221,6 +262,7 @@ private:
+     void PrintLine(u32 frame);
+     static u64 SampleHash(VAddr begin, VAddr end) noexcept;
+     void Reject(Entry& entry, u32 frame, u32 retry_after, u32 reason);
++    void PollLive();
+     bool MakeRoom(u64 bytes, u32 frame);
+ 
+     const Instance& instance;
+@@ -231,6 +273,14 @@ private:
+     u32 min_indices = 900;
+     u64 cap_bytes = 64ull << 20;
+     u64 copy_budget = 4ull << 20; ///< source bytes read per frame (at least one mesh)
++    // 0221: DS3_LOD_GEN_CHARACTERS, DS3_LOD_GEN_CHARACTER_PX; the CTRL menu's ctrl-live.state (DS3_CTRL_LIVE).
++    bool characters = false;
++    float character_px = 0.5f;
++    bool live_on = true;
++    float start_px = 1.0f;
++    std::string live_path;
++    std::array<u64, 2> live_stamp{};
++    std::unordered_set<u64> layouts_said;
+ 
+     std::unordered_map<Key, Entry, KeyHash> entries;
+     u64 used_bytes = 0;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 0bddef4..edb42f3 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -9490,24 +9490,41 @@ void Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+     // DS3 port (0220, DS3_LOD_GEN; vk_ds3_lod_gen.h): world G-buffer draws (5 colour targets and a depth) of the
+     // static world shaders only: vs 612549bc (map pieces) and fd44ce67 (instanced objects).
+     auto& lod = *ds3_lod;
++    if (!lod.LiveOn()) {
++        return; // 0221: the CTRL menu turned it off while the game runs
++    }
+     const auto& regs = Regs();
+-    if (std::popcount(pipeline->GetGraphicsKey().mrt_mask) != 5 || !db_desc.first) {
++    // 0221: the character pass (6 colour targets) too, with DS3_LOD_GEN_CHARACTERS.
++    const u32 targets = u32(std::popcount(pipeline->GetGraphicsKey().mrt_mask));
++    if ((targets != 5 && !(targets == 6 && lod.Characters())) || !db_desc.first) {
+         return;
+     }
+     const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
+     const bool map_piece = vs.pgm_hash == 0x612549bcull;
+-    if (!map_piece && vs.pgm_hash != 0xfd44ce67ull) {
+-        return;
+-    }
+     using Skip = Ds3LodGen::Skip;
+     const u32 instances = std::max<u32>(regs.num_instances.NumInstances(), 1);
+     const u64 indices = u64(regs.num_indices) * instances;
+-    // Never a character (the owner's rule): their pixel shader even on a static vertex shader.
+     const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+-    if (ps && ps->pgm_hash == 0x9ff7883full) {
++    const bool character = ps && ps->pgm_hash == 0x9ff7883full;
++    const bool skinned = lod.Characters() && vs.pgm_hash == 0x77b72e89ull;
++    if (!map_piece && vs.pgm_hash != 0xfd44ce67ull && !skinned) {
++        // 0221: a character's or skinned draw of another vertex shader: its layout is not decoded (said once).
++        if (lod.Characters() && (character || targets == 6) && regs.num_indices >= lod.MinIndices()) {
++            if (lod.WantLayout(vs.pgm_hash)) {
++                lod.SayLayout(vs.pgm_hash, Ds3LodLayoutText(pipeline, "its vertex layout is not decoded (only vs "
++                                                                      "77b72e89's skinning is, from its IR)"));
++            }
++            lod.NoteSkipped(Skip::Layout, indices);
++        }
++        return;
++    }
++    // Characters only with DS3_LOD_GEN_CHARACTERS (the owner's rule otherwise): their pixel shader even on a static
++    // vertex shader. 0221: theirs and skinned meshes' own error limit.
++    if (character && !lod.Characters()) {
+         lod.NoteSkipped(Skip::Character, indices);
+         return;
+     }
++    const float px = character || skinned ? lod.CharacterPx() : lod.MaxPx();
+     if (regs.num_indices < lod.MinIndices()) {
+         lod.NoteSkipped(Skip::Small, indices);
+         return;
+@@ -9520,6 +9537,10 @@ void Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+         lod.NoteSkipped(Skip::State, indices);
+         return;
+     }
++    if (skinned) {
++        Ds3LodSkinned(pipeline, prepared, index_offset, px);
++        return;
++    }
+     const auto begin = std::chrono::steady_clock::now();
+     // Its inputs: EvaluateCull's for a map piece (one matrix base), the per-instance bases for the instanced objects.
+     CullBounds::MeshInputs mesh{};
+@@ -9605,7 +9626,7 @@ void Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+     const std::span<const std::array<double, 3>> corners{ds3_lod_corners};
+     for (u32 b = 0; b < bases; ++b) {
+         const u32 level = lod.Pick(*levels, corners.subspan(size_t(b) * per_base, per_base), view.camera,
+-                                   view.projection, xscale, yscale);
++                                   view.projection, xscale, yscale, px);
+         finest = std::min(finest, level);
+         const u32 first = map_piece ? 0 : b;
+         const u32 count = map_piece ? instances : 1;
+@@ -9652,6 +9673,199 @@ void Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+                          .count()));
+ }
+ 
++std::string Rasterizer::Ds3LodLayoutText(const GraphicsPipeline* pipeline, const char* why) const {
++    // DS3 port (0221): why a character's or skinned draw is not simplified, with its vertex attributes as bound.
++    std::string text = why;
++    const auto& fetch = pipeline->GetFetchShader();
++    if (!fetch) {
++        return text + "; no fetch shader";
++    }
++    text += "; attributes (semantic: data/number format, stride):";
++    for (u32 i = 0; i < fetch->attributes.size(); ++i) {
++        char item[64];
++        if (i < cull_vsharps.size()) {
++            const auto& sharp = cull_vsharps[i];
++            std::snprintf(item, sizeof(item), " %u: %u/%u, %u", u32(fetch->attributes[i].semantic),
++                          u32(sharp.GetDataFmt()), u32(sharp.GetNumberFmt()), u32(sharp.GetStride()));
++        } else {
++            std::snprintf(item, sizeof(item), " %u: ?", u32(fetch->attributes[i].semantic));
++        }
++        text += item;
++    }
++    return text;
++}
++
++void Rasterizer::Ds3LodSkinned(const GraphicsPipeline* pipeline, const PreparedDraw* prepared, u32 index_offset,
++                               float px) {
++    // DS3 port (0221, DS3_LOD_GEN_CHARACTERS=1): a skinned draw of vs 77b72e89, decoded from its IR (the DS3 repo's
++    // out/device/s10_shader_dumps): position = attribute 0 xyz (float, the bind pose); normal = attribute 1; bone
++    // indices = attribute 3 (4 uint); weights = attribute 4 (4, normalised by their sum); UV = attribute 5
++    // (16_16_16_16 sint); bone b's 3x4 rows at dword 12 b of buffer 2 and at dword 12 (b + word 20 of buffer 0) of
++    // buffer 3; the camera at words 12..14 and the clip rows at words 96..111 of buffer 1. The draw's bounds: the
++    // bind-pose box through every bone its weighted vertices use, in both bone buffers (a skinned vertex is a blend
++    // of its bones' transforms, so it lies within them). Its layout is checked at every draw; any other: said, kept.
++    auto& lod = *ds3_lod;
++    using Skip = Ds3LodGen::Skip;
++    const auto& regs = Regs();
++    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
++    const auto& fetch = pipeline->GetFetchShader();
++    const u32 instances = std::max<u32>(regs.num_instances.NumInstances(), 1);
++    const u64 indices = u64(regs.num_indices) * instances;
++    const auto begin = std::chrono::steady_clock::now();
++    const auto readable = [this](VAddr address, u64 bytes) {
++        return address != 0 && bytes != 0 && memory->IsValidGpuMapping(address, 0) &&
++               memory->ClampRangeSize(address, bytes) == bytes && !buffer_cache.IsRegionGpuModified(address, bytes);
++    };
++    const char* why = nullptr;
++    Ds3LodGen::Source source{};
++    source.vs = vs.pgm_hash;
++    source.vertex_limit = ~0u;
++    if (!fetch || cull_vsharps.size() != fetch->attributes.size() || vs.buffers.size() < 4) {
++        why = "its fetch shader or buffers are not as decoded";
++    }
++    for (u32 i = 0; !why && i < fetch->attributes.size(); ++i) {
++        const auto& attrib = fetch->attributes[i];
++        const auto& sharp = cull_vsharps[i];
++        const u32 stride = sharp.GetStride();
++        const auto format = sharp.GetDataFmt();
++        const auto number = sharp.GetNumberFmt();
++        if (attrib.GetStepRate() != Shader::Gcn::VertexAttribute::None || stride == 0) {
++            why = "an attribute is per instance or has no stride";
++            break;
++        }
++        source.vertex_limit = std::min<u32>(source.vertex_limit, sharp.GetSize() / stride);
++        using F = AmdGpu::DataFormat;
++        using N = AmdGpu::NumberFormat;
++        if (attrib.semantic == 0 && number == N::Float &&
++            (format == F::Format32_32_32 || format == F::Format32_32_32_32) && stride >= 12) {
++            source.position_address = sharp.base_address;
++            source.position_stride = stride;
++        } else if (attrib.semantic == 1 && format == F::Format8_8_8_8) {
++            source.normal_address = sharp.base_address;
++            source.normal_stride = stride;
++        } else if (attrib.semantic == 3 && number == N::Uint &&
++                   (format == F::Format8_8_8_8 || format == F::Format16_16_16_16)) {
++            source.bone_address = sharp.base_address;
++            source.bone_stride = stride;
++            source.bone_bytes = format == F::Format8_8_8_8 ? 1 : 2;
++        } else if (attrib.semantic == 4 && ((format == F::Format8_8_8_8 && number == N::Unorm) ||
++                                            (format == F::Format32_32_32_32 && number == N::Float))) {
++            source.weight_address = sharp.base_address;
++            source.weight_stride = stride;
++            source.weight_bytes = format == F::Format8_8_8_8 ? 1 : 4;
++        } else if (attrib.semantic == 5 && format == F::Format16_16_16_16 && number == N::Sint) {
++            source.uv_address = sharp.base_address;
++            source.uv_stride = stride;
++        }
++    }
++    if (!why && (!source.position_address || !source.bone_address || !source.weight_address)) {
++        why = "its position (attribute 0, float), bone indices (3, 8_8_8_8 or 16_16_16_16 uint) or weights (4, "
++              "8_8_8_8 unorm or 32_32_32_32 float) are not in the decoded formats";
++    }
++    if (why) {
++        if (lod.WantLayout(vs.pgm_hash)) {
++            lod.SayLayout(vs.pgm_hash, Ds3LodLayoutText(pipeline, why));
++        }
++        lod.NoteSkipped(Skip::Layout, indices);
++        return;
++    }
++    // The constant buffers as the draw binds them (BindBuffers: the prepared sharps if any), as EvaluateCull.
++    const PreparedStage* prepared_vs = nullptr;
++    if (prepared && !BbToggle::Disabled(BbToggle::PreparedResources)) {
++        for (u32 i = 0; i < prepared->num_stages; ++i) {
++            const auto& candidate = prepared->stages[i];
++            if (&candidate.program->info == &vs && candidate.num_images == vs.images.size() &&
++                candidate.num_samplers == vs.samplers.size() && candidate.num_buffers == vs.buffers.size()) {
++                prepared_vs = &candidate;
++            }
++        }
++    }
++    std::array<AmdGpu::Buffer, 4> constants{};
++    for (u32 i = 0; i < 4; ++i) {
++        if (vs.buffers[i].IsSpecial()) {
++            lod.NoteSkipped(Skip::Inputs, indices);
++            return;
++        }
++        constants[i] = prepared_vs ? prepared_vs->buffer_sharps[i] : vs.buffers[i].GetSharp(vs);
++        if (!readable(constants[i].base_address, constants[i].GetSize())) {
++            lod.NoteSkipped(Skip::Inputs, indices);
++            return;
++        }
++    }
++    if (constants[0].GetSize() < 21 * 4 || constants[1].GetSize() < 112 * 4) {
++        lod.NoteSkipped(Skip::Inputs, indices);
++        return;
++    }
++    const u32 index_size = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16 ? 2u : 4u;
++    source.index_address = regs.index_base_address.Address<VAddr>() + u64(index_offset) * index_size;
++    source.count = regs.num_indices;
++    source.index_size = index_size;
++    source.restart = (regs.enable_primitive_restart & 1) != 0;
++    source.vertex_offset = GetDrawOffsets(regs, vs, fetch).first;
++    const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
++    const Ds3LodGen::Mesh* levels = lod.Find(source, frame, readable);
++    if (!levels || !levels->skinned) {
++        lod.NoteSkipped(Skip::NotReady, indices);
++        return;
++    }
++    // The bounds: the bind-pose box through each bone used, in both bone buffers; the scale: their largest column.
++    const auto* words = reinterpret_cast<const float*>(constants[1].base_address);
++    const std::array<float, 3> camera{words[12], words[13], words[14]};
++    std::array<float, 16> clip{};
++    std::memcpy(clip.data(), words + 96, sizeof(clip));
++    u32 base = 0;
++    std::memcpy(&base, reinterpret_cast<const u8*>(constants[0].base_address) + 20 * 4, 4);
++    std::array<float, 3> high{};
++    for (u32 a = 0; a < 3; ++a) {
++        high[a] = levels->low[a] + levels->extent[a];
++    }
++    ds3_lod_corners.clear();
++    double s = 0.0;
++    const auto add = [&](const AmdGpu::Buffer& buffer, u64 bone) {
++        if ((bone + 1) * 48 > buffer.GetSize()) {
++            return false;
++        }
++        const float* m = reinterpret_cast<const float*>(buffer.base_address) + bone * 12;
++        for (u32 a = 0; a < 3; ++a) {
++            s = std::max(s, std::sqrt(double(m[a]) * m[a] + double(m[4 + a]) * m[4 + a] +
++                                      double(m[8 + a]) * m[8 + a]));
++        }
++        for (u32 corner = 0; corner < 8; ++corner) {
++            const double x = (corner & 1) ? high[0] : levels->low[0];
++            const double y = (corner & 2) ? high[1] : levels->low[1];
++            const double z = (corner & 4) ? high[2] : levels->low[2];
++            ds3_lod_corners.push_back({double(m[0]) * x + double(m[1]) * y + double(m[2]) * z + double(m[3]),
++                                       double(m[4]) * x + double(m[5]) * y + double(m[6]) * z + double(m[7]),
++                                       double(m[8]) * x + double(m[9]) * y + double(m[10]) * z + double(m[11])});
++        }
++        return true;
++    };
++    for (const u16 bone : levels->bones) {
++        if (!add(constants[2], bone) || !add(constants[3], u64(base) + bone)) {
++            lod.NoteSkipped(Skip::Bounds, indices);
++            return;
++        }
++    }
++    const auto& vp = regs.viewports[0];
++    const auto& ctl = regs.viewport_control;
++    const u32 level = lod.PickPoints(*levels, ds3_lod_corners, s, camera, clip, ctl.xscale_enable ? vp.xscale : 1.0f,
++                                     ctl.yscale_enable ? vp.yscale : 1.0f, px);
++    u64 indices_after = indices, invocations_after = u64(levels->distinct) * instances;
++    if (level > 0) {
++        const auto& l = levels->levels[level - 1];
++        indices_after = u64(l.count) * instances;
++        invocations_after = u64(l.distinct) * instances;
++        if (lod.GetMode() == Ds3LodGen::Mode::Draw) {
++            ds3_lod_runs[0] = {levels->buffer, l.offset, levels->type, l.count, 0, instances};
++            ds3_lod_num_runs = 1;
++        }
++    }
++    lod.NoteDraw(indices, indices_after, u64(levels->distinct) * instances, invocations_after, level ? instances : 0,
++                 1,
++                 u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin)
++                         .count()));
++}
++
+ const char* Rasterizer::Ds3PrepareMotion(u32 w, u32 h, Ds3MotionInputs& out, bool gsr2) {
+     if (!ds3_temporal) {
+         return "no camera seen yet";
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 8e479b9..fd1bf78 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -724,6 +724,9 @@ private:
+     /// memory) into ds3_lod_runs; DrawRecord draws them with DS3_LOD_GEN=1.
+     void Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw* prepared, u32 index_offset,
+                     u32 instance_base, const CullDraw& cull);
++    /// 0221 (DS3_LOD_GEN_CHARACTERS): a skinned draw of vs 77b72e89; why another is not simplified (said once).
++    void Ds3LodSkinned(const GraphicsPipeline* pipeline, const PreparedDraw* prepared, u32 index_offset, float px);
++    std::string Ds3LodLayoutText(const GraphicsPipeline* pipeline, const char* why) const;
+     /// At the stretch: the scene depth, its view and this frame's reprojection (Ds3StretchView).
+     struct Ds3MotionInputs;
+     /// Null when they are ready (0206: with GSR 2's pipelines, `gsr2`), else why not.
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlDialog.java b/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlDialog.java
+index 1154fad..8ae2500 100644
+--- a/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlDialog.java
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlDialog.java
+@@ -310,6 +310,31 @@ final class CtrlDialog {
+             for (int j = 0; j < item.levels.length; ++j) if (item.levels[j] == start.quality[item.index]) at = j;
+             quality[i] = levels(detail, item.label, at, item.names, item.help);
+         }
++        // DS3 port (0221): generated levels of detail (bbport.ini ctrl_lod_gen*): far static scenery, and optionally
++        // characters, drawn with simplified meshes made on the phone.
++        header(detail, "Mesh simplification");
++        hint(detail, "Far-away scenery is drawn with simpler meshes the app makes from the game's own, so the GPU has "
++            + "fewer vertices to process; near the camera the original is kept. Turning it on from Off takes effect at "
++            + "the next start; the rest at once.").setPadding(0, 0, 0, dp(2));
++        RadioGroup lodGen = radio(detail, "Level", start.lodGen, CtrlSettings.LOD_GEN_NAMES,
++            new String[] {null, "Hardly visible.", "About a fifth fewer vertices on the AYN Thor at a busy view.",
++                "The most saving; small details may change shape at a distance."});
++        header(detail, "Max error");
++        final SeekBar lodPx = new SeekBar(activity);
++        lodPx.setMax(15); // 0.25 .. 4 pixels in steps of 0.25
++        final int lodPxStart = Math.round(start.lodGenPx * 4f) - 1;
++        lodPx.setProgress(Math.max(0, Math.min(15, lodPxStart)));
++        lodPx.setFocusable(true);
++        detail.addView(lodPx);
++        final TextView lodPxText = hint(detail, "");
++        final Runnable lodPxShow = () -> lodPxText.setText(String.format(java.util.Locale.ROOT,
++            "%.2f pixels: how far a simplified mesh may differ from the original on screen", (lodPx.getProgress() + 1) / 4f));
++        lodPxShow.run();
++        CheckBox lodChars = option(detail, "Characters too",
++            "Off (the default): only scenery. On: characters and enemies far away too (their own limit, 0.5 px; "
++            + "joints keep their vertices).", start.lodGenChars);
++        RadioGroup lodMb = radio(detail, "Memory budget", Math.max(0, indexOf(CtrlSettings.LOD_GEN_MB_VALUES, start.lodGenMb)),
++            new String[] {"Automatic (64 MB on an Adreno 7xx, 32 MB otherwise)", "16 MB", "32 MB", "64 MB", "128 MB"}, null);
+ 
+         // --- Controls: the app's on-screen controller and button pages; the CTRL button.
+         Button pad = button(controls, "On-screen controller: " + (host.controllerOn() ? "On" : "Off"));
+@@ -379,6 +404,12 @@ final class CtrlDialog {
+             int up = choice(upscale);
+             if (up >= 0) s.upscaler = CtrlSettings.UPSCALER_VALUES[up];
+             if (sharp.getProgress() != sharpStart) s.sharpness = sharp.getProgress() / 20f; // untouched: as it was
++            int lg = choice(lodGen); // 0221
++            if (lg >= 0) s.lodGen = lg;
++            s.lodGenPx = (lodPx.getProgress() + 1) / 4f;
++            s.lodGenChars = lodChars.isChecked();
++            int lm = choice(lodMb);
++            if (lm >= 0) s.lodGenMb = CtrlSettings.LOD_GEN_MB_VALUES[lm];
+             for (int i = 0; i < quality.length; ++i) {
+                 int q = choice(quality[i]);
+                 CtrlSettings.QualityItem item = CtrlSettings.Q_MENU[i];
+@@ -397,6 +428,19 @@ final class CtrlDialog {
+         RadioGroup.OnCheckedChangeListener changed = (group, id) -> refresh[0].run();
+         for (RadioGroup group : new RadioGroup[] {cap, unlock, scene, lod, upscale}) group.setOnCheckedChangeListener(changed);
+         for (RadioGroup group : quality) group.setOnCheckedChangeListener(changed);
++        // 0221: a level sets the max error to its own; the slider fine-tunes it.
++        lodGen.setOnCheckedChangeListener((group, id) -> {
++            int lg = choice(lodGen);
++            if (lg > 0) lodPx.setProgress(Math.round(CtrlSettings.LOD_GEN_PX[lg] * 4f) - 1);
++            refresh[0].run();
++        });
++        lodMb.setOnCheckedChangeListener(changed);
++        lodChars.setOnCheckedChangeListener((b, on) -> refresh[0].run());
++        lodPx.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
++            @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) { lodPxShow.run(); refresh[0].run(); }
++            @Override public void onStartTrackingTouch(SeekBar bar) {}
++            @Override public void onStopTrackingTouch(SeekBar bar) {}
++        });
+         sharp.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+             @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) { sharpShow.run(); refresh[0].run(); }
+             @Override public void onStartTrackingTouch(SeekBar bar) {}
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlSettings.java b/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlSettings.java
+index 8bee7ec..e301779 100644
+--- a/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlSettings.java
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlSettings.java
+@@ -32,6 +32,12 @@ import java.util.Map;
+  *   ctrl_q_<setting>    0..4 (0201): the game's own quality levels (Disable, Low, Middle, High, Ultra; the PC's
+  *                       table, src/probe.c DS3_Q_<SETTING>), one key per setting of Q_ENV; the PS4's level (Q_PS4)
+  *                       when missing, and no variable is written for it (the game keeps its own); at once
++ *   ctrl_lod_gen        0..3 (0221): generated levels of detail (DS3_LOD_GEN, vk_ds3_lod_gen.h): Off, Light, Balanced,
++ *                       Strong (0.5, 1, 2 pixels of error); at once while on (turning it on from Off: at the next start)
++ *   ctrl_lod_gen_px     0.25..4: the max error (DS3_LOD_GEN_PX), set by the level, the slider fine-tunes it; at once
++ *   ctrl_lod_gen_chars  1 / 0: characters and skinned meshes too (DS3_LOD_GEN_CHARACTERS); at once
++ *   ctrl_lod_gen_mb     auto / 16 / 32 / 64 / 128: the levels' memory (DS3_LOD_GEN_MB; auto: run-bionic.sh's, 64 MB on
++ *                       an Adreno 7xx, else 32); at once (a smaller budget limits the next meshes)
+  * Before each start the app writes files/bbport/ctrl-settings.sh from them (run-bionic.sh sources it before
+  * bionic-local.sh, so a test's own value there wins) and ctrl-live.state, the detail choices, which the game
+  * process follows while it runs (DS3_CTRL_LIVE in probe.c; the renderer follows DS3_UPSCALER and DS3_SHARPNESS in
+@@ -61,6 +67,10 @@ final class CtrlSettings {
+             + "AYN Thor; too slow for older phones (about 9 ms on a Galaxy S10)."};
+     static final float SHARPNESS_DEFAULT = 0.3f; // the renderer's when bbport.ini has none (bbport_settings.h)
+     static final String[] UNLOCK_VALUES = {"auto", "1", "0"};
++    // DS3 port (0221): generated levels of detail (Mesh simplification): the levels' pixels of error, the budgets.
++    static final float[] LOD_GEN_PX = {0f, 0.5f, 1f, 2f};
++    static final String[] LOD_GEN_NAMES = {"Off (default)", "Light (0.5 px)", "Balanced (1 px)", "Strong (2 px)"};
++    static final String[] LOD_GEN_MB_VALUES = {"auto", "16", "32", "64", "128"};
+     static final String[] LOD_NAMES = {"Normal (the game's own)", "Slightly lower", "Lower", "Lowest"};
+     static final String[] LOD_HELP = {
+         "Every model as the game shows it.",
+@@ -122,6 +132,10 @@ final class CtrlSettings {
+     String upscaler;     // 0200: one of UPSCALER_VALUES
+     float sharpness;     // 0200: bbport.ini's sharpness (0..2 there; 0..1 matters)
+     int[] quality = Q_DEFAULT.clone(); // 0201: a level 0..4 per Q_ENV setting (0202: the port's defaults)
++    int lodGen;          // 0221: 0..3
++    float lodGenPx = 1f; // 0221: 0.25..4
++    boolean lodGenChars; // 0221
++    String lodGenMb = "auto"; // 0221: one of LOD_GEN_MB_VALUES
+ 
+     private CtrlSettings() {}
+ 
+@@ -144,6 +158,15 @@ final class CtrlSettings {
+         s.sharpness = SHARPNESS_DEFAULT;
+         try { s.sharpness = Math.max(0f, Math.min(2f, Float.parseFloat(String.valueOf(value(ini, "sharpness"))))); }
+         catch (NumberFormatException ignored) {}
++        int lodGen = 0; // 0221
++        try { lodGen = Integer.parseInt(String.valueOf(value(ini, "ctrl_lod_gen"))); } catch (NumberFormatException ignored) {}
++        s.lodGen = Math.max(0, Math.min(3, lodGen));
++        s.lodGenPx = s.lodGen > 0 ? LOD_GEN_PX[s.lodGen] : 1f;
++        try { s.lodGenPx = Math.max(0.25f, Math.min(4f, Float.parseFloat(String.valueOf(value(ini, "ctrl_lod_gen_px"))))); }
++        catch (NumberFormatException ignored) {}
++        s.lodGenChars = "1".equals(value(ini, "ctrl_lod_gen_chars"));
++        String mb = value(ini, "ctrl_lod_gen_mb");
++        s.lodGenMb = mb != null && indexOfValue(LOD_GEN_MB_VALUES, mb) >= 0 ? mb : "auto";
+         for (int k = 0; k < Q_ENV.length; ++k) {
+             try {
+                 int level = Integer.parseInt(String.valueOf(value(ini, qKey(k))));
+@@ -153,6 +176,11 @@ final class CtrlSettings {
+         return s;
+     }
+ 
++    private static int indexOfValue(String[] values, String v) {
++        for (int i = 0; i < values.length; ++i) if (values[i].equals(v)) return i;
++        return -1;
++    }
++
+     static String qKey(int k) { return "ctrl_q_" + Q_ENV[k].toLowerCase(Locale.ROOT); }
+ 
+     private static String value(Map<String, String> ini, String key) {
+@@ -166,6 +194,7 @@ final class CtrlSettings {
+         s.motionBlur = motionBlur;
+         s.upscaler = upscaler; s.sharpness = sharpness;
+         s.quality = quality.clone();
++        s.lodGen = lodGen; s.lodGenPx = lodGenPx; s.lodGenChars = lodGenChars; s.lodGenMb = lodGenMb; // 0221
+         return s;
+     }
+ 
+@@ -182,9 +211,15 @@ final class CtrlSettings {
+         m.put("ds3_upscaler", upscaler);
+         m.put("sharpness", sharpnessText());
+         for (int k = 0; k < Q_ENV.length; ++k) m.put(qKey(k), String.valueOf(quality[k]));
++        m.put("ctrl_lod_gen", String.valueOf(lodGen)); // 0221
++        m.put("ctrl_lod_gen_px", lodGenPxText());
++        m.put("ctrl_lod_gen_chars", lodGenChars ? "1" : "0");
++        m.put("ctrl_lod_gen_mb", lodGenMb);
+         return m;
+     }
+ 
++    String lodGenPxText() { return String.format(Locale.ROOT, "%.2f", lodGenPx); } // 0221
++
+     String sharpnessText() { return String.format(Locale.ROOT, "%.2f", sharpness); }
+ 
+     boolean spatial() { return "spatial".equals(upscaler); }
+@@ -195,13 +230,16 @@ final class CtrlSettings {
+ 
+     /** What takes a restart of the game: everything but the detail choices. */
+     boolean restartDiffers(CtrlSettings other) {
+-        return !fps.equals(other.fps) || !scene.equals(other.scene) || !unlock.equals(other.unlock) || overlay != other.overlay;
++        return !fps.equals(other.fps) || !scene.equals(other.scene) || !unlock.equals(other.unlock) || overlay != other.overlay
++            || (lodGen > 0 && other.lodGen == 0); // 0221: the generated LODs start with the game
+     }
+ 
+     boolean detailDiffers(CtrlSettings other) {
+         return lod != other.lod || objectBlur != other.objectBlur || motionBlur != other.motionBlur
+             || !upscaler.equals(other.upscaler) || sharpness != other.sharpness
+-            || !java.util.Arrays.equals(quality, other.quality);
++            || !java.util.Arrays.equals(quality, other.quality)
++            || lodGen != other.lodGen || lodGenPx != other.lodGenPx || lodGenChars != other.lodGenChars
++            || !lodGenMb.equals(other.lodGenMb); // 0221
+     }
+ 
+     /** The detail choices as variables (none for the game's own values; the full-screen motion blur always, 0199). */
+@@ -217,6 +255,14 @@ final class CtrlSettings {
+             v.add(new String[] {"DS3_UPSCALER", upscaler});
+             v.add(new String[] {"DS3_SHARPNESS", sharpnessText()});
+         }
++        // 0221: generated levels of detail (vk_ds3_lod_gen.h reads them at the start and from ctrl-live.state); none
++        // when Off (a missing DS3_LOD_GEN in ctrl-live.state draws the originals).
++        if (lodGen > 0) {
++            v.add(new String[] {"DS3_LOD_GEN", "1"});
++            v.add(new String[] {"DS3_LOD_GEN_PX", lodGenPxText()});
++            v.add(new String[] {"DS3_LOD_GEN_CHARACTERS", lodGenChars ? "1" : "0"});
++            if (!"auto".equals(lodGenMb)) v.add(new String[] {"DS3_LOD_GEN_MB", lodGenMb});
++        }
+         // 0201: the quality levels that differ from the PS4's (probe.c writes them; a missing one: the game's own).
+         for (int k = 0; k < Q_ENV.length; ++k)
+             if (quality[k] != Q_PS4[k] || k == Q_DOF) // 0202: depth of field always
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 0f3feb3..b5c36f4 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -787,6 +787,11 @@ if [ "$game_kind" = ds3 ]; then
+     else
+         ds3_defaults="$ds3_defaults DS3_FPS_UNLOCK off (the GPU was not identified: no kgsl gpu_model, ro.soc.model '$ds3_soc');"
+     fi
++    # DS3 port (0221): the generated LODs' memory budget (DS3_LOD_GEN_MB; the CTRL menu's Automatic): 64 MB on an
++    # Adreno 7xx, 32 MB on other GPUs (Adreno 6xx).
++    if [ -z "${DS3_LOD_GEN_MB:-}" ]; then
++        if [ "$ds3_family" = 7 ]; then export DS3_LOD_GEN_MB=64; else export DS3_LOD_GEN_MB=32; fi
++    fi
+     export BB_DS3_DEVICE_DEFAULTS="${BB_DS3_DEVICE_DEFAULTS:-1}"
+     echo "Defaults:$ds3_defaults the renderer picks BB_IMAGE_FORMAT_LIST and BB_CBUF_UBO by its GPU (BB_DS3_DEVICE_DEFAULTS=$BB_DS3_DEVICE_DEFAULTS)"
+ else
+@@ -846,7 +851,7 @@ fi
+ # made and counted (2); DS3_LOD_GEN_PX (1.0), DS3_LOD_GEN_MODE (attr|strict|permissive), DS3_LOD_GEN_MIN_INDICES
+ # (900), DS3_LOD_GEN_MB (64); "LOD gen:" lines in the game's log.
+ if [ -n "${DS3_LOD_GEN:-}" ] && [ "${DS3_LOD_GEN}" != 0 ]; then
+-    echo "LOD gen: DS3_LOD_GEN=$DS3_LOD_GEN ($([ "$DS3_LOD_GEN" = 1 ] && echo "levels drawn" || echo "measured only, the originals drawn")), mode ${DS3_LOD_GEN_MODE:-attr}, ${DS3_LOD_GEN_PX:-1.0} px, from ${DS3_LOD_GEN_MIN_INDICES:-900} indices, ${DS3_LOD_GEN_MB:-64} MB"
++    echo "LOD gen: DS3_LOD_GEN=$DS3_LOD_GEN ($([ "$DS3_LOD_GEN" = 1 ] && echo "levels drawn" || echo "measured only, the originals drawn")), mode ${DS3_LOD_GEN_MODE:-attr}, ${DS3_LOD_GEN_PX:-1.0} px, from ${DS3_LOD_GEN_MIN_INDICES:-900} indices, ${DS3_LOD_GEN_MB:-64} MB; characters ${DS3_LOD_GEN_CHARACTERS:-0} (${DS3_LOD_GEN_CHARACTER_PX:-0.5} px)"
+ fi
+ 
+ # The Bionic libraries only: the app's own environment has no library path.

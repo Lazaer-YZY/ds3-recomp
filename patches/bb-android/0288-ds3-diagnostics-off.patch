@@ -1,0 +1,153 @@
+From 565cc9bc04192bc0cf340cafec1dc9690bb6fe62 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Sun, 29 Nov 2026 21:16:36 +0800
+Subject: [PATCH] DS3 port (0288): diagnostics off for players: with frame
+ stats off the bind hooks only elide (no push hashing, switch or segment
+ counts, pipeline names) and the Copy HLE 2 study is off; the BB_FRAME_STATS
+ getenv checks test =1 as BbStats::enabled
+
+---
+ .../renderer_vulkan/vk_draw_prep.cpp          |  2 +-
+ .../renderer_vulkan/vk_instance.cpp           | 36 +++++++++++++++----
+ .../renderer_vulkan/vk_rasterizer.cpp         |  8 ++---
+ 3 files changed, 34 insertions(+), 12 deletions(-)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_draw_prep.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_draw_prep.cpp
+index 5480f85..920de43 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_draw_prep.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_draw_prep.cpp
+@@ -643,7 +643,7 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
+ 
+ void DrawPreparation::Count(bool was_used) {
+     ++(was_used ? used : unused);
+-    static const bool stats = std::getenv("BB_FRAME_STATS") != nullptr;
++    static const bool stats = BbStats::enabled; // 0288: as everywhere (BB_FRAME_STATS=1)
+     // The clock is read every 1024 draws: per draw it was 8% of the GPU thread.
+     if (!stats || ((used + unused) & 1023) != 0) {
+         return;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+index 31e60c9..3097f3b 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+@@ -54,6 +54,9 @@ namespace {
+ std::mutex mutex;
+ std::unordered_map<VkCommandBuffer, VkPipeline> bound; ///< the graphics pipeline last bound
+ bool skip = false;
++/// DS3 port (0288): the measurements (push hashing, switch and segment counts, pipeline names, the 5-s lines): only
++/// with frame stats (BB_FRAME_STATS=1) or DS3_PUSH_COST_TEST. Set by Install before the hooks.
++bool measure = false;
+ std::atomic<u64> binds{0}, same{0};
+ // DS3 port (0248): what the last push descriptor set and push constants of a command buffer held
+ // (a hash of their content), to count how many pushes repeat it. Counted only, never skipped.
+@@ -267,13 +270,15 @@ void Forget(VkCommandBuffer cmdbuf) {
+     if (cost_test == 5) {
+         switch_states.erase(cmdbuf); // 0263: the previous pipeline is one of this pass
+     }
+-    EndSegment(cmdbuf); // 0263
++    if (measure) {
++        EndSegment(cmdbuf); // 0263
++    }
+ }
+ 
+ /// DS3 port (0263): a pass begins in `cmdbuf` (after Forget): a G-buffer segment when it has 5+ colour targets
+ /// and depth (as the rasterizer's G-buffer draws: 5+ render targets and a depth buffer).
+ void NoteSegmentBegin(VkCommandBuffer cmdbuf, const VkRenderingInfo* info) {
+-    if (!info) {
++    if (!info || !measure) { // 0288: a measurement
+         return;
+     }
+     u32 colours = 0;
+@@ -490,7 +495,19 @@ VKAPI_ATTR void VKAPI_CALL PushConstants(VkCommandBuffer cmdbuf, VkPipelineLayou
+ 
+ VKAPI_ATTR void VKAPI_CALL Bind(VkCommandBuffer cmdbuf, VkPipelineBindPoint point,
+                                 VkPipeline pipeline) {
+-    if (point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
++    if (point == VK_PIPELINE_BIND_POINT_GRAPHICS && !measure) {
++        // DS3 port (0288): the players' path: the elision only.
++        bool repeat;
++        {
++            std::scoped_lock lk{mutex};
++            auto [it, inserted] = bound.try_emplace(cmdbuf, pipeline);
++            repeat = !inserted && it->second == pipeline;
++            it->second = pipeline;
++        }
++        if (repeat && skip) {
++            return;
++        }
++    } else if (point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+         bool repeat;
+         {
+             std::scoped_lock lk{mutex};
+@@ -771,6 +788,9 @@ void Install(Dispatcher& d) {
+         return;
+     }
+     skip = on;
++    measure = BbStats::enabled || cost_test != 0; // 0288
++    std::printf("Pipeline bind measurements (push hashing, switches, segments): %s\n",
++                measure ? "on (frame stats or DS3_PUSH_COST_TEST)" : "off (frame stats off)");
+ #define DS3_BIND_HOOK(member, hook, real)                                                          \
+     if (d.member) {                                                                                \
+         real = d.member;                                                                           \
+@@ -789,13 +809,15 @@ void Install(Dispatcher& d) {
+     DS3_BIND_HOOK(vkCmdEndRenderPass, EndPass, real_end_pass)
+     DS3_BIND_HOOK(vkCmdEndRenderPass2, EndPass2, real_end_pass2)
+     DS3_BIND_HOOK(vkCmdEndRenderPass2KHR, EndPass2Khr, real_end_pass2_khr)
+-    // DS3 port (0248): the pushes, counted only.
+-    DS3_BIND_HOOK(vkCmdPushDescriptorSetKHR, PushDescriptors, real_push_desc)
+-    DS3_BIND_HOOK(vkCmdPushConstants, PushConstants, real_push_const)
++    // DS3 port (0248): the pushes, counted only. 0288: only when measuring.
++    if (measure) {
++        DS3_BIND_HOOK(vkCmdPushDescriptorSetKHR, PushDescriptors, real_push_desc)
++        DS3_BIND_HOOK(vkCmdPushConstants, PushConstants, real_push_const)
++    }
+     // The bind last: every way a command buffer's state ends is hooked before any bind is seen.
+     DS3_BIND_HOOK(vkCmdBindPipeline, Bind, real_bind)
+ #undef DS3_BIND_HOOK
+-    programs_on.store(true, std::memory_order_release); // 0263: pipelines made from now on are named
++    programs_on.store(measure, std::memory_order_release); // 0263: pipelines made from now on are named (0288: measuring)
+ }
+ } // namespace Ds3BindElide
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 6ba8787..cfac705 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -737,7 +737,7 @@ Ds3CopyPlan Ds3PlanCopy(const Shader::Info& cs, const AmdGpu::ComputeProgram& pr
+     // (0182, measurement only) Is this the same data copied again? About 20 frames of copies
+     // out of every 340: the source bytes of each plain copy hashed from the game's memory and
+     // compared with the previous copy of the same source and destination.
+-    if (plain && words != 0 && Ds3CopyHle2Level() == 1) {
++    if (plain && words != 0 && Ds3CopyHle2Level() == 1 && BbStats::enabled) { // 0288: frame stats only
+         static u64 counter = 0;
+         static std::map<std::tuple<u64, u64, u64>, u64> last;
+         const u64 phase = counter++ % (512 * 16);
+@@ -2381,7 +2381,7 @@ void Rasterizer::DrainDrawPipe(u32 reason, u32 line, const char* function) {
+     if (!draw_pipe || !OnStageA()) {
+         return;
+     }
+-    static const bool stats = std::getenv("BB_FRAME_STATS") != nullptr;
++    static const bool stats = BbStats::enabled; // 0288: as everywhere (BB_FRAME_STATS=1)
+     if (!stats) {
+         draw_pipe->Drain(reason);
+         // DS3 port (0260): the recording thread is idle and this thread may do anything now (DS3_DEPTH_IMAGE_COPY:
+@@ -3036,7 +3036,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
+ }
+ 
+ void Rasterizer::PrintPipeStats() {
+-    static const bool stats = std::getenv("BB_FRAME_STATS") != nullptr;
++    static const bool stats = BbStats::enabled; // 0288: as everywhere (BB_FRAME_STATS=1)
+     if (!stats || (draw_pipe->packets & 1023) != 0) {
+         return;
+     }
+@@ -6234,7 +6234,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+ 
+     bool uses_dma = false;
+ 
+-    static const bool stats = std::getenv("BB_FRAME_STATS") != nullptr;
++    static const bool stats = BbStats::enabled; // 0288: as everywhere (BB_FRAME_STATS=1)
+     if (stats && ((helper_full + helper_partial + helper_serial) & 1023) == 0) {
+         static auto window = std::chrono::steady_clock::now();
+         const auto now = std::chrono::steady_clock::now();
+-- 
+2.43.0
+

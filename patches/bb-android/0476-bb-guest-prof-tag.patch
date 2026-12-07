@@ -1,0 +1,121 @@
+bb-android 0476: BB_GUEST_PROF_TAG, a data tag for the guest stack sampler's samples (test only; Thor GPU lane, 2026-12-07).
+
+Why: the GX job's last range is descriptor 22 (pass 69 sub 5) 76-88% of the time, and dealing it first or splitting it
+finer did not help (q361t, q362t): its ranges are slow. The plain sampler shows where the GX workers spend their time, but
+not in which pass. This tag gives each GX sample the draw key it is in, so the time splits by pass and by function.
+- BB_GUEST_PROF_TAG=<ret>,<idx>,<obj>,<arr>,<cnt>,<stride> (hex; needs BB_GUEST_PROF): in a sample whose guest stack holds
+  the return address <ret> in slot q, read the index at q+<idx>, the object at q+<obj>, the array at obj+<arr>, the dword
+  count at obj+<cnt> and the dword at array + index * <stride>. Output logs/guest_prof_tag.bin: {sample number, index,
+  dword, object low 32 bits} per hit; the sample number counts guest_prof.bin's sample records from 0 (marks excluded).
+- DS3: "238ba85,-58,-28,8,10,18". 0x238ba85 is the return address of Run's call to the draw walker 0x238b410 (0x238ba80);
+  the walker keeps the entry index at rbp-0x50 and its prologue saves Run's r12 (the job) at rbp-0x20; its return
+  address sits at rbp+8. The job's draw list is [job+8] (24-byte entries, key dword at +0), count dword [job+0x10].
+- All reads go through process_vm_readv (a racy or bad pointer fails, never faults). The tag file is flushed with each
+  one-second mark (q363t lost an unflushed file when the game was stopped). Unset: nothing changes.
+Needs 0406/0408 (applies on top of the 1206z set).
+
+diff --git a/cpu/guest_cpu_aot.cpp b/cpu/guest_cpu_aot.cpp
+index 547bedc..27bc537 100644
+--- a/cpu/guest_cpu_aot.cpp
++++ b/cpu/guest_cpu_aot.cpp
+@@ -489,10 +489,28 @@ bool IsCallBefore(uint64_t off) {
+     return false;
+ }
+ 
++// BB_GUEST_PROF_TAG=<ret>,<idx>,<obj>,<arr>,<cnt>,<stride> (hex, test only; bb-android 0476): for a sample whose guest
++// stack holds the return address <ret> (an image vaddr) in slot q, read the element index at q+<idx> (64-bit slot) and an
++// object pointer at q+<obj>, then the array pointer at obj+<arr>, the dword count at obj+<cnt>, and the dword at
++// array + index * <stride>. Each hit writes {uint32 sample number, uint32 index, uint32 that dword, uint32 obj low bits}
++// to logs/guest_prof_tag.bin; the sample number counts the sample records of guest_prof.bin from 0 (marks excluded).
++// DS3's GX draw walker 0x238b410 (called from the task Run at 0x238ba80): "238ba85,-58,-28,8,10,18" gives the draw key
++// (pass, subpass) of the draw-list entry each GX sample is in. Unset: nothing is read or written.
++struct GuestProfTag { bool on = false; uint64_t ret = 0; int64_t idx = 0, obj = 0; uint64_t arr = 0, cnt = 0, stride = 0; };
++static GuestProfTag GPT;
++
++static bool GuestProfRead(pid_t me, void* dst, uint64_t addr, size_t n) {
++    if (addr < 0x10000 || addr >= (uint64_t(1) << 48)) return false;
++    iovec local = {dst, n}, remote = {reinterpret_cast<void*>(addr), n};
++    return process_vm_readv(me, &local, 1, &remote, 1, 0) == ssize_t(n);
++}
++
+ void GuestProfThread(unsigned hz, bool all, unsigned seconds) {
+     pthread_setname_np(pthread_self(), "bb:guest-prof");
+     std::FILE* f = std::fopen("logs/guest_prof.bin", "wb");
+     if (!f) { std::fprintf(stderr, "AOT: guest stack sampler: cannot open logs/guest_prof.bin\n"); return; }
++    std::FILE* tf = GPT.on ? std::fopen("logs/guest_prof_tag.bin", "wb") : nullptr;
++    uint64_t tags = 0;
+     static uint64_t buf[4096];                                 // 32 KiB of guest stack per sample
+     const pid_t me = getpid();
+     const long period_ns = 1000000000L / hz;
+@@ -513,6 +531,7 @@ void GuestProfThread(unsigned hz, bool all, unsigned seconds) {
+             const uint32_t mark[4] = {0, 0, uint32_t(rt.tv_sec), uint32_t(rt.tv_nsec / 1000000)};
+             std::fwrite(mark, sizeof mark, 1, f);
+             std::fflush(f);
++            if (tf) std::fflush(tf);   // the game is force-stopped at the end: unflushed tags would be lost
+             last_mark = now;
+         }
+         for (Thread* t = E.threads.load(); t; t = t->next_registered) {
+@@ -528,9 +547,26 @@ void GuestProfThread(unsigned hz, bool all, unsigned seconds) {
+             const bool in_host = __atomic_load_n(&t->host_depth, __ATOMIC_RELAXED) != 0;   // 0408
+             const uint32_t call = __atomic_load_n(&t->gp_call, __ATOMIC_RELAXED);
+             unsigned n = 0;
+-            for (size_t i = 0; i < size_t(got) / 8 && n < 64; ++i) {
++            bool tag_seen = !tf;
++            for (size_t i = 0; i < size_t(got) / 8 && (n < 64 || !tag_seen); ++i) {
+                 const uint64_t off = buf[i] - E.base;
+-                if (off < E.size && IsCallBefore(off)) rec[2 + n++] = uint32_t(off);
++                if (off >= E.size) continue;
++                if (!tag_seen && off == GPT.ret) {
++                    tag_seen = true;
++                    const int64_t qi = int64_t(i), ii = qi + GPT.idx / 8, oi = qi + GPT.obj / 8, top = int64_t(size_t(got) / 8);
++                    if (ii >= 0 && ii < top && oi >= 0 && oi < top) {
++                        const uint64_t idx = buf[ii], obj = buf[oi];
++                        uint64_t arr = 0;
++                        uint32_t cnt = 0, val = 0;
++                        if (GuestProfRead(me, &arr, obj + GPT.arr, 8) && GuestProfRead(me, &cnt, obj + GPT.cnt, 4) &&
++                            idx < cnt && GuestProfRead(me, &val, arr + idx * GPT.stride, 4)) {
++                            const uint32_t tr[4] = {uint32_t(samples), uint32_t(idx), val, uint32_t(obj)};
++                            std::fwrite(tr, sizeof tr, 1, tf);
++                            ++tags;
++                        }
++                    }
++                }
++                if (n < 64 && IsCallBefore(off)) rec[2 + n++] = uint32_t(off);
+             }
+             rec[0] = uint32_t(t->tid);
+             rec[1] = n | (in_host ? 1u << 16 : 0u);
+@@ -541,6 +577,10 @@ void GuestProfThread(unsigned hz, bool all, unsigned seconds) {
+         }
+     }
+     std::fclose(f);
++    if (tf) {
++        std::fclose(tf);
++        std::fprintf(stderr, "AOT: guest stack sampler tags: %llu of %llu samples\n", (unsigned long long)tags, (unsigned long long)samples);
++    }
+     std::fprintf(stderr, "AOT: guest stack sampler done: %llu samples, %.1f frames each\n", (unsigned long long)samples,
+                  samples ? double(frames) / double(samples) : 0.0);
+ }
+@@ -554,6 +594,23 @@ void SetupGuestProf() {
+     const char* sec = std::getenv("BB_GUEST_PROF_S");
+     const unsigned seconds = sec && std::atoi(sec) > 0 ? unsigned(std::atoi(sec)) : 600;
+     const unsigned rate = unsigned(std::min(hz, 2000));
++    if (const char* tg = std::getenv("BB_GUEST_PROF_TAG")) {
++        long long v[6];
++        char* e = const_cast<char*>(tg);
++        int k = 0;
++        for (; k < 6; ++k) {
++            v[k] = std::strtoll(e, &e, 16);
++            if (k < 5 && *e++ != ',') break;
++        }
++        if (k == 6 && v[0] > 0 && v[5] > 0) {
++            GPT.on = true; GPT.ret = uint64_t(v[0]); GPT.idx = v[1]; GPT.obj = v[2];
++            GPT.arr = uint64_t(v[3]); GPT.cnt = uint64_t(v[4]); GPT.stride = uint64_t(v[5]);
++            std::printf("AOT: guest stack sampler tag on: return %llx, index slot %+lld, object slot %+lld, logs/guest_prof_tag.bin\n",
++                        (unsigned long long)GPT.ret, (long long)GPT.idx, (long long)GPT.obj);
++        } else {
++            std::printf("AOT: guest stack sampler tag: cannot parse BB_GUEST_PROF_TAG, off\n");
++        }
++    }
+     std::printf("AOT: guest stack sampler on: %u Hz, %s, %u s, logs/guest_prof.bin\n", rate, all ? "every guest thread" : "the main thread",
+                 seconds);
+     std::thread(GuestProfThread, rate, all, seconds).detach();

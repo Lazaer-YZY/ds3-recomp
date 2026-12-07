@@ -1,0 +1,344 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
+index f144d3b..b6fd588 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include "video_core/host_shaders/ds3_motion_comp.h"
+ #include "video_core/host_shaders/ds3_motion_debug_comp.h"
++#include "video_core/renderer_vulkan/motion_history.h"
+ #include "video_core/renderer_vulkan/vk_ds3_temporal.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_platform.h"
+@@ -53,6 +54,26 @@ bool Allow(u32& count) {
+     return count <= 24 || count % 64 == 0;
+ }
+ 
++/// 0205: the Halton sequence's index-th value in a base (TemporalUpscaler's).
++float Halton(u32 index, u32 base) {
++    float f = 1.0f, result = 0.0f;
++    for (u32 i = index; i > 0; i /= base) {
++        f /= float(base);
++        result += f * float(i % base);
++    }
++    return result;
++}
++
++/// 0205: the jitter's phases for a view of `width` (DS3_JITTER_PHASES overrides).
++u32 JitterPhasesFor(u32 width) {
++    static const u32 forced = [] {
++        const char* env = std::getenv("DS3_JITTER_PHASES");
++        const unsigned long value = env && env[0] ? std::strtoul(env, nullptr, 10) : 0ul;
++        return value >= 1 && value <= 1024 ? u32(value) : 0u;
++    }();
++    return forced ? forced : Motion::JitterPhases(width, 1920);
++}
++
+ /// The field of view, near and far plane of a camera, from its clip rows (diagnostics).
+ struct Facts {
+     float vfov = 0, hfov = 0; ///< degrees
+@@ -278,6 +299,30 @@ bool Ds3Temporal::CameraLog() noexcept {
+     return on;
+ }
+ 
++Ds3Temporal::JitterSetting Ds3Temporal::Jittering() noexcept {
++    static const JitterSetting setting = [] {
++        const char* env = std::getenv("DS3_JITTER");
++        const JitterSetting value = !env || !env[0] || std::strcmp(env, "auto") == 0 ? JitterSetting::Auto
++                                    : std::strcmp(env, "1") == 0                        ? JitterSetting::On
++                                    : std::strcmp(env, "0") == 0                        ? JitterSetting::Off
++                                                                                       : JitterSetting::Auto;
++        std::printf("Temporal jitter: DS3_JITTER=%s: %s\n", env && env[0] ? env : "auto (unset)",
++                    value == JitterSetting::On    ? "always while the view stretch is on"
++                    : value == JitterSetting::Off ? "never"
++                                                  : "only after a frame the temporal upscaler upscaled");
++        return value;
++    }();
++    return setting;
++}
++
++bool Ds3Temporal::JitterLog() noexcept {
++    static const bool on = [] {
++        const char* env = std::getenv("DS3_JITTER_LOG");
++        return env && env[0] == '1';
++    }();
++    return on;
++}
++
+ void Ds3Temporal::NoteCamera(const Ds3Camera& camera) {
+     if (!frame.valid) {
+         frame = camera;
+@@ -634,8 +679,39 @@ vk::ImageView Ds3Temporal::RecordDebug(vk::ImageView color, u32 w, u32 h, std::a
+     return *debug_view;
+ }
+ 
+-void Ds3Temporal::EndFrame() {
++void Ds3Temporal::EndFrame(bool upscaled, u32 width) {
+     ++frames;
++    // 0205: the next frame's jitter.
++    {
++        const JitterSetting setting = Jittering();
++        const bool on = setting == JitterSetting::On || (setting == JitterSetting::Auto && upscaled);
++        previous_jitter = jitter;
++        const u32 phases = JitterPhasesFor(width);
++        if (on) {
++            if (!jitter_on || phases != jitter_phases) {
++                jitter_index = 0;
++            }
++            jitter_index = jitter_index % phases + 1;
++            jitter = {Halton(jitter_index, 2) - 0.5f, Halton(jitter_index, 3) - 0.5f};
++        } else {
++            jitter = {};
++        }
++        static u32 lines = 0;
++        if ((on != jitter_on || (on && phases != jitter_phases)) && Allow(lines)) {
++            if (on) {
++                std::printf("Temporal jitter: on from the next frame: Halton(2, 3) - 0.5 render pixels over %u "
++                            "phases for a %u-pixel-wide view (DS3_JITTER=%s)\n",
++                            phases, width,
++                            setting == JitterSetting::On ? "1" : "auto: this frame was upscaled by GSR 2");
++            } else {
++                std::printf("Temporal jitter: off from the next frame (%s)\n",
++                            setting == JitterSetting::Off ? "DS3_JITTER=0"
++                                                          : "DS3_JITTER=auto: this frame was not upscaled by GSR 2");
++            }
++        }
++        jitter_on = on;
++        jitter_phases = phases;
++    }
+     static u32 lost_lines = 0, jump_lines = 0, change_lines = 0;
+     if (frame.valid) {
+         if (frames_without && said.valid && Allow(lost_lines)) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
+index 50c1da8..ff1996c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
+@@ -29,6 +29,20 @@
+ // lost and found again, jumps over DS3_TEMPORAL_RESET_M (2 world units, metres); DS3_CAMERA_LOG=1 also its
+ // position and largest jump every 2 s and the frame's G-buffer draws whose camera differs from the first.
+ // "Temporal motion:" lines: the motion pass's state at its first use and when it changes.
++//
++// DS3 port (0205): DS3's own sub-pixel jitter, for the temporal upscaler only. Bloodborne's (TemporalUpscaler,
++// BB_JITTER) stays 0 for this game (0198: it jittered DS3 with nothing to undo it). DS3_JITTER (read once):
++//   auto (the default): on only in a frame after one the temporal upscaler (0206) really upscaled, so a frame
++//        without its upscale (a loading screen, a menu without the scene, a fallback) never shows raw jitter;
++//   0: never; 1: always while the view stretch is on (tests: DS3_MOTION_DEBUG with the jitter).
++// The offset is Halton(2, 3) - 0.5 render pixels over Motion::JitterPhases(view width, 1920) phases (72 at
++// 640x360, 32 at 960x540, 18 at 1280x720; DS3_JITTER_PHASES=n), decided at each flip for the next frame
++// (EndFrame) and constant within it. The rasterizer applies it as the tree does Bloodborne's, a shift of the
++// Vulkan viewport (the game's constants stay unjittered), to draws with the scene depth and more than 6 indices
++// or more than one instance (direct), or any (indirect): the G-buffer, light volumes, forward draws and
++// particles; not shadows, the UI, full-screen passes, nor the half-size particles (another depth). The motion
++// pass takes it out of its vectors. "Temporal jitter:" lines on each change; DS3_JITTER_LOG=1: every 300 frames
++// the draws per frame by kind (G-buffer, blended, other jittered; full-screen and half-size not jittered).
+ 
+ #pragma once
+ 
+@@ -109,8 +123,27 @@ public:
+     vk::ImageView RecordDebug(vk::ImageView color, u32 w, u32 h, std::array<float, 2> jitter,
+                               std::array<float, 2> previous_jitter);
+ 
+-    /// The flip: this frame's camera becomes the previous frame's (a frame without one leaves none).
+-    void EndFrame();
++    /// 0205: DS3_JITTER: auto, off (0) or on (1).
++    enum class JitterSetting : u8 { Auto, Off, On };
++    [[nodiscard]] static JitterSetting Jittering() noexcept;
++    /// 0205: DS3_JITTER_LOG=1.
++    [[nodiscard]] static bool JitterLog() noexcept;
++    /// 0205: this frame's viewport shift of the scene draws (render pixels, x right, y down; zero when off), and
++    /// the previous frame's.
++    [[nodiscard]] bool JitterOn() const noexcept {
++        return jitter_on;
++    }
++    [[nodiscard]] std::array<float, 2> Jitter() const noexcept {
++        return jitter;
++    }
++    [[nodiscard]] std::array<float, 2> PreviousJitter() const noexcept {
++        return previous_jitter;
++    }
++
++    /// The flip: this frame's camera becomes the previous frame's (a frame without one leaves none). 0205: the
++    /// next frame's jitter: `upscaled`, the temporal upscaler upscaled this frame and stays chosen (DS3_JITTER
++    /// auto); `width`, the view's width (the phases).
++    void EndFrame(bool upscaled, u32 width);
+ 
+ private:
+     bool MakeMotionPipeline();
+@@ -157,6 +190,11 @@ private:
+     };
+     std::array<DepthViewEntry, 4> depth_views{};
+     u32 depth_view_next = 0;
++
++    // 0205: the jitter.
++    bool jitter_on = false;
++    std::array<float, 2> jitter{}, previous_jitter{};
++    u32 jitter_index = 0, jitter_phases = 0;
+ };
+ 
+ } // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 3c11305..ba327f2 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -2896,6 +2896,18 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+         (regs.num_indices > 6 || regs.num_instances.NumInstances() > 1)) {
+         draw_jitter = upscaler->Jitter();
+     }
++    // DS3 port (0205): DS3's own jitter for its temporal upscaler, by the same rule on its scene depth.
++    if (ds3_jitter_on || ds3_jitter_log) {
++        const bool scene = Ds3SceneDepth(db_desc.first);
++        const bool jittered =
++            ds3_jitter_on && scene && (regs.num_indices > 6 || regs.num_instances.NumInstances() > 1);
++        if (jittered) {
++            draw_jitter = ds3_jitter;
++        }
++        if (ds3_jitter_log) {
++            Ds3NoteJitterDraw(pipeline, scene, jittered, false);
++        }
++    }
+     // DS3 port: between the binds and the draw this thread may run a readback inline (a read
+     // fault, e.g. the object motion code above reading guest memory the GPU wrote). It may merge
+     // arenas: the bindings move as above. It may also submit (DownloadMemory waits for the GPU):
+@@ -3243,6 +3255,16 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
+     if (upscaler->Enabled() && db_desc.first && db_desc.first == camera_motion->Depth()) {
+         draw_jitter = upscaler->Jitter();
+     }
++    // DS3 port (0205): DS3's own jitter (indirect: any draw with the scene depth).
++    if (ds3_jitter_on || ds3_jitter_log) {
++        const bool scene = Ds3SceneDepth(db_desc.first);
++        if (ds3_jitter_on && scene) {
++            draw_jitter = ds3_jitter;
++        }
++        if (ds3_jitter_log) {
++            Ds3NoteJitterDraw(pipeline, scene, ds3_jitter_on && scene, true);
++        }
++    }
+     UpdateDynamicState(pipeline, is_indexed);
+     if (no_pass) {
+         if (!measure_skip) {
+@@ -7953,8 +7975,10 @@ void Rasterizer::Ds3StretchView(const char* why) {
+         runtime.Transit(motion.depth, vk::ImageLayout::eGeneral,
+                         vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
+         runtime.FlushBarriers();
+-        ds3_temporal->RecordMotion(motion.reprojection, motion.depth_view, w, h, {});
+-        debug_view = ds3_temporal->RecordDebug(*temp->view, w, h, {}, {});
++        // (0205: the jitter this frame's scene was drawn with, taken out of the vectors.)
++        ds3_temporal->RecordMotion(motion.reprojection, motion.depth_view, w, h, ds3_temporal->Jitter());
++        debug_view = ds3_temporal->RecordDebug(*temp->view, w, h, ds3_temporal->Jitter(),
++                                               ds3_temporal->PreviousJitter());
+         if (!debug_view) {
+             // (Not expected: Ds3PrepareMotion made the pipelines.) The copy in the layout the stretch
+             // reads it in.
+@@ -8143,7 +8167,43 @@ void Rasterizer::Ds3UpscaleFollow() {
+ }
+ 
+ bool Rasterizer::Ds3CameraWanted() const {
+-    return Ds3ViewStretch().on && (Ds3Temporal::DebugMode() != 0 || Ds3Temporal::CameraLog());
++    return Ds3ViewStretch().on &&
++           (Ds3Temporal::DebugMode() != 0 || Ds3Temporal::CameraLog() ||
++            Ds3Temporal::Jittering() == Ds3Temporal::JitterSetting::On);
++}
++
++bool Rasterizer::Ds3SceneDepth(VideoCore::ImageId depth) {
++    return depth && depth == ds3_scene_depth.id &&
++           texture_cache.GetImage(depth).image_uid == ds3_scene_depth.uid;
++}
++
++void Rasterizer::Ds3NoteJitterDraw(const GraphicsPipeline* pipeline, bool scene_depth, bool jittered,
++                                   bool indirect) {
++    auto& c = ds3_jitter_counts;
++    if (jittered) {
++        const auto& regs = Regs();
++        const u32 targets = u32(std::popcount(pipeline->GetGraphicsKey().mrt_mask));
++        if (indirect) {
++            ++c.indirect;
++        } else if (targets >= 5) {
++            ++c.gbuffer;
++        } else if (regs.blend_control[0].enable && !regs.color_buffers[0].info.blend_bypass) {
++            ++c.blended;
++        } else {
++            ++c.other;
++        }
++    } else if (scene_depth) {
++        ++c.full_screen; // the scene depth, 6 indices or fewer (or the jitter off)
++    } else if (db_desc.first) {
++        // The half-size particles' depth (W/2 x H/2): not jittered.
++        const ViewStretch& view = Ds3ViewStretch();
++        const auto& depth = texture_cache.GetImage(db_desc.first);
++        const u32 hw = (u32(view.w) + 1) / 2, hh = (u32(view.h) + 1) / 2;
++        if (depth.info.size.width >= hw && depth.info.size.width <= hw + 16 &&
++            depth.info.size.height >= hh && depth.info.size.height <= hh + 16) {
++            ++c.half_size;
++        }
++    }
+ }
+ 
+ void Rasterizer::Ds3NoteCamera(const GraphicsPipeline* pipeline, const PreparedDraw* prepared) {
+@@ -8285,10 +8345,6 @@ void Rasterizer::Ds3ViewFrameEnd(VAddr presented) {
+     if (ds3_pending.address) {
+         Ds3StretchView("flip");
+     }
+-    // DS3 port (0204): this frame's camera becomes the previous one.
+-    if (ds3_temporal) {
+-        ds3_temporal->EndFrame();
+-    }
+     if (ds3_trace_left) {
+         std::printf("ViewTrace: f%u ends: %u draws and dispatches, presented %#llx\n", ds3_frame,
+                     ds3_draw_index, static_cast<unsigned long long>(presented));
+@@ -8307,6 +8363,27 @@ void Rasterizer::Ds3ViewFrameEnd(VAddr presented) {
+     if (view.on && (!ds3_upscale.read || ds3_frame % 30 == 0)) {
+         Ds3UpscaleFollow();
+     }
++    // DS3 port (0204): this frame's camera becomes the previous one; 0205: the next frame's jitter (after
++    // the choice above: a frame after a switch away from the temporal upscaler is not jittered).
++    const bool temporal_ran = std::exchange(ds3_temporal_ran, false);
++    if (ds3_temporal && view.on) {
++        ds3_temporal->EndFrame(temporal_ran, u32(view.w));
++        ds3_jitter_on = ds3_temporal->JitterOn();
++        ds3_jitter = ds3_temporal->Jitter();
++    }
++    // DS3_JITTER_LOG: the draws by kind, per frame, every 300 frames.
++    ds3_jitter_log = view.on && Ds3Temporal::JitterLog();
++    if (ds3_jitter_log && ++ds3_jitter_counts.frames >= 300) {
++        const auto& c = ds3_jitter_counts;
++        const double n = double(c.frames);
++        std::printf("Temporal jitter: per frame over %u frames (jitter %s): jittered G-buffer %.1f, blended %.1f, "
++                    "other %.1f, indirect %.1f; with the scene depth not jittered (full-screen) %.1f; "
++                    "half-size depth, not jittered %.1f\n",
++                    c.frames, ds3_jitter_on ? "on" : "off", double(c.gbuffer) / n, double(c.blended) / n,
++                    double(c.other) / n, double(c.indirect) / n, double(c.full_screen) / n,
++                    double(c.half_size) / n);
++        ds3_jitter_counts = {};
++    }
+     if (view.on && ds3_frame % 600 == 0) {
+         std::printf("View stretch: last 600 frames: %u stretches (%u by FSR 1, %u motion debug views), %u "
+                     "view draws stretched in place, %u left at the view's size, %u targets gone first\n",
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index d5e62b7..741f3a3 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -622,7 +622,23 @@ private:
+         u64 uid = 0;
+     } ds3_scene_depth{};
+     bool ds3_gbuffer_draw = false;
+-    /// Whether frames' cameras are wanted (DS3_MOTION_DEBUG, DS3_CAMERA_LOG), with the view stretch on.
++    /// DS3 port (0205): this frame's jitter of the scene draws (Ds3Temporal, decided at the flip; draw_jitter
++    /// takes it for draws with the scene depth), and whether the temporal upscaler upscaled this frame (0206).
++    bool ds3_jitter_on = false;
++    std::array<float, 2> ds3_jitter{};
++    bool ds3_temporal_ran = false;
++    /// DS3_JITTER_LOG (with the view stretch): draws by kind since the last line (Ds3NoteJitterDraw).
++    bool ds3_jitter_log = false;
++    struct Ds3JitterCounts {
++        u64 gbuffer = 0, blended = 0, other = 0, indirect = 0, full_screen = 0, half_size = 0;
++        u32 frames = 0;
++    } ds3_jitter_counts{};
++    void Ds3NoteJitterDraw(const GraphicsPipeline* pipeline, bool scene_depth, bool jittered,
++                           bool indirect);
++    /// Whether a draw's depth is the scene depth (the jitter's draws).
++    bool Ds3SceneDepth(VideoCore::ImageId depth);
++    /// Whether frames' cameras are wanted (DS3_MOTION_DEBUG, DS3_CAMERA_LOG; 0205: DS3_JITTER=1), with the
++    /// view stretch on.
+     bool Ds3CameraWanted() const;
+     /// A G-buffer draw (DrawRecord): the frame's camera from its vertex shader's buffer 2, when the shader
+     /// is one whose layout is decoded (vs 612549bc, fd44ce67) and its depth at least the view's size.

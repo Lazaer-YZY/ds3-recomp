@@ -1,0 +1,818 @@
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index 6a4fe47..898818d 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -144,6 +144,8 @@ add_host_shader(ds3_fsr1.frag ds3_rcas_st_dn_f_frag SAMPLE_RCAS=1 USE_HALF=0 RCA
+ # DS3 port (0204): the temporal upscaler's camera motion vectors (vk_ds3_temporal.cpp) and their debug view.
+ add_host_shader(ds3_motion.comp ds3_motion_comp)
+ add_host_shader(ds3_motion.comp ds3_motion_debug_comp DEBUG_VIEW=1)
++# DS3 port (0236): with the stencil, for the dynamic mask (DS3_TEMPORAL_DYNMASK=1) or its debug view.
++add_host_shader(ds3_motion.comp ds3_motion_dynmask_comp DS3_DYNMASK=1)
+ # DS3 port (0206): GSR 2's upscale pass writing an R8G8B8A8 output with the input's alpha (the view stretch).
+ add_host_shader(gsr2_upscale.comp gsr2_upscale_ds3_comp DS3_OUTPUT=1)
+ # DS3 port (0218): the same pass as a fragment shader into colour attachments (DS3_UPSCALE_FRAG=1).
+diff --git a/gpu/shadps4/video_core/host_shaders/ds3_motion.comp b/gpu/shadps4/video_core/host_shaders/ds3_motion.comp
+index b38f13c..e635b5b 100644
+--- a/gpu/shadps4/video_core/host_shaders/ds3_motion.comp
++++ b/gpu/shadps4/video_core/host_shaders/ds3_motion.comp
+@@ -19,6 +19,12 @@
+ // red over the view.
+ // DS3 port (0213): the reactive mask (ds3_reactive.comp: where blended effects changed the HDR scene colour)
+ // joins the weight, its larger value counting.
++// DS3 port (0236): DS3_DYNMASK (vk_ds3_temporal.cpp: DS3_TEMPORAL_DYNMASK=1, or DS3_MOTION_DEBUG=5): the scene depth's
++// stencil at binding 5; with flags & 8 the fourth channel is 1 + m, m = 1 where a stencil value of the 3x3 pixels
++// around has a bit of (flags >> 16) & 0xff (DS3_TEMPORAL_DYNMASK_STENCIL) set, else 0 (gsr2_convert.comp and
++// gsr2_upscale.comp DynMask: a tighter colour box there). With flags & 16 (DS3_MOTION_DEBUG=5 without a bit chosen)
++// it is 2 + the pixel's stencil value instead, for the debug view only. Without either the fourth channel is 0, as
++// without DS3_DYNMASK. DEBUG_VIEW mode 5: the mask in green over the view, or the stencil value as colours.
+ #version 450
+ #extension GL_EXT_samplerless_texture_functions : require
+ 
+@@ -46,7 +52,7 @@ void main() {
+     }
+     const vec4 current = texelFetch(color_tex, pixel, 0);
+     imageStore(keep_img, pixel, current);
+-    const vec3 vectors = texelFetch(motion_tex, pixel, 0).xyz;
++    const vec4 vectors = texelFetch(motion_tex, pixel, 0);
+     const vec2 motion = vectors.xy;
+     vec3 result;
+     if (pc.mode == 1u) {
+@@ -55,6 +61,16 @@ void main() {
+     } else if (pc.mode == 4u) {
+         // 0211: the history rejection weight in red.
+         result = mix(current.rgb, vec3(1.0, 0.0, 0.0), clamp(vectors.z, 0.0, 1.0) * 0.8);
++    } else if (pc.mode == 5u) {
++        // 0236: the dynamic mask (1 + m) in green; or (2 + the stencil value) its bits as colours: red the low
++        // three, green the next three, blue the top two (0: the view darkened).
++        if (vectors.w >= 2.0) {
++            const uint s = uint(vectors.w - 2.0 + 0.5);
++            const vec3 bits = vec3(float(s & 7u) / 7.0, float((s >> 3) & 7u) / 7.0, float(s >> 6) / 3.0);
++            result = s == 0u ? current.rgb * 0.35 : mix(current.rgb, bits, 0.8);
++        } else {
++            result = mix(current.rgb, vec3(0.0, 1.0, 0.0), clamp(vectors.w - 1.0, 0.0, 1.0) * 0.7);
++        }
+     } else {
+         // Where this pixel's surface was in the previous frame's raster (its own jitter).
+         const vec2 previous = vec2(pixel) + 0.5 - pc.jitter + motion + pc.previous_jitter;
+@@ -73,6 +89,9 @@ layout(binding = 1, rgba16f) uniform writeonly image2D motion_img; // xy: motion
+ layout(binding = 2) uniform texture2D prev_depth_tex;              // 0211: the previous frame's depth
+ layout(binding = 3, r32f) uniform writeonly image2D depth_out;     // 0211: this frame's depth, kept
+ layout(binding = 4) uniform texture2D reactive_tex;                // 0213: the reactive mask (flags & 4)
++#ifdef DS3_DYNMASK
++layout(binding = 5) uniform utexture2D stencil_tex;                // 0236: the scene depth's stencil
++#endif
+ 
+ layout(push_constant) uniform Constants {
+     vec4 reproject[4];    // rows: this frame's (ndc x, y, z, 1) -> the previous frame's clip position
+@@ -163,6 +182,23 @@ void main() {
+     if ((pc.flags & 4u) != 0u) {
+         reject = max(reject, clamp(texelFetch(reactive_tex, pixel, 0).r, 0.0, 1.0));
+     }
+-    imageStore(motion_img, pixel, vec4(motion, reject, 0.0));
++    float dynamic = 0.0;
++#ifdef DS3_DYNMASK
++    // 0236: the dynamic mask from the stencil (3x3 dilated), or the raw stencil value for the debug view.
++    if ((pc.flags & 8u) != 0u) {
++        const uint bits = (pc.flags >> 16) & 0xffu;
++        const ivec2 last = ivec2(pc.size) - 1;
++        bool hit = false;
++        for (int y = -1; y <= 1; ++y) {
++            for (int x = -1; x <= 1; ++x) {
++                hit = hit || (texelFetch(stencil_tex, clamp(pixel + ivec2(x, y), ivec2(0), last), 0).r & bits) != 0u;
++            }
++        }
++        dynamic = hit ? 2.0 : 1.0;
++    } else if ((pc.flags & 16u) != 0u) {
++        dynamic = 2.0 + float(texelFetch(stencil_tex, pixel, 0).r & 0xffu);
++    }
++#endif
++    imageStore(motion_img, pixel, vec4(motion, reject, dynamic));
+ }
+ #endif
+diff --git a/gpu/shadps4/video_core/host_shaders/gsr2_convert.comp b/gpu/shadps4/video_core/host_shaders/gsr2_convert.comp
+index 26f5f39..5122f29 100644
+--- a/gpu/shadps4/video_core/host_shaders/gsr2_convert.comp
++++ b/gpu/shadps4/video_core/host_shaders/gsr2_convert.comp
+@@ -20,6 +20,14 @@
+ // DS3 port (0211): DS3_REJECT (Dark Souls III's view stretch, vk_ds3_temporal.h): the motion image's third
+ // channel is a history rejection weight (ds3_motion.comp: the surface moved on its own), taken as the depth
+ // clip where it is larger: the upscale pass then uses the current frame alone there.
++// DS3 port (0236): the specialization constant DynMask (DS3_TEMPORAL_DYNMASK=1, with DS3_REJECT): the motion image's
++// fourth channel is 1 + m, m the mask of what moves on its own (ds3_motion.comp DS3_DYNMASK, from a stencil bit), or
++// 0 when the motion pass did not make it. Where it is made, the output's fourth channel is -m instead of ColorMax
++// (ColorMax is the input's largest channel plus the pre-exposure: at least 1; the upscale pass only compares it with
++// 4000, which this port's LDR input never reaches), so the upscale pass reads m as max(-w, 0) and the mask
++// interpolates linearly. Not the depth clip: the history stays, under a tighter colour box (gsr2_upscale.comp).
++
++layout(constant_id = 1) const uint DynMask = 0u;
+ 
+ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+ 
+@@ -85,7 +93,7 @@ void main()
+ 
+     // Render pixels, previous - current  ->  clip units (2 per render size), current - previous.
+ #ifdef DS3_REJECT
+-    const vec3 vectors = texelFetch(InputMotion, InputPos, 0).xyz;
++    const vec4 vectors = texelFetch(InputMotion, InputPos, 0);
+     vec2 motion = -vectors.xy * 2.0 * params.renderSizeRcp;
+     depthclip = max(depthclip, clamp(vectors.z, 0.0, 1.0));
+ #else
+@@ -112,5 +120,11 @@ void main()
+     imageStore(YCoCgColor, InputPos, uvec4(((x11 << 21u) | (y11 << 10u)) | z10));
+ 
+     vec4 v29 = vec4(motion, depthclip, ColorMax);
++#ifdef DS3_REJECT
++    // 0236: the dynamic mask as the negative of the fourth channel (above).
++    if (DynMask != 0u && vectors.w >= 1.0) {
++        v29.w = -min(vectors.w - 1.0, 1.0);
++    }
++#endif
+     imageStore(MotionDepthClipAlphaBuffer, InputPos, v29);
+ }
+diff --git a/gpu/shadps4/video_core/host_shaders/gsr2_upscale.comp b/gpu/shadps4/video_core/host_shaders/gsr2_upscale.comp
+index 56a31c6..0f5bd75 100644
+--- a/gpu/shadps4/video_core/host_shaders/gsr2_upscale.comp
++++ b/gpu/shadps4/video_core/host_shaders/gsr2_upscale.comp
+@@ -38,6 +38,16 @@
+ //    -0.0625..0.5625, Co and Cg from -0.3125..0.3125 (the convert pass's tonemapped LDR colour has Y <= 0.5 and
+ //    |Co|, |Cg| <= 0.25; the colour box adds 0.05), decoded after the filter (an affine map commutes with the
+ //    bilinear and Catmull-Rom weights, which are normalised). A step of 0.6 / 1023 against float16's 0.5 / 2048.
++// DS3 port (0236): the specialization constant DynMask (DS3_TEMPORAL_DYNMASK=1): a mask m in 0..1 of what moves on its
++// own (characters, enemies, their weapons; ds3_motion.comp DS3_DYNMASK from a stencil bit, 3x3 dilated), read as
++// max(-w, 0) of MotionDepthClipAlphaBuffer (gsr2_convert.comp puts -m in place of ColorMax there; ColorMax is only
++// compared with 4000 below, which the LDR input never reaches). The 0211 depth rejection catches a moving
++// character's edges and trail, not its inside, where the camera's vector lands on the same body at a similar depth;
++// and with the camera still, upstream's box is 20 standard deviations wide (scalefactor at 3x), so an attack
++// animation is hardly clamped. Where m > 0: the box as tight as with motion (boxscale at least m), no minimum lerp
++// contribution (a history outside the box is clamped), and the history's base weight times 1 - m / 2. Not the depth
++// clip, nor the reactive mask (the current frame alone: shimmer and blur). m = 0: the same arithmetic as before.
++layout(constant_id = 1) const uint DynMask = 0u;
+ 
+ #ifdef DS3_FP16
+ precision highp float; // (the defaults already; stated, as glslang asks once mediump appears)
+@@ -187,6 +197,11 @@ void main()
+ 
+     float depthfactor = mda.z;
+     float ColorMax = mda.w;
++    // DS3 port (0236): the dynamic mask (above).
++    float dynmask = 0.0;
++    if (DynMask != 0u) {
++        dynmask = clamp(-mda.w, 0.0, 1.0);
++    }
+ 
+     // DS3 port (0233): the history's fourth channel is always 0 (above): no fetch for it, Wfactor the constant 0.
+     MP vec3 HistoryColor;
+@@ -395,10 +410,16 @@ void main()
+     float baseupdate = OneMinusWfactor - OneMinusWfactor * depthfactor;
+     baseupdate = min(baseupdate, mix(baseupdate, Upsampledcw.w *10.0f, clamp(10.0f* motion_viewport_len, 0.0, 1.0)));
+     baseupdate = min(baseupdate, mix(baseupdate, Upsampledcw.w, clamp(motion_viewport_len *0.05f, 0.0, 1.0)));
++    if (DynMask != 0u && dynmask > 0.0) {
++        baseupdate *= 1.0 - 0.5 * dynmask; // 0236
++    }
+     float basealpha = baseupdate;
+ 
+     const float EPSILON = 1.192e-07f;
+     float boxscale = max(depthfactor, clamp(motion_viewport_len * 0.05f, 0.0, 1.0));
++    if (DynMask != 0u && dynmask > 0.0) {
++        boxscale = max(boxscale, dynmask); // 0236
++    }
+     float boxsize = mix(scalefactor, 1.0f, boxscale);
+     vec3 sboxvar = rectboxvar * boxsize;
+     vec3 boxmin = rectboxcenter - sboxvar;
+@@ -409,6 +430,7 @@ void main()
+     MP vec3 clampedcolor = clamp(HistoryColor, rectboxmin, rectboxmax);
+     float startLerpValue = params.MinLerpContribution; //params.MinLerpContribution; //MinLerpContribution;
+     if ((abs(mda.x) + abs(mda.y)) > 0.000001) startLerpValue = 0.0;
++    if (DynMask != 0u && dynmask > 0.0) startLerpValue = 0.0; // 0236
+ 	float lerpcontribution = (any(greaterThan(rectboxmin, HistoryColor)) || any(greaterThan(HistoryColor, rectboxmax))) ? startLerpValue : 1.0f;
+ 
+ 	HistoryColor = mix(clampedcolor, HistoryColor, clamp(lerpcontribution, 0.0, 1.0));
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
+index c899863..923fdfe 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include "video_core/host_shaders/ds3_motion_comp.h"
+ #include "video_core/host_shaders/ds3_motion_debug_comp.h"
++#include "video_core/host_shaders/ds3_motion_dynmask_comp.h"
+ #include "video_core/host_shaders/ds3_reactive_comp.h"
+ #include "video_core/renderer_vulkan/motion_history.h"
+ #include "video_core/renderer_vulkan/vk_ds3_temporal.h"
+@@ -306,7 +307,7 @@ Ds3Temporal::~Ds3Temporal() {
+ u32 Ds3Temporal::DebugMode() noexcept {
+     static const u32 mode = [] {
+         const char* env = std::getenv("DS3_MOTION_DEBUG");
+-        const u32 value = env && env[0] >= '1' && env[0] <= '4' && !env[1] ? u32(env[0] - '0') : 0u;
++        const u32 value = env && env[0] >= '1' && env[0] <= '5' && !env[1] ? u32(env[0] - '0') : 0u;
+         if (value) {
+             std::printf("Temporal motion: DS3_MOTION_DEBUG=%u: the view shows %s instead of the scene "
+                         "(scaled by FSR 1 EASU)\n",
+@@ -314,13 +315,54 @@ u32 Ds3Temporal::DebugMode() noexcept {
+                         value == 1   ? "the motion vectors (grey: none; red, green: x, y; 64 px full scale)"
+                         : value == 2 ? "the previous frame reprojected through the motion vectors"
+                         : value == 3 ? "the reprojection's error (|reprojected previous - current| x 4)"
+-                                     : "the history rejection (0211) in red");
++                        : value == 4 ? "the history rejection (0211) in red"
++                                     : "the dynamic mask (0236) in green (DS3_TEMPORAL_DYNMASK_STENCIL's bits, 3x3 "
++                                       "dilated), or without those bits the stencil's value as colours (red: bits "
++                                       "0-2, green: 3-5, blue: 6-7; darkened: 0)");
+         }
+         return value;
+     }();
+     return mode;
+ }
+ 
++bool Ds3Temporal::DynMask() noexcept {
++    // DS3 port (0236): DS3_TEMPORAL_DYNMASK=1 (vk_ds3_temporal.h).
++    static const bool on = [] {
++        const char* env = std::getenv("DS3_TEMPORAL_DYNMASK");
++        const bool value = env && env[0] == '1';
++        if (value) {
++            std::printf("Temporal dynmask: DS3_TEMPORAL_DYNMASK=1: GSR 2's colour box tight, no minimum lerp and the "
++                        "history's base weight times 1 - m/2 where the dynamic mask m is set (%s)\n",
++                        DynMaskStencil() ? "the stencil bits of DS3_TEMPORAL_DYNMASK_STENCIL"
++                                         : "no source: DS3_TEMPORAL_DYNMASK_STENCIL is 0, the mask stays empty");
++        }
++        return value;
++    }();
++    return on;
++}
++
++u32 Ds3Temporal::DynMaskStencil() noexcept {
++    static const u32 bits = [] {
++        const char* env = std::getenv("DS3_TEMPORAL_DYNMASK_STENCIL");
++        const u32 value = env && env[0] ? u32(std::strtoul(env, nullptr, 16)) & 0xffu : 0u;
++        if (value) {
++            std::printf("Temporal dynmask: DS3_TEMPORAL_DYNMASK_STENCIL=0x%02x: the mask where the scene depth's "
++                        "stencil has one of these bits at the stretch, 3x3 dilated\n",
++                        value);
++        }
++        return value;
++    }();
++    return bits;
++}
++
++bool Ds3Temporal::DynMaskLog() noexcept {
++    static const bool on = [] {
++        const char* env = std::getenv("DS3_TEMPORAL_DYNMASK_LOG");
++        return env && env[0] == '1';
++    }();
++    return on;
++}
++
+ float Ds3Temporal::ResetDistance() noexcept {
+     static const float distance = [] {
+         const char* env = std::getenv("DS3_TEMPORAL_RESET_M");
+@@ -686,6 +728,19 @@ bool Ds3Temporal::MakeMotionPipeline() {
+         std::printf("Temporal motion: the motion pass's pipeline could not be made: no temporal upscaling "
+                     "this run\n");
+     }
++    // DS3 port (0236): the variant with the stencil (binding 5) for the dynamic mask or its debug view.
++    if (!motion_failed && (DynMask() || DebugMode() == 5)) {
++        static constexpr std::array dyn_types{vk::DescriptorType::eSampledImage, vk::DescriptorType::eStorageImage,
++                                              vk::DescriptorType::eSampledImage, vk::DescriptorType::eStorageImage,
++                                              vk::DescriptorType::eSampledImage, vk::DescriptorType::eSampledImage};
++        if (MakeLayouts(device, dyn_types, sizeof(MotionPush), dynmask_set_layout, dynmask_layout)) {
++            dynmask_pipeline =
++                MakeCompute(device, DS3_MOTION_DYNMASK_COMP, *dynmask_layout, "ds3_motion.comp [DS3_DYNMASK]");
++        }
++        std::printf("Temporal dynmask: %s\n",
++                    dynmask_pipeline ? "the motion pass reads the scene depth's stencil (ds3_motion.comp DS3_DYNMASK)"
++                                     : "the motion pass with the stencil could not be made: no dynamic mask");
++    }
+     return !motion_failed;
+ }
+ 
+@@ -722,7 +777,8 @@ bool Ds3Temporal::Gsr2Ready() {
+     }
+     // 0218: DS3_UPSCALE_FRAG=1 (the default of run-bionic.sh since 0217): its upscale pass as a fragment shader too.
+     const char* frag_env = std::getenv("DS3_UPSCALE_FRAG");
+-    gsr2 = std::make_unique<GsrUpscaler>(instance, scheduler, true, frag_env && frag_env[0] == '1');
++    // 0236: DS3_TEMPORAL_DYNMASK=1: its passes take the dynamic mask (gsr2_upscale.comp DynMask).
++    gsr2 = std::make_unique<GsrUpscaler>(instance, scheduler, true, frag_env && frag_env[0] == '1', DynMask());
+     if (!gsr2->Ready()) {
+         gsr2_failed = true;
+         std::printf("View upscale: GSR 2's pipelines could not be made: FSR 1 instead this session\n");
+@@ -838,7 +894,7 @@ bool Ds3Temporal::MakeDebugPipeline() {
+ }
+ 
+ bool Ds3Temporal::RecordMotion(const Reprojection& r, vk::ImageView depth, u32 w, u32 h,
+-                               std::array<float, 2> jitter) {
++                               std::array<float, 2> jitter, vk::ImageView stencil) {
+     if (!MakeMotionPipeline() || !depth) {
+         return false;
+     }
+@@ -870,6 +926,21 @@ bool Ds3Temporal::RecordMotion(const Reprojection& r, vk::ImageView depth, u32 w
+                     "says they moved on their own%s\n",
+                     w, h, tolerance > 0.0f ? "" : " (off: DS3_TEMPORAL_REJECT=0)");
+     }
++    // DS3 port (0236): the dynamic mask from the stencil (flags 8, the bits in 16..23), or the stencil's values for
++    // DS3_MOTION_DEBUG=5 without bits chosen (flags 16; no GSR 2 runs in a debug view); the pipeline with binding 5.
++    const u32 bits = DynMaskStencil();
++    const bool debug5 = DebugMode() == 5;
++    const bool dynamic = dynmask_pipeline && stencil && ((DynMask() && bits) || debug5);
++    const u32 dynamic_flags = !dynamic ? 0u : bits ? 8u | (bits << 16) : 16u;
++    if (!dynmask_said && (DynMask() || debug5)) {
++        dynmask_said = true;
++        std::printf("Temporal dynmask: %s\n",
++                    dynamic   ? (bits ? "the motion pass marks the stencil's bits (3x3 dilated) in the motion image"
++                                      : "the motion pass passes the stencil's values to the debug view")
++                    : !stencil ? "the scene depth has no stencil (or no view of it): no dynamic mask"
++                    : !dynmask_pipeline ? "no pipeline for it: no dynamic mask"
++                                        : "no stencil bits chosen (DS3_TEMPORAL_DYNMASK_STENCIL): no dynamic mask");
++    }
+     const MotionPush push{
+         .reproject = r.matrix,
+         .viewport = r.viewport,
+@@ -878,12 +949,13 @@ bool Ds3Temporal::RecordMotion(const Reprojection& r, vk::ImageView depth, u32 w
+         .previous_jitter = previous_jitter,
+         .prev_linear = r.prev_linear,
+         .size = {w, h},
+-        .flags = (r.previous ? 1u : 0u) | (rejection ? 2u : 0u) | (reactive ? 4u : 0u),
++        .flags = (r.previous ? 1u : 0u) | (rejection ? 2u : 0u) | (reactive ? 4u : 0u) | dynamic_flags,
+         .tolerance = tolerance,
+     };
+     // 0213: this frame's reactive mask (General after its pass), else any General image (not read).
+     const vk::ImageView reactive_view = reactive ? *mask_view : *depth_keep_view[read];
+-    scheduler.Record([pipeline = *motion_pipeline, layout = *motion_layout,
++    scheduler.Record([pipeline = dynamic ? *dynmask_pipeline : *motion_pipeline,
++                      layout = dynamic ? *dynmask_layout : *motion_layout, stencil = dynamic ? stencil : vk::ImageView{},
+                       image = static_cast<vk::Image>(motion_image), view = *motion_view, depth,
+                       keep = static_cast<vk::Image>(depth_keep[write]), keep_view = *depth_keep_view[write],
+                       kept = static_cast<vk::Image>(depth_keep[read]), kept_view = *depth_keep_view[read],
+@@ -921,23 +993,25 @@ bool Ds3Temporal::RecordMotion(const Reprojection& r, vk::ImageView depth, u32 w
+         }};
+         cmd.pipelineBarrier2({.imageMemoryBarrierCount = u32(before.size()),
+                               .pImageMemoryBarriers = before.data()});
+-        const vk::DescriptorImageInfo infos[5] = {
++        const vk::DescriptorImageInfo infos[6] = {
+             {.imageView = depth, .imageLayout = vk::ImageLayout::eGeneral},
+             {.imageView = view, .imageLayout = vk::ImageLayout::eGeneral},
+             {.imageView = kept_view, .imageLayout = vk::ImageLayout::eGeneral},
+             {.imageView = keep_view, .imageLayout = vk::ImageLayout::eGeneral},
+             {.imageView = reactive_view, .imageLayout = vk::ImageLayout::eGeneral},
++            {.imageView = stencil, .imageLayout = vk::ImageLayout::eGeneral}, // 0236: DS3_DYNMASK only
+         };
+-        std::array<vk::WriteDescriptorSet, 5> writes{};
+-        for (u32 i = 0; i < 5; ++i) {
++        std::array<vk::WriteDescriptorSet, 6> writes{};
++        for (u32 i = 0; i < 6; ++i) {
+             writes[i] = {.dstBinding = i,
+                          .descriptorCount = 1,
+-                         .descriptorType = i % 2 == 0 ? vk::DescriptorType::eSampledImage
+-                                                      : vk::DescriptorType::eStorageImage,
++                         .descriptorType = i % 2 == 0 || i == 5 ? vk::DescriptorType::eSampledImage
++                                                                : vk::DescriptorType::eStorageImage,
+                          .pImageInfo = &infos[i]};
+         }
+         cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+-        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
++        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0,
++                                 vk::ArrayProxy<const vk::WriteDescriptorSet>(stencil ? 6u : 5u, writes.data()));
+         cmd.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+         cmd.dispatch((w + 7) / 8, (h + 7) / 8, 1);
+         const vk::ImageMemoryBarrier2 after{
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
+index 3948c7b..63b583a 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
+@@ -89,6 +89,18 @@
+ // history's layouts are tracked, so either may follow the other). GPU profile labels "view upscale (GSR 2 + RCAS,
+ // fragment)" and "view upscale (GSR 2, fragment)"; the start line "Upscaler: GSR 2's upscale pass as a fragment
+ // shader through a render pass ...".
++// DS3 port (0236): the dynamic mask, against the ghosting and smudging of moving characters, enemies and weapons
++// (all opt-in, read once). The 0211 rejection catches a moving body's edges and trail; inside it the camera's vector
++// lands on the same body at a similar depth, and with the camera still upstream's colour box is 20 standard
++// deviations wide (GSR 2's scalefactor at 3x), so an attack animation is hardly clamped. DS3_TEMPORAL_DYNMASK=1:
++// GSR 2's passes take a mask m (gsr2_upscale.comp DynMask): the tight box (as with motion), no minimum lerp, the
++// history's base weight times 1 - m/2 there; the history is kept, not rejected. Its source: the scene depth's stencil
++// at the stretch, where it has a bit of DS3_TEMPORAL_DYNMASK_STENCIL (hex, 0: none), 3x3 dilated (the motion pass,
++// ds3_motion.comp DS3_DYNMASK, in the motion image's fourth channel). Which bit marks characters, if any, is not
++// known yet: DS3_TEMPORAL_DYNMASK_LOG=1 logs the stencil states of the G-buffer draws (and of later draws that test,
++// write or clear stencil) every 600 frames, with the vertex shaders and the bits each known class sets (the
++// rasterizer's Ds3StencilLog). DS3_MOTION_DEBUG=5 shows the mask in green, or without bits chosen the stencil's
++// values as colours. Lines "Temporal dynmask: ...", "Temporal dynmask log: ...".
+ 
+ #pragma once
+ 
+@@ -123,8 +135,19 @@ public:
+     Ds3Temporal(const Ds3Temporal&) = delete;
+     Ds3Temporal& operator=(const Ds3Temporal&) = delete;
+ 
+-    /// DS3_MOTION_DEBUG: 0 off, 1 the vectors, 2 the previous frame reprojected, 3 the error.
++    /// DS3_MOTION_DEBUG: 0 off, 1 the vectors, 2 the previous frame reprojected, 3 the error. (0211: 4 the history
++    /// rejection; 0236: 5 the dynamic mask in green, or without DS3_TEMPORAL_DYNMASK_STENCIL the stencil's values as
++    /// colours.)
+     [[nodiscard]] static u32 DebugMode() noexcept;
++
++    /// DS3 port (0236): the dynamic mask (read once). DS3_TEMPORAL_DYNMASK=1: GSR 2's colour box is tightened where
++    /// the mask is set (gsr2_upscale.comp DynMask); DS3_TEMPORAL_DYNMASK_STENCIL=<hex bits> (0: none): the mask is
++    /// where the scene depth's stencil, at the stretch, has one of those bits (3x3 dilated; the motion pass,
++    /// ds3_motion.comp DS3_DYNMASK); DS3_TEMPORAL_DYNMASK_LOG=1: the stencil states of the draws, every 600 frames
++    /// (the rasterizer), to find which bit marks characters.
++    [[nodiscard]] static bool DynMask() noexcept;
++    [[nodiscard]] static u32 DynMaskStencil() noexcept;
++    [[nodiscard]] static bool DynMaskLog() noexcept;
+     /// DS3_CAMERA_LOG=1.
+     [[nodiscard]] static bool CameraLog() noexcept;
+ 
+@@ -210,8 +233,10 @@ public:
+     /// Records the motion pass (Scheduler::Record) from `depth` (depth aspect, General, written before) into
+     /// the motion image (w x h RG16F, General afterwards, ready for compute reads). `jitter`: the viewport shift
+     /// this frame's scene was drawn with. False when its pipeline could not be made.
++    /// 0236: `stencil`, a stencil-aspect view of the same image (General), or null: with DynMask() and
++    /// DynMaskStencil(), or DS3_MOTION_DEBUG=5, the motion image's fourth channel holds the dynamic mask (else 0).
+     bool RecordMotion(const Reprojection& reprojection, vk::ImageView depth, u32 w, u32 h,
+-                      std::array<float, 2> jitter);
++                      std::array<float, 2> jitter, vk::ImageView stencil = {});
+     [[nodiscard]] vk::ImageView MotionView() const noexcept {
+         return *motion_view;
+     }
+@@ -268,6 +293,12 @@ private:
+     vk::UniquePipelineLayout motion_layout, debug_layout;
+     vk::UniquePipeline motion_pipeline, debug_pipeline;
+     bool motion_failed = false, debug_failed = false;
++    /// 0236: the motion pass with the stencil (ds3_motion.comp DS3_DYNMASK; binding 5), made when the mask or its
++    /// debug view is asked for; null when refused (said: no mask).
++    vk::UniqueDescriptorSetLayout dynmask_set_layout;
++    vk::UniquePipelineLayout dynmask_layout;
++    vk::UniquePipeline dynmask_pipeline;
++    bool dynmask_said = false;
+ 
+     VideoCore::UniqueImage motion_image;
+     vk::UniqueImageView motion_view;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp
+index 0fe21a1..14e5f4c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.cpp
+@@ -141,9 +141,17 @@ struct GsrUpscaler::Impl {
+     u32 samples = 0;
+     std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
+ 
+-    Impl(const Instance& instance_, Scheduler& scheduler_, bool ds3_output_, bool fragment_)
++    /// DS3 port (0236): DS3_TEMPORAL_DYNMASK=1: the DS3 convert and upscale passes made with their specialization
++    /// constant DynMask (1) 1: the motion image's fourth channel carries the dynamic mask (gsr2_upscale.comp).
++    const bool dynamic_mask;
++    const u32 dynamic_mask_value = 1;
++    const vk::SpecializationMapEntry dynamic_mask_entry{1, 0, sizeof(u32)};
++    const vk::SpecializationInfo dynamic_mask_info{1, &dynamic_mask_entry, sizeof(u32), &dynamic_mask_value};
++
++    Impl(const Instance& instance_, Scheduler& scheduler_, bool ds3_output_, bool fragment_, bool dynamic_mask_)
+         : instance{instance_}, scheduler{scheduler_}, device{instance_.GetDevice()},
+-          ds3_output{ds3_output_}, want_fragment{ds3_output_ && fragment_} {}
++          ds3_output{ds3_output_}, want_fragment{ds3_output_ && fragment_},
++          dynamic_mask{ds3_output_ && dynamic_mask_} {}
+ 
+     ~Impl() {
+         if (mdc_image || history_image[0]) {
+@@ -221,11 +229,13 @@ struct GsrUpscaler::Impl {
+             if (module.result != vk::Result::eSuccess) {
+                 return vk::UniquePipeline{};
+             }
++            // (0236: DynMask with DS3_TEMPORAL_DYNMASK=1.)
+             auto pipeline = device.createComputePipelineUnique(
+                 {}, vk::ComputePipelineCreateInfo{
+                         .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
+                                   .module = *module.value,
+-                                  .pName = "main"},
++                                  .pName = "main",
++                                  .pSpecializationInfo = dynamic_mask ? &dynamic_mask_info : nullptr},
+                         .layout = layout,
+                     });
+             if (pipeline.result != vk::Result::eSuccess) {
+@@ -323,9 +333,12 @@ struct GsrUpscaler::Impl {
+                                                                  vk::FormatFeatureFlagBits2::eColorAttachment |
+                                                                      vk::FormatFeatureFlagBits2::eSampledImage |
+                                                                      vk::FormatFeatureFlagBits2::eSampledImageFilterLinear);
+-        const u32 unorm_value = history_unorm ? 1u : 0u;
+-        const vk::SpecializationMapEntry unorm_entry{0, 0, sizeof(u32)};
+-        const vk::SpecializationInfo unorm_info{1, &unorm_entry, sizeof(u32), &unorm_value};
++        // (0236: and DynMask, constant 1, with DS3_TEMPORAL_DYNMASK=1.)
++        const std::array<u32, 2> spec_values{history_unorm ? 1u : 0u, dynamic_mask ? 1u : 0u};
++        const std::array<vk::SpecializationMapEntry, 2> spec_entries{{{0, 0, sizeof(u32)},
++                                                                       {1, sizeof(u32), sizeof(u32)}}};
++        const vk::SpecializationInfo unorm_info{u32(spec_entries.size()), spec_entries.data(),
++                                                sizeof(spec_values), spec_values.data()};
+         auto vertex = device.createShaderModuleUnique({
+             .codeSize = vertex_code.size_bytes(),
+             .pCode = vertex_code.data(),
+@@ -344,7 +357,8 @@ struct GsrUpscaler::Impl {
+             vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eFragment,
+                                               .module = *fragment.value,
+                                               .pName = "main",
+-                                              .pSpecializationInfo = history_unorm ? &unorm_info : nullptr},
++                                              .pSpecializationInfo =
++                                                  history_unorm || dynamic_mask ? &unorm_info : nullptr},
+         };
+         const std::array formats{vk::Format::eR8G8B8A8Unorm, history_unorm ? vk::Format::eA2B10G10R10UnormPack32
+                                                                            : vk::Format::eR16G16B16A16Sfloat};
+@@ -828,8 +842,9 @@ struct GsrUpscaler::Impl {
+     }
+ };
+ 
+-GsrUpscaler::GsrUpscaler(const Instance& instance, Scheduler& scheduler, bool ds3_output, bool fragment)
+-    : impl{std::make_unique<Impl>(instance, scheduler, ds3_output, fragment)} {}
++GsrUpscaler::GsrUpscaler(const Instance& instance, Scheduler& scheduler, bool ds3_output, bool fragment,
++                         bool dynamic_mask)
++    : impl{std::make_unique<Impl>(instance, scheduler, ds3_output, fragment, dynamic_mask)} {}
+ 
+ GsrUpscaler::~GsrUpscaler() = default;
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.h b/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.h
+index ff42790..6b9d2a3 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gsr2.h
+@@ -32,7 +32,10 @@ public:
+     /// then on Adreno 6xx too) until a frame takes the compute pass (made again with it, the history starting over).
+     /// Opt-in, the fragment pass only: DS3_GSR2_FP16=1 (gsr2_upscale.comp DS3_FP16) and DS3_GSR2_HISTORY_FMT=a2b10g10r10
+     /// (an A2B10G10R10 history, its shader's HistoryUnorm; after a compute frame RGBA16F and the fragment pass ends).
+-    GsrUpscaler(const Instance& instance, Scheduler& scheduler, bool ds3_output = false, bool fragment = false);
++    /// DS3 port (0236): `dynamic_mask` (with `ds3_output`; DS3_TEMPORAL_DYNMASK=1): the convert and upscale passes
++    /// take the motion image's fourth channel as a mask of what moves on its own (gsr2_upscale.comp DynMask).
++    GsrUpscaler(const Instance& instance, Scheduler& scheduler, bool ds3_output = false, bool fragment = false,
++                bool dynamic_mask = false);
+     ~GsrUpscaler();
+ 
+     struct Frame {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 9016a01..6162fcb 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1345,6 +1345,233 @@ VideoCore::ImageId Rasterizer::FindTargetMemoized(VideoCore::TextureCache::Image
+     return image_id;
+ }
+ 
++namespace {
++/// DS3 port (0236): DS3_TEMPORAL_DYNMASK_LOG=1: the stencil states of the draws, to find which stencil bit (if any)
++/// marks characters, enemies and their weapons for the dynamic mask (vk_ds3_temporal.h). Every draw of a G-buffer
++/// pass (5 or more colour targets and a depth), and every other draw that tests, writes or clears stencil, by state:
++/// the pass (targets), the frame's phase (before any G-buffer draw, in one, after one), test enable, compare
++/// function, references, ops, write and compare masks, a clear. Every 600 frames one line per state with its draws a
++/// frame and the vertex shaders it was drawn with (the known ones named: vs 612549bc map pieces, fd44ce67 instanced
++/// objects, 77b72e89 skinned, and ps 9ff7883f the player character's; 6 targets: the character pass), then the bits
++/// each class of G-buffer draw sets, and the bits written, tested and cleared after the G-buffer (which would change
++/// the stencil before the stretch reads it). Render thread only.
++class Ds3StencilLog {
++public:
++    void Note(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline, u32 targets, bool depth) {
++        const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
++        if (!started) {
++            started = true;
++            window_start = frame;
++            std::printf("Temporal dynmask log: DS3_TEMPORAL_DYNMASK_LOG=1: the draws' stencil states every 600 "
++                        "frames (G-buffer draws, and the others that test, write or clear stencil)\n");
++        }
++        if (frame != current_frame) {
++            if (frame - window_start >= 600) {
++                Print(frame);
++                window_start = frame;
++            }
++            current_frame = frame;
++            gbuffer_seen = false;
++            ++frames;
++        }
++        const bool gbuffer = targets >= 5 && depth;
++        const bool stencil = regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid();
++        const bool clear = regs.depth_render_control.stencil_clear_enable && regs.depth_buffer.StencilValid();
++        if (!gbuffer && !stencil && !clear) {
++            return;
++        }
++        const auto& sc = regs.stencil_control;
++        const auto& front = regs.stencil_ref_front;
++        const auto& back = regs.stencil_ref_back;
++        const bool back_differs =
++            regs.depth_control.backface_enable &&
++            (regs.depth_control.stencil_bf_func != regs.depth_control.stencil_ref_func ||
++             sc.stencil_fail_back != sc.stencil_fail_front || sc.stencil_zpass_back != sc.stencil_zpass_front ||
++             sc.stencil_zfail_back != sc.stencil_zfail_front ||
++             std::memcmp(&front, &back, sizeof(front)) != 0);
++        const u32 phase = gbuffer ? 1u : gbuffer_seen ? 2u : 0u;
++        if (gbuffer) {
++            gbuffer_seen = true;
++        }
++        u64 key = u64(std::min<u32>(targets, 15)) | u64(depth) << 4 | u64(stencil) << 5 | u64(clear) << 6 |
++                  u64(phase) << 7 | u64(back_differs) << 9;
++        if (stencil) {
++            key |= u64(u32(regs.depth_control.stencil_ref_func) & 7) << 10 |
++                   u64(u32(sc.stencil_fail_front) & 15) << 13 | u64(u32(sc.stencil_zpass_front) & 15) << 17 |
++                   u64(u32(sc.stencil_zfail_front) & 15) << 21 | u64(front.stencil_test_val) << 25 |
++                   u64(front.stencil_op_val) << 33 | u64(front.stencil_write_mask) << 41 |
++                   u64(front.stencil_mask) << 49;
++        }
++        auto& e = states[{key, clear ? 0x100u | (regs.stencil_clear & 0xffu) : 0u}];
++        ++e.draws;
++        const u64 vs = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash;
++        const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++        const bool player = ps && ps->pgm_hash == 0x9ff7883full;
++        e.player += player;
++        bool found = false;
++        for (auto& [hash, count] : e.shaders) {
++            if (hash == vs || count == 0) {
++                hash = vs;
++                ++count;
++                found = true;
++                break;
++            }
++        }
++        e.other_shaders += !found;
++        if (gbuffer && stencil) {
++            // The bits a G-buffer draw's class sets: a replace writes its reference under the write mask; the
++            // others (ones, invert, the arithmetic and logic ops) may write any bit of the mask.
++            const auto set_bits = [&](AmdGpu::StencilFunc op) -> u32 {
++                switch (op) {
++                case AmdGpu::StencilFunc::Keep:
++                case AmdGpu::StencilFunc::Zero:
++                    return 0;
++                case AmdGpu::StencilFunc::ReplaceTest:
++                    return front.stencil_test_val & front.stencil_write_mask;
++                case AmdGpu::StencilFunc::ReplaceOp:
++                    return front.stencil_op_val & front.stencil_write_mask;
++                default:
++                    return front.stencil_write_mask;
++                }
++            };
++            const u32 bits = set_bits(sc.stencil_zpass_front);
++            const u32 cls = player ? 0u : vs == 0x77b72e89ull ? 1u : targets == 6 ? 2u : vs == 0x612549bcull ? 3u
++                            : vs == 0xfd44ce67ull ? 4u : 5u;
++            class_bits[cls] |= bits;
++            class_draws[cls] += 1;
++        } else if (gbuffer) {
++            const u32 cls = player ? 0u : vs == 0x77b72e89ull ? 1u : targets == 6 ? 2u : vs == 0x612549bcull ? 3u
++                            : vs == 0xfd44ce67ull ? 4u : 5u;
++            class_draws[cls] += 1;
++            class_no_stencil[cls] += 1;
++        }
++        if (phase == 2 && stencil) {
++            const bool writes = sc.stencil_fail_front != AmdGpu::StencilFunc::Keep ||
++                                sc.stencil_zpass_front != AmdGpu::StencilFunc::Keep ||
++                                sc.stencil_zfail_front != AmdGpu::StencilFunc::Keep;
++            after_written |= writes ? front.stencil_write_mask : 0u;
++            const auto func = regs.depth_control.stencil_ref_func;
++            after_tested |= func != AmdGpu::CompareFunc::Always && func != AmdGpu::CompareFunc::Never
++                                ? front.stencil_mask
++                                : 0u;
++        }
++        if (phase == 2 && clear) {
++            ++after_clears;
++        }
++    }
++
++private:
++    struct Entry {
++        u64 draws = 0, player = 0, other_shaders = 0;
++        std::array<std::pair<u64, u64>, 8> shaders{};
++    };
++
++    static const char* Func(u32 f) {
++        static constexpr const char* names[] = {"never", "less", "equal", "lequal",
++                                                "greater", "notequal", "gequal", "always"};
++        return names[f & 7];
++    }
++    static const char* Op(u32 o) {
++        static constexpr const char* names[] = {"keep",      "zero",   "ones", "repl-test", "repl-op", "add-clamp",
++                                                "sub-clamp", "invert", "add-wrap", "sub-wrap", "and", "or",
++                                                "xor",       "nand",   "nor",  "xnor"};
++        return names[o & 15];
++    }
++    static const char* Known(u64 vs) {
++        return vs == 0x612549bcull   ? " (map pieces)"
++               : vs == 0xfd44ce67ull ? " (instanced objects)"
++               : vs == 0x77b72e89ull ? " (skinned)"
++                                     : "";
++    }
++
++    void Print(u32 frame) {
++        const double n = frames ? double(frames) : 1.0;
++        std::printf("Temporal dynmask log: frames %u..%u: %zu stencil states\n", window_start, frame,
++                    states.size());
++        std::vector<std::pair<std::pair<u64, u32>, const Entry*>> order;
++        for (const auto& [k, e] : states) {
++            order.emplace_back(k, &e);
++        }
++        std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) {
++            const u64 pa = a.first.first >> 7 & 3, pb = b.first.first >> 7 & 3;
++            return pa != pb ? pa < pb : a.second->draws > b.second->draws;
++        });
++        u32 lines = 0;
++        for (const auto& [k, e] : order) {
++            if (++lines > 48) {
++                std::printf("  ... %zu more states\n", order.size() - 48);
++                break;
++            }
++            const u64 key = k.first;
++            static constexpr const char* phases[] = {"before the G-buffer", "G-buffer", "after the G-buffer", "?"};
++            const u32 targets = u32(key & 15), phase = u32(key >> 7 & 3);
++            char state[160];
++            if (key >> 5 & 1) {
++                std::snprintf(state, sizeof(state),
++                              "stencil %s ref 0x%02x op 0x%02x fail/zpass/zfail %s/%s/%s write 0x%02x compare "
++                              "0x%02x%s",
++                              Func(u32(key >> 10)), u32(key >> 25 & 0xff), u32(key >> 33 & 0xff), Op(u32(key >> 13)),
++                              Op(u32(key >> 17)), Op(u32(key >> 21)), u32(key >> 41 & 0xff), u32(key >> 49 & 0xff),
++                              key >> 9 & 1 ? ", back face differs" : "");
++            } else {
++                std::snprintf(state, sizeof(state), "stencil off");
++            }
++            char shaders[400];
++            int at = 0;
++            for (const auto& [hash, count] : e->shaders) {
++                if (count && at < int(sizeof(shaders)) - 64) {
++                    at += std::snprintf(shaders + at, sizeof(shaders) - size_t(at), "%s%08llx%s %.1f", at ? ", " : "",
++                                        static_cast<unsigned long long>(hash), Known(hash), double(count) / n);
++                }
++            }
++            char clear[32] = "";
++            if (k.second & 0x100u) {
++                std::snprintf(clear, sizeof(clear), ", clears to 0x%02x", k.second & 0xffu);
++            }
++            char player[64] = "";
++            if (e->player) {
++                std::snprintf(player, sizeof(player), "; ps 9ff7883f (the player character) %.1f",
++                              double(e->player) / n);
++            }
++            std::printf("  %s, %u target%s%s%s: %s%s: %.1f draws a frame; vs %s%s%s\n", phases[phase], targets,
++                        targets == 1 ? "" : "s", targets == 6 && phase == 1 ? " (the character pass)" : "",
++                        key >> 4 & 1 ? "" : ", no depth", state, clear, double(e->draws) / n, shaders,
++                        e->other_shaders ? ", others" : "", player);
++        }
++        static constexpr const char* classes[] = {"player character (ps 9ff7883f)", "skinned (vs 77b72e89)",
++                                                  "character pass (6 targets)", "map pieces (vs 612549bc)",
++                                                  "instanced objects (vs fd44ce67)", "other vertex shaders"};
++        std::printf("Temporal dynmask log: stencil bits set by G-buffer draws:");
++        for (u32 c = 0; c < 6; ++c) {
++            std::printf(" %s 0x%02x (%.1f draws a frame, %.1f without stencil)%s", classes[c], class_bits[c],
++                        double(class_draws[c]) / n, double(class_no_stencil[c]) / n, c < 5 ? ";" : "\n");
++        }
++        std::printf("Temporal dynmask log: after the G-buffer: bits written 0x%02x, bits tested 0x%02x, %.1f stencil "
++                    "clears a frame (a bit written or cleared there changes the stencil before the stretch reads "
++                    "it)\n",
++                    after_written, after_tested, double(after_clears) / n);
++        // The next window (the frame in progress keeps its phase).
++        states.clear();
++        class_bits = {};
++        class_draws = {};
++        class_no_stencil = {};
++        after_written = after_tested = 0;
++        after_clears = 0;
++        frames = 0;
++    }
++
++    bool started = false;
++    u32 window_start = 0, current_frame = ~0u, frames = 0;
++    bool gbuffer_seen = false;
++    std::map<std::pair<u64, u32>, Entry> states; ///< (the state, 0x100 | a clear's value)
++    std::array<u32, 6> class_bits{};
++    std::array<u64, 6> class_draws{}, class_no_stencil{};
++    u32 after_written = 0, after_tested = 0;
++    u64 after_clears = 0;
++};
++Ds3StencilLog ds3_stencil_log;
++} // namespace
++
+ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
+     BB_SECTION(PrepareRenderState);
+     // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
+@@ -1401,6 +1628,10 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
+     }
+     // DS3 port (0204): a G-buffer draw may give the frame's camera (Ds3NoteCamera, in DrawRecord).
+     ds3_gbuffer_draw = std::popcount(key.mrt_mask) >= 5 && db_desc.first && Ds3CameraWanted();
++    // DS3 port (0236): DS3_TEMPORAL_DYNMASK_LOG=1: the draws' stencil states (Ds3StencilLog).
++    if (Ds3Temporal::DynMaskLog()) {
++        ds3_stencil_log.Note(regs, pipeline, u32(std::popcount(key.mrt_mask)), bool(db_desc.first));
++    }
+     if (upscaler->Enabled() && cb_descs[0].first) {
+         upscaler->OnColorTarget(cb_descs[0].first);
+     }
+@@ -8070,6 +8301,9 @@ bool DisplaySize(const VideoCore::Image& image) {
+ struct Rasterizer::Ds3MotionInputs {
+     VideoCore::Image* depth = nullptr;
+     vk::ImageView depth_view{};
++    /// DS3 port (0236): a stencil-aspect view of the scene depth (D32S8), for the dynamic mask or its debug view
++    /// (DS3_TEMPORAL_DYNMASK=1, DS3_MOTION_DEBUG=5), else null.
++    vk::ImageView stencil_view{};
+     Ds3Temporal::Reprojection reprojection{};
+ };
+ 
+@@ -8803,7 +9037,8 @@ void Rasterizer::Ds3StretchView(const char* why) {
+                         vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
+         runtime.FlushBarriers();
+         // (0205: the jitter this frame's scene was drawn with, taken out of the vectors.)
+-        ds3_temporal->RecordMotion(motion.reprojection, motion.depth_view, w, h, ds3_temporal->Jitter());
++        ds3_temporal->RecordMotion(motion.reprojection, motion.depth_view, w, h, ds3_temporal->Jitter(),
++                                   motion.stencil_view); // (0236: the dynamic mask's stencil, or null)
+     }
+     vk::ImageView debug_view{};
+     if (debug) {
+@@ -10090,6 +10325,11 @@ const char* Rasterizer::Ds3PrepareMotion(u32 w, u32 h, Ds3MotionInputs& out, boo
+     if (!out.depth_view) {
+         return "no view of the scene depth could be made";
+     }
++    // DS3 port (0236): its stencil for the dynamic mask (null without one: no mask).
++    if (format == vk::Format::eD32SfloatS8Uint && (Ds3Temporal::DynMask() || Ds3Temporal::DebugMode() == 5)) {
++        out.stencil_view = ds3_temporal->CachedView(depth->GetImage(), depth->image_uid, format,
++                                                    vk::ImageAspectFlagBits::eStencil);
++    }
+     out.depth = depth;
+     return nullptr;
+ }

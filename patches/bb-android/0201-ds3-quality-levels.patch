@@ -1,0 +1,538 @@
+diff --git a/src/probe.c b/src/probe.c
+index 96a2e0b..24a6ba0 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -1140,6 +1140,269 @@ static void ds3_motion_blur(uint64_t image_size) {
+                           want, want ? "on" : "off");
+     else puts("Motion blur: as the game has it; the CTRL menu can change it while the game runs");
+ }
++/* DS3 port (0201): the game's own graphics quality levels, DS3_Q_<SETTING>=0..4 (Disable, Low, Middle, High, Ultra;
++ * unset: the PS4's level). The PS4 executable keeps the PC version's quality system whole (docs/design/
++ * ds3_quality_controls.md in the DS3 repo): in the renderer singleton R (+0x4c791a0, vtable +0x492ddc0, as 0197),
++ * twelve requested levels (ints at R+0x5320, in the order of ds3_q_settings), the levels applied (R+0x52f0), a
++ * table of one row per level for each setting (R+0x5358 -> 0x24c bytes, built at +0x1635ea0) and the current
++ * settings the passes read every frame (R+0x5360 -> 0x78 bytes). The PS4 sets High (3) everywhere and Middle (2)
++ * for the texture filter, at init (+0x226d087, from +0x4090ea0 and +0x4071880) and never again. A frame step
++ * (+0x22c9ae0) compares requested and applied levels (+0x22c9b36) and, on a difference, copies each level's row
++ * into the current settings and the requested levels into the applied ones: the PC's options path, and the
++ * debug menu's ("Graphics Config", +0x2274750). So a level is changed with one aligned 4-byte store to R+0x5320+4k
++ * and the game applies it on its own render thread the next frame (samplers are rebuilt only when their
++ * descriptors change, +0x22c9ea7: a texture filter change). A thread looks every second. Every pointer is read
++ * without faulting; nothing is written unless R has its vtable (checked again just before each store), every level
++ * is 0..4, the table's High rows for depth of field and shadows are the known ones, and the current settings equal
++ * the table's row at each settled level (another build of the game, or something else writing them: nothing
++ * written). "Quality:" lines say what was written and the level the game applied 50 ms (one frame or more) later.
++ * DS3_DOF_BYTE=0 is the fallback for depth of field if its level change (which re-initializes the game's post
++ * effects, as on PC) misbehaves: it writes only the enabled byte of the current settings (+0x10, read every frame
++ * at +0x2373bb9: the blur levels become 0) and keeps it 0. The CTRL menu changes all of them while the game runs
++ * (DS3_CTRL_LIVE; a missing name puts the game's own level back). */
++#define DS3_Q_REQUESTED 0x5320u
++#define DS3_Q_APPLIED 0x52f0u
++#define DS3_Q_TABLE 0x5358u
++#define DS3_Q_CURRENT 0x5360u
++#define DS3_Q_TABLE_SIZE 0x24cu
++#define DS3_Q_CURRENT_SIZE 0x78u
++#define DS3_Q_COUNT 12
++typedef struct {
++    const char *env;
++    const char *name;
++    uint16_t row;    /* its first row in the table */
++    uint8_t size;    /* a row's size */
++    uint8_t current; /* its place in the current settings */
++} Ds3QSetting;
++static const Ds3QSetting ds3_q_settings[DS3_Q_COUNT] = {
++    {"DS3_Q_TEXFILTER", "texture filter", 0x000, 8, 0x00},
++    {"DS3_Q_AA", "antialiasing", 0x028, 1, 0x08},
++    {"DS3_Q_SSAO", "ambient occlusion", 0x02d, 7, 0x09},
++    {"DS3_Q_DOF", "depth of field", 0x050, 16, 0x10},
++    {"DS3_Q_MOTIONBLUR", "motion blur", 0x0a0, 8, 0x20},
++    {"DS3_Q_SHADOW", "shadows", 0x0c8, 24, 0x28},
++    {"DS3_Q_LIGHTING", "lighting", 0x140, 8, 0x40},
++    {"DS3_Q_EFFECT", "effects", 0x168, 32, 0x48},
++    {"DS3_Q_DECAL", "decals", 0x208, 1, 0x68},
++    {"DS3_Q_REFLECTION", "reflections", 0x210, 8, 0x6c},
++    {"DS3_Q_WATER", "water", 0x238, 1, 0x74},
++    {"DS3_Q_SHADER", "shader", 0x23d, 3, 0x75},
++};
++#define DS3_Q_DOF_INDEX 3
++static const char *const ds3_q_level_names[5] = {"Disable", "Low", "Middle", "High", "Ultra"};
++static int ds3_q_want[DS3_Q_COUNT]; /* -1: as the game has it, 0..4 (atomic) */
++static int ds3_q_dof_byte = -1;     /* DS3_DOF_BYTE: -1 not used, 0 (atomic) */
++static int ds3_q_ok;                /* the build check passed and the thread runs */
++/* What the game does with a level that is not its usual kind (said with the write). */
++static const char *ds3_q_note(int k, int level) {
++    if (level == 4) return " (Ultra: the PC's heaviest; shadows: 8192x8192 maps, 128 MiB)";
++    if (k == 5 && level == 0) return " (no shadows from the sun at all)";
++    if (k == 7 && level == 0) return " (the game's own start would use Low for this)";
++    return "";
++}
++static void ds3_q_hex(const unsigned char *bytes, int count, char *out, size_t size) {
++    size_t used = 0;
++    out[0] = 0;
++    for (int i = 0; i < count && used + 4 < size; ++i) used += (size_t)snprintf(out + used, size - used, "%s%02x", i ? " " : "", bytes[i]);
++}
++/* R with its vtable, its levels and pointers, the table and the current settings; 0 when any is missing. */
++typedef struct {
++    uint64_t renderer, table, current;
++    int32_t requested[DS3_Q_COUNT], applied[DS3_Q_COUNT];
++    unsigned char t[DS3_Q_TABLE_SIZE], c[DS3_Q_CURRENT_SIZE];
++} Ds3QState;
++static int ds3_q_renderer_ok(uint64_t renderer) {
++    uint64_t vtable = 0;
++    return renderer && !(renderer & 7) && ds3_lod_read(renderer, &vtable, 8) &&
++           vtable == (uint64_t)(uintptr_t)image + DS3_RENDERER_VTABLE;
++}
++static int ds3_q_read(Ds3QState *s) {
++    memcpy(&s->renderer, image + DS3_RENDERER, 8);
++    return ds3_q_renderer_ok(s->renderer) &&
++           ds3_lod_read(s->renderer + DS3_Q_REQUESTED, s->requested, sizeof(s->requested)) &&
++           ds3_lod_read(s->renderer + DS3_Q_APPLIED, s->applied, sizeof(s->applied)) &&
++           ds3_lod_read(s->renderer + DS3_Q_TABLE, &s->table, 8) && ds3_lod_read(s->renderer + DS3_Q_CURRENT, &s->current, 8) &&
++           s->table && !(s->table & 3) && s->current && !(s->current & 3) &&
++           ds3_lod_read(s->table, s->t, sizeof(s->t)) && ds3_lod_read(s->current, s->c, sizeof(s->c));
++}
++/* Why the state is not the game's quality system as this build has it, or NULL. dof_byte: C+0x10 is ours. */
++static const char *ds3_q_problem(const Ds3QState *s, int dof_byte) {
++    static const int32_t dof_high[4] = {1, 8, 5, 5}, shadow_high[6] = {1, 1, 1, 128, 4096, 0};
++    for (int k = 0; k < DS3_Q_COUNT; ++k)
++        if (s->requested[k] < 0 || s->requested[k] > 4 || s->applied[k] < 0 || s->applied[k] > 4) return "a level outside 0..4";
++    if (memcmp(s->t + 0x50 + 16 * 3, dof_high, sizeof(dof_high))) return "the depth of field row for High in the table";
++    if (memcmp(s->t + 0xc8 + 24 * 3, shadow_high, sizeof(shadow_high))) return "the shadow row for High in the table";
++    for (int k = 0; k < DS3_Q_COUNT; ++k) {
++        const Ds3QSetting *q = &ds3_q_settings[k];
++        if (s->requested[k] != s->applied[k]) continue; /* being applied */
++        const unsigned char *row = s->t + q->row + q->size * s->applied[k], *now = s->c + q->current;
++        int skip = k == DS3_Q_DOF_INDEX && dof_byte; /* the enabled byte is ours */
++        if (memcmp(now + skip, row + skip, (size_t)(q->size - skip)) &&
++            !(k == 7 && s->applied[k] == 0 && !memcmp(now, s->t + q->row + q->size, q->size))) /* effects 0: Low at start */
++            return "the current settings against the table";
++    }
++    return NULL;
++}
++static void ds3_q_said_applied(const Ds3QState *s, int k, const char *when) {
++    const Ds3QSetting *q = &ds3_q_settings[k];
++    char bytes[3 * 32 + 1];
++    ds3_q_hex(s->c + q->current, q->size, bytes, sizeof(bytes));
++    printf("Quality: %s: the game applied level %d (%s) %s (R+%#x); its current settings (+%#x): %s\n", q->name,
++           s->applied[k], ds3_q_level_names[s->applied[k]], when, DS3_Q_APPLIED + 4u * (unsigned)k, q->current, bytes);
++}
++static void *ds3_q_poller(void *arg) {
++    (void)arg;
++    int found = 0, waited = 0, byte_written = 0;
++    unsigned byte_writes = 0;
++    const char *said = NULL;
++    int32_t game[DS3_Q_COUNT];  /* the level before our first write */
++    int written[DS3_Q_COUNT];   /* our level is in it */
++    int pending[DS3_Q_COUNT];   /* written, not yet seen applied: the level, else -1 */
++    for (int k = 0; k < DS3_Q_COUNT; ++k) { game[k] = 0; written[k] = 0; pending[k] = -1; }
++    static Ds3QState s;
++    for (;;) {
++        struct timespec pause = {1, 0};
++        nanosleep(&pause, NULL);
++        if (!ds3_q_read(&s)) {
++            if (!found && ++waited == 60) {
++                puts("Quality: the game's renderer and its quality settings were not found in 60 s: still looking");
++                fflush(stdout);
++            }
++            continue;
++        }
++        const int byte_want = __atomic_load_n(&ds3_q_dof_byte, __ATOMIC_RELAXED);
++        const char *problem = ds3_q_problem(&s, byte_written || byte_want == 0);
++        if (problem) {
++            if (problem != said) printf("Quality: %s is not as expected (another build of the game?): nothing written\n", problem);
++            said = problem;
++            fflush(stdout);
++            continue;
++        }
++        said = NULL;
++        if (!found) {
++            found = 1;
++            char levels[DS3_Q_COUNT * 24];
++            size_t used = 0;
++            for (int k = 0; k < DS3_Q_COUNT; ++k)
++                used += (size_t)snprintf(levels + used, sizeof(levels) - used, "%s%s %d", k ? ", " : "", ds3_q_settings[k].name,
++                                         s.requested[k]);
++            printf("Quality: the game's renderer found (%#llx; table %#llx, current settings %#llx); levels: %s; the High rows "
++                   "and the current settings check out\n", (unsigned long long)s.renderer, (unsigned long long)s.table,
++                   (unsigned long long)s.current, levels);
++        }
++        for (int k = 0; k < DS3_Q_COUNT; ++k)
++            if (pending[k] >= 0 && s.applied[k] == s.requested[k]) {
++                ds3_q_said_applied(&s, k, "since");
++                pending[k] = -1;
++            }
++        int wrote_now = 0;
++        for (int k = 0; k < DS3_Q_COUNT; ++k) {
++            const Ds3QSetting *q = &ds3_q_settings[k];
++            const int want = __atomic_load_n(&ds3_q_want[k], __ATOMIC_RELAXED);
++            int target;
++            if (want >= 0) target = want;
++            else if (written[k]) target = game[k];
++            else continue;
++            if (s.requested[k] == target) {
++                if (want < 0) written[k] = 0;
++                continue;
++            }
++            if (s.requested[k] != s.applied[k]) continue; /* the game has not applied the last change yet */
++            if (!ds3_q_renderer_ok(s.renderer)) break;
++            if (!written[k]) game[k] = s.requested[k];
++            __atomic_store_n((int32_t *)(uintptr_t)(s.renderer + DS3_Q_REQUESTED + 4u * (unsigned)k), (int32_t)target, __ATOMIC_RELAXED);
++            printf("Quality: %s: level %d (%s) -> %d (%s)%s (%s; R+%#x)\n", q->name, s.requested[k],
++                   ds3_q_level_names[s.requested[k]], target, ds3_q_level_names[target], ds3_q_note(k, target),
++                   want >= 0 ? q->env : "the game's own level back", DS3_Q_REQUESTED + 4u * (unsigned)k);
++            written[k] = want >= 0;
++            pending[k] = target;
++            wrote_now = 1;
++        }
++        /* DS3_DOF_BYTE=0: the enabled byte of the current settings (the game rewrites it only at a level change). */
++        if (byte_want == 0 || byte_written) {
++            const uint8_t now = s.c[0x10];
++            const uint8_t table = s.t[0x50 + 16 * s.applied[DS3_Q_DOF_INDEX]];
++            const int target = byte_want == 0 ? 0 : table;
++            if (now != target && ds3_q_renderer_ok(s.renderer)) {
++                __atomic_store_n((uint8_t *)(uintptr_t)(s.current + 0x10), (uint8_t)target, __ATOMIC_RELAXED);
++                if (++byte_writes <= 8 || !(byte_writes % 60))
++                    printf("Quality: depth of field enabled byte %u -> %u (%s; current settings +0x10; write %u)\n", (unsigned)now,
++                           (unsigned)target, byte_want == 0 ? "DS3_DOF_BYTE=0" : "the table's value back", byte_writes);
++            }
++            byte_written = byte_want == 0;
++        }
++        if (wrote_now) {
++            struct timespec frame = {0, 50 * 1000 * 1000};
++            nanosleep(&frame, NULL);
++            if (ds3_q_read(&s)) {
++                for (int k = 0; k < DS3_Q_COUNT; ++k) {
++                    if (pending[k] < 0) continue;
++                    if (s.applied[k] == pending[k] && s.requested[k] == pending[k]) {
++                        ds3_q_said_applied(&s, k, "50 ms later");
++                        pending[k] = -1;
++                    } else {
++                        printf("Quality: %s: not applied 50 ms later (applied level %d; the game's frame step has not run, "
++                               "e.g. a load): watching\n", ds3_q_settings[k].name, s.applied[k]);
++                    }
++                }
++            }
++        }
++        fflush(stdout);
++    }
++    return NULL;
++}
++/* A DS3_Q_* value: 0..4, else -1 (said). */
++static int ds3_q_parse(const char *name, const char *value, const char *where) {
++    if (value[0] >= '0' && value[0] <= '4' && (!value[1] || value[1] == '\n' || value[1] == '\r')) return value[0] - '0';
++    int length = 0;
++    while (value[length] && value[length] != '\n' && value[length] != '\r' && length < 16) ++length;
++    printf("Quality: %s=%.*s (%s) is not 0..4: the game's own level\n", name, length, value, where);
++    return -1;
++}
++static void ds3_quality(uint64_t image_size) {
++    const char *live = getenv("DS3_CTRL_LIVE");
++    int any = 0;
++    for (int k = 0; k < DS3_Q_COUNT; ++k) {
++        const char *env = getenv(ds3_q_settings[k].env);
++        ds3_q_want[k] = env && *env ? ds3_q_parse(ds3_q_settings[k].env, env, "environment") : -1;
++        any |= ds3_q_want[k] >= 0;
++    }
++    const char *byte = getenv("DS3_DOF_BYTE");
++    if (byte && *byte) {
++        if (!strcmp(byte, "0")) ds3_q_dof_byte = 0;
++        else printf("Quality: DS3_DOF_BYTE=%s is not 0: not applied\n", byte);
++    }
++    any |= ds3_q_dof_byte == 0;
++    if (!any && !(live && *live)) return;
++    /* The build: the frame step's compare, the depth of field gate, the ambient occlusion pass's test, the PS4's
++     * levels at init and a relocated vtable entry of the renderer. */
++    static const unsigned char compare[7] = {0x41, 0x8b, 0x85, 0x20, 0x53, 0x00, 0x00};
++    static const unsigned char dof_gate[13] = {0x41, 0x8b, 0x5a, 0x18, 0x41, 0x8b, 0x42, 0x1c, 0x41, 0xf6, 0x42, 0x10, 0x01};
++    static const unsigned char ssao_test[4] = {0x80, 0x7e, 0x09, 0x00};
++    static const int32_t levels_a[8] = {2, 3, 3, 3, 3, 3, 3, 3}, levels_b[4] = {3, 3, 3, 3};
++    uint64_t entry_renderer = 0;
++    if (image_size >= DS3_RENDERER + 8) memcpy(&entry_renderer, image + DS3_RENDERER_VTABLE, 8);
++    if (image_size < DS3_RENDERER + 8 || memcmp(image + 0x22c9b36u, compare, sizeof(compare)) ||
++        memcmp(image + 0x2373bb1u, dof_gate, sizeof(dof_gate)) || memcmp(image + 0x231f140u, ssao_test, sizeof(ssao_test)) ||
++        memcmp(image + 0x4090ea0u, levels_a, sizeof(levels_a)) || memcmp(image + 0x4071880u, levels_b, sizeof(levels_b)) ||
++        entry_renderer != (uint64_t)(uintptr_t)image + 0x22687f0u) {
++        puts("Quality: the renderer's code is not as expected (another build of the game?): DS3_Q_* not applied");
++        return;
++    }
++    pthread_t thread;
++    if (pthread_create(&thread, NULL, ds3_q_poller, NULL) != 0) return;
++    pthread_detach(thread);
++    ds3_q_ok = 1;
++    char chosen[DS3_Q_COUNT * 24 + 24];
++    size_t used = 0;
++    chosen[0] = 0;
++    for (int k = 0; k < DS3_Q_COUNT; ++k)
++        if (ds3_q_want[k] >= 0)
++            used += (size_t)snprintf(chosen + used, sizeof(chosen) - used, " %s=%d", ds3_q_settings[k].env, ds3_q_want[k]);
++    if (ds3_q_dof_byte == 0) snprintf(chosen + used, sizeof(chosen) - used, " DS3_DOF_BYTE=0");
++    if (any) printf("Quality:%s: written once the game's renderer exists (the PS4: High, the texture filter Middle)\n", chosen);
++    else puts("Quality: the PS4's levels; the CTRL menu can change them while the game runs");
++}
+ /* DS3 port (0190): the CTRL menu's detail choices while the game runs. DS3_CTRL_LIVE names a small file of
+  * NAME=value lines, the variables above (the app's files/bbport/ctrl-live.state, rewritten whole when the player
+  * applies a detail choice). A thread looks at the file once a second. What it holds when the thread starts is
+@@ -1246,6 +1509,29 @@ static void ds3_ctrl_apply(const char *text) {
+             printf("CTRL: full-screen motion blur %s (while the game runs)\n",
+                    want < 0 ? "as the game has it" : want ? "on" : "off");
+     }
++    /* 0201: DS3_Q_<SETTING>=0..4 and DS3_DOF_BYTE=0 (ds3_q_poller writes them); no line: the game's own level. */
++    if (ds3_q_ok) {
++        for (int k = 0; k < DS3_Q_COUNT; ++k) {
++            int want = -1;
++            const size_t length = strlen(ds3_q_settings[k].env);
++            for (const char *line = text; line && *line; line = strchr(line, '\n') ? strchr(line, '\n') + 1 : NULL)
++                if (!strncmp(line, ds3_q_settings[k].env, length) && line[length] == '=')
++                    want = ds3_q_parse(ds3_q_settings[k].env, line + length + 1, ds3_ctrl_path);
++            if (want != __atomic_exchange_n(&ds3_q_want[k], want, __ATOMIC_RELAXED))
++                printf("CTRL: %s %s (while the game runs)\n", ds3_q_settings[k].name,
++                       want < 0 ? "as the game has it" : ds3_q_level_names[want]);
++        }
++        int byte = -1;
++        static const char name[] = "DS3_DOF_BYTE=";
++        for (const char *line = text; line && *line; line = strchr(line, '\n') ? strchr(line, '\n') + 1 : NULL) {
++            if (strncmp(line, name, sizeof(name) - 1)) continue;
++            const char *value = line + sizeof(name) - 1;
++            if (value[0] == '0' && (!value[1] || value[1] == '\n' || value[1] == '\r')) byte = 0;
++            else printf("CTRL: DS3_DOF_BYTE: the value in %s is not 0: not used\n", ds3_ctrl_path);
++        }
++        if (byte != __atomic_exchange_n(&ds3_q_dof_byte, byte, __ATOMIC_RELAXED))
++            printf("CTRL: depth of field enabled byte %s (while the game runs)\n", byte == 0 ? "kept 0" : "the game's own");
++    }
+     fflush(stdout);
+ }
+ static void *ds3_ctrl_watch(void *arg) {
+@@ -1292,10 +1578,10 @@ static void ds3_ctrl_live(uint64_t image_size) {
+         if (!ok) printf("CTRL: %s at +%#x is not the expected value (another build of the game?): not changed while the game runs\n", s->name, s->at);
+     }
+     pthread_t thread;
+-    if ((usable || ds3_mb_ok) && pthread_create(&thread, NULL, ds3_ctrl_watch, NULL) == 0) {
++    if ((usable || ds3_mb_ok || ds3_q_ok) && pthread_create(&thread, NULL, ds3_ctrl_watch, NULL) == 0) {
+         pthread_detach(thread);
+-        printf("CTRL: detail choices apply while the game runs (%s; %d statics%s)\n", ds3_ctrl_path, usable,
+-               ds3_mb_ok ? ", the full-screen motion blur" : "");
++        printf("CTRL: detail choices apply while the game runs (%s; %d statics%s%s)\n", ds3_ctrl_path, usable,
++               ds3_mb_ok ? ", the full-screen motion blur" : "", ds3_q_ok ? ", the quality levels" : "");
+     }
+ }
+ #endif
+@@ -1673,6 +1959,7 @@ int main(int argc, char **argv) {
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_lod_level(size); /* DS3 port: DS3_LOD_LEVEL */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_lod_settings(size); /* DS3 port: DS3_LOD_OVERRIDE and the biases */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_motion_blur(size); /* DS3 port (0197): DS3_MOTION_BLUR */
++    if (runtime_game() == RUNTIME_GAME_DS3) ds3_quality(size); /* DS3 port (0201): DS3_Q_* and DS3_DOF_BYTE */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_ctrl_live(size); /* DS3 port (0190): the CTRL menu's detail choices, live */
+ #endif
+     if (!cpu_only) {
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlDialog.java b/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlDialog.java
+index e4b3ea2..86fa6d1 100644
+--- a/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlDialog.java
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlDialog.java
+@@ -30,7 +30,8 @@ import java.util.Map;
+  *     resolution, the performance overlay (all at the next start: Apply says "Apply and restart game" then), the
+  *     upscaler and its sharpness (0200: at once);
+  *   Graphics detail: level of detail, per-object and full-screen motion blur, the game's own statics and its scene
+- *     pipeline's motion blur switch (at once, CtrlSettings);
++ *     pipeline's motion blur switch, and (0201) the game's own quality levels in a Graphics quality group (all at
++ *     once, CtrlSettings);
+  *   Controls: the on-screen controller, its layout, button remapping, the CTRL button;
+  *   Game: game folder, save backups (SaveSnapshots), restart;
+  *   Troubleshooting: GPU driver, save logs, the debug options.
+@@ -163,6 +164,25 @@ final class CtrlDialog {
+         return group;
+     }
+ 
++    /** DS3 port (0201): a row of short choices (a quality setting's levels), {@code checked} chosen (-1: none), the
++     *  help under it. */
++    private RadioGroup levels(LinearLayout content, String label, int checked, String[] texts, String help) {
++        header(content, label);
++        RadioGroup group = new RadioGroup(activity);
++        group.setOrientation(LinearLayout.HORIZONTAL);
++        for (int i = 0; i < texts.length; ++i) {
++            RadioButton button = new RadioButton(activity);
++            button.setId(View.generateViewId());
++            button.setText(texts[i]);
++            button.setPadding(0, 0, dp(12), 0);
++            group.addView(button);
++            if (i == checked) group.check(button.getId());
++        }
++        content.addView(group);
++        if (help != null) hint(content, help);
++        return group;
++    }
++
+     /** The index of the checked choice among the group's radio buttons, -1 when none. */
+     private static int choice(RadioGroup group) {
+         int index = 0;
+@@ -279,6 +299,17 @@ final class CtrlDialog {
+         CheckBox fullBlur = option(detail, "Motion blur (full screen)",
+             "Off (the default): the game's motion blur pass is switched off, so the picture no longer smears when the "
+             + "camera turns or you run, and walking runs about 19% faster on the AYN Thor.", start.motionBlur);
++        // DS3 port (0201): the game's own quality levels (the PC version's table; bbport.ini ctrl_q_*), at once.
++        header(detail, "Graphics quality");
++        hint(detail, "The game's own quality settings, the same levels as the PC version's. High is what the PS4 uses.")
++            .setPadding(0, 0, 0, dp(2));
++        final RadioGroup[] quality = new RadioGroup[CtrlSettings.Q_MENU.length];
++        for (int i = 0; i < quality.length; ++i) {
++            CtrlSettings.QualityItem item = CtrlSettings.Q_MENU[i];
++            int at = -1; // a level the menu does not offer (set in bbport.ini by hand): none checked, kept unless chosen
++            for (int j = 0; j < item.levels.length; ++j) if (item.levels[j] == start.quality[item.index]) at = j;
++            quality[i] = levels(detail, item.label, at, item.names, item.help);
++        }
+ 
+         // --- Controls: the app's on-screen controller and button pages; the CTRL button.
+         Button pad = button(controls, "On-screen controller: " + (host.controllerOn() ? "On" : "Off"));
+@@ -348,6 +379,11 @@ final class CtrlDialog {
+             int up = choice(upscale);
+             if (up >= 0) s.upscaler = CtrlSettings.UPSCALER_VALUES[up];
+             if (sharp.getProgress() != sharpStart) s.sharpness = sharp.getProgress() / 20f; // untouched: as it was
++            for (int i = 0; i < quality.length; ++i) {
++                int q = choice(quality[i]);
++                CtrlSettings.QualityItem item = CtrlSettings.Q_MENU[i];
++                if (q >= 0) s.quality[item.index] = item.levels[q];
++            }
+             return s;
+         };
+         refresh[0] = () -> {
+@@ -360,6 +396,7 @@ final class CtrlDialog {
+         };
+         RadioGroup.OnCheckedChangeListener changed = (group, id) -> refresh[0].run();
+         for (RadioGroup group : new RadioGroup[] {cap, unlock, scene, lod, upscale}) group.setOnCheckedChangeListener(changed);
++        for (RadioGroup group : quality) group.setOnCheckedChangeListener(changed);
+         sharp.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+             @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) { sharpShow.run(); refresh[0].run(); }
+             @Override public void onStartTrackingTouch(SeekBar bar) {}
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlSettings.java b/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlSettings.java
+index 866b8a7..07f6d36 100644
+--- a/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlSettings.java
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/CtrlSettings.java
+@@ -26,6 +26,9 @@ import java.util.Map;
+  *                       0199: off when missing (run-bionic.sh's DS3 default is DS3_MOTION_BLUR=0, +19% walking on
+  *                       the AYN Thor), so both values are always written: a missing line in ctrl-live.state would
+  *                       put the game's own blur (on) back
++ *   ctrl_q_<setting>    0..4 (0201): the game's own quality levels (Disable, Low, Middle, High, Ultra; the PC's
++ *                       table, src/probe.c DS3_Q_<SETTING>), one key per setting of Q_ENV; the PS4's level (Q_PS4)
++ *                       when missing, and no variable is written for it (the game keeps its own); at once
+  * Before each start the app writes files/bbport/ctrl-settings.sh from them (run-bionic.sh sources it before
+  * bionic-local.sh, so a test's own value there wins) and ctrl-live.state, the detail choices, which the game
+  * process follows while it runs (DS3_CTRL_LIVE in probe.c; the renderer follows DS3_UPSCALER and DS3_SHARPNESS in
+@@ -54,6 +57,43 @@ final class CtrlSettings {
+         "Every model one detail level simpler than the game would pick.",
+         "Every model at its simplest version: about 10% more frames in busy places on the AYN Thor."};
+ 
++    // DS3 port (0201): the game's quality settings, in the order of its levels (probe.c ds3_q_settings), and the PS4's
++    // levels (High; the texture filter Middle).
++    static final String[] Q_ENV = {"TEXFILTER", "AA", "SSAO", "DOF", "MOTIONBLUR", "SHADOW", "LIGHTING", "EFFECT",
++        "DECAL", "REFLECTION", "WATER", "SHADER"};
++    static final int[] Q_PS4 = {2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3};
++
++    /** One setting of the menu's Graphics quality group: the levels it offers and their names. */
++    static final class QualityItem {
++        final int index; final String label; final int[] levels; final String[] names; final String help;
++        QualityItem(int index, String label, int[] levels, String[] names, String help) {
++            this.index = index; this.label = label; this.levels = levels; this.names = names; this.help = help;
++        }
++    }
++    // The settings players know from the PC version, with the levels the game's table gives them (Ultra left out:
++    // the PC's heaviest; levels that equal another are not repeated). Texture filtering is not offered: the renderer
++    // forces 16x anisotropic filtering anyway, and a change rebuilds the game's samplers.
++    static final QualityItem[] Q_MENU = {
++        new QualityItem(3, "Depth of field", new int[] {0, 1, 2, 3}, new String[] {"Off", "Low", "Middle", "High (PS4)"},
++            "Off: distant scenery and backgrounds stay sharp instead of blurring. Low and Middle blur with fewer layers."),
++        new QualityItem(5, "Shadows", new int[] {1, 2, 3}, new String[] {"Low", "Middle", "High (PS4)"},
++            "The sun's shadow map: High 4096 × 4096 as on the PS4, Middle 2048, Low 1024. Lower is softer and noisier."),
++        new QualityItem(2, "Ambient occlusion", new int[] {0, 1, 2, 3}, new String[] {"Off", "Low", "Middle", "High (PS4)"},
++            "The soft shading where walls and floors meet. Low and Middle leave out parts of its filtering; Off removes it."),
++        new QualityItem(7, "Effects", new int[] {1, 2, 3}, new String[] {"Low", "Middle", "High (PS4)"},
++            "Particles, fire and magic: Middle and Low draw them more cheaply; Low also drops soft particles and glow."),
++        new QualityItem(6, "Lighting", new int[] {1, 2, 3}, new String[] {"Low", "Middle", "High (PS4)"},
++            "Torches and other small lights: Middle lights them to 75% of the distance; Low to half, without their shadows."),
++        new QualityItem(9, "Reflections", new int[] {0, 1, 3}, new String[] {"Off", "Low", "High (PS4)"},
++            "Reflections on water and wet floors: Low leaves out small lights; Off none. (The game's Middle equals High.)"),
++        new QualityItem(10, "Water", new int[] {1, 3}, new String[] {"Simple", "High (PS4)"},
++            "Simple: water no longer reacts to you and others moving through it."),
++        new QualityItem(11, "Shader quality", new int[] {1, 2, 3}, new String[] {"Low", "Middle", "High (PS4)"},
++            "Middle: no tessellation. Low: also no subsurface scattering (the light through skin and wax)."),
++        new QualityItem(1, "Antialiasing", new int[] {0, 3}, new String[] {"Off", "On (PS4)"},
++            "The game's edge smoothing: Off shows jagged, shimmering edges. It costs little."),
++    };
++
+     String fps;          // one of FPS_VALUES, or what bbport.ini had (another menu's 40, 0)
+     String scene;        // one of SCENE_VALUES
+     String unlock;       // one of UNLOCK_VALUES
+@@ -63,6 +103,7 @@ final class CtrlSettings {
+     boolean motionBlur;  // 0197: the full-screen motion blur
+     String upscaler;     // 0200: one of UPSCALER_VALUES
+     float sharpness;     // 0200: bbport.ini's sharpness (0..2 there; 0..1 matters)
++    int[] quality = Q_PS4.clone(); // 0201: a level 0..4 per Q_ENV setting
+ 
+     private CtrlSettings() {}
+ 
+@@ -84,9 +125,17 @@ final class CtrlSettings {
+         s.sharpness = SHARPNESS_DEFAULT;
+         try { s.sharpness = Math.max(0f, Math.min(2f, Float.parseFloat(String.valueOf(value(ini, "sharpness"))))); }
+         catch (NumberFormatException ignored) {}
++        for (int k = 0; k < Q_ENV.length; ++k) {
++            try {
++                int level = Integer.parseInt(String.valueOf(value(ini, qKey(k))));
++                if (level >= 0 && level <= 4) s.quality[k] = level;
++            } catch (NumberFormatException ignored) {}
++        }
+         return s;
+     }
+ 
++    static String qKey(int k) { return "ctrl_q_" + Q_ENV[k].toLowerCase(Locale.ROOT); }
++
+     private static String value(Map<String, String> ini, String key) {
+         String v = ini.get(key);
+         return v == null || v.trim().isEmpty() ? null : v.trim();
+@@ -97,6 +146,7 @@ final class CtrlSettings {
+         s.fps = fps; s.scene = scene; s.unlock = unlock; s.overlay = overlay; s.lod = lod; s.objectBlur = objectBlur;
+         s.motionBlur = motionBlur;
+         s.upscaler = upscaler; s.sharpness = sharpness;
++        s.quality = quality.clone();
+         return s;
+     }
+ 
+@@ -112,6 +162,7 @@ final class CtrlSettings {
+         m.put("ctrl_motion_blur", motionBlur ? "1" : "0");
+         m.put("ds3_upscaler", upscaler);
+         m.put("sharpness", sharpnessText());
++        for (int k = 0; k < Q_ENV.length; ++k) m.put(qKey(k), String.valueOf(quality[k]));
+         return m;
+     }
+ 
+@@ -126,7 +177,8 @@ final class CtrlSettings {
+ 
+     boolean detailDiffers(CtrlSettings other) {
+         return lod != other.lod || objectBlur != other.objectBlur || motionBlur != other.motionBlur
+-            || !upscaler.equals(other.upscaler) || sharpness != other.sharpness;
++            || !upscaler.equals(other.upscaler) || sharpness != other.sharpness
++            || !java.util.Arrays.equals(quality, other.quality);
+     }
+ 
+     /** The detail choices as variables (none for the game's own values; the full-screen motion blur always, 0199). */
+@@ -142,6 +194,9 @@ final class CtrlSettings {
+             v.add(new String[] {"DS3_UPSCALER", "spatial"});
+             v.add(new String[] {"DS3_SHARPNESS", sharpnessText()});
+         }
++        // 0201: the quality levels that differ from the PS4's (probe.c writes them; a missing one: the game's own).
++        for (int k = 0; k < Q_ENV.length; ++k)
++            if (quality[k] != Q_PS4[k]) v.add(new String[] {"DS3_Q_" + Q_ENV[k], String.valueOf(quality[k])});
+         return v;
+     }
+ 
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 2b6e1e0..41f33a5 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -461,7 +461,8 @@ if [ "${BB_ONLINE:-0}" != 1 ]; then
+ fi
+ # DS3 port (0190): the CTRL menu's choices for Dark Souls III. The app writes ctrl-settings.sh before each start
+ # from bbport.ini's ctrl_* keys: exports of DS3_FPS_UNLOCK, DS3_LOD_* and DS3_MOTION_BLUR_DIST_BIAS (nothing for a
+-# choice left at its default), (0197) DS3_MOTION_BLUR (0199: always, 0 or 1; its default below is 0), DS3_CTRL_LIVE
++# choice left at its default), (0197) DS3_MOTION_BLUR (0199: always, 0 or 1; its default below is 0), (0201) DS3_Q_*
++# (the game's quality levels that differ from the PS4's: src/probe.c), DS3_CTRL_LIVE
+ # (the file its detail choices reach the running game by, src/probe.c)
+ # and DS3_CTRL_SET (what it set, for the defaults' line below). Sourced before bionic-local.sh, so a test's value
+ # there wins; the DS3 defaults below fill only what neither set.

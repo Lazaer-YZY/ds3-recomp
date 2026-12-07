@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Tue, 01 Dec 2026 21:00:00 +0800
+Subject: [PATCH] DS3 port (0371): BB_ADPF_POWER=1 asks the ADPF session to prefer power efficiency, BB_ADPF_TARGET_PCT=n sets its target to n% of the frame interval (both off by default); a line a minute
+
+---
+diff --git a/gpu/shim/bbport_adpf.cpp b/gpu/shim/bbport_adpf.cpp
+index 1f81569..5c9b99b 100644
+--- a/gpu/shim/bbport_adpf.cpp
++++ b/gpu/shim/bbport_adpf.cpp
+@@ -16,6 +16,13 @@
+ //          (src/runtime_pacer.c; the work before any pacing sleep or spin, so the pacer's spin through a capped
+ //          frame's slack no longer counts as work), against GpuComm's run + wait as before; a frame with no new
+ //          pacer measurement had no slack and reports its flip interval. The same minute line.
++//
++// DS3 port (0371), audit #1 (both unset: the above, unchanged):
++//   BB_ADPF_POWER=1        APerformanceHint_setPreferPowerEfficiency(session, true) (Android 15+; it was false): the
++//                          governor may favour efficiency for this session's threads.
++//   BB_ADPF_TARGET_PCT=n   the target work duration is n% of the frame interval (50-100; 85-90 to try) instead of
++//                          the whole interval, so a frame at budget reads as under target.
++//   Either one turns on the minute line above (with the default measure unless BB_ADPF_WORK says otherwise).
+ #include "bbport_adpf.h"
+ #include "core/emulator_settings.h"
+ 
+@@ -99,6 +106,9 @@ struct State {
+     std::once_flag once;
+     // DS3 port (0365): BB_ADPF_WORK.
+     int work_mode = 0; ///< 0 unset, 1 sched, 2 pacer
++    // DS3 port (0371): BB_ADPF_POWER, BB_ADPF_TARGET_PCT (0: unset).
++    bool power = false;
++    int target_pct = 0;
+     u64 pacer_seq = 0;
+     std::vector<std::uint32_t> reported_us; ///< since the last minute line
+     u64 next_log_ns = 0, log_start_ns = 0;
+@@ -126,6 +136,17 @@ void LoadApi() {
+     if (const char* w = std::getenv("BB_ADPF_WORK")) { // DS3 port (0365)
+         s.work_mode = !std::strcmp(w, "sched") ? 1 : !std::strcmp(w, "pacer") ? 2 : 0;
+     }
++    if (const char* p = std::getenv("BB_ADPF_POWER")) { // DS3 port (0371)
++        s.power = p[0] == '1' && p[1] == 0;
++    }
++    if (const char* t = std::getenv("BB_ADPF_TARGET_PCT")) { // DS3 port (0371)
++        const long pct = std::strtol(t, nullptr, 10);
++        if (pct >= 50 && pct <= 100) {
++            s.target_pct = int(pct);
++        } else {
++            std::printf("ADPF: BB_ADPF_TARGET_PCT=%s ignored (50-100)\n", t);
++        }
++    }
+     void* lib = dlopen("libandroid.so", RTLD_NOW);
+     if (!lib) {
+         s.enabled = false;
+@@ -165,7 +186,37 @@ bool HintsAvailable(const Api& a) {
+ 
+ i64 TargetNs() {
+     const unsigned limit = EmulatorSettings.GetFrameLimit();
+-    return 1000000000ll / (limit ? limit : 60);
++    const i64 interval = 1000000000ll / (limit ? limit : 60);
++    const int pct = S().target_pct; // DS3 port (0371): BB_ADPF_TARGET_PCT, a share of the interval
++    return pct ? interval * pct / 100 : interval;
++}
++
++/// DS3 port (0371): the session's power preference: false, as inherited, unless BB_ADPF_POWER=1.
++void SetPowerPreference(State& s) {
++    if (s.api.set_prefer_power_efficiency) {
++        s.api.set_prefer_power_efficiency(s.session, s.power);
++    }
++}
++
++/// DS3 port (0371): said once, with the first session (State::lock held).
++void SayNewSwitches(State& s) {
++    static bool said = false;
++    if (said || (!s.power && !s.target_pct)) {
++        return;
++    }
++    said = true;
++    if (s.power) {
++        std::printf(s.api.set_prefer_power_efficiency
++                        ? "ADPF: prefer power efficiency on (BB_ADPF_POWER=1)\n"
++                        : "ADPF: BB_ADPF_POWER=1 has no effect: no APerformanceHint_setPreferPowerEfficiency in "
++                          "libandroid.so (Android below 15)\n");
++    }
++    if (s.target_pct) {
++        std::printf("ADPF: target %d%% of the frame interval (BB_ADPF_TARGET_PCT=%d): %.2f ms\n", s.target_pct,
++                    s.target_pct, double(s.target_ns) / 1e6);
++    }
++    std::printf("ADPF: a line a minute (BB_ADPF_POWER / BB_ADPF_TARGET_PCT)\n");
++    std::fflush(stdout);
+ }
+ 
+ void OpenProbe(Probe& p, int tid) {
+@@ -243,11 +294,10 @@ void EnsureSession() {
+             return;
+         }
+         s.session_threads = s.tids.size();
+-        if (s.api.set_prefer_power_efficiency) {
+-            s.api.set_prefer_power_efficiency(s.session, false);
+-        }
++        SetPowerPreference(s); // DS3 port (0371): false unless BB_ADPF_POWER=1
+         std::printf("ADPF: session with %zu threads, target %.1f ms\n", s.session_threads,
+                     double(s.target_ns) / 1e6);
++        SayNewSwitches(s);
+         return;
+     }
+     // A thread joined later: replace the session's threads (API 34), else make the session again.
+@@ -270,9 +320,7 @@ void EnsureSession() {
+         }
+         s.api.close_session(s.session);
+         s.session = fresh;
+-        if (s.api.set_prefer_power_efficiency) {
+-            s.api.set_prefer_power_efficiency(s.session, false);
+-        }
++        SetPowerPreference(s); // DS3 port (0371)
+     }
+     s.session_threads = s.tids.size();
+     std::printf("ADPF: session with %zu threads, target %.1f ms\n", s.session_threads,
+@@ -343,10 +391,12 @@ void NoteReported(u64 now, u64 work) {
+     if (!s.log_start_ns) {
+         s.log_start_ns = now;
+         s.next_log_ns = now + 60000000000ull;
+-        std::printf("ADPF: BB_ADPF_WORK=%s: %s; a line a minute\n", s.work_mode == 2 ? "pacer" : "sched",
+-                    s.work_mode == 2 ? "the main thread's work is its time from the frame's start to the frame "
+-                                       "pacer's first poll, GpuComm's is run + run-queue wait"
+-                                     : "the default measure (main and GpuComm run + run-queue wait)");
++        if (s.work_mode) { // DS3 port (0371): only BB_ADPF_WORK's line (the new switches said theirs)
++            std::printf("ADPF: BB_ADPF_WORK=%s: %s; a line a minute\n", s.work_mode == 2 ? "pacer" : "sched",
++                        s.work_mode == 2 ? "the main thread's work is its time from the frame's start to the frame "
++                                           "pacer's first poll, GpuComm's is run + run-queue wait"
++                                         : "the default measure (main and GpuComm run + run-queue wait)");
++        }
+     }
+     s.reported_us.push_back(std::uint32_t(std::min<u64>(work / 1000, 0xffffffffu)));
+     if (i64(work) > s.target_ns) {
+@@ -358,10 +408,19 @@ void NoteReported(u64 now, u64 work) {
+     std::vector<std::uint32_t>& v = s.reported_us;
+     std::sort(v.begin(), v.end());
+     const double secs = double(now - s.log_start_ns) / 1e9;
+-    std::printf("ADPF (BB_ADPF_WORK=%s): %zu frames reported in %.0f s, median %.2f ms, 90th %.2f ms, max %.2f ms; "
++    // DS3 port (0371): the label names the new switches when set (else 0365's, unchanged).
++    char label[96];
++    if (s.power || s.target_pct) {
++        std::snprintf(label, sizeof(label), "BB_ADPF_WORK=%s%s, target %d%%",
++                      s.work_mode == 2 ? "pacer" : s.work_mode == 1 ? "sched" : "default",
++                      s.power ? ", BB_ADPF_POWER=1" : "", s.target_pct ? s.target_pct : 100);
++    } else {
++        std::snprintf(label, sizeof(label), "BB_ADPF_WORK=%s", s.work_mode == 2 ? "pacer" : "sched");
++    }
++    std::printf("ADPF (%s): %zu frames reported in %.0f s, median %.2f ms, 90th %.2f ms, max %.2f ms; "
+                 "%llu over the %.2f ms target; %llu without a pacer measurement (flip interval reported), %llu not "
+                 "reported; session %zu threads\n",
+-                s.work_mode == 2 ? "pacer" : "sched", v.size(), secs, v[v.size() / 2] / 1e3,
++                label, v.size(), secs, v[v.size() / 2] / 1e3,
+                 v[v.size() * 9 / 10] / 1e3, v.back() / 1e3, (unsigned long long)s.over_target,
+                 double(s.target_ns) / 1e6, (unsigned long long)s.no_pacer, (unsigned long long)s.skipped,
+                 s.session_threads);
+@@ -524,7 +583,7 @@ void FrameSubmitted() {
+     }
+     work = std::min(work, interval);
+     s.api.report_actual(s.session, i64(work));
+-    if (s.work_mode) {
++    if (s.work_mode || s.power || s.target_pct) { // DS3 port (0371): the new switches log too
+         NoteReported(now, work);
+     }
+ }

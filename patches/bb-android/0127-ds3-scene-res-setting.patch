@@ -1,0 +1,90 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp
+index 04e8e93..101eb5a 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp
+@@ -40,6 +40,32 @@ namespace Vulkan {
+ 
+ namespace {
+ 
++/// DS3 port: BB_SCENE_RES=WxH (run-bionic.sh: bbport.ini scene_res, for a game other than
++/// Bloodborne): the raster size of the scene's reduced proxies (SceneTargets), whatever the preset
++/// and the output size. Each side even (half-resolution proxies halve it exactly), at most
++/// 1920x1080, the guest's own target size: 1920x1080 itself means native (no proxies). Read once.
++std::optional<SceneResolution::Size> ExplicitSceneSize() {
++    static const std::optional<SceneResolution::Size> size = [] {
++        std::optional<SceneResolution::Size> result;
++        const char* env = std::getenv("BB_SCENE_RES");
++        if (!env || !env[0]) {
++            return result;
++        }
++        u32 w = 0, h = 0;
++        if (std::sscanf(env, "%ux%u", &w, &h) != 2 || w < 2 || h < 2 || w > 1920 || h > 1080) {
++            std::printf("Scene resolution: BB_SCENE_RES=%s is not WxH within 1920x1080: ignored\n",
++                        env);
++            return result;
++        }
++        result = SceneResolution::Size{w / 2 * 2, h / 2 * 2};
++        std::printf("Scene resolution: %ux%u from BB_SCENE_RES (scene_res); the preset and the "
++                    "output size do not change it\n",
++                    result->width, result->height);
++        return result;
++    }();
++    return size;
++}
++
+ FfxVkPortableImage Describe(vk::Image image, vk::Format format, u32 width, u32 height,
+                             vk::ImageUsageFlags usage, vk::ImageAspectFlags aspect,
+                             FfxVkPortableResourceState state) {
+@@ -407,8 +433,10 @@ bool TemporalUpscaler::OnFrameStart() {
+     // Dynamic scene resolution scaling (live preset switching) works on all GPUs.
+     // On GPUs without D32S8 blit support, UI depth is cleared instead of copied from scene.
+     if (!scaled_session) {
+-        scene_targets.SetSize(SceneResolution::ForPreset(active ? preset : 0,
+-                                                        {target_width, target_height}));
++        const auto explicit_scene = ExplicitSceneSize();
++        scene_targets.SetSize(explicit_scene ? *explicit_scene
++                                             : SceneResolution::ForPreset(active ? preset : 0,
++                                                                          {target_width, target_height}));
+         render_width = scene_targets.Size().width;
+         render_height = scene_targets.Size().height;
+     }
+@@ -1474,6 +1502,10 @@ std::array<u32, 2> TemporalUpscaler::SceneSize(u32 w, u32 h) const {
+ 
+ float TemporalUpscaler::SceneMipBias() const {
+     if (!Active() || BbSettings::Get().upscaler == BbSettings::UpscalerTaa) return 0.0f;
++    // DS3 port: an explicit scene size (BB_SCENE_RES) is for a game the temporal upscaler does not
++    // reconstruct (no camera, no trigger shader): a negative bias would only add shimmer and texture
++    // bandwidth. The textures keep the LOD of the raster size.
++    if (ExplicitSceneSize()) return 0.0f;
+     const float render = float(BbSettings::Get().active_render_width.load());
+     const float output = float(Scaled() ? target_width : 1920u);
+     return render > 0.0f && render < output ? std::log2(render / output) : 0.0f;
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index a23ea1a..d688b8d 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -126,6 +126,24 @@ if [ "$game_kind" != bloodborne ]; then
+     render=; preset=0; big_scene=0
+     echo "Game: $game_kind: Bloodborne's patches, cheats and scene size are off; the game's own render size"
+ fi
++# DS3 port: the raster size of the 3D scene of a game other than Bloodborne. Such a game keeps its own 1920x1080
++# targets; libbbgpu draws the scene into reduced copies of them (vk_scene_resolution.cpp) and the game's UI and
++# final frame stay 1920x1080. scene_res=WxH (even, at most 1920x1080) is that size; missing or native: the
++# renderer's output size, as before (1280x720 for output_res=1280x720). The renderer reads BB_SCENE_RES.
++unset BB_SCENE_RES
++if [ "$game_kind" != bloodborne ]; then
++    scene_setting=$(setting scene_res)
++    case $scene_setting in
++        ''|native) ;;
++        *)
++            if size_ok "$scene_setting" && [ "$size_w" -le 1920 ] && [ "$size_h" -le 1080 ]; then
++                export BB_SCENE_RES=${size_w}x${size_h}
++                echo "Scene: raster $BB_SCENE_RES (scene_res); the game's targets and UI stay 1920x1080"
++            else
++                echo "Scene: scene_res=$scene_setting is not WxH within 1920x1080: the output's size"
++            fi ;;
++    esac
++fi
+ # Texture packs (upscaled map textures, in the game folder or from the mods folder) fill the game's graphics heaps
+ # where the retail game fits: its GPU allocations fail, textures flicker, then it crashes (#240). They get the larger
+ # heaps and direct memory whatever the scene's size. bb-texpack finds a map texture larger than the retail game's

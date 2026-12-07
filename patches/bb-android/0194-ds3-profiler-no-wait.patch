@@ -1,0 +1,73 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
+index 10e29df..2c270ee 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
+@@ -259,13 +259,32 @@ u32 GpuProfiler::TakeCullQueries(u32 count) {
+ void GpuProfiler::Collect(u32 which) {
+     const u32 count = used[which];
+     std::vector<u64> stamps(count);
+-    // Four frames on this is complete unless the GPU lags that far: then wait for it.
++    // Four frames on this is complete unless the GPU lags that far. DS3 port (0194): never a wait.
++    // With eWait a timestamp that never became available (its command buffer not submitted by
++    // then) kept Turnip busy-polling in vkGetQueryPoolResults for its WAIT_TIMEOUT, 5 s
++    // (tu_query_pool.cc), on the thread that ends the frame; the frame's retirement waited behind
++    // it and the game sat in sceGnmSubmitDone for the previous frame: frames of 5.01-5.07 s with
++    // the GPU idle, twenty of them after a load (BB_GPU_PROFILE_ALL=1, the Thor, 2026-11-26).
++    // Each value comes with its availability; a frame not complete now is left out.
++    std::vector<u64> raw(size_t(count) * 2);
+     const auto result = device.getQueryPoolResults(
+-        *pool, which * SliceQueries, count, count * sizeof(u64), stamps.data(), sizeof(u64),
+-        vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait);
+-    if (result != vk::Result::eSuccess) {
++        *pool, which * SliceQueries, count, raw.size() * sizeof(u64), raw.data(), 2 * sizeof(u64),
++        vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
++    if (result != vk::Result::eSuccess && result != vk::Result::eNotReady) {
+         return;
+     }
++    for (u32 i = 0; i < count; ++i) {
++        if (raw[size_t(i) * 2 + 1] == 0) {
++            ++unready_frames;
++            if (!unready_told) {
++                unready_told = true;
++                std::printf("GPU profile: a frame's timestamps were not all available four frames "
++                            "later: such frames are left out (no wait)\n");
++            }
++            return;
++        }
++        stamps[i] = raw[size_t(i) * 2];
++    }
+     // DS3 port: timestamps out of order (a segment ran before the one recorded ahead of it) made a
+     // negative time, read as ~1e14 ms of "GPU idle" in early windows: such a frame is left out.
+     for (u32 i = 0; i + 1 < count; ++i) {
+@@ -1218,6 +1237,10 @@ void GpuProfiler::Print() {
+         std::printf(" (%llu frames with timestamps out of order left out)",
+                     static_cast<unsigned long long>(dropped_frames));
+     }
++    if (unready_frames) { // DS3 port (0194)
++        std::printf(" (%llu frames with timestamps not available in time left out)",
++                    static_cast<unsigned long long>(unready_frames));
++    }
+     std::printf("\n");
+     for (size_t i = 0; i < std::min<size_t>(sorted.size(), 30); ++i) {
+         const auto& [key, total] = sorted[i];
+@@ -1231,6 +1254,7 @@ void GpuProfiler::Print() {
+     label_all.clear();
+     frames = 0;
+     dropped_frames = 0;
++    unready_frames = 0;
+ }
+ 
+ void GpuProfiler::PrintAll(double sum) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
+index dd7f39a..0effbba 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
+@@ -252,6 +252,8 @@ private:
+     std::unordered_map<u64, Total> totals;
+     u64 frames = 0;
+     u64 dropped_frames = 0; ///< left out: timestamps out of order
++    u64 unready_frames = 0; ///< DS3 port (0194): left out: timestamps not all available (no wait)
++    bool unready_told = false;
+     u64 current = 0;
+     std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
+ 

@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Sun, 06 Dec 2026 21:55:02 +0700
+Subject: [PATCH] DS3 port (0453): an empty Estus Flask stays in the second screen's quick-item frame, greyed out with a 0, as the game's own HUD (the owner 2026-12-06: "now it just disappears"). At its last charge the game turns the flask's inventory entry, in place, into the empty flask (handle 0xb0000097 -> 0xb0000096, goods 151 -> 150; the DS3_HUD_PROBE=1 log of four drinks on the Thor) while the quick slot keeps the old handle, so the HUD writer found nothing and sent an empty slot. runtime_hud.c now remembers where each slot's handle was found and sends the empty variant (handle - 1, goods id - 1 at that entry; for goods 151 anywhere in the list) with count 0; HudView draws a quick item at 0 desaturated and darker, its count grey.
+
+---
+diff --git a/src/runtime_hud.c b/src/runtime_hud.c
+index 24926f7..6f04947 100755
+--- a/src/runtime_hud.c
++++ b/src/runtime_hud.c
+@@ -737,11 +737,42 @@ static int icon_of(int kind, int32_t id) {
+ }
+ 
+ /* An inventory entry by handle: G's bytes from +0x800 (16-byte entries: handle, item, quantity). */
+-static int inventory_find(const unsigned char *inv, uint32_t n, uint32_t handle, uint32_t *item, uint32_t *qty) {
++static int inventory_find(const unsigned char *inv, uint32_t n, uint32_t handle, uint32_t *item, uint32_t *qty,
++                          uint32_t *at) {
+     for (uint32_t o = 0; o + 16 <= n; o += 16) {
+         uint32_t h;
+         memcpy(&h, inv + o, 4);
+-        if (h == handle) { memcpy(item, inv + o + 4, 4); memcpy(qty, inv + o + 8, 4); return 1; }
++        if (h == handle) { memcpy(item, inv + o + 4, 4); memcpy(qty, inv + o + 8, 4); *at = o; return 1; }
++    }
++    return 0;
++}
++
++/* 0453 (the owner 2026-12-06: "when estus is empty it should be greyed out with a 0, just like original UI, now it just
++ * disappears"): at its last charge the game turns the Estus Flask's inventory entry, in place, into the empty flask:
++ * handle 0xb0000097 -> 0xb0000096, item 0x40000097 -> 0x40000096 (goods 151 -> 150; its quantity, the flasks, stays),
++ * while the quick slot keeps the old handle (the DS3_HUD_PROBE=1 log of four drinks, Thor 2026-12-06: G +0xa20..+0xa28
++ * and G +0x5ac changed, G +0x490 did not). The old handle is then not in the inventory and the slot came out empty.
++ * The empty variant of a slot's item: the entry where the handle was last found (quick_at) now holds handle - 1 with
++ * goods id - 1; or, with no such memory (a start with the flask already empty), handle - 1 of the Estus Flask (goods
++ * 151) anywhere in the list. It is sent with count 0; the app greys it. A consumable used up is removed from the list,
++ * so its slot stays empty as in the game. Ten entries, so the ten slots of 0380 fit too. */
++enum { EstusFull = 151, QuickMemo = 10 };
++static uint32_t quick_at[QuickMemo], quick_handle[QuickMemo]; /* the entry's offset + 1 where the handle was found */
++
++static int quick_empty_variant(const unsigned char *inv, uint32_t n, int slot, uint32_t handle, uint32_t *item) {
++    const uint32_t want_h = handle - 1, want_id = (handle & 0x0fffffffu) - 1;
++    uint32_t h, it;
++    if (quick_at[slot] && quick_handle[slot] == handle && quick_at[slot] - 1 + 16 <= n) {
++        const uint32_t o = quick_at[slot] - 1;
++        memcpy(&h, inv + o, 4);
++        memcpy(&it, inv + o + 4, 4);
++        if (h == want_h && (it & 0x0fffffffu) == want_id) { *item = it; return 1; }
++    }
++    if ((handle & 0x0fffffffu) != EstusFull) return 0;
++    for (uint32_t o = 0; o + 16 <= n; o += 16) {
++        memcpy(&h, inv + o, 4);
++        memcpy(&it, inv + o + 4, 4);
++        if (h == want_h && (it & 0x0fffffffu) == want_id) { *item = it; return 1; }
+     }
+     return 0;
+ }
+@@ -864,11 +895,17 @@ static void *hud_publish_thread(void *arg) {
+             memcpy(&aq, g + 0x4e0, 4);
+             BODY("q=");
+             for (int i = 0; i < 5; ++i) {
+-                uint32_t handle, item = 0, qty = 0;
++                uint32_t handle, item = 0, qty = 0, at = 0;
+                 memcpy(&handle, g + 0x490 + 8 * i, 4);
+-                if (handle && handle != 0xffffffffu && have_inv && inventory_find(inv, sizeof(inv), handle, &item, &qty)) {
++                const int valid = handle && handle != 0xffffffffu && have_inv;
++                if (valid && inventory_find(inv, sizeof(inv), handle, &item, &qty, &at)) {
+                     const int32_t id = (int32_t)(item & 0x0fffffffu);
++                    quick_at[i] = at + 1; /* 0453 */
++                    quick_handle[i] = handle;
+                     BODY("%s%d:%d:%u", i ? "," : "", id, icon_of(3, id), qty);
++                } else if (valid && quick_empty_variant(inv, sizeof(inv), i, handle, &item)) { /* 0453: the empty flask */
++                    const int32_t id = (int32_t)(item & 0x0fffffffu);
++                    BODY("%s%d:%d:0", i ? "," : "", id, icon_of(3, id));
+                 } else {
+                     BODY("%s-1:0:0", i ? "," : "");
+                 }
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/HudView.java b/tools/android/frontend/src/com/lazaer/ds3/HudView.java
+index 7df4edc..6ce83ad 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/HudView.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/HudView.java
+@@ -82,6 +82,23 @@ final class HudView {
+         c.drawBitmap(b, null, dst, bmp);
+     }
+ 
++    /** DS3 port (0453, the owner 2026-12-06): an empty quick item (the Estus Flask at 0) greyed out, as the game's own
++     *  HUD draws it: no colour, darker. */
++    private final Paint greyBmp = greyPaint();
++
++    private static Paint greyPaint() {
++        Paint p = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
++        android.graphics.ColorMatrix m = new android.graphics.ColorMatrix();
++        m.setSaturation(0f);
++        android.graphics.ColorMatrix dim = new android.graphics.ColorMatrix();
++        dim.setScale(0.6f, 0.6f, 0.6f, 1f);
++        m.postConcat(dim);
++        p.setColorFilter(new android.graphics.ColorMatrixColorFilter(m));
++        return p;
++    }
++
++    private static final int TEXT_EMPTY = 0xFF8C8C8C; // 0453: the count of an empty quick item
++
+     void setPaused(boolean p) { if (p != paused) { paused = p; signature = ""; } }
+ 
+     /** 0316: makes (or loads) what the current state needs, on the HUD's thread, before a draw (never inside one).
+@@ -245,7 +262,9 @@ final class HudView {
+         if (item != null && !item.empty()) {
+             String n = names.name('g', item.id);
+             if (!n.isEmpty()) label(c, n, bx + 56 * k, by + 152 * k + 40, 32, TEXT, Paint.Align.CENTER);
+-            label(c, String.valueOf(item.count), bx + 112 * k - 10, by + 152 * k - 14, 34, TEXT, Paint.Align.RIGHT);
++            // 0453: an empty quick item (the Estus Flask at 0) keeps its frame, greyed, with its 0, as the game's HUD
++            label(c, String.valueOf(item.count), bx + 112 * k - 10, by + 152 * k - 14, 34, item.count == 0 ? TEXT_EMPTY : TEXT,
++                Paint.Align.RIGHT);
+         }
+     }
+ 
+@@ -287,7 +306,12 @@ final class HudView {
+             if (dish != null) blit(c, dish, x + w * 8 / 112f, y + h * 108 / 152f, w * 96 / 112f, h * 36 / 152f);
+             if (s == null || s.empty()) return;
+             android.graphics.Bitmap icon = art.iconIfReady(s.icon);
+-            if (icon != null) { float sz = w * 0.92f; blit(c, icon, x + (w - sz) / 2, y + h * 0.42f - sz / 2, sz, sz); return; }
++            if (icon != null) {
++                float sz = w * 0.92f;
++                dst.set(x + (w - sz) / 2, y + h * 0.42f - sz / 2, x + (w + sz) / 2, y + h * 0.42f + sz / 2);
++                c.drawBitmap(icon, null, dst, kind == 'g' && s.count == 0 ? greyBmp : bmp); // 0453: an empty item greyed
++                return;
++            }
+             String n = names.name(kind, s.id);
+             wrapped(c, n.isEmpty() ? "#" + s.id : n, x + w / 2, y + h * 0.30f, w - 24, 24);
+             return;

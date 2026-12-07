@@ -1,0 +1,77 @@
+diff --git a/gpu/shim/bbgpu.cpp b/gpu/shim/bbgpu.cpp
+index dfe5e19..53862fe 100644
+--- a/gpu/shim/bbgpu.cpp
++++ b/gpu/shim/bbgpu.cpp
+@@ -290,7 +290,10 @@ u64 PS4_SYSV_ABI sceKernelReadTsc() { return Common::FencedRDTSC(); }
+ u64 PS4_SYSV_ABI sceKernelGetProcessTime() { return runtime_process_time_us(); }
+ u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounter() { return runtime_process_time_counter(); }
+ u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounterFrequency() { return 1'000'000'000; }
+-s32 PS4_SYSV_ABI sceKernelIsNeoMode() { return 0; } // base PS4
++s32 PS4_SYSV_ABI sceKernelIsNeoMode() { // base PS4 unless BB_NEO_MODE=1 (DS3 port: an A/B, src/runtime_gaps.c)
++    const char* e = std::getenv("BB_NEO_MODE");
++    return e && e[0] == '1' && e[1] == 0;
++}
+ s32 PS4_SYSV_ABI sceKernelGetCompiledSdkVersion(s32* ver) {
+     if (!ver) return ORBIS_KERNEL_ERROR_EINVAL;
+     *ver = s32(g_sdk_version);
+diff --git a/src/probe.c b/src/probe.c
+index 0ef117a..af638d1 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -760,6 +760,33 @@ static void ds3_scene_size(uint64_t image_size) {
+     printf("Scene: the game's own scene size %ux%u (its view, at +%#x); display, UI and the default "
+            "depth-stencil (+%#x) 1920x1080\n",w,h,DS3_VIEW_SIZE_SITE,DS3_DEPTH_SIZE_SITE);
+ }
++/* DS3 port: frame-rate unlock (DS3_FPS_UNLOCK=1; docs/design/ds3_frame_rate_unlock.md in the DS3 repo).
++ * The game's own frame pacer (SprjFlipper, image +0x17fe730) defaults Game.FlipMode and Game.IsVFRMode from
++ * sceKernelIsNeoMode: on a PS4 Pro it targets 1/60 s with measured frame time (variable step, clamped to 1/20 s,
++ * so game speed stays real time), on a base PS4 1/30 s with a fixed 1/30 step. The flipper caches the answer in
++ * its own .bss pair (guard +0x4bee8f0, flag +0x4bee8f8). Setting both to 1 at load gives the pacer the Pro
++ * behaviour while the rest of the game (GPU mode, tile modes, GNM init) stays base PS4. A data write: no native
++ * code changes, no variant needed. Our limiter (fps_limit) then caps the rate. */
++#define DS3_FLIPPER_NEO_GUARD 0x4bee8f0u
++#define DS3_FLIPPER_NEO_FLAG  0x4bee8f8u
++static void ds3_fps_unlock(uint64_t image_size) {
++    const char *env=getenv("DS3_FPS_UNLOCK");
++    if (!env || strcmp(env,"1")) return;
++    if (image_size<DS3_FLIPPER_NEO_FLAG+4) {
++        printf("Frame rate: DS3_FPS_UNLOCK=1 but the image is too small (%#llx): not applied\n",(unsigned long long)image_size);
++        return;
++    }
++    uint32_t guard, flag;
++    memcpy(&guard,image+DS3_FLIPPER_NEO_GUARD,4); memcpy(&flag,image+DS3_FLIPPER_NEO_FLAG,4);
++    if (guard || flag) {
++        printf("Frame rate: the flipper's Neo cache is not zero at load (%#x, %#x; another build of the game?): not applied\n",guard,flag);
++        return;
++    }
++    const uint32_t one=1;
++    memcpy(image+DS3_FLIPPER_NEO_GUARD,&one,4); memcpy(image+DS3_FLIPPER_NEO_FLAG,&one,4);
++    printf("Frame rate: DS3 unlock on: the frame pacer takes its PS4 Pro mode (60 FPS target, measured frame time); "
++           "the rest of the game stays base PS4 (cache +%#x/+%#x)\n",DS3_FLIPPER_NEO_GUARD,DS3_FLIPPER_NEO_FLAG);
++}
+ /* Restarts the game through run.sh (the settings menu: a new render resolution is a patch
+  * applied at start). Descriptors are closed first so the old GPU device and its memory are
+  * released before the new process opens its own. */
+@@ -1102,6 +1129,7 @@ int main(int argc, char **argv) {
+     }
+     for (int i=0;i<patch_count;++i) apply_patches(patch_files[i], segments, ns, relocs, nr);
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_scene_size(size); /* DS3 port: DS3_SCENE_RES */
++    if (runtime_game() == RUNTIME_GAME_DS3) ds3_fps_unlock(size); /* DS3 port: DS3_FPS_UNLOCK */
+     if (!cpu_only) {
+         bbgpu_patch_image(image, size); /* Bloodborne's hooks and patches only (bbgpu.cpp) */
+         /* The fallback patches are Bloodborne's frame rate patch. */
+diff --git a/src/runtime_gaps.c b/src/runtime_gaps.c
+index 26121d8..6b93f3c 100644
+--- a/src/runtime_gaps.c
++++ b/src/runtime_gaps.c
+@@ -46,7 +46,9 @@ enum { LOW_MSPACE_MASK=0, LOW_MSTATE_TABLE=8, LOW_PROGNAME=8+64*8, LOW_PROGNAME_
+ 
+ /* ---- libkernel ---- */
+ /* Base PS4: never Neo (PS4 Pro) mode. */
+-static ABI int32_t is_neo_mode(void) { return 0; }
++/* DS3 port: BB_NEO_MODE=1 answers "PS4 Pro" everywhere (an A/B for the frame-rate unlock; it also switches the
++ * game's GPU mode, tile modes and GNM init, which this port has not run). Default 0: base PS4. */
++static ABI int32_t is_neo_mode(void) { const char *e=getenv("BB_NEO_MODE"); return e && !strcmp(e,"1"); }
+ /* shadPS4 process.cpp: from param.sfo's ATTRIBUTE (bit 15: 6 CPU mode, bit 16: 7 CPU mode). */
+ static ABI int32_t get_cpumode(void) {
+     const uint32_t attributes=runtime_game_attributes();

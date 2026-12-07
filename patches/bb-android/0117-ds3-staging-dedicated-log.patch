@@ -1,0 +1,114 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+index 6c69134..3698e63 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+@@ -4,6 +4,8 @@
+ #include "bbport_toggles.h"
+ #include <algorithm>
+ #include <bit>
++#include <chrono>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ 
+@@ -205,9 +207,59 @@ u64 StagingBufferPool::DedicatedBytes() const {
+ void StagingBufferPool::NoteDedicatedAlloc() {
+     const u64 bytes = DedicatedBytes();
+     dedicated_peak = std::max(dedicated_peak, bytes);
++    window_peak = std::max(window_peak, bytes);
+     cap_over += dedicated_cap != 0 && bytes > dedicated_cap;
+ }
+ 
++void StagingBufferPool::LogDedicated() {
++    // DS3 port: every ~10 s while there is dedicated staging or something happened to it
++    // (BB_STAGING_LOG=0: never). Counts are since the start.
++    static const bool enabled = [] {
++        const char* env = std::getenv("BB_STAGING_LOG");
++        return !(env && env[0] == '0');
++    }();
++    if (!enabled) {
++        return;
++    }
++    const auto now = std::chrono::steady_clock::now();
++    if (last_log != std::chrono::steady_clock::time_point{} &&
++        now - last_log < std::chrono::seconds(10)) {
++        return;
++    }
++    last_log = now;
++    u64 bytes = 0, chunk_count = 0, chunk_total = 0, held = 0;
++    for (const auto& cache : large_caches) {
++        for (const LargeBuffer& entry : cache) {
++            const u64 size = entry.buffer->SizeBytes();
++            bytes += size;
++            chunk_count += entry.chunk;
++            chunk_total += entry.chunk ? size : 0;
++            held += entry.held ? size : 0;
++        }
++    }
++    const u64 activity = chunk_pieces + chunk_allocs + cap_freed + cap_over;
++    if (bytes == 0 && activity == logged_activity) {
++        return;
++    }
++    logged_activity = activity;
++    const auto mib = [](u64 v) { return static_cast<unsigned long long>(v >> 20); };
++    const auto n = [](u64 v) { return static_cast<unsigned long long>(v); };
++    char cap[32] = "no cap";
++    if (dedicated_cap != 0) {
++        std::snprintf(cap, sizeof(cap), "cap %llu MiB", mib(dedicated_cap));
++    }
++    std::printf("Staging dedicated: %llu MiB now (%llu chunk buffers %llu MiB, held %llu MiB), "
++                "peak %llu MiB in the last 10 s, %llu MiB overall, %s; chunked uploads %llu "
++                "(%llu pieces of up to %llu MiB, %llu MiB; chunk buffers made %llu, waits %llu, "
++                "%llu of them submitting); cap: %llu freed, %llu waits, %llu made over it\n",
++                mib(bytes), n(chunk_count), mib(chunk_total), mib(held),
++                mib(std::max(window_peak, bytes)), mib(dedicated_peak), cap, n(chunked_uploads),
++                n(chunk_pieces), mib(chunk_bytes), mib(chunked_bytes), n(chunk_allocs),
++                n(chunk_waits), n(chunk_submits), n(cap_freed), n(cap_waits), n(cap_over));
++    std::fflush(stdout);
++    window_peak = bytes;
++}
++
+ template <typename Fits>
+ StagingBufferPool::LargeBuffer* StagingBufferPool::MakeRoom(u64 bytes, bool wait, Fits&& fits) {
+     if (dedicated_cap == 0) {
+@@ -370,6 +422,7 @@ void StagingBufferPool::TickFrame() {
+     // DS3 port: back under the dedicated cap with the idle buffers (every user of one has
+     // recorded its copies by now), the longest unused first.
+     MakeRoom(0, false, [](size_t, const LargeBuffer&) { return false; });
++    LogDedicated();
+     if (BbStats::enabled) {
+         u64 bytes = 0;
+         for (size_t i = 0; i < NUM_TYPES && i < 3; ++i) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+index cbd67c7..8b618e6 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <chrono>
+ #include <memory>
+ #include <vector>
+ 
+@@ -102,6 +103,8 @@ private:
+     u64 DedicatedBytes() const;
+     /// DS3 port: after a dedicated buffer was made: the peak, and whether it went over the cap.
+     void NoteDedicatedAlloc();
++    /// DS3 port: the "Staging dedicated:" line, every ~10 s (TickFrame).
++    void LogDedicated();
+     /// DS3 port: frees dedicated buffers until `bytes` more fit under the cap: idle ones, then
+     /// (`wait`) submitted ones waited for, oldest first; never the current command buffer's. One
+     /// for which `fits(type index, buffer)` holds is returned for reuse instead of being freed.
+@@ -135,6 +138,11 @@ private:
+     u64 cap_freed = 0;      ///< buffers freed to stay under the cap
+     u64 cap_waits = 0;      ///< submitted buffers waited for (then freed, or reused if they fit)
+     u64 cap_over = 0;       ///< buffers made although over the cap (nothing could go)
++
++    // DS3 port: LogDedicated.
++    u64 window_peak = 0; ///< bytes, the most since the last line
++    u64 logged_activity = 0;
++    std::chrono::steady_clock::time_point last_log{};
+ };
+ 
+ } // namespace Vulkan

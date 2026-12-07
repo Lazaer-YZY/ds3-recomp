@@ -1,0 +1,665 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_display_direct.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_display_direct.h
+index de2266c..251d95a 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_display_direct.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_display_direct.h
+@@ -1,8 +1,8 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+-// DS3 port (0257): DS3_DISPLAY_DIRECT=1 (default off): the game's display pass (vs dada75a2 / ps e87c9e42: the back
+-// buffer through a 3-layer LUT into the 1920x1080 sRGB display buffer) draws straight into the presentation frame,
+-// and the presenter's pass (the display buffer through the post process shader into that frame) is left out, when
+-// that pass would copy the picture unchanged:
++// DS3 port (0257, 0261): DS3_DISPLAY_DIRECT (0261: auto by default, see below): the game's display pass
++// (vs dada75a2 / ps e87c9e42: the back buffer through a 3-layer LUT into the 1920x1080 sRGB display buffer) draws
++// straight into the presentation frame, and the presenter's pass (the display buffer through the post process shader
++// into that frame) is left out, when that pass would copy the picture unchanged:
+ //   - the frame's size is the display buffer's (no scaling: the FSR pass only runs when they differ);
+ //   - the display buffer is 8-bit sRGB (A8R8G8B8Srgb or A8B8G8R8Srgb: the post process decodes and encodes again,
+ //     an identity up to one 8-bit rounding), with gamma 1 and no HDR, and the frames hold its channel order;
+@@ -19,13 +19,32 @@
+ // all. Nothing waits for a frame: the display pass takes the oldest free one only when its presentation is complete
+ // (else the presenter's pass, as before).
+ //
+-// Log: one start-up line ("Display direct: on|off"), and every 5 s while on a count line: flips drawn straight,
+-// flips through the presenter's pass by reason, copies back by cause.
++// 0261 (the 0257 review's findings):
++//   - DS3_DISPLAY_DIRECT unset means auto, chosen when the presenter is made, by what the device's presentation needs:
++//     on when the frames are not pre-rotated (BB_PRESENT_PREROTATE not taken by the app) and the frame size, fitted
++//     into the output at the display buffer's aspect, is the display buffer's own 1920x1080 (the Thor); else off,
++//     and the frames keep the swapchain's format and the presenter's usual path (the S10: pre-rotated, 1080x608).
++//     =1 turns it on wherever it can apply (refused flip by flip where it cannot, as 0257), =0 off.
++//   - the pass must also have the game's display vertex shader (vs dada75a2), and its viewport must cover the
++//     target with clipping off too (the display pass: a RectList, clip off, viewport 0,0 1920x1080);
++//   - back-off: after BackoffAfter flips in a row that copied the frame back into the display buffer, or fell back
++//     for a reason that repeats (two display passes, read again, another buffer, capture), the display pass is
++//     refused for BackoffFlips flips ("backed off"), then tried again;
++//   - DS3_DISPLAY_DIRECT_PROBE=1 (a test): the direct frame is cleared to magenta at the pass's begin, so any magenta
++//     pixel on screen is one the display pass did not draw (else the frame starts undefined, as before);
++//   - DS3_DISPLAY_DIRECT_FALLBACK=N (a test): every N-th flip that would be shown straight goes through the
++//     presenter's pass instead (copied back, its frame a spare; counted "forced"; N=1 also triggers the back-off).
++//
++// Log: one start-up line ("Display direct: on|off (...)": what auto chose and why), one when the first frame is drawn
++// straight, and a count line every 5 s (flips drawn straight, through the presenter's pass by reason, copies back
++// by cause, back-offs) only when a flip did not go straight or a copy was made; every 5 s with
++// DS3_DISPLAY_DIRECT_LOG=1.
+ //
+ // Included by vk_presenter.h, vk_rasterizer.h. Never names a person.
+ #pragma once
+ 
+ #include <cstdlib>
++#include <cstring>
+ 
+ #include "common/types.h"
+ #include "video_core/renderer_vulkan/vk_common.h"
+@@ -38,6 +57,11 @@ struct Image;
+ namespace Vulkan::Ds3DisplayDirect {
+ 
+ inline constexpr u64 DisplayPs = 0xe87c9e42ull; ///< the game's display pass (as Ds3Depth1080::FinalPs)
++inline constexpr u64 DisplayVs = 0xdada75a2ull; ///< its vertex shader (0261)
++/// DS3's display buffers (0261: what auto compares the frame size with; Take compares the buffer itself).
++inline constexpr u32 DisplayWidth = 1920, DisplayHeight = 1080;
++/// The back-off (0261): this many costly flips in a row, then this many flips through the presenter's pass.
++inline constexpr u32 BackoffAfter = 3, BackoffFlips = 300;
+ 
+ /// What happened to a flip (None: drawn straight); the presenter counts one per flip.
+ enum class Reason : u8 {
+@@ -57,6 +81,8 @@ enum class Reason : u8 {
+     OtherBuffer,      ///< another buffer was flipped than the one drawn straight
+     ReadAgain,        ///< the display buffer was read or drawn again before its flip (copied back)
+     Skipped,          ///< the display pass's draw was not recorded
++    BackedOff,        ///< (0261) refused for a while after costly flips in a row (BackoffAfter, BackoffFlips)
++    Forced,           ///< (0261) DS3_DISPLAY_DIRECT_FALLBACK: sent through the presenter's pass as a test
+     Count,
+ };
+ 
+@@ -92,6 +118,10 @@ inline const char* ReasonName(Reason reason) {
+         return "read again before the flip";
+     case Reason::Skipped:
+         return "draw not recorded";
++    case Reason::BackedOff:
++        return "backed off";
++    case Reason::Forced:
++        return "forced (test)";
+     default:
+         return "?";
+     }
+@@ -105,16 +135,58 @@ enum class Copy : u8 {
+     Count,
+ };
+ 
+-/// DS3_DISPLAY_DIRECT=1, read once.
+-inline bool On() {
+-    static const bool on = [] {
++/// A flip outcome that comes again on the next flips when the screen keeps drawing the same way (0261: counts
++/// towards the back-off, as a copy back does).
++inline bool Repeats(Reason reason) {
++    return reason == Reason::Twice || reason == Reason::ReadAgain || reason == Reason::OtherBuffer ||
++           reason == Reason::Capture || reason == Reason::Forced;
++}
++
++/// DS3_DISPLAY_DIRECT, read once (0261): unset (or anything else) auto, "0" off, "1" on.
++enum class Mode : u8 { Auto, Off, On };
++inline Mode Requested() {
++    static const Mode mode = [] {
+         const char* value = std::getenv("DS3_DISPLAY_DIRECT");
+-        return value && value[0] == '1';
++        if (value && value[0] == '1') {
++            return Mode::On;
++        }
++        if (value && value[0] == '0') {
++            return Mode::Off;
++        }
++        return Mode::Auto;
+     }();
++    return mode;
++}
++
++namespace Detail {
++inline bool EnvOne(const char* name) {
++    const char* value = std::getenv(name);
++    return value && std::strcmp(value, "1") == 0;
++}
++} // namespace Detail
++
++/// DS3_DISPLAY_DIRECT_PROBE=1 (0261, a test): the direct frame cleared to magenta at the display pass's begin.
++inline bool Probe() {
++    static const bool on = Detail::EnvOne("DS3_DISPLAY_DIRECT_PROBE");
++    return on;
++}
++/// DS3_DISPLAY_DIRECT_LOG=1 (0261): the count line every 5 s, also when every flip went straight.
++inline bool LogAlways() {
++    static const bool on = Detail::EnvOne("DS3_DISPLAY_DIRECT_LOG");
+     return on;
+ }
++/// DS3_DISPLAY_DIRECT_FALLBACK=N (0261, a test): every N-th flip that would be shown straight goes through the
++/// presenter's pass instead; 0 (unset): none.
++inline u32 FallbackEvery() {
++    static const u32 every = [] {
++        const char* value = std::getenv("DS3_DISPLAY_DIRECT_FALLBACK");
++        const long n = value ? std::strtol(value, nullptr, 10) : 0;
++        return n > 0 ? u32(n) : 0u;
++    }();
++    return every;
++}
+ 
+-/// The presenter, as the rasterizer sees it (set only while DS3_DISPLAY_DIRECT=1).
++/// The presenter, as the rasterizer sees it (set only while display direct is on).
+ class Host {
+ public:
+     struct Target {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+index 4e75e18..1dba232 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+@@ -257,25 +257,108 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
+         static_cast<float>(EmulatorSettings.GetRcasAttenuation() / 1000.f);
+ 
+     fsr_pass.Create(device, instance.GetAllocator(), num_images);
++    // DS3 port (0261): display direct is chosen first: it sets the frames' format, which the post process is made
++    // for (the swapchain is made, so the rotation and the output size are known).
++    DirectChoose();
+     pp_pass.Create(device, FrameFormat()); // DS3 port (0257): the frames' format (the swapchain's when off)
+     BbOverlay::Init(instance, swapchain.GetSurfaceFormat().format, num_images);
+-    // DS3 port (0257): DS3_DISPLAY_DIRECT=1 (vk_ds3_display_direct.h).
++    // DS3 port (0257): display direct (vk_ds3_display_direct.h).
+     if (direct.on) {
+         rasterizer->SetDisplayDirectHost(this);
+         runtime.SetStaleImageHook(&Presenter::DirectStaleHook, this);
+-        std::printf("Display direct: on (DS3_DISPLAY_DIRECT=1): the game's display pass (ps %08llx) draws straight "
+-                    "into the presentation frame (%s) when the presenter's pass would copy it unchanged; a count "
+-                    "line every 5 s\n",
+-                    static_cast<unsigned long long>(Ds3DisplayDirect::DisplayPs),
+-                    vk::to_string(FrameFormat()).c_str());
++    }
++}
++
++void Presenter::DirectChoose() {
++    // DS3 port (0261; vk_ds3_display_direct.h): DS3_DISPLAY_DIRECT=0/1, or auto by what this device's presentation
++    // needs: frames that are not pre-rotated, of the display buffer's size (the output fitted at the display
++    // buffer's aspect, as SetExpectedGameSize makes them; not called here: until the first present the frames keep
++    // the size they always had). Auto off leaves the frames' format and the presenter's path as they were.
++    using Ds3DisplayDirect::DisplayHeight;
++    using Ds3DisplayDirect::DisplayWidth;
++    using Ds3DisplayDirect::Mode;
++    const Mode mode = Ds3DisplayDirect::Requested();
++#ifdef __ANDROID__
++    const bool prerotating = swapchain.Prerotating();
++    const u32 rotation = swapchain.ContentRotation();
++#else
++    const bool prerotating = false;
++    const u32 rotation = 0;
++#endif
++    const vk::Extent2D extent = swapchain.GetExtent();
++    s32 width = 0, height = 0;
++    if (extent.width != 0 && extent.height != 0) {
++        // SetExpectedGameSize's arithmetic, at the display buffer's aspect (expected_ratio's start value).
++        width = s32(extent.width);
++        height = s32(extent.height);
++        const float ratio = (float)width / (float)height;
++        if (ratio > expected_ratio) {
++            width = static_cast<s32>(height * expected_ratio);
++        } else {
++            height = static_cast<s32>(width / expected_ratio);
++        }
++    }
++    const std::string size = std::to_string(width) + "x" + std::to_string(height);
++    std::string why;
++    if (prerotating) {
++        why = "pre-rotated frames (BB_PRESENT_PREROTATE, now " + std::to_string(rotation) + " degrees)";
++    } else if (width == 0 || height == 0) {
++        why = "the output size is not known yet";
++    } else if (u32(width) != DisplayWidth || u32(height) != DisplayHeight) {
++        why = "frames " + size + ", not the display buffer's " + std::to_string(DisplayWidth) + "x" +
++              std::to_string(DisplayHeight);
++    }
++    const bool auto_on = why.empty();
++    if (auto_on) {
++        why = "no pre-rotation, frames " + size + " = the display buffer's size";
++    }
++    direct.on = mode == Mode::On || (mode == Mode::Auto && auto_on);
++    // The review's S5: the rotation from the start (the present thread keeps it up to date from the first present).
++    direct.rotation.store(rotation, std::memory_order_relaxed);
++
++    std::string chosen;
++    if (mode == Mode::Auto) {
++        chosen = "auto: " + why + (direct.on ? "; DS3_DISPLAY_DIRECT=0 turns it off"
++                                             : "; DS3_DISPLAY_DIRECT=1 turns it on where it can apply");
+     } else {
+-        std::printf("Display direct: off (DS3_DISPLAY_DIRECT=1: the display pass draws straight into the "
+-                    "presentation frame)\n");
++        chosen = std::string{mode == Mode::On ? "DS3_DISPLAY_DIRECT=1" : "DS3_DISPLAY_DIRECT=0"} +
++                 "; auto would turn it " + (auto_on ? "on" : "off") + ": " + why;
++    }
++    if (!direct.on) {
++        std::printf("Display direct: off (%s)\n", chosen.c_str());
++        std::fflush(stdout);
++        return;
+     }
++    std::string tests;
++    if (Ds3DisplayDirect::Probe()) {
++        tests += "; DS3_DISPLAY_DIRECT_PROBE=1 (a test): the direct frame cleared to magenta first, so a magenta "
++                 "pixel on screen is one the display pass did not draw";
++    }
++    if (const u32 every = Ds3DisplayDirect::FallbackEvery(); every != 0) {
++        tests += "; DS3_DISPLAY_DIRECT_FALLBACK=" + std::to_string(every) + " (a test): " +
++                 (every == 1 ? std::string{"every flip"} : "one flip in " + std::to_string(every)) +
++                 " that would go straight goes through the presenter's pass";
++    }
++    std::printf("Display direct: on (%s): the game's display pass (vs %08llx, ps %08llx) draws straight into the "
++                "presentation frame (%s) when the presenter's pass would copy it unchanged; after %u costly flips "
++                "in a row %u flips through the presenter's pass; a count line every 5 s %s%s\n",
++                chosen.c_str(), static_cast<unsigned long long>(Ds3DisplayDirect::DisplayVs),
++                static_cast<unsigned long long>(Ds3DisplayDirect::DisplayPs), vk::to_string(FrameFormat()).c_str(),
++                Ds3DisplayDirect::BackoffAfter, Ds3DisplayDirect::BackoffFlips,
++                Ds3DisplayDirect::LogAlways() ? "(DS3_DISPLAY_DIRECT_LOG=1)"
++                                              : "only when a flip did not go straight (DS3_DISPLAY_DIRECT_LOG=1: "
++                                                "always)",
++                tests.c_str());
+     std::fflush(stdout);
+ }
+ 
+ Presenter::~Presenter() {
++    // DS3 port (0261, the review's L7): the rasterizer and the runtime outlive `direct` (members go in reverse
++    // order): their pointers to this presenter go first.
++    if (direct.on) {
++        rasterizer->SetDisplayDirectHost(nullptr);
++        runtime.SetStaleImageHook(nullptr, nullptr);
++    }
+ 
+     draw_scheduler.Finish();
+     present_scheduler.Finish();
+@@ -1162,12 +1245,12 @@ void Presenter::RecordPrerotated(vk::CommandBuffer cmdbuf, const PresentSource&
+     // Straight from the game's frame (General, sampled; it replaces the clear and the blit) when nothing is drawn
+     // over the picture. A generated frame (Lossless Scaling: a transfer-only image) or the overlay goes the usual
+     // way into the landscape intermediate first.
+-    const bool direct = source.frame != nullptr && !source.external && !overlay;
++    const bool from_frame = source.frame != nullptr && !source.external && !overlay;
+     vk::ImageView picture;
+     vk::ImageLayout picture_layout;
+     vk::Rect2D rect;
+     int lean_cleared = -1, lean_overlay = -2; // DS3 port (0260, DS3_PRESENT_LEAN): NotePresentLean
+-    if (direct) {
++    if (from_frame) {
+         const vk::ImageMemoryBarrier to_sample{
+             .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eTransferWrite,
+             .dstAccessMask = vk::AccessFlagBits::eShaderRead,
+@@ -1312,7 +1395,7 @@ void Presenter::RecordPrerotated(vk::CommandBuffer cmdbuf, const PresentSource&
+     cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
+                            vk::PipelineStageFlagBits::eBottomOfPipe, vk::DependencyFlagBits::eByRegion, {}, {},
+                            to_present);
+-    if (direct) {
++    if (from_frame) {
+         // The game's frame back to its next writer (the blit path's TransferRead -> ColorAttachmentWrite).
+         const vk::ImageMemoryBarrier sampled{
+             .srcAccessMask = vk::AccessFlagBits::eShaderRead,
+@@ -1601,6 +1684,9 @@ Ds3DisplayDirect::Reason Presenter::Take(VideoCore::ImageId id, VideoCore::Image
+     Libraries::VideoOut::PixelFormat pixel_format{};
+     {
+         std::scoped_lock lock{direct.mutex};
++        if (direct.backoff_left != 0) {
++            return Reason::BackedOff; // DS3 port (0261): costly flips in a row (DirectAtFlip counts this down)
++        }
+         if (direct.pending.frame) {
+             return Reason::Twice;
+         }
+@@ -1712,20 +1798,24 @@ void Presenter::Cancel() {
+ 
+ void Presenter::DirectStaleHook(void* context, VideoCore::Image& image) {
+     // DS3 port (0257): Runtime::Transit, on the thread recording the access, before its barrier.
++    // 0261 (L2): the mutex is recursive and the copy back's own Transit may come back here for another image: the
++    // state is settled before each copy (the holder out of its list, the pending one marked), so a nested call
++    // finds only the other holders.
+     auto& self = *static_cast<Presenter*>(context);
+     std::scoped_lock lock{self.direct.mutex};
+     auto& pending = self.direct.pending;
+     if (pending.frame && pending.image_uid == image.image_uid && !pending.repaired) {
+-        self.DirectRepair(pending, Ds3DisplayDirect::Copy::ReadAgain);
+         pending.repaired = true; // its flip goes through the presenter's pass
+         self.direct.superseded = {};
++        self.DirectRepair(pending, Ds3DisplayDirect::Copy::ReadAgain);
+         return;
+     }
+     auto& held = self.direct.held;
+     for (auto it = held.begin(); it != held.end(); ++it) {
+         if (it->image_uid == image.image_uid) {
+-            self.DirectRepair(*it, Ds3DisplayDirect::Copy::ReadAgain);
++            DirectHolder holder = *it;
+             held.erase(it);
++            self.DirectRepair(holder, Ds3DisplayDirect::Copy::ReadAgain);
+             return;
+         }
+     }
+@@ -1735,22 +1825,27 @@ void Presenter::DirectStaleHook(void* context, VideoCore::Image& image) {
+ 
+ void Presenter::DirectRecycle(Frame* frame, bool can_copy) {
+     // DS3 port (0257): direct.mutex held. A frame taken again: the content it still holds goes back first.
++    // 0261 (L2): its holders leave the list before any copy back (whose Transit may come back into the hook).
+     auto& held = direct.held;
++    std::vector<DirectHolder> taken;
+     for (auto it = held.begin(); it != held.end();) {
+         if (it->frame != frame) {
+             ++it;
+             continue;
+         }
+-        if (it->uses == frame->uses) {
++        taken.push_back(*it);
++        it = held.erase(it);
++    }
++    for (auto& holder : taken) {
++        if (holder.uses == frame->uses) {
+             if (can_copy) {
+-                DirectRepair(*it, Ds3DisplayDirect::Copy::Taken);
++                DirectRepair(holder, Ds3DisplayDirect::Copy::Taken);
+             } else {
+                 // The present thread (no draw scheduler, no texture cache here): the content is lost; the
+                 // buffer's next Transit finds no holder and leaves it as it is.
+                 ++direct.lost;
+             }
+         }
+-        it = held.erase(it);
+     }
+     ++frame->uses;
+ }
+@@ -1803,6 +1898,7 @@ void Presenter::DirectRepair(DirectHolder& holder, Ds3DisplayDirect::Copy why) {
+     });
+     holder.layout = vk::ImageLayout::eGeneral;
+     ++direct.copies[size_t(why)];
++    ++direct.flip_copies; // DS3 port (0261): the back-off (DirectAtFlip)
+ }
+ 
+ Frame* Presenter::DirectAtFlip(VAddr address, const Libraries::VideoOut::BufferAttributeGroup& attribute,
+@@ -1811,7 +1907,8 @@ Frame* Presenter::DirectAtFlip(VAddr address, const Libraries::VideoOut::BufferA
+     // rasterizer's threads are idle: flips run as commands after a drain).
+     using Reason = Ds3DisplayDirect::Reason;
+     Frame* shown = nullptr;
+-    std::scoped_lock lock{direct.mutex};
++    std::string first_line, count_line; // 0261 (S3): printed after the mutex is let go
++    std::unique_lock lock{direct.mutex};
+     DirectHolder pending = std::exchange(direct.pending, {});
+     direct.superseded = {}; // the pending frame holds newer content, or was copied back
+     Reason outcome = std::exchange(direct.note, Reason::None);
+@@ -1834,6 +1931,11 @@ Frame* Presenter::DirectAtFlip(VAddr address, const Libraries::VideoOut::BufferA
+         dump_known = true;
+         dump_due = rasterizer->GetUpscaler().PresentDumpDue();
+         outcome = dump_due ? Reason::Capture : Reason::None;
++        // 0261: DS3_DISPLAY_DIRECT_FALLBACK=N (a test): the presenter's pass for every N-th such flip.
++        if (const u32 every = Ds3DisplayDirect::FallbackEvery();
++            outcome == Reason::None && every != 0 && ++direct.straight_seen % every == 0) {
++            outcome = Reason::Forced;
++        }
+     }
+     if (pending.frame) {
+         if (outcome == Reason::None) {
+@@ -1843,12 +1945,15 @@ Frame* Presenter::DirectAtFlip(VAddr address, const Libraries::VideoOut::BufferA
+             direct.held.push_back(pending);
+             if (!direct.told_first) {
+                 direct.told_first = true;
+-                std::printf("Display direct: first frame drawn straight: display buffer %#llx %ux%u (shown as %s), "
+-                            "drawn through %s into a %s frame\n",
+-                            static_cast<unsigned long long>(address), attribute.attrib.width,
+-                            attribute.attrib.height, vk::to_string(view).c_str(),
+-                            vk::to_string(pending.frame->direct_view_format).c_str(),
+-                            vk::to_string(FrameFormat()).c_str());
++                char line[320];
++                std::snprintf(line, sizeof(line),
++                              "Display direct: first frame drawn straight: display buffer %#llx %ux%u (shown as %s), "
++                              "drawn through %s into a %s frame\n",
++                              static_cast<unsigned long long>(address), attribute.attrib.width,
++                              attribute.attrib.height, vk::to_string(view).c_str(),
++                              vk::to_string(pending.frame->direct_view_format).c_str(),
++                              vk::to_string(FrameFormat()).c_str());
++                first_line = line;
+             }
+         } else {
+             if (!pending.repaired) {
+@@ -1858,6 +1963,21 @@ Frame* Presenter::DirectAtFlip(VAddr address, const Libraries::VideoOut::BufferA
+         }
+     }
+     ++direct.outcomes[size_t(outcome)];
++    // 0261 (the review's S2): the back-off. A flip that copied a frame back into its display buffer (here, in the
++    // stale hook, or when a frame was taken again) or fell back for a reason that repeats is costly: after
++    // BackoffAfter in a row, Take refuses the next BackoffFlips flips' display passes, then tries again.
++    if (direct.backoff_left != 0) {
++        --direct.backoff_left;
++    } else if (direct.flip_copies != 0 || Ds3DisplayDirect::Repeats(outcome)) {
++        if (++direct.costly_run >= Ds3DisplayDirect::BackoffAfter) {
++            direct.costly_run = 0;
++            direct.backoff_left = Ds3DisplayDirect::BackoffFlips;
++            ++direct.backoffs;
++        }
++    } else {
++        direct.costly_run = 0;
++    }
++    direct.flip_copies = 0;
+     const auto now = std::chrono::steady_clock::now();
+     if (direct.window == std::chrono::steady_clock::time_point{}) {
+         direct.window = now;
+@@ -1868,27 +1988,47 @@ Frame* Presenter::DirectAtFlip(VAddr address, const Libraries::VideoOut::BufferA
+             flips += n;
+         }
+         const u64 straight = direct.outcomes[size_t(Reason::None)];
+-        std::string reasons;
+-        for (size_t r = 1; r < direct.outcomes.size(); ++r) {
+-            reasons += std::string{r > 1 ? ", " : ""} + Ds3DisplayDirect::ReasonName(Reason(r)) + " " +
+-                       std::to_string(direct.outcomes[r]);
+-        }
+         const auto& c = direct.copies;
+-        std::printf("Display direct: %.1f s, %llu flips: %llu drawn straight, %llu through the presenter's pass (%s); "
+-                    "copied back to the display buffer: read again %llu, frame taken again %llu, not shown %llu; "
+-                    "lost %llu\n",
+-                    seconds, static_cast<unsigned long long>(flips), static_cast<unsigned long long>(straight),
+-                    static_cast<unsigned long long>(flips - straight), reasons.c_str(),
+-                    static_cast<unsigned long long>(c[size_t(Ds3DisplayDirect::Copy::ReadAgain)]),
+-                    static_cast<unsigned long long>(c[size_t(Ds3DisplayDirect::Copy::Taken)]),
+-                    static_cast<unsigned long long>(c[size_t(Ds3DisplayDirect::Copy::NotShown)]),
+-                    static_cast<unsigned long long>(direct.lost));
+-        std::fflush(stdout);
++        const u64 copies = c[size_t(Ds3DisplayDirect::Copy::ReadAgain)] + c[size_t(Ds3DisplayDirect::Copy::Taken)] +
++                           c[size_t(Ds3DisplayDirect::Copy::NotShown)];
++        // 0261 (S3): only a window where something did not go straight is told (or every one with
++        // DS3_DISPLAY_DIRECT_LOG=1): no periodic line while every flip is drawn straight.
++        if (Ds3DisplayDirect::LogAlways() || straight != flips || copies != 0 || direct.lost != 0 ||
++            direct.backoffs != 0) {
++            std::string reasons;
++            for (size_t r = 1; r < direct.outcomes.size(); ++r) {
++                reasons += std::string{r > 1 ? ", " : ""} + Ds3DisplayDirect::ReasonName(Reason(r)) + " " +
++                           std::to_string(direct.outcomes[r]);
++            }
++            char head[160], tail[320];
++            std::snprintf(head, sizeof(head),
++                          "Display direct: %.1f s, %llu flips: %llu drawn straight, %llu through the presenter's "
++                          "pass (",
++                          seconds, static_cast<unsigned long long>(flips), static_cast<unsigned long long>(straight),
++                          static_cast<unsigned long long>(flips - straight));
++            std::snprintf(tail, sizeof(tail),
++                          "); copied back to the display buffer: read again %llu, frame taken again %llu, not shown "
++                          "%llu; lost %llu; back-offs begun %llu%s\n",
++                          static_cast<unsigned long long>(c[size_t(Ds3DisplayDirect::Copy::ReadAgain)]),
++                          static_cast<unsigned long long>(c[size_t(Ds3DisplayDirect::Copy::Taken)]),
++                          static_cast<unsigned long long>(c[size_t(Ds3DisplayDirect::Copy::NotShown)]),
++                          static_cast<unsigned long long>(direct.lost),
++                          static_cast<unsigned long long>(direct.backoffs),
++                          direct.backoff_left != 0 ? " (backed off now)" : "");
++            count_line = std::string{head} + reasons + tail;
++        }
+         direct.outcomes = {};
+         direct.copies = {};
+         direct.lost = 0;
++        direct.backoffs = 0;
+         direct.window = now;
+     }
++    lock.unlock();
++    if (!first_line.empty() || !count_line.empty()) {
++        std::fputs(first_line.c_str(), stdout);
++        std::fputs(count_line.c_str(), stdout);
++        std::fflush(stdout);
++    }
+     return shown;
+ }
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h
+index fe6e270..0d5393f 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h
+@@ -5,6 +5,7 @@
+ 
+ #include <array>
+ #include <atomic>
++#include <cstdio>
+ #include <deque>
+ #include <utility>
+ #include <vector>
+@@ -108,6 +109,17 @@ public:
+         if (direct.on) { // DS3 port (0257): the buffer's pixel format, for DS3_DISPLAY_DIRECT
+             std::scoped_lock lock{direct.mutex};
+             direct.buffers.emplace_back(cpu_address, attribute.attrib.pixel_format);
++            // 0261: auto compared the frame size with DS3's 1920x1080 buffers; another size is refused flip by
++            // flip ("size"): said once.
++            if (!direct.told_size && (attribute.attrib.width != Ds3DisplayDirect::DisplayWidth ||
++                                      attribute.attrib.height != Ds3DisplayDirect::DisplayHeight)) {
++                direct.told_size = true;
++                std::printf("Display direct: display buffer %#llx is %ux%u, not %ux%u: flips of another size than "
++                            "the frames' go through the presenter's pass (\"size\")\n",
++                            static_cast<unsigned long long>(cpu_address), attribute.attrib.width,
++                            attribute.attrib.height, Ds3DisplayDirect::DisplayWidth, Ds3DisplayDirect::DisplayHeight);
++                std::fflush(stdout);
++            }
+         }
+         auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
+         const auto image_id = texture_cache.FindImage(desc);
+@@ -194,8 +206,9 @@ private:
+     /// bbport: the GPU command thread runs at most BB_FRAMES_AHEAD guest frames ahead (PrepareFrame).
+     void BoundFramesAhead(const Frame* frame);
+ 
+-    /// DS3 port (0257): the presentation frames' format: the swapchain's, or with DS3_DISPLAY_DIRECT=1 its
+-    /// B8G8R8A8 twin (the frames hold DS3's display buffer bytes as they are; the blit converts).
++    /// DS3 port (0257): the presentation frames' format: the swapchain's, or while display direct is on its
++    /// B8G8R8A8 twin (the frames hold DS3's display buffer bytes as they are; the blit converts). 0261: on only
++    /// where it can apply (auto), so elsewhere every frame keeps the swapchain's format.
+     vk::Format FrameFormat() const;
+ 
+     /// DS3 port (0257, DS3_DISPLAY_DIRECT; vk_ds3_display_direct.h): a display buffer whose content is in a
+@@ -222,6 +235,10 @@ private:
+     void DirectRecycle(Frame* frame, bool can_copy);
+     /// A frame the display pass drew into but that was not shown (made again when the size changed), or null.
+     Frame* DirectSpare();
++    /// DS3 port (0261): the constructor's choice, once the swapchain is made: DS3_DISPLAY_DIRECT=0/1, or auto by
++    /// what the presentation needs (no pre-rotation, the frame size the display buffer's); sets direct.on and
++    /// seeds direct.rotation. The start-up line says what and why.
++    void DirectChoose();
+ 
+ private:
+     float expected_ratio{1920.0 / 1080.0f};
+@@ -266,11 +283,15 @@ private:
+     /// bbport: with Lossless Scaling frame generation, the most game frames out at once (taken by
+     /// PrepareFrame, not yet presented); 0: no bound but the pool (BB_LSFG_FRAMES, Lsfg::FramesCap).
+     std::atomic<u32> frames_cap{0};
+-    /// DS3 port (0257): DS3_DISPLAY_DIRECT=1 (vk_ds3_display_direct.h). The holders are touched where the
++    /// DS3 port (0257): DS3_DISPLAY_DIRECT (vk_ds3_display_direct.h). The holders are touched where the
+     /// draw scheduler records (the rasterizer's threads, PrepareFrame); never with free_mutex held.
+     struct {
+-        const bool on = Ds3DisplayDirect::On();
+-        std::mutex mutex;
++        /// 0261: chosen in the constructor (DirectChoose: auto by capability, or the switch), before any other
++        /// thread uses the presenter; constant after that.
++        bool on = false;
++        /// 0261 (the review's L2): recursive: a copy back's Runtime::Transit may come back into the stale hook on
++        /// the same thread. The hook and DirectRecycle take a holder out of its list before copying it back.
++        std::recursive_mutex mutex;
+         std::vector<std::pair<VAddr, Libraries::VideoOut::PixelFormat>> buffers; ///< registered display buffers
+         DirectHolder pending{};    ///< the display pass of the frame being drawn (Take), until its flip
+         DirectHolder superseded{}; ///< the holder of the same buffer before it (back on a Cancel)
+@@ -282,8 +303,16 @@ private:
+         std::array<u64, size_t(Ds3DisplayDirect::Reason::Count)> outcomes{};
+         std::array<u64, size_t(Ds3DisplayDirect::Copy::Count)> copies{};
+         u64 lost = 0; ///< content no copy could bring back (its frame was taken on the present thread or made again)
++        u64 backoffs = 0; ///< 0261: back-offs begun in the window
+         std::chrono::steady_clock::time_point window{};
+         bool told_first = false;
++        bool told_size = false; ///< 0261: a display buffer of another size than auto assumed was logged
++        // 0261, the back-off (S2): costly flips in a row (a copy back, or a fallback that repeats), and the flips
++        // Take still refuses ("backed off"); copies back since the last flip.
++        u32 costly_run = 0;
++        u32 backoff_left = 0;
++        u32 flip_copies = 0;
++        u64 straight_seen = 0; ///< 0261: flips that would go straight (DS3_DISPLAY_DIRECT_FALLBACK's count)
+     } direct;
+ #ifdef __ANDROID__
+     /// DS3 port (0249): the pre-rotation draw, made with the first pre-rotated frame (none while
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index c0ebfd2..8cd09ed 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -7742,6 +7742,14 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
+         }
+         if (cb == 0) {
+             ds3_direct_armed = direct; // DS3 port (0257)
++            // DS3 port (0261, DS3_DISPLAY_DIRECT_PROBE=1, a test): the frame cleared to magenta at the pass's begin
++            // instead of starting undefined, so a pixel the display pass leaves out shows (not over the game's own
++            // clear, which covers it).
++            if (direct && !is_clear && Ds3DisplayDirect::Probe()) [[unlikely]] {
++                attachment.is_clear = 1;
++                attachment.clear_value = {std::bit_cast<u32>(1.0f), 0u, std::bit_cast<u32>(1.0f),
++                                          std::bit_cast<u32>(1.0f)};
++            }
+         }
+     }
+     for (u32 cb = state.num_color_attachments; cb < state.color_attachments.size(); ++cb) {
+@@ -8939,19 +8947,23 @@ Ds3DisplayDirect::Reason Rasterizer::Ds3DirectShape(const GraphicsPipeline* pipe
+     // DS3 port (0257, DS3_DISPLAY_DIRECT; vk_ds3_display_direct.h): the presentation frame starts undefined, so the
+     // pass must give every pixel of the target its value without reading it: one target and nothing else, no
+     // blending, logic op or discard, red, green and blue written, a full-screen primitive (or a clear first).
++    // 0261 (the review's S1): the game's display vertex shader too (vs dada75a2: its full-screen RectList), and the
++    // viewport covering the target also with clipping off (the display pass: clip off, viewport 0,0 1920x1080). The
++    // vertices themselves are not read: DS3_DISPLAY_DIRECT_PROBE=1 shows on screen what they leave out.
+     using Reason = Ds3DisplayDirect::Reason;
+     if (FrameCapture::Active()) {
+         return Reason::Capture;
+     }
+     const auto& key = pipeline->GetGraphicsKey();
+     const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
+     using Bits = vk::ColorComponentFlagBits;
+     const vk::ColorComponentFlags rgb = Bits::eR | Bits::eG | Bits::eB;
+     if (key.mrt_mask != 1 || db_desc.first || key.num_samples > 1 || image.info.num_samples > 1 ||
+         image.binding.is_bound || image.binding.needs_rebind || view.range.base.level != 0 ||
+         view.range.base.layer != 0 || key.blend_controls[0].enable ||
+         key.logic_op != AmdGpu::ColorControl::LogicOp::Copy || (key.write_masks[0] & rgb) != rgb || !ps ||
+-        ps->has_discard) {
++        ps->has_discard || vs.pgm_hash != Ds3DisplayDirect::DisplayVs) {
+         return Reason::Shape;
+     }
+     if (is_clear) {
+@@ -8972,12 +8984,11 @@ Ds3DisplayDirect::Reason Rasterizer::Ds3DirectShape(const GraphicsPipeline* pipe
+     if (scissor[0] > 0 || scissor[1] > 0 || scissor[2] < width || scissor[3] < height) {
+         return Reason::Shape;
+     }
+-    if (!regs.IsClipDisabled()) {
+-        std::array<float, 4> vp{};
+-        if (!ViewportRect(regs, vp) || vp[0] > 0.0f || vp[1] > 0.0f || vp[0] + vp[2] < float(width) ||
+-            vp[1] + vp[3] < float(height)) {
+-            return Reason::Shape;
+-        }
++    // Clipping on or off (0261: was on only).
++    std::array<float, 4> vp{};
++    if (!ViewportRect(regs, vp) || vp[0] > 0.0f || vp[1] > 0.0f || vp[0] + vp[2] < float(width) ||
++        vp[1] + vp[3] < float(height)) {
++        return Reason::Shape;
+     }
+     return Reason::None;
+ }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain_ahb.h b/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain_ahb.h
+index cbda6a2..16719ca 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain_ahb.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain_ahb.h
+@@ -88,6 +88,11 @@ public:
+     /// pre-rotate): the buffers are GetExtent() and nothing is turned, as before.
+     u32 Rotation() const { return buffers.empty() ? 0 : buffers[image_index].rotation; }
+     vk::Extent2D BufferExtent() const { return buffer_extent; }
++    /// DS3 port (0261): the app took pre-rotation for this connection (BB_PRESENT_PREROTATE), and the turn of
++    /// the frames rendered from now on (set when the buffers are made, before any is acquired; the present
++    /// thread changes it in AcquireNextImage). For the presenter's start-up choices (display direct).
++    bool Prerotating() const { return client.Prerotating(); }
++    u32 ContentRotation() const { return rotation; }
+ 
+     /// The semaphore the frame's submission waits on; null when the buffer needs no wait.
+     [[nodiscard]] vk::Semaphore GetImageAcquiredSemaphore() const {

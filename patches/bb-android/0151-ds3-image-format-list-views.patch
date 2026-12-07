@@ -1,0 +1,148 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp
+index b5804a3..a53796c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp
+@@ -496,11 +496,12 @@ vk::ImageView SceneTargets::View(Entry& e, const VideoCore::Image& original,
+     const auto aspect = original.info.props.is_depth
+         ? (info.is_storage ? original.aspect_mask : vk::ImageAspectFlags(vk::ImageAspectFlagBits::eDepth))
+         : vk::ImageAspectFlags(vk::ImageAspectFlagBits::eColor);
+-    const auto format = original.info.props.is_depth ? original.backing->image.image_ci.format : info.format;
+-    if (!original.info.props.is_depth) VideoCore::NoteViewFormat(e.image, format);
++    auto format = original.info.props.is_depth ? original.backing->image.image_ci.format : info.format;
++    auto mapping = info.mapping;
++    if (!original.info.props.is_depth) format = VideoCore::ListedViewFormat(e.image, format, mapping);
+     auto view = Check(instance.GetDevice().createImageViewUnique({
+         .image = e.image, .viewType = vk::ImageViewType::e2D, .format = format,
+-        .components = info.mapping, .subresourceRange = {aspect,0,1,0,1},
++        .components = mapping, .subresourceRange = {aspect,0,1,0,1},
+     }));
+     const auto result = *view;
+     e.views.emplace_back(info, std::move(view));
+diff --git a/gpu/shadps4/video_core/texture_cache/image.cpp b/gpu/shadps4/video_core/texture_cache/image.cpp
+index 68ea915..410e052 100644
+--- a/gpu/shadps4/video_core/texture_cache/image.cpp
++++ b/gpu/shadps4/video_core/texture_cache/image.cpp
+@@ -187,11 +187,17 @@ static ViewFormatList MakeViewFormatList(const Vulkan::Instance& instance, vk::F
+         return list; // not a guest surface format: no list, as before
+     }
+     list.push_back(format);
++    // Mode 2 keeps the list short so more formats keep UBWC (Turnip wants one UBWC encoding for
++    // the whole list). The 8-bit formats share one encoding on the Adreno 7xx in every number
++    // format, and the game does view them across number formats: they list the whole family.
++    const bool whole_family = mode < 2 || self->data_format == AmdGpu::DataFormat::Format8 ||
++                              self->data_format == AmdGpu::DataFormat::Format8_8 ||
++                              self->data_format == AmdGpu::DataFormat::Format8_8_8_8;
+     for (const auto& other : formats) {
+         if (other.data_format != self->data_format || other.vk_format == vk::Format::eUndefined) {
+             continue;
+         }
+-        if (mode >= 2) {
++        if (!whole_family) {
+             using AmdGpu::NumberFormat;
+             const bool sibling = (self->number_format == NumberFormat::Unorm &&
+                                   other.number_format == NumberFormat::Srgb) ||
+@@ -244,6 +250,55 @@ void NoteViewFormat(const UniqueImage& image, vk::Format view_format) {
+     }
+ }
+ 
++vk::Format ListedViewFormat(const UniqueImage& image, vk::Format view_format,
++                            vk::ComponentMapping& mapping) {
++    const auto& list = image.view_formats;
++    if (list.empty() || std::ranges::find(list, view_format) != list.end()) {
++        return view_format;
++    }
++    vk::Format listed = vk::Format::eUndefined;
++    switch (view_format) {
++    case vk::Format::eB8G8R8A8Unorm:
++        listed = vk::Format::eR8G8B8A8Unorm;
++        break;
++    case vk::Format::eB8G8R8A8Srgb:
++        listed = vk::Format::eR8G8B8A8Srgb;
++        break;
++    case vk::Format::eA2R10G10B10UnormPack32:
++        listed = vk::Format::eA2B10G10R10UnormPack32;
++        break;
++    default:
++        break;
++    }
++    if (listed == vk::Format::eUndefined || std::ranges::find(list, listed) == list.end()) {
++        NoteViewFormat(image, view_format);
++        return view_format;
++    }
++    const auto exchanged = [](vk::ComponentSwizzle swizzle, vk::ComponentSwizzle own) {
++        if (swizzle == vk::ComponentSwizzle::eIdentity) {
++            swizzle = own;
++        }
++        return swizzle == vk::ComponentSwizzle::eR   ? vk::ComponentSwizzle::eB
++               : swizzle == vk::ComponentSwizzle::eB ? vk::ComponentSwizzle::eR
++                                                     : swizzle;
++    };
++    mapping.r = exchanged(mapping.r, vk::ComponentSwizzle::eR);
++    mapping.g = exchanged(mapping.g, vk::ComponentSwizzle::eG);
++    mapping.b = exchanged(mapping.b, vk::ComponentSwizzle::eB);
++    mapping.a = exchanged(mapping.a, vk::ComponentSwizzle::eA);
++    static std::mutex mutex;
++    static std::vector<vk::Format> seen;
++    std::scoped_lock lock{mutex};
++    if (std::ranges::find(seen, view_format) == seen.end()) {
++        seen.push_back(view_format);
++        std::printf("Image format list: a %s view of a %s image is taken as %s with R and B "
++                    "exchanged\n",
++                    vk::to_string(view_format).c_str(),
++                    vk::to_string(image.image_ci.format).c_str(), vk::to_string(listed).c_str());
++    }
++    return listed;
++}
++
+ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
+              Common::SlotVector<ImageView>& slot_image_views_, const ImageInfo& info_)
+     : guest_begin{info_.guest_address}, guest_end{info_.guest_address + info_.guest_size},
+diff --git a/gpu/shadps4/video_core/texture_cache/image.h b/gpu/shadps4/video_core/texture_cache/image.h
+index 8e6d344..85d353b 100644
+--- a/gpu/shadps4/video_core/texture_cache/image.h
++++ b/gpu/shadps4/video_core/texture_cache/image.h
+@@ -93,12 +93,20 @@ public:
+ };
+ 
+ /// bbport BB_IMAGE_FORMAT_LIST: 0 (default) no format lists; 1 each colour image lists every
+-/// number format of its data format; 2 only its own format and the UNORM/sRGB sibling.
++/// number format of its data format; 2 only its own format and the UNORM/sRGB sibling (the
++/// 8-bit data formats still list every number format).
+ int ImageFormatListMode();
+ 
+ /// bbport: says once per format pair when a view takes a format outside the image's list.
+ void NoteViewFormat(const UniqueImage& image, vk::Format view_format);
+ 
++/// bbport: the format to create a view of `image` with. A view in the BGRA order of a format the
++/// image lists in RGBA order (the presenter's view of a display buffer) takes the listed format,
++/// with R and B exchanged in `mapping`: a tiled image is stored without the byte swap, so the
++/// driver would read the channels of an unlisted BGRA view crossed. Otherwise `view_format`.
++vk::Format ListedViewFormat(const UniqueImage& image, vk::Format view_format,
++                            vk::ComponentMapping& mapping);
++
+ struct Image {
+     explicit Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime,
+                    Common::SlotVector<ImageView>& slot_image_views, const ImageInfo& info);
+diff --git a/gpu/shadps4/video_core/texture_cache/image_view.cpp b/gpu/shadps4/video_core/texture_cache/image_view.cpp
+index ecc3437..42f91df 100644
+--- a/gpu/shadps4/video_core/texture_cache/image_view.cpp
++++ b/gpu/shadps4/video_core/texture_cache/image_view.cpp
+@@ -117,7 +117,7 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
+         aspect = vk::ImageAspectFlagBits::eStencil;
+     }
+ 
+-    const vk::ImageViewCreateInfo image_view_ci = {
++    vk::ImageViewCreateInfo image_view_ci = {
+         .pNext = &usage_ci,
+         .image = image.GetImage(),
+         .viewType = ConvertImageViewType(info.type),
+@@ -132,7 +132,8 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
+         },
+     };
+     if (!image.info.props.is_depth) {
+-        NoteViewFormat(image.backing->image, image_view_ci.format);
++        image_view_ci.format = ListedViewFormat(image.backing->image, image_view_ci.format,
++                                                image_view_ci.components);
+     }
+     if (!IsViewTypeCompatible(info.type, image.info.type)) {
+         LOG_ERROR(Render_Vulkan, "image view type {} is incompatible with image type {}",

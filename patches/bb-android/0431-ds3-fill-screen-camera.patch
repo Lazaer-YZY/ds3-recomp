@@ -1,0 +1,302 @@
+diff --git a/src/probe.c b/src/probe.c
+index afe7cc4..965d4a3 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -765,6 +765,64 @@ static void ds3_scene_size(uint64_t image_size) {
+     printf("Scene: the game's own scene size %ux%u (its view, at +%#x); display, UI and the default "
+            "depth-stencil (+%#x) 1920x1080\n",w,h,DS3_VIEW_SIZE_SITE,DS3_DEPTH_SIZE_SITE);
+ }
++/* DS3 port (0431, E "Fill screen", docs/design/ds3_widescreen.md in the DS3 repo): the camera's aspect ratio is the
++ * output's (run-bionic.sh: bbport.ini ds3_fill_screen=1 and an output wider than 16:9 -> DS3_ASPECT=WxH). The game keeps
++ * its 1920x1080 frame; the presenter stretches it to the output, so the camera sees more at the sides (Hor+: the game
++ * keeps the vertical field of view above 16:9) and the scene's proportions come out right.
++ * - The camera (+0x15ad1e0, every frame) takes its aspect from the frame-buffer globals (1920 / 1080) and compares it
++ *   with its 16:9 constant (+0x4087ea0; narrower widens the field of view). The 22 bytes at +0x15ad20d become a load
++ *   of the aspect from +0x4c97b40 (the unused tail of the data segment's last page: nothing reads it), the game's
++ *   store, and the compare with operands swapped; the jbe at +0x15ad229 becomes jae (the same test). The native
++ *   code library needs the DS3 repo's ds3:aspect variant (data/ds3_patches_pending/ds3-aspect.txt; run-bionic.sh
++ *   checks): a function patched without one would have no native code and the game would stop.
++ * - The HUD markers over characters: the projections that place a 3D point in the 1920x1080 UI multiply its x by
++ *   0.5 (the vectors at +0x403c7a0, three readers, and +0x4014a80, one reader); x 0.5 * aspect / 16:9 keeps a marker
++ *   on its character once the UI is drawn narrowed to 16:9 in the middle (the renderer: DS3_FILL_SCREEN). Data, no
++ *   variant.
++ * Every byte is checked before the first is written; any difference (another build of the game) writes nothing. */
++#define DS3_ASPECT_SITE 0x15ad20du
++#define DS3_ASPECT_BRANCH 0x15ad229u
++#define DS3_ASPECT_VALUE 0x4c97b40u
++#define DS3_MARKER_VECTOR_A 0x403c7a0u
++#define DS3_MARKER_VECTOR_B 0x4014a80u
++static void ds3_aspect(uint64_t image_size) {
++    static const unsigned char original[22]={0xc5,0xfa,0x5e,0xd1,                         /* vdivss xmm2,xmm0,xmm1 */
++                                             0xc5,0xfa,0x10,0x0d,0x87,0xac,0xad,0x02,     /* vmovss xmm1,[16:9] */
++                                             0xc4,0xc1,0x7a,0x11,0x56,0x54,               /* vmovss [r14+0x54],xmm2 */
++                                             0xc5,0xf8,0x2e,0xca};                        /* vucomiss xmm1,xmm2 */
++    static const unsigned char code[22]={0xc5,0xfa,0x10,0x15,0x2b,0xa9,0x6e,0x03,             /* vmovss xmm2,[+0x4c97b40] */
++                                         0xc4,0xc1,0x7a,0x11,0x56,0x54,                       /* vmovss [r14+0x54],xmm2 */
++                                         0xc5,0xf8,0x2e,0x15,0x7d,0xac,0xad,0x02};            /* vucomiss xmm2,[16:9] */
++    static const float vector_a[4]={0.5f,-0.5f,0.5f,0.0f}, vector_b[4]={0.5f,-0.5f,0.0f,0.0f};
++    static const unsigned char zero[16]={0};
++    const char *env=getenv("DS3_ASPECT");
++    unsigned w=0,h=0;
++    if (!env || !env[0]) return;
++    if (sscanf(env,"%ux%u",&w,&h)!=2 || !h || w*9u<=h*16u || w>h*4u) {
++        printf("Display: DS3_ASPECT=%s is not a size wider than 16:9: the camera keeps 16:9\n",env);
++        return;
++    }
++    const float aspect=(float)w/(float)h, marker=0.5f*aspect/(16.0f/9.0f);
++    if (image_size<DS3_ASPECT_VALUE+sizeof(zero) ||
++        memcmp(image+DS3_ASPECT_SITE,original,sizeof(original)) ||
++        image[DS3_ASPECT_BRANCH]!=0x76 || image[DS3_ASPECT_BRANCH+1]!=0x3e ||
++        memcmp(image+DS3_ASPECT_VALUE,zero,sizeof(zero)) ||
++        memcmp(image+DS3_MARKER_VECTOR_A,vector_a,sizeof(vector_a)) ||
++        memcmp(image+DS3_MARKER_VECTOR_B,vector_b,sizeof(vector_b))) {
++        printf("Display: unexpected bytes at the camera (+%#x), its branch, the aspect's place (+%#x) or the HUD markers' "
++               "vectors (another build of the game?): the camera keeps 16:9\n",DS3_ASPECT_SITE,DS3_ASPECT_VALUE);
++        return;
++    }
++    memcpy(image+DS3_ASPECT_VALUE,&aspect,sizeof(aspect));
++    memcpy(image+DS3_MARKER_VECTOR_A,&marker,sizeof(marker));
++    memcpy(image+DS3_MARKER_VECTOR_B,&marker,sizeof(marker));
++    memcpy(image+DS3_ASPECT_SITE,code,sizeof(code));
++    image[DS3_ASPECT_BRANCH]=0x73; /* jae */
++    runtime_code_patch_note((uintptr_t)(image+DS3_ASPECT_SITE),sizeof(code),"ds3-aspect");
++    runtime_code_patch_note((uintptr_t)(image+DS3_ASPECT_BRANCH),1,"ds3-aspect");
++    printf("Display: DS3 fill screen: camera aspect %.4f for %ux%u (+%#x, Hor+), HUD markers x %.4f (+%#x, +%#x)\n",
++           aspect,w,h,DS3_ASPECT_SITE,marker,DS3_MARKER_VECTOR_A,DS3_MARKER_VECTOR_B);
++}
+ #ifndef _WIN32
+ /* DS3 port (DS3_LOD_LEVEL; a measurement for the owner's detail decision, nothing without it): the game's own
+  * draw distance ladder. Its load balancer (the object at +0x4ae8060, made at start; debug labels "CPU
+@@ -2282,6 +2340,7 @@ int main(int argc, char **argv) {
+     }
+     for (int i=0;i<patch_count;++i) apply_patches(patch_files[i], segments, ns, relocs, nr);
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_scene_size(size); /* DS3 port: DS3_SCENE_RES */
++    if (runtime_game() == RUNTIME_GAME_DS3) ds3_aspect(size); /* DS3 port (0431): DS3_ASPECT, fill screen */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_fps_unlock(size); /* DS3 port: DS3_FPS_UNLOCK */
+     if (runtime_game() == RUNTIME_GAME_DS3) runtime_pacer_nap_setup(image, size); /* DS3 port (0362): BB_PACER_NAP */
+     runtime_yield_setup(); /* DS3 port (0364): BB_YIELD_CENSUS, BB_YIELD_NAP */
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 1067ab9..8402752 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -611,6 +611,23 @@ if [ "$game_kind" = ds3 ] && [ "${1:-game}" = game ]; then
+             fi ;;
+         *) echo "Scene: ds3_scene_res=$ds3_scene is not 1280x720, 960x540 or 640x360: the game's 1920x1080" ;;
+     esac
++    # DS3 port (0431, E "Fill screen"): ds3_fill_screen=1 with an output wider than 16:9 (by more than 1%, as above): the
++    # camera's aspect ratio is the output's (bb-probe: DS3_ASPECT=WxH writes the camera's variant at +0x15ad20d and the
++    # HUD markers' factor); the frame stays 1920x1080 and is stretched to the output, so the view is wider (Hor+) with
++    # the right proportions. It needs the native code library's ds3:aspect variant (its name is in the library; -z, as toybox grep ends a line at a NUL):
++    # without it the camera's function would have no native code and the game would stop. Off (missing, 0), at 16:9 or
++    # narrower: nothing changes.
++    unset DS3_ASPECT
++    if [ "$(setting ds3_fill_screen)" = 1 ]; then
++        if [ $(( output_w * 9 * 100 )) -le $(( output_h * 16 * 101 )) ]; then
++            echo "Fill screen: the output $output is not wider than 16:9: nothing to fill"
++        elif ! grep -q -a -z -F 'ds3:aspect' "$BB_AOT" 2>/dev/null; then
++            echo "Fill screen: the native code library has no ds3:aspect variant (rebuild the native code): the camera keeps 16:9"
++        else
++            export DS3_ASPECT=$output
++            echo "Fill screen: the camera at the output's ratio ($output; ds3_fill_screen)"
++        fi
++    fi
+     # DS3 port (0200): the view stretch's upscaler: ds3_upscaler=off (the linear blit; missing: off) or spatial
+     # (FSR 1: EASU, then RCAS at bbport.ini's sharpness, 0..1, 0 without RCAS; vk_ds3_upscale.h). DS3_UPSCALER from
+     # the CTRL menu's ctrl-settings.sh or bionic-local.sh wins; the renderer follows the CTRL menu's changes of it
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+@@ -103,6 +103,22 @@
+ 
+ static vk::Rect2D FitImage(s32 frame_width, s32 frame_height, s32 swapchain_width,
+                            s32 swapchain_height) {
++    // DS3 port (0431, E "Fill screen"): DS3_ASPECT set (run-bionic.sh: ds3_fill_screen=1, an output wider than 16:9 and
++    // the native code library's ds3:aspect variant) means the camera draws the output's wider view squeezed into the
++    // game's 16:9 frame: the frame is stretched over the whole buffer instead of fitted with bars, which gives the view
++    // its proportions back. Unset: fitted as before.
++    static const bool ds3_fill = [] {
++        const char* aspect = std::getenv("DS3_ASPECT");
++        const bool on = aspect != nullptr && aspect[0] != '\0';
++        if (on) {
++            std::printf("Fill screen: the presenter stretches the game's frame over the whole output (DS3_ASPECT=%s)\n",
++                        aspect);
++        }
++        return on;
++    }();
++    if (ds3_fill) {
++        return vk::Rect2D{{0, 0}, {u32(swapchain_width), u32(swapchain_height)}};
++    }
+     float frame_aspect = static_cast<float>(frame_width) / frame_height;
+     float swapchain_aspect = static_cast<float>(swapchain_width) / swapchain_height;
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -643,6 +643,12 @@
+     boost::container::small_vector<VAddr, 4> ds3_stretched;
+     std::array<u32, 2> ds3_corner{};     ///< this draw's rectangle corner (Ds3ViewDraw)
+     bool ds3_inplace = false;            ///< this draw: viewport and scissor stretched
++    /// DS3 port (0431, E "Fill screen"; Ds3FillDraw): this draw is the game's UI, narrowed to 16:9 about the
++    /// display's centre (UpdateViewportScissorState); the back buffer the display pass reads (0: not seen yet).
++    bool ds3_fill_draw = false;
++    VAddr ds3_fill_target = 0;
++    u64 ds3_fill_narrowed = 0, ds3_fill_kept = 0, ds3_fill_frame = 0;
++    bool Ds3FillDraw(const GraphicsPipeline* pipeline, bool view_draw);
+     struct Ds3Temp {
+         vk::Format format{};
+         VideoCore::UniqueImage image;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -4186,6 +4186,7 @@
+     }
+     // DS3 port: the view stretch (DS3_VIEW_STRETCH), before anything of the draw is bound.
+     const bool ds3_view_draw = Ds3ViewDraw(pipeline);
++    ds3_fill_draw = Ds3FillDraw(pipeline, ds3_view_draw); // DS3 port (0431): Fill screen's UI
+     // DS3 port (0219, DS3_HIDDEN_SKIP; vk_ds3_hidden.h): the frame's world G-buffer (5 colour targets) ends at the
+     // first draw into other targets (DS3's character pass, 6 targets, comes next): its depth tiles are taken there,
+     // before anything of this draw is bound.
+@@ -4955,6 +4956,7 @@
+     }
+     // DS3 port: the view stretch (DS3_VIEW_STRETCH), before anything of the draw is bound.
+     const bool ds3_view_draw = Ds3ViewDraw(pipeline);
++    ds3_fill_draw = Ds3FillDraw(pipeline, ds3_view_draw); // DS3 port (0431): Fill screen's UI
+     const VAddr count_address = indirect.count;
+     const u32 stride = indirect.stride;
+     const u32 max_count = indirect.max_count;
+@@ -12499,6 +12501,102 @@
+     }
+ }
+ 
++/// DS3 port (0431, E "Fill screen", docs/design/ds3_widescreen.md in the DS3 repo): with DS3_ASPECT=WxH (run-bionic.sh:
++/// ds3_fill_screen=1, an output wider than 16:9) the camera draws the wider view into the game's 1920x1080 frame and the
++/// presenter stretches that frame over the output. The game's UI, drawn over the scene into the same back buffer, is
++/// narrowed here by s = (16/9) / (W/H) about the display's centre (viewport and scissor), so after the presenter's
++/// stretch it is 16:9 again and in the middle. The UI's draws: clipping on, the colour target register on the back
++/// buffer (also the stencil-only draws of Scaleform's masks, whose colour slot is off), not the view stretch's own.
++/// The back buffer is the first texture of the game's display pass (ps e87c9e42), learned at run time (from the
++/// second frame on). DS3_FILL_KEEP_PS=<hash,...> keeps the listed pixel shaders full width (fades and overlays over
++/// the whole screen; default: the untextured full-screen fills below). A "Fill screen:" line every 600 frames.
++struct Ds3Fill {
++    bool on = false;
++    float s = 1.0f;
++    boost::container::small_vector<u64, 8> keep;
++};
++static const Ds3Fill& Ds3FillGet() {
++    static const Ds3Fill fill = [] {
++        Ds3Fill f;
++        u32 w = 0, h = 0;
++        const char* aspect = std::getenv("DS3_ASPECT");
++        if (!aspect || std::sscanf(aspect, "%ux%u", &w, &h) != 2 || w == 0 || h == 0 ||
++            w * 9u <= h * 16u) {
++            return f;
++        }
++        f.on = true;
++        f.s = (16.0f / 9.0f) / (float(w) / float(h));
++        // The untextured full-screen fills (q314s's traced title and loading frames: the backdrop, the fades; none
++        // in play): ps 5063af28 and 77886cad. DS3_FILL_KEEP_PS replaces the list ("0": none).
++        f.keep = {0x5063af28ull, 0x77886cadull};
++        if (const char* list = std::getenv("DS3_FILL_KEEP_PS")) {
++            f.keep.clear();
++            for (const char* p = list; *p;) {
++                char* end = nullptr;
++                const unsigned long long v = std::strtoull(p, &end, 16);
++                if (end == p) {
++                    ++p;
++                    continue;
++                }
++                if (v != 0) {
++                    f.keep.push_back(u64(v));
++                }
++                p = end;
++            }
++        }
++        std::printf("Fill screen: the UI narrowed to %.4f of the width about the centre (DS3_ASPECT=%s), %zu pixel "
++                    "shaders kept full width (DS3_FILL_KEEP_PS)\n",
++                    double(f.s), aspect, f.keep.size());
++        return f;
++    }();
++    return fill;
++}
++
++bool Rasterizer::Ds3FillDraw(const GraphicsPipeline* pipeline, bool view_draw) {
++    const Ds3Fill& fill = Ds3FillGet();
++    if (!fill.on) {
++        return false;
++    }
++    const u64 frame = BbStats::frame_number.load(std::memory_order_relaxed);
++    if (frame >= ds3_fill_frame + 600) {
++        if (ds3_fill_frame != 0) {
++            std::printf("Fill screen: last 600 frames: %llu UI draws narrowed, %llu kept full width, back buffer "
++                        "%#llx\n",
++                        static_cast<unsigned long long>(ds3_fill_narrowed),
++                        static_cast<unsigned long long>(ds3_fill_kept),
++                        static_cast<unsigned long long>(ds3_fill_target));
++        }
++        ds3_fill_frame = frame;
++        ds3_fill_narrowed = ds3_fill_kept = 0;
++    }
++    const auto& regs = Regs();
++    const auto* fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++    const u64 ps = fs ? fs->pgm_hash : 0;
++    if (ps == Ds3DisplayDirect::DisplayPs) {
++        if (fs && !fs->images.empty()) {
++            const VAddr target = fs->images[0].GetSharp(*fs).Address();
++            if (target != ds3_fill_target) {
++                std::printf("Fill screen: the display pass reads the back buffer %#llx: its UI is narrowed\n",
++                            static_cast<unsigned long long>(target));
++                ds3_fill_target = target;
++            }
++        }
++        return false;
++    }
++    if (view_draw || ds3_fill_target == 0 || regs.IsClipDisabled() || !regs.color_buffers[0] ||
++        regs.color_buffers[0].Address() != ds3_fill_target) {
++        return false;
++    }
++    for (const u64 k : fill.keep) {
++        if (k == ps) {
++            ++ds3_fill_kept;
++            return false;
++        }
++    }
++    ++ds3_fill_narrowed;
++    return true;
++}
++
+ void Rasterizer::UpdateViewportScissorState() const {
+     const auto& regs = Regs();
+     // DS3 port: a view draw into a target stretched already (Ds3ViewDraw), in a pass of the
+@@ -12620,6 +12718,17 @@
+             }
+         }
+ 
++        // DS3 port (0431, Fill screen): the UI narrowed about the display's centre (Ds3FillDraw).
++        const bool fill_ui = ds3_fill_draw && !stretched && pass_extent[0] == Ds3DisplayWidth &&
++                             pass_extent[1] == Ds3DisplayHeight && target_scale[0] == 1.0f &&
++                             target_scale[1] == 1.0f && !regs.IsClipDisabled();
++        const float fill_s = fill_ui ? Ds3FillGet().s : 1.0f;
++        constexpr float fill_cx = float(Ds3DisplayWidth) / 2.0f;
++        if (fill_ui) {
++            viewport.x = fill_cx + (viewport.x - fill_cx) * fill_s;
++            viewport.width *= fill_s;
++        }
++
+         // DS3 port (0212, DS3_DEPTH1080=view; vk_ds3_depth1080.h): the 1080p depth-only pass's draw into the
+         // target's top-left rectangle of the view's size (a pass draw has clipping on: Ds3Depth1080Draw).
+         const float depth1080_fx =
+@@ -12686,6 +12795,14 @@
+             s.offset = vk::Offset2D{x0, y0};
+             s.extent = vk::Extent2D{u32(std::max(x1 - x0, 0)), u32(std::max(y1 - y0, 0))};
+         }
++        if (fill_ui) { // 0431: the scissor follows the narrowed viewport
++            auto& s = scissors.back();
++            const s32 x0 = s32(std::floor(fill_cx + (float(s.offset.x) - fill_cx) * fill_s));
++            const s32 x1 =
++                s32(std::ceil(fill_cx + (float(s.offset.x + s32(s.extent.width)) - fill_cx) * fill_s));
++            s.offset.x = std::max(x0, 0);
++            s.extent.width = u32(std::max(x1 - s.offset.x, 0));
++        }
+     }
+ 
+     if (viewports.empty()) {

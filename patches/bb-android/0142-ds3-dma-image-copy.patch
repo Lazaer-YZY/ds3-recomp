@@ -1,0 +1,314 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index b5c189f..dbbfd54 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -41,6 +41,7 @@
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+ #include "video_core/renderer_vulkan/vk_shader_hle.h"
+ #include "video_core/renderer_vulkan/vk_copy_filter.h"
++#include "video_core/texture_cache/gpu_write_source.h"
+ 
+ #include <vulkan/vulkan_format_traits.hpp>
+ #include "video_core/renderer_vulkan/vk_gpu_labels.h"
+@@ -3850,6 +3851,7 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline, bool dry_run) {
+         const auto [dst_buffer, dst_offset] = buffer_cache.ObtainBuffer(dst_tail, u32(tail), true);
+         const vk::BufferCopy copy{src_offset, dst_offset, tail};
+         runtime.CopyBuffer(src_buffer, dst_buffer, {&copy, 1});
++        VideoCore::GpuWriteSource::Set(VideoCore::GpuWriteSource::Kind::CopyShaderTail, src_tail);
+         texture_cache.InvalidateMemoryFromGPU(dst_tail, tail, true);
+     }
+     return true;
+@@ -4137,6 +4139,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
+                 buffer_infos.emplace_back(record->Handle(), record_offset, 32);
+                 bound_buffers.emplace_back(nullptr, 0, 0, desc.is_written);
+                 if (desc.is_written) {
++                    VideoCore::GpuWriteSource::Set(VideoCore::GpuWriteSource::Kind::Shader,
++                                                   stage.pgm_hash);
+                     texture_cache.InvalidateMemoryFromGPU(
+                         vsharp.base_address,
+                         memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize()));
+@@ -4174,6 +4178,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
+                 bound_buffers.emplace_back(buffer, offset, size, desc.is_written);
+                 if (desc.is_written) {
+                     // Raw storage-buffer writes can also make an aliased cached image stale.
++                    VideoCore::GpuWriteSource::Set(VideoCore::GpuWriteSource::Kind::Shader,
++                                                   stage.pgm_hash);
+                     texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
+                 }
+                 needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size, desc.is_written);
+@@ -5259,6 +5265,102 @@ bool Rasterizer::DmaMayWriteOnCpu(VAddr dst, u32 num_bytes) {
+            !VideoCore::BufferCache::LayerMirrored(dst, num_bytes);
+ }
+ 
++namespace {
++/// DS3 port (stage 2): DS3_DMA_IMAGE_COPY=1 (run-bionic.sh sets it for Dark Souls III; default
++/// off): a DMA copy of one GPU-written image's memory over another image of the same layout is an
++/// image copy (TryDmaImageCopy).
++bool DmaImageCopyOn() {
++    static const bool on = [] {
++        const char* env = std::getenv("DS3_DMA_IMAGE_COPY");
++        const bool enabled = env && env[0] == '1';
++        std::printf("GPU: a DMA copy from one render target's memory over another image of its "
++                    "layout %s (DS3_DMA_IMAGE_COPY=%d)\n",
++                    enabled ? "is an image copy" : "goes through their memory", enabled ? 1 : 0);
++        return enabled;
++    }();
++    return on;
++}
++
++std::atomic<u64> dma_image_copies{0}, dma_image_copy_bytes{0}, dma_image_copy_refused{0};
++
++/// DS3 port (stage 2, DS3_DMA_IMAGE_COPY): through memory, such a copy cost the GPU the source
++/// written back into its memory (an "image download", tiled), the copy, and the destination
++/// marked GPU-dirty and uploaded again (detiled) at its next use. DS3 refreshes a 1280x720 RGBA16F
++/// target and a 1280x720 depth from memory the GPU wrote every frame (13 MB a frame), and the GPU
++/// profile shows one image download of the former a frame: this route (the "Image refreshes:" line
++/// names the writer now). Done only when it is the same as that, bit for bit: the source holds the
++/// newest data (GPU-written, nothing newer in memory), both images have the same format, tiling,
++/// pitch, size, levels and layers (so the bytes copied are the image, laid out alike), the copy
++/// covers the destination whole (bytes past it, up to 64 KiB of padding, are copied as a buffer,
++/// as for the copy shaders), and both are tiled images of at least 64x64 that the GPU uses as
++/// images (linear and small ones, read back for the CPU, keep the memory path). The destination is
++/// then GPU-written like a render target: its memory is not updated, as for any image the GPU
++/// draws; a read of it as a texel buffer brings the image's data there
++/// (BufferCache::SynchronizeMemoryFromImage).
++bool TryDmaImageCopy(VideoCore::TextureCache& texture_cache, Runtime& runtime,
++                     VideoCore::BufferCache& buffer_cache, VAddr dst, VAddr src, u32 num_bytes) {
++    if (!DmaImageCopyOn() || dst == src) {
++        return false;
++    }
++    const auto src_id = texture_cache.FindImageFromRange(src, num_bytes); // SafeToDownload
++    if (!src_id) {
++        return false;
++    }
++    const auto dst_id = texture_cache.FindImageFromRange(dst, num_bytes, false);
++    if (!dst_id || dst_id == src_id) {
++        return false;
++    }
++    auto& src_image = texture_cache.GetImage(src_id);
++    auto& dst_image = texture_cache.GetImage(dst_id);
++    const auto& s = src_image.info;
++    const auto& d = dst_image.info;
++    constexpr u64 MaxTail = 64_KB;
++    const bool same_layout =
++        s.guest_size == d.guest_size && s.pixel_format == d.pixel_format &&
++        s.tile_mode == d.tile_mode && s.pitch == d.pitch && s.num_bits == d.num_bits &&
++        s.type == d.type && s.size.width == d.size.width && s.size.height == d.size.height &&
++        s.size.depth == d.size.depth && s.resources.levels == d.resources.levels &&
++        s.resources.layers == d.resources.layers && s.num_samples == 1 && d.num_samples == 1 &&
++        s.skip_levels == 0 && d.skip_levels == 0 && s.pixel_format != vk::Format::eUndefined;
++    const bool targets = s.props.is_tiled && d.props.is_tiled && s.size.width >= 64 &&
++                         s.size.height >= 64 &&
++                         (src_image.usage.render_target || src_image.usage.depth_target ||
++                          src_image.usage.storage) &&
++                         (dst_image.usage.texture || dst_image.usage.render_target ||
++                          dst_image.usage.depth_target || dst_image.usage.storage);
++    if (!same_layout || !targets || num_bytes < s.guest_size || num_bytes - s.guest_size > MaxTail) {
++        dma_image_copy_refused.fetch_add(1, std::memory_order_relaxed);
++        return false;
++    }
++    runtime.CopyColorAndDepth(&src_image, &dst_image); // GPU-modified, nothing dirty
++    if (const u64 tail = num_bytes - s.guest_size) {
++        const VAddr src_tail = src + s.guest_size;
++        const VAddr dst_tail = dst + s.guest_size;
++        const auto [src_buffer, src_offset] = buffer_cache.ObtainBuffer(src_tail, u32(tail), false);
++        const auto [dst_buffer, dst_offset] = buffer_cache.ObtainBuffer(dst_tail, u32(tail), true);
++        const vk::BufferCopy copy{src_offset, dst_offset, tail};
++        runtime.CopyBuffer(src_buffer, dst_buffer, {&copy, 1});
++        VideoCore::GpuWriteSource::Set(VideoCore::GpuWriteSource::Kind::DmaCopy, src_tail);
++        texture_cache.InvalidateMemoryFromGPU(dst_tail, tail, true);
++    }
++    dma_image_copies.fetch_add(1, std::memory_order_relaxed);
++    dma_image_copy_bytes.fetch_add(s.guest_size, std::memory_order_relaxed);
++    if (BbStats::enabled) {
++        static std::atomic<u32> last_print{0};
++        const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
++        u32 last = last_print.load(std::memory_order_relaxed);
++        if (now - last >= 5 && last_print.compare_exchange_strong(last, now)) {
++            std::printf("DMA image copies (DS3_DMA_IMAGE_COPY): %llu (%.1f MB) as image copies, "
++                        "%llu image-to-image DMA copies refused (layout or kind), since start\n",
++                        (unsigned long long)dma_image_copies.load(std::memory_order_relaxed),
++                        dma_image_copy_bytes.load(std::memory_order_relaxed) / 1e6,
++                        (unsigned long long)dma_image_copy_refused.load(std::memory_order_relaxed));
++        }
++    }
++    return true;
++}
++} // namespace
++
+ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
+     DrainDrawPipe();
+     // DS3 port: the view stretch, before a copy from or over its target.
+@@ -5291,9 +5393,15 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
+             return;
+         }
+     }
++    // DS3 port (stage 2, DS3_DMA_IMAGE_COPY): render target to image, as an image copy.
++    if (!src_gds && !dst_gds &&
++        TryDmaImageCopy(texture_cache, runtime, buffer_cache, dst, src, num_bytes)) {
++        return;
++    }
+     if (shared) {
+         BbUma::NoteSharedDma(dst, num_bytes, false, false);
+     }
++    VideoCore::GpuWriteSource::Set(VideoCore::GpuWriteSource::Kind::DmaCopy, src_gds ? 0 : src);
+     texture_cache.InvalidateMemoryFromGPU(dst, num_bytes);
+     const auto* gds_buffer = buffer_cache.GetGdsBuffer();
+     const auto [src_buffer, src_offset] = [&] -> std::pair<const VideoCore::Buffer*, u64> {
+diff --git a/gpu/shadps4/video_core/texture_cache/gpu_write_source.h b/gpu/shadps4/video_core/texture_cache/gpu_write_source.h
+new file mode 100644
+index 0000000..1d99abd
+--- /dev/null
++++ b/gpu/shadps4/video_core/texture_cache/gpu_write_source.h
+@@ -0,0 +1,23 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include "common/types.h"
++
++// DS3 port (stage 2): what wrote an image's memory as a buffer, for the "Image refreshes:" report
++// (BB_FRAME_STATS or BB_IMAGE_SYNC_LOG). A caller of TextureCache::InvalidateMemoryFromGPU names
++// itself first on its thread; images it marks GPU-dirty remember it, and a refresh they then need
++// says who caused it. Statistics only: nothing else reads it. A header of its own, so that the
++// texture cache's header (included nearly everywhere) stays as it was.
++namespace VideoCore::GpuWriteSource {
++
++enum class Kind : u8 {
++    Unknown = 0,
++    Shader,        ///< a shader's buffer binding, written (value: the shader's hash)
++    DmaCopy,       ///< a DMA copy (value: the source address)
++    CopyShaderTail, ///< the bytes past an image a recognised copy shader copies (value: source)
++};
++
++/// The source of the GPU writes this thread announces next.
++void Set(Kind kind, u64 value) noexcept;
++
++} // namespace VideoCore::GpuWriteSource
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index ef8f79f..e5ca9b4 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -25,6 +25,7 @@
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_runtime.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
++#include "video_core/texture_cache/gpu_write_source.h"
+ #include "video_core/texture_cache/host_compatibility.h"
+ #include "video_core/texture_cache/texture_cache.h"
+ #include "video_core/texture_cache/tile_manager.h"
+@@ -270,7 +271,60 @@ void TextureCache::WatchImage(const Image& image, const char* what) {
+     }
+ }
+ 
++namespace {
++/// DS3 port (stage 2): GpuWriteSource. The source this thread named last, and, while statistics
++/// are on, the source that last made each image (by address) GPU-dirty.
++struct WriteSource {
++    GpuWriteSource::Kind kind = GpuWriteSource::Kind::Unknown;
++    u64 value = 0;
++};
++thread_local WriteSource current_write_source;
++std::mutex write_sources_mutex;
++std::unordered_map<VAddr, WriteSource> write_sources;
++
++bool WriteSourcesWanted() {
++    static const bool wanted = BbStats::enabled || std::getenv("BB_IMAGE_SYNC_LOG") != nullptr;
++    return wanted;
++}
++
++void NoteWriteSource(VAddr image_address, const WriteSource& source) {
++    if (!WriteSourcesWanted()) {
++        return;
++    }
++    std::scoped_lock lk{write_sources_mutex};
++    if (write_sources.size() > 4096) {
++        write_sources.clear(); // images come and go: bounded, the newest marks win
++    }
++    write_sources[image_address] = source;
++}
++
++WriteSource TakeWriteSource(VAddr image_address) {
++    std::scoped_lock lk{write_sources_mutex};
++    const auto it = write_sources.find(image_address);
++    return it == write_sources.end() ? WriteSource{} : it->second;
++}
++
++std::string DescribeWriteSource(const WriteSource& source) {
++    switch (source.kind) {
++    case GpuWriteSource::Kind::Shader:
++        return fmt::format("by shader {:08x}", source.value);
++    case GpuWriteSource::Kind::DmaCopy:
++        return fmt::format("by a DMA copy from {:#x}", source.value);
++    case GpuWriteSource::Kind::CopyShaderTail:
++        return fmt::format("by a copy shader's tail from {:#x}", source.value);
++    default:
++        return "by ?";
++    }
++}
++} // namespace
++
++void GpuWriteSource::Set(Kind kind, u64 value) noexcept {
++    current_write_source = {kind, value};
++}
++
+ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size, bool whole_only) {
++    // DS3 port (stage 2): the caller's GpuWriteSource is for this call only.
++    const WriteSource source = std::exchange(current_write_source, WriteSource{});
+     std::scoped_lock lock{mutex};
+     // bbport: only an image starting at `address` is affected, so the images over its first byte
+     // are all there is to look at (the whole range was walked for every GPU write binding).
+@@ -294,6 +348,7 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size, bool
+         // Ensure image is reuploaded when accessed again.
+         WatchImage(image, "GPU write (marked for refresh)");
+         image.flags |= ImageFlagBits::GpuDirty;
++        NoteWriteSource(image.info.guest_address, source);
+     });
+ }
+ 
+@@ -1076,6 +1131,7 @@ static void NoteImageRefresh(const Image& image, u32 entry_flags, u64 copied_byt
+     struct Refreshes {
+         u64 count = 0, bytes = 0, copied = 0;
+         u32 width = 0, height = 0, format = 0, tiling = 0, flags = 0;
++        WriteSource source{}; ///< DS3 port (stage 2): who made it GPU-dirty last (GpuWriteSource)
+     };
+     static std::mutex refresh_mutex;
+     static std::unordered_map<VAddr, Refreshes> refreshes;
+@@ -1090,7 +1146,9 @@ static void NoteImageRefresh(const Image& image, u32 entry_flags, u64 copied_byt
+          image.info.size.height,
+          u32(image.info.pixel_format),
+          u32(image.info.tile_mode),
+-         r.flags | entry_flags};
++         r.flags | entry_flags,
++         (entry_flags & u32(ImageFlagBits::GpuDirty)) ? TakeWriteSource(image.info.guest_address)
++                                                      : r.source};
+     ++window_count;
+     window_bytes += image.info.guest_size;
+     window_copied += copied_bytes;
+@@ -1113,6 +1171,10 @@ static void NoteImageRefresh(const Image& image, u32 entry_flags, u64 copied_byt
+         add(e.flags & u32(ImageFlagBits::GpuDirty), "gpu");
+         add(e.flags & u32(ImageFlagBits::MaybeCpuDirty), "maybe");
+         add(e.flags & u32(ImageFlagBits::GpuModified), "rt");
++        // DS3 port (stage 2): a GPU-dirty one names what wrote its memory as a buffer.
++        if (e.flags & u32(ImageFlagBits::GpuDirty)) {
++            why += " " + DescribeWriteSource(e.source);
++        }
+         text += fmt::format("{} {:#x} {}x{} fmt {} tile {}: {}x {:.1f} MB, {:.1f} MB copied ({})",
+                             i ? ";" : ":", address, e.width, e.height, e.format, e.tiling, e.count,
+                             e.bytes / 1e6, e.copied / 1e6, why.empty() ? "-" : why);
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 1510506..3283738 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -628,6 +628,12 @@ if [ "$game_kind" = ds3 ]; then
+         DS3_HOIST_SEGMENT="${DS3_HOIST_SEGMENT:-0}" DS3_STORE_NONE="${DS3_STORE_NONE:-1}" \
+         DS3_LOAD_DONT_CARE="${DS3_LOAD_DONT_CARE:-0}"
+     echo "Render passes: empty passes skipped $DS3_SKIP_EMPTY_PASS, dispatches hoisted $DS3_HOIST_DISPATCH, prepass segments $DS3_HOIST_SEGMENT (DS3_SKIP_EMPTY_PASS, DS3_HOIST_DISPATCH, DS3_HOIST_SEGMENT); read-only depth/stencil not stored $DS3_STORE_NONE, overwritten colour not loaded $DS3_LOAD_DONT_CARE (DS3_STORE_NONE, DS3_LOAD_DONT_CARE)"
++    # Stage 2: a DMA copy from a render target's memory over another image of the same layout is an image
++    # copy, not a write-back, a buffer copy and an upload at the next use (DS3_DMA_IMAGE_COPY, vk_rasterizer.cpp;
++    # the likely route of the two 720p targets DS3 refreshes every frame: the "Image refreshes:" line now names
++    # what wrote them).
++    export DS3_DMA_IMAGE_COPY="${DS3_DMA_IMAGE_COPY:-1}"
++    echo "DMA image copies: $DS3_DMA_IMAGE_COPY (DS3_DMA_IMAGE_COPY)"
+ fi
+ 
+ # The Bionic libraries only: the app's own environment has no library path.

@@ -1,0 +1,1599 @@
+diff --git a/tools/android/build_release_runtime.py b/tools/android/build_release_runtime.py
+index 6ac22c8..26e0b29 100644
+--- a/tools/android/build_release_runtime.py
++++ b/tools/android/build_release_runtime.py
+@@ -4,13 +4,14 @@
+ Bionic only: the Android NDK build of the game process (build_bionic.sh: bb-probe, libbbgpu, libbbcpu (the native units engine),
+ bb-prepare, kgsl-chip-id) and the launch script. No Linux rootfs, no glibc libraries, no Python.
+ DS3 port (0279): Dark Souls III only: none of Bloodborne's patch parts, Bloodframe (libbloodframe.so), the online module
+-(libbbnet20.so and its CA bundle), bb-texpack or the PKG tool (build_bionic.sh still builds some of them; they are left out).
++(libbbnet20.so and its CA bundle) or bb-texpack (build_bionic.sh still builds some of them; they are left out).
++DS3 port (0381): the PKG tool (ps4-pkg-tool, build_pkg_tool.sh) is shipped again, for installing the game from its PKG files.
+ 
+ Archive layout (everything under bbport/, extracted into the app's files directory):
+-  bbport/bionic/bin/   bb-probe bb-prepare kgsl-chip-id   (stripped, executable)
++  bbport/bionic/bin/   bb-probe bb-prepare kgsl-chip-id ps4-pkg-tool   (stripped, executable)
+   bbport/bionic/lib/   libbbgpu.so libbbcpu.so libbloodframe.so libc++_shared.so   (libbloodframe.so: Lossless Scaling
+                        frame generation, loaded by libbbgpu only when it is on; needs the player's own Lossless.dll: 0281)
+-  bbport/licenses/     bloodframe-* (the licences of what libbloodframe.so contains)
++  bbport/licenses/     bloodframe-* (the licences of what libbloodframe.so contains), ps4-pkg-tool.NOTICE (0381)
+   bbport/run-bionic.sh bbport/bbport.default.ini
+   bbport/data bbport/logs bbport/user   (empty folders)
+ """
+@@ -29,7 +30,7 @@ BIONIC = ROOT / 'out/bionic'  # build_bionic.sh (+ build_pkg_tool.sh android)
+ NDK_STRIP = next(iter(sorted((ROOT / '.local-deps/android/sdk/ndk').glob(
+     '*/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip'))), None)
+ OUT = ROOT / 'out/release'
+-PROGRAMS = ('bb-probe', 'bb-prepare', 'kgsl-chip-id')
++PROGRAMS = ('bb-probe', 'bb-prepare', 'kgsl-chip-id', 'ps4-pkg-tool')
+ LIBRARIES = ('libbbgpu.so', 'libbbcpu.so', 'libbloodframe.so', 'libc++_shared.so')
+ # Built by build_bionic.sh but not shipped (Bloodborne's frame generation and online play).
+ NOT_SHIPPED = ('libbbnet20.so',)
+@@ -39,6 +40,7 @@ LSFG_LICENSES = ('bloodframe-lsfg-vk.LICENSE.md', 'bloodframe-dxbc.LICENSE', 'bl
+ FILES = (
+     ('tools/android/run-bionic.sh', 'run-bionic.sh', 0o755),
+     ('tools/android/thor.ini', 'bbport.default.ini', 0o644),
++    ('tools/android/ps4-pkg-tool.NOTICE', 'licenses/ps4-pkg-tool.NOTICE', 0o644),  # 0381: the PKG tool's source and licence
+ )
+ EMPTY_DIRS = ('bbport/data', 'bbport/logs', 'bbport/user')
+ # Words that must not appear in a member name: game-derived files, and what the Linux runtime shipped.
+diff --git a/tools/android/frontend/AndroidManifest.xml b/tools/android/frontend/AndroidManifest.xml
+index f626040..155207f 100644
+--- a/tools/android/frontend/AndroidManifest.xml
++++ b/tools/android/frontend/AndroidManifest.xml
+@@ -48,6 +48,8 @@
+             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|uiMode" />
+         <!-- The native code build (AotBuildService): runs libbbrecomp.so, the Rebuild Tool, on the game image. -->
+         <service android:name="com.lazaer.ds3.AotBuildService" android:exported="false" />
++        <!-- DS3 port (0381): installing the game from its PKG files (PkgInstallService): a foreground service with a partial wake lock. -->
++        <service android:name="com.lazaer.ds3.PkgInstallService" android:exported="false" />
+         <!-- DS3 port: a foreground service while the game process runs (GameService): the app's priority stays above other visible apps
+              when its activity is not the system's top one (the Thor's second screen), so the game is not the first to go for memory. -->
+         <service android:name="com.lazaer.ds3.GameService" android:exported="false" />
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+index 6c8725e..43eff7a 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+@@ -58,7 +58,7 @@ public final class MainActivity extends Activity {
+     private String FILES, BASE;
+     /** The game (e.g. CUSA03173, with eboot.bin) in shared storage, chosen by the player. */
+     private String gameDir;
+-    private static final int REQUEST_FOLDER=1, REQUEST_STORAGE=2, REQUEST_DRIVER=3, REQUEST_DLL=10; // 11: NativeCpuDialog, 13: save backups
++    private static final int REQUEST_FOLDER=1, REQUEST_STORAGE=2, REQUEST_DRIVER=3, REQUEST_DLL=10; // 11: NativeCpuDialog, 13: save backups, 14-15: PkgInstallFlow
+     private SurfaceHolder pendingHolder;
+     private final Handler main=new Handler(Looper.getMainLooper());
+     private final ExecutorService worker=Executors.newSingleThreadExecutor();
+@@ -119,6 +119,9 @@ public final class MainActivity extends Activity {
+      *  build it on the phone or on a PC) and the full-screen message shown instead of the game when the library is missing or does not fit. */
+     private NativeCpuDialog nativeCpu;
+     private RebuildDialog rebuild;
++    /** DS3 port (0381): installing the game from its PKG files (PkgInstallFlow, PkgInstallService). */
++    private PkgInstallFlow pkgFlow;
++    private boolean pkgAfterStorage;
+     /** Why the game cannot start (the last check), for the full-screen message's button. */
+     private NativeCpu.Needed lastNeeded;
+     private boolean resumed;
+@@ -141,6 +144,8 @@ public final class MainActivity extends Activity {
+         drivers=new DriverManager(new File(FILES));
+         nativeCpu=new NativeCpuDialog(this,nativeCpuHost());
+         rebuild=new RebuildDialog(this,rebuildHost());
++        pkgFlow=new PkgInstallFlow(this,pkgHost());
++        main.post(() -> { if (!destroyed) { pkgFlow.showProgress(); pkgFlow.offerPending(); } }); // an install that runs, ended unseen, or was cut short
+         AotBuildService.listen(buildListener); // a build that ends while its dialog is closed: show how it ended
+         gameDir=getSharedPreferences("bloodborne",MODE_PRIVATE).getString("game_dir",null);
+         selectGame();
+@@ -478,6 +483,7 @@ public final class MainActivity extends Activity {
+         String action=intent.getStringExtra("ui_action");
+         if ("open-menu".equals(action)) showCtrl();
+         if ("aot-build".equals(action) && rebuild!=null) rebuild.showProgress(); // the build's notification
++        if ("pkg-install".equals(action) && pkgFlow!=null) pkgFlow.showProgress(); // 0381: the PKG install's notification
+     }
+ 
+     /** The game's launch script, run with Android's own shell. extra: NAME=value pairs added to the environment.
+@@ -570,12 +576,43 @@ public final class MainActivity extends Activity {
+                 try { startActivityForResult(pick,REQUEST_FOLDER); }
+                 catch (Exception ex) { error("No folder picker: "+ex); }
+             })
++            .setNeutralButton("Install from PKG…",(d,w) -> pkgFlow.start()) // 0381: the game's PKG (and its update) instead of a folder
+             .setNegativeButton(change ? "Cancel" : "Quit",(d,w) -> { if (!change) finish(); })
+             .setCancelable(change).show();
+     }
++    private PkgInstallFlow.Host pkgHost() {
++        return new PkgInstallFlow.Host() {
++            @Override public boolean hasStorage() {
++                return Build.VERSION.SDK_INT<23 || checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
++                    ==android.content.pm.PackageManager.PERMISSION_GRANTED;
++            }
++            @Override public void requestStorage() {
++                pkgAfterStorage=true;
++                requestPermissions(new String[]{android.Manifest.permission.READ_EXTERNAL_STORAGE,
++                    android.Manifest.permission.WRITE_EXTERNAL_STORAGE},REQUEST_STORAGE);
++            }
++            @Override public void pick(Intent intent,int code) { startActivityForResult(intent,code); }
++            @Override public File pathOf(Uri document) { return MainActivity.this.pathOf(document); }
++            @Override public File folderOf(Uri tree) { return MainActivity.folderOf(tree); }
++            @Override public boolean gameRunning() { Process p=game; return p!=null && p.isAlive(); }
++            @Override public void stopGame(Runnable after) { worker.execute(() -> { MainActivity.this.stopGame(); main.post(() -> { if (!destroyed) after.run(); }); }); }
++            @Override public void useGame(File dir) {
++                if (!isGame(dir) || !isDs3(dir)) { toast(dir.getPath()+" is not a Dark Souls III folder."); askGameFolder(gameDir!=null); return; }
++                useGameFolder(dir);
++            }
++            @Override public void toast(String message) { MainActivity.this.toast(message); }
++            @Override public void closed() { if (destroyed) return; if (!hasGame()) askGameFolder(gameDir!=null); else immersive(); }
++        };
++    }
+     @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] results) {
+         super.onRequestPermissionsResult(code,permissions,results);
+         if (code!=REQUEST_STORAGE) return;
++        if (pkgAfterStorage) { // 0381: the PKG install asked for it
++            pkgAfterStorage=false;
++            if (results.length>0 && results[0]==android.content.pm.PackageManager.PERMISSION_GRANTED) pkgFlow.start();
++            else error("The app needs storage access to read the PKG.");
++            return;
++        }
+         if (results.length>0 && results[0]==android.content.pm.PackageManager.PERMISSION_GRANTED) {
+             if (hasGame()) startPending(); else askGameFolder(false);
+         } else error("The app needs storage access to read the game folder.");
+@@ -593,6 +630,7 @@ public final class MainActivity extends Activity {
+             return;
+         }
+         if (code==NativeCpuDialog.REQUEST_FILES) { nativeCpu.onResult(result,data); return; }
++        if (code==PkgInstallFlow.REQUEST_PKG || code==PkgInstallFlow.REQUEST_DEST) { pkgFlow.onResult(code,result,data); return; } // 0381
+         if (code==REQUEST_BACKUP_FOLDER) { // DS3 port (0190): the save backups' folder (SaveSnapshots)
+             Uri tree=result==RESULT_OK && data!=null ? data.getData() : null;
+             if (tree==null) { immersive(); return; }
+@@ -614,6 +652,10 @@ public final class MainActivity extends Activity {
+                 .setPositiveButton("Choose again",(d,w) -> askGameFolder(gameDir!=null)).show();
+             return;
+         }
++        useGameFolder(dir);
++    }
++    /** The chosen (or just installed: 0381) Dark Souls III folder becomes the game folder, and the game starts. */
++    private void useGameFolder(File dir) {
+         boolean changed=gameDir!=null && !gameDir.equals(dir.getPath());
+         gameDir=dir.getPath();
+         hudArtSetup(); // DS3 port (0310): the second screen's art from this folder, once, now (setup), not at a start
+@@ -1372,7 +1414,7 @@ public final class MainActivity extends Activity {
+         if (p!=null) { p.destroyForcibly(); try { p.waitFor(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } }
+     }
+     @Override protected void onDestroy() {
+-        destroyed=true; if (saveWorker!=null) saveWorker.shutdown(); if (nativeCpu!=null) nativeCpu.close(); if (rebuild!=null) rebuild.close(); AotBuildService.unlisten(buildListener); pad.reset(); rumble.close(); audio.stop(); main.removeCallbacksAndMessages(null);
++        destroyed=true; if (saveWorker!=null) saveWorker.shutdown(); if (nativeCpu!=null) nativeCpu.close(); if (rebuild!=null) rebuild.close(); if (pkgFlow!=null) pkgFlow.close(); AotBuildService.unlisten(buildListener); pad.reset(); rumble.close(); audio.stop(); main.removeCallbacksAndMessages(null);
+         stopGame();
+         worker.shutdownNow(); super.onDestroy();
+     }
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/PkgInstallFlow.java b/tools/android/frontend/src/com/lazaer/ds3/PkgInstallFlow.java
+new file mode 100644
+index 0000000..34f721f
+--- /dev/null
++++ b/tools/android/frontend/src/com/lazaer/ds3/PkgInstallFlow.java
+@@ -0,0 +1,327 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++package com.lazaer.ds3;
++
++import android.app.Activity;
++import android.app.AlertDialog;
++import android.content.ClipData;
++import android.content.Intent;
++import android.net.Uri;
++import android.os.Environment;
++import android.os.Handler;
++import android.os.Looper;
++import java.io.File;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.concurrent.atomic.AtomicBoolean;
++
++/** DS3 port (0381): "Install from PKG" on the game folder screen. The player picks the game's PKG (and its update, in
++ *  the same pick or later); the app reads their headers and says what they are, how much free space the install and
++ *  the native code build need, about how long it takes, and that only fake-signed PKGs work; then PkgInstallService
++ *  unpacks them in the background with a progress bar and a notification. At the end the folder becomes the game
++ *  folder (the normal setup goes on: the "Native code needed" step builds the native code on the phone) and the app
++ *  offers to delete the PKG files. Multi-GB PKGs are never copied: they must be in the phone's storage or on the SD card,
++ *  where the tool reads them by path. */
++final class PkgInstallFlow {
++    static final int REQUEST_PKG = 14, REQUEST_DEST = 15;
++    /** Where a game is installed unless the player picks another folder (the folder the docs and scripts use). */
++    static File defaultDest() { return new File(Environment.getExternalStorageDirectory(), "DS3"); }
++    /** Rough rates for the time estimate, in MB/s: reading the whole PKG for its checksums, then unpacking it
++     *  (decrypt + write). A range, slow to fast phone storage; measured on no phone yet (0381: no DS3 PKG to time). */
++    static final double READ_SLOW = 150, READ_FAST = 600, UNPACK_SLOW = 60, UNPACK_FAST = 250;
++
++    interface Host {
++        boolean hasStorage();
++        /** Asks for storage access; the activity calls start() again when it is granted. */
++        void requestStorage();
++        void pick(Intent intent, int code);
++        File pathOf(Uri document);
++        File folderOf(Uri tree);
++        boolean gameRunning();
++        /** Stops the game (off the UI thread), then runs `after` on the UI thread. */
++        void stopGame(Runnable after);
++        /** The install made a game folder: use it (the activity's own folder choice, then its normal start). */
++        void useGame(File dir);
++        void toast(String message);
++        /** The flow ended without a new game folder. */
++        void closed();
++    }
++
++    /** One picked PKG and what its header says. */
++    static final class Picked {
++        File file; String titleId, category, appVer, contentId; long size;
++        String kind() { return "gp".equals(category) ? "Update" : "gd".equals(category) ? "Game" : "Other content (" + category + ")"; }
++    }
++
++    private final Activity activity;
++    private final Host host;
++    private final Handler main = new Handler(Looper.getMainLooper());
++    private final Runnable listener = this::onStatus;
++    private List<Picked> picked = new ArrayList<>();
++    private File dest = defaultDest();
++    private PkgProgressDialog progress;
++    private AtomicBoolean cancel;
++    private boolean closed = true;
++
++    PkgInstallFlow(Activity activity, Host host) {
++        this.activity = activity; this.host = host;
++        PkgInstallService.listen(listener);
++    }
++    void close() { closed = true; PkgInstallService.unlisten(listener); if (progress != null) progress.dismiss(); }
++    private boolean live() { return !activity.isFinishing() && !activity.isDestroyed(); }
++
++    /** Starts the flow: storage access, then the PKG picker. */
++    void start() {
++        if (PkgInstallService.active()) { showProgress(); return; }
++        closed = false;
++        if (!host.hasStorage()) { host.requestStorage(); return; }
++        pickPkgs();
++    }
++    private void pickPkgs() {
++        Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
++            .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
++        try { host.pick(pick, REQUEST_PKG); }
++        catch (Exception ex) { host.toast("No file picker: " + ex); end(); }
++    }
++    private void end() { if (!closed) { closed = true; host.closed(); } }
++
++    /** The pickers' results (REQUEST_PKG, REQUEST_DEST). */
++    void onResult(int code, int result, Intent data) {
++        boolean ok = result == Activity.RESULT_OK && data != null;
++        if (code == REQUEST_DEST) {
++            File dir = ok && data.getData() != null ? host.folderOf(data.getData()) : null;
++            if (ok && dir == null) host.toast("That folder cannot be used: choose one in the phone's storage or on the SD card.");
++            if (dir != null) dest = dir;
++            summary();
++            return;
++        }
++        if (!ok) { end(); return; }
++        List<Uri> uris = new ArrayList<>();
++        ClipData clip = data.getClipData();
++        if (clip != null) for (int i = 0; i < clip.getItemCount(); ++i) { Uri u = clip.getItemAt(i).getUri(); if (u != null) uris.add(u); }
++        else if (data.getData() != null) uris.add(data.getData());
++        if (uris.isEmpty()) { end(); return; }
++        List<File> files = new ArrayList<>();
++        for (Uri u : uris) {
++            File f = host.pathOf(u);
++            if (f == null || !f.isFile() || !f.canRead()) {
++                alert("Move the PKG first", "The app can't read this file where it is (it reads PKGs by their path, because they are too large "
++                    + "to copy). Move the PKG into the phone's storage (for example the Download folder) or onto the SD card, then pick it "
++                    + "again from there with the phone's Files app.", true);
++                return;
++            }
++            files.add(f);
++        }
++        new Thread(() -> read(files, defaultDest()), "Pkg-headers").start();
++    }
++
++    /** Reads the headers (off the UI thread), then shows the summary for the folder `into`. */
++    private void read(List<File> files, File into) {
++        List<Picked> out = new ArrayList<>();
++        String problem = null;
++        for (File f : files) {
++            try {
++                PkgInstaller.Header h = PkgInstaller.readPkg(f);
++                Picked p = new Picked();
++                p.file = f; p.size = h.size; p.contentId = h.contentId;
++                Map<String, Object> sfo = h.sfo;
++                p.titleId = Sfo.text(sfo, "TITLE_ID");
++                if (p.titleId == null && h.contentId.length() >= 16) p.titleId = h.contentId.substring(7, 16);
++                p.category = Sfo.text(sfo, "CATEGORY"); p.appVer = Sfo.text(sfo, "APP_VER");
++                if (!GameCheck.DS3_TITLES.contains(p.titleId)) {
++                    problem = f.getName() + " is for " + (p.titleId == null ? "another game" : p.titleId) + ", not Dark Souls III ("
++                        + String.join(", ", GameCheck.DS3_TITLES) + ")."; break;
++                }
++                if (!"gd".equals(p.category) && !"gp".equals(p.category)) {
++                    problem = f.getName() + " is " + (p.category == null ? "unknown" : p.category) + " content: only the game and its update can be installed."; break;
++                }
++                out.add(p);
++            } catch (PkgInstaller.Failure e) { problem = f.getName() + ": " + e.getMessage(); break; }
++        }
++        // The game before its update, an older update before a newer one.
++        Collections.sort(out, (a, b) -> {
++            if (!a.category.equals(b.category)) return "gd".equals(a.category) ? -1 : 1;
++            return String.valueOf(a.appVer).compareTo(String.valueOf(b.appVer));
++        });
++        final String failure = problem;
++        main.post(() -> {
++            if (!live()) return;
++            if (failure != null) { alert("Can't install this PKG", failure, true); return; }
++            picked = out;
++            dest = into;
++            summary();
++        });
++    }
++
++    private static String gb(long bytes) { return String.format(Locale.ROOT, "%.1f GB", bytes / 1073741824.0); }
++    private static String minutes(double seconds) {
++        long m = Math.max(1, Math.round(seconds / 60));
++        return m < 90 ? m + " min" : (m / 60) + " h " + (m % 60) + " min";
++    }
++    private static File existing(File dir) { while (dir != null && !dir.exists()) dir = dir.getParentFile(); return dir; }
++    /** The same filesystem as the app's own files (the phone's storage, not an SD card). */
++    private boolean sameVolumeAsApp(File dir) {
++        String d = dir.getAbsolutePath(), primary = Environment.getExternalStorageDirectory().getAbsolutePath();
++        return d.equals(primary) || d.startsWith(primary + "/");
++    }
++
++    /** What will be installed, the space and the time; Install / Other folder / Cancel. */
++    private void summary() {
++        if (picked.isEmpty()) { end(); return; }
++        long pkgBytes = 0;
++        StringBuilder text = new StringBuilder();
++        for (Picked p : picked) {
++            pkgBytes += p.size;
++            text.append(p.kind()).append(": Dark Souls III ").append(p.titleId).append(", version ")
++                .append(p.appVer == null ? "?" : p.appVer.replaceFirst("^0(?=\\d)", "")).append(" (").append(gb(p.size)).append(")\n");
++        }
++        long gameNeed = pkgBytes + PkgInstaller.GAME_MARGIN;
++        boolean shared = sameVolumeAsApp(dest);
++        long nativeNeed = AotBuild.STORAGE_NEED;
++        File where = existing(dest);
++        long free = where == null ? 0 : FsUtil.freeSpace(where);
++        long need = gameNeed + (shared ? nativeNeed : 0);
++        double mb = pkgBytes / 1048576.0;
++        double fast = mb / READ_FAST + mb / UNPACK_FAST, slow = mb / READ_SLOW + mb / UNPACK_SLOW;
++        text.append("\nInstall into: ").append(dest.getPath()).append(" (a folder named after the title ID is made inside)\n\n");
++        text.append("Free space needed: ").append(gb(need)).append(shared ? " (" + gb(gameNeed) + " for the game files, "
++            + gb(nativeNeed) + " for building the native code next)" : " for the game files (the native code build needs "
++            + gb(nativeNeed) + " in the phone's storage)").append(". Free now: ").append(gb(free)).append(".\n");
++        text.append("The PKG files stay until the end: you can delete them afterwards.\n\n");
++        text.append("Time: about ").append(minutes(fast)).append(" to ").append(minutes(slow))
++            .append(" to check and unpack, depending on the phone's storage; then the native code is built on the phone "
++                + "(its own screen shows how long). The install goes on with the screen off; keep the phone charging.\n\n");
++        text.append("Only PKGs you made from your own console's dump (fake-signed) can be installed. PKGs bought on the PlayStation "
++            + "Store are encrypted for one console and can't be read on a phone.");
++        boolean enough = free >= need;
++        if (!enough) text.append("\n\nNot enough free space here: free ").append(gb(need - free)).append(" more, or choose another folder.");
++        AlertDialog d = new AlertDialog.Builder(activity).setTitle(picked.size() > 1 ? "Install the game and its update" : "Install from PKG")
++            .setMessage(text.toString()).setCancelable(false)
++            .setPositiveButton("Install", (x, w) -> confirmStop(true))
++            .setNeutralButton("Other folder…", (x, w) -> {
++                try { host.pick(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQUEST_DEST); }
++                catch (Exception ex) { host.toast("No folder picker: " + ex); summary(); }
++            })
++            .setNegativeButton("Cancel", (x, w) -> end()).create();
++        d.show();
++        d.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(enough);
++    }
++
++    /** A running game is stopped first (the install may replace its files). */
++    private void confirmStop(boolean check) {
++        if (!host.gameRunning()) { run(check); return; }
++        new AlertDialog.Builder(activity).setTitle("Stop the game?").setMessage("The game will close while installing.").setCancelable(false)
++            .setNegativeButton("Cancel", (x, w) -> end())
++            .setPositiveButton("Continue", (x, w) -> host.stopGame(() -> run(check))).show();
++    }
++
++    private void run(boolean check) {
++        if (!dest.isDirectory() && !dest.mkdirs()) { alert("Can't create the folder", dest.getPath(), false); return; }
++        String[] paths = new String[picked.size()];
++        for (int i = 0; i < paths.length; ++i) paths[i] = picked.get(i).file.getPath();
++        PkgInstallService.start(activity, paths, dest.getPath(), check);
++        showProgress();
++    }
++
++    /** The progress dialog (also when the notification is tapped or the app comes back during an install). */
++    void showProgress() {
++        PkgInstallService.Status st = PkgInstallService.status();
++        if (!(st.active() || (st.ended() && !st.acknowledged))) return;
++        closed = false;
++        if (progress == null && st.active()) {
++            cancel = new AtomicBoolean();
++            progress = new PkgProgressDialog(activity, "Installing the game", "Starting…", cancel);
++        }
++        onStatus();
++    }
++
++    private void onStatus() {
++        if (!live() || closed) return;
++        PkgInstallService.Status st = PkgInstallService.status();
++        if (st.active()) {
++            if (progress == null) return;
++            if (cancel != null && cancel.get()) { PkgInstallService.cancel(); return; }
++            String what = (st.count > 1 ? "(" + st.index + " of " + st.count + ") " : "") + (st.label.isEmpty() ? "Installing…" : st.label);
++            progress.pkg(what, "Installing…", st.permille, st.detail);
++            return;
++        }
++        if (!st.ended() || st.acknowledged) return;
++        if (progress != null) { progress.dismiss(); progress = null; }
++        PkgInstallService.acknowledge();
++        switch (st.phase) {
++            case CANCELLED: host.toast("Install cancelled."); end(); break;
++            case FAILED: alert("Not installed", st.error == null ? "The PKG could not be installed." : st.error, false); break;
++            case DAMAGED: damaged(st); break;
++            default: finished(st);
++        }
++    }
++
++    private void damaged(PkgInstallService.Status st) {
++        new AlertDialog.Builder(activity).setTitle("This PKG is damaged").setCancelable(false)
++            .setMessage(new File(st.damagedPkg).getName() + " doesn't match the checksums stored in it:\n\n" + st.error
++                + "\n\nThe file is damaged or incomplete (a download or copy that went wrong). Copy it again, then pick it. "
++                + "Installing it as it is may fail or leave a game that crashes.")
++            .setPositiveButton("Pick again", (x, w) -> pickPkgs())
++            .setNegativeButton("Cancel", (x, w) -> end())
++            .setNeutralButton("Install anyway", (x, w) -> { dest = new File(st.dest); if (picked.isEmpty()) restore(st.pkgs); confirmStop(false); })
++            .show();
++    }
++    private void restore(String[] pkgs) {
++        picked = new ArrayList<>();
++        for (String p : pkgs) { Picked k = new Picked(); k.file = new File(p); picked.add(k); }
++    }
++
++    private void finished(PkgInstallService.Status st) {
++        closed = true;
++        if (st.gameDir == null) { host.closed(); return; }
++        long bytes = 0;
++        List<File> pkgs = new ArrayList<>();
++        for (String p : st.pkgs) { File f = new File(p); if (f.isFile()) { pkgs.add(f); bytes += f.length(); } }
++        String took = minutes(st.elapsedMs / 1000.0);
++        String head = "Dark Souls III " + (st.titleId == null ? "" : st.titleId) + (st.appVer == null ? "" : ", version " + st.appVer.replaceFirst("^0(?=\\d)", ""))
++            + "\nis in " + st.gameDir + " (" + took + ").";
++        final File game = new File(st.gameDir);
++        if (pkgs.isEmpty()) { host.useGame(game); return; }
++        new AlertDialog.Builder(activity).setTitle("Game installed").setCancelable(false)
++            .setMessage(head + "\n\nDelete the PKG file" + (pkgs.size() > 1 ? "s" : "") + " now to free " + gb(bytes) + "? The game doesn't need "
++                + (pkgs.size() > 1 ? "them" : "it") + " any more.")
++            .setPositiveButton("Delete", (x, w) -> {
++                int failed = 0;
++                for (File f : pkgs) if (!f.delete()) ++failed;
++                if (failed > 0) host.toast("Could not delete " + failed + " PKG file" + (failed > 1 ? "s" : "") + ": delete it with the Files app.");
++                host.useGame(game);
++            })
++            .setNegativeButton("Keep", (x, w) -> host.useGame(game)).show();
++    }
++
++    /** An install that the app's end cut short: offer to run it again (the tool starts over; nothing half-made is kept). */
++    void offerPending() {
++        String[] p = PkgInstallService.pending(activity);
++        if (p == null) return;
++        List<String> pkgs = new ArrayList<>();
++        for (int i = 1; i < p.length; ++i) if (new File(p[i]).isFile()) pkgs.add(p[i]);
++        if (pkgs.isEmpty()) { PkgInstallService.clearPending(activity); return; }
++        closed = false;
++        new AlertDialog.Builder(activity).setTitle("Game install interrupted").setCancelable(false)
++            .setMessage("The install from " + new File(pkgs.get(0)).getName() + " stopped before it ended (the app was closed). "
++                + "Nothing half-installed was kept. Start it again?")
++            .setPositiveButton("Start again", (x, w) -> {
++                PkgInstallService.clearPending(activity);
++                new Thread(() -> {
++                    List<File> files = new ArrayList<>();
++                    for (String s : pkgs) files.add(new File(s));
++                    read(files, new File(p[0]));
++                }, "Pkg-headers").start();
++            })
++            .setNegativeButton("Discard", (x, w) -> { PkgInstallService.clearPending(activity); end(); }).show();
++    }
++
++    private void alert(String title, String message, boolean pickAgain) {
++        AlertDialog.Builder b = new AlertDialog.Builder(activity).setTitle(title).setMessage(message).setCancelable(false);
++        if (pickAgain) b.setPositiveButton("Pick again", (x, w) -> pickPkgs()).setNegativeButton("Cancel", (x, w) -> end());
++        else b.setPositiveButton("OK", (x, w) -> end());
++        b.show();
++    }
++}
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/PkgInstallService.java b/tools/android/frontend/src/com/lazaer/ds3/PkgInstallService.java
+new file mode 100644
+index 0000000..4b5333d
+--- /dev/null
++++ b/tools/android/frontend/src/com/lazaer/ds3/PkgInstallService.java
+@@ -0,0 +1,249 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++package com.lazaer.ds3;
++
++import android.app.Notification;
++import android.app.NotificationChannel;
++import android.app.NotificationManager;
++import android.app.PendingIntent;
++import android.app.Service;
++import android.content.Context;
++import android.content.Intent;
++import android.os.Handler;
++import android.os.IBinder;
++import android.os.Looper;
++import android.os.PowerManager;
++import android.os.SystemClock;
++import java.io.File;
++import java.util.concurrent.CancellationException;
++import java.util.concurrent.CopyOnWriteArrayList;
++
++/** DS3 port (0381): installs the game from its PKG files (PkgInstaller.installGame), the base game first and then an
++ *  update, into one destination folder (the tool makes <TITLE_ID> inside it). A foreground service with a partial wake
++ *  lock, so the install goes on with the screen off or the app in the background; its state is a static {@link Status}
++ *  that the install dialog (PkgInstallFlow) and the notification both show. One install at a time.
++ *
++ *  Stopping (cancel, a kill, a crash of the app) leaves no half-installed game: the tool unpacks into a .staging-*
++ *  folder that the next install removes, and the base game is moved into place only when it is complete. The request
++ *  is kept in the app's preferences until it ends ({@link #PREF_PENDING}): the next start offers to run it again. */
++public final class PkgInstallService extends Service {
++    static final String EXTRA_PKGS = "pkgs", EXTRA_DEST = "dest", EXTRA_CHECK = "check";
++    /** The request of an install that has not ended: "dest\npkg\npkg..." (the next start offers it again). */
++    static final String PREF_PENDING = "pkg_install_pending";
++    static final String CHANNEL = "pkg_install";
++    private static final int NOTIFICATION = 21;
++    private String actionCancel() { return getPackageName() + ".PKG_CANCEL"; }
++
++    enum Phase { IDLE, RUNNING, DONE, DAMAGED, FAILED, CANCELLED }
++
++    /** What the dialog and the notification show; copied on every change. */
++    static final class Status {
++        Phase phase = Phase.IDLE;
++        String label = "";        // the step: "Checking the PKG for damage…", "Extracting", "Installing", "Checking"
++        String pkgName = "";      // the PKG being installed
++        int index, count;         // its place in the request (1-based) and the request's size
++        int permille = -1;        // -1: unknown
++        String detail = "";       // "12.3 / 41.0 GB · 30% · about 4 min left"
++        long startMs, elapsedMs;
++        String error;             // FAILED / DAMAGED: what to tell the player
++        String gameDir;           // DONE: the game folder
++        String titleId, appVer;   // DONE: what is installed now
++        boolean ready;            // DONE: the game check passed
++        String damagedPkg;        // DAMAGED: the PKG that did not match its checksums
++        String[] pkgs = new String[0];
++        String dest = "";
++        boolean acknowledged;     // the player has seen the end
++        Status copy() {
++            Status s = new Status();
++            s.phase = phase; s.label = label; s.pkgName = pkgName; s.index = index; s.count = count; s.permille = permille; s.detail = detail;
++            s.startMs = startMs; s.elapsedMs = elapsedMs; s.error = error; s.gameDir = gameDir; s.titleId = titleId; s.appVer = appVer;
++            s.ready = ready; s.damagedPkg = damagedPkg; s.pkgs = pkgs; s.dest = dest; s.acknowledged = acknowledged;
++            return s;
++        }
++        boolean active() { return phase == Phase.RUNNING; }
++        boolean ended() { return phase == Phase.DONE || phase == Phase.DAMAGED || phase == Phase.FAILED || phase == Phase.CANCELLED; }
++    }
++
++    private static volatile Status status = new Status();
++    private static final CopyOnWriteArrayList<Runnable> listeners = new CopyOnWriteArrayList<>();
++    private static final Handler main = new Handler(Looper.getMainLooper());
++    private static volatile boolean cancelRequested;
++    private static final Object lock = new Object();
++
++    static Status status() { return status.copy(); }
++    static boolean active() { return status.active(); }
++    /** Listeners run on the main thread after each change. */
++    static void listen(Runnable r) { listeners.addIfAbsent(r); }
++    static void unlisten(Runnable r) { listeners.remove(r); }
++    static void acknowledge() {
++        synchronized (lock) { if (status.ended()) { Status s = status.copy(); s.acknowledged = true; status = s; } }
++    }
++    private static void publish(Status s) {
++        status = s;
++        main.post(() -> { for (Runnable r : listeners) r.run(); });
++    }
++    private static void update(java.util.function.Consumer<Status> change) {
++        synchronized (lock) { Status s = status.copy(); change.accept(s); publish(s); }
++    }
++
++    /** Starts the install (from the foreground UI). `pkgs`: real paths, the base game before an update; `check` false
++     *  skips the check of the PKGs against their own checksums ("Install anyway"). */
++    static void start(Context c, String[] pkgs, String dest, boolean check) {
++        if (status.active()) return;
++        cancelRequested = false;
++        synchronized (lock) {
++            Status s = new Status(); s.phase = Phase.RUNNING; s.label = "Starting"; s.count = pkgs.length; s.pkgs = pkgs.clone(); s.dest = dest;
++            s.startMs = System.currentTimeMillis(); publish(s);
++        }
++        StringBuilder pending = new StringBuilder(dest);
++        for (String p : pkgs) pending.append('\n').append(p);
++        c.getSharedPreferences("bloodborne", MODE_PRIVATE).edit().putString(PREF_PENDING, pending.toString()).apply();
++        createChannel(c);
++        Intent i = new Intent(c, PkgInstallService.class).putExtra(EXTRA_PKGS, pkgs).putExtra(EXTRA_DEST, dest).putExtra(EXTRA_CHECK, check);
++        try { c.startForegroundService(i); }
++        catch (RuntimeException e) {
++            android.util.Log.w("Bloodborne", "pkg install: service: " + e);
++            update(s -> { s.phase = Phase.FAILED; s.error = "The install service could not be started: " + e.getMessage(); });
++        }
++    }
++
++    /** Stops the install: the tool is ended (PkgInstaller polls the flag) and what it made is removed. */
++    static void cancel() { cancelRequested = true; }
++
++    /** An install that did not end (the app was killed): {dest, pkg...}, or null. */
++    static String[] pending(Context c) {
++        if (status.active()) return null;
++        String v = c.getSharedPreferences("bloodborne", MODE_PRIVATE).getString(PREF_PENDING, null);
++        if (v == null || v.isEmpty()) return null;
++        String[] parts = v.split("\n");
++        return parts.length >= 2 ? parts : null;
++    }
++    static void clearPending(Context c) { c.getSharedPreferences("bloodborne", MODE_PRIVATE).edit().remove(PREF_PENDING).apply(); }
++
++    private static void createChannel(Context c) {
++        NotificationManager nm = (NotificationManager) c.getSystemService(NOTIFICATION_SERVICE);
++        if (nm.getNotificationChannel(CHANNEL) == null) {
++            NotificationChannel ch = new NotificationChannel(CHANNEL, "Game install", NotificationManager.IMPORTANCE_LOW);
++            ch.setDescription("Progress of installing the game from its PKG files");
++            nm.createNotificationChannel(ch);
++        }
++    }
++
++    // ---------------------------------------------------------------- the service
++
++    private PowerManager.WakeLock wake;
++    private Thread worker;
++    private long notifiedAt;
++
++    @Override public IBinder onBind(Intent intent) { return null; }
++
++    @Override public int onStartCommand(Intent intent, int flags, int startId) {
++        if (intent != null && actionCancel().equals(intent.getAction())) { cancel(); if (!status.active()) stopSelf(); return START_NOT_STICKY; }
++        if (intent == null || intent.getStringArrayExtra(EXTRA_PKGS) == null) { stopSelf(); return START_NOT_STICKY; }
++        createChannel(this);
++        startForeground(NOTIFICATION, notification(status));
++        if (worker != null && worker.isAlive()) return START_NOT_STICKY;
++        final String[] pkgs = intent.getStringArrayExtra(EXTRA_PKGS);
++        final String dest = intent.getStringExtra(EXTRA_DEST);
++        final boolean check = intent.getBooleanExtra(EXTRA_CHECK, true);
++        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
++        wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Bloodborne:pkg-install");
++        wake.acquire(4 * 60 * 60 * 1000L); // a 50 GB PKG on a slow SD card, with a margin
++        worker = new Thread(() -> {
++            try { install(pkgs, new File(dest), check); }
++            catch (CancellationException e) { update(s -> { s.phase = Phase.CANCELLED; s.label = "Cancelled"; }); }
++            catch (Throwable t) {
++                android.util.Log.e("Bloodborne", "pkg install: " + t, t);
++                update(s -> { s.phase = Phase.FAILED; s.error = "The install failed: " + t; });
++            } finally {
++                if (wake != null && wake.isHeld()) wake.release();
++                clearPending(this); // it ended (a kill never gets here: the next start offers the request again)
++                finish();
++            }
++        }, "pkg-install");
++        worker.start();
++        return START_NOT_STICKY;
++    }
++
++    @Override public void onDestroy() {
++        if (status.active()) cancelRequested = true; // the tool stops; the staging folder goes at the next install
++        if (wake != null && wake.isHeld()) wake.release();
++        super.onDestroy();
++    }
++
++    private void install(String[] pkgs, File dest, boolean check) throws Exception {
++        update(s -> s.label = "Preparing the app's tools…");
++        // The PKG tool comes with the app's runtime, unpacked at the first start (a fresh install has no game yet).
++        RuntimeInstaller.ensure(this, getFilesDir(), message -> update(s -> s.label = message));
++        File tool = new File(getFilesDir(), "bbport/bionic/bin/ps4-pkg-tool");
++        PkgInstaller installer = new PkgInstaller(tool, line -> android.util.Log.i("Bloodborne-pkg", line));
++        PkgInstaller.GameResult last = null;
++        for (int i = 0; i < pkgs.length; ++i) {
++            if (cancelRequested) throw new CancellationException();
++            final File pkg = new File(pkgs[i]);
++            final int index = i + 1;
++            PkgProgress track = new PkgProgress();
++            update(s -> { s.index = index; s.pkgName = pkg.getName(); s.label = "Starting"; s.permille = -1; s.detail = ""; });
++            PkgInstaller.GameResult r = installer.installGame(pkg, dest, false, (done, total, label) -> {
++                long now = SystemClock.elapsedRealtime();
++                track.update(done, total, label, now);
++                String what = track.label, text = track.detail(now); int permille = track.permille();
++                update(s -> { s.label = what; s.detail = text; s.permille = permille; s.elapsedMs = System.currentTimeMillis() - s.startMs; });
++                if (now - notifiedAt >= 1000) { notifiedAt = now; notifyProgress(); }
++            }, () -> cancelRequested, check);
++            if (cancelRequested) throw new CancellationException();
++            if (r.damaged != null) {
++                update(s -> { s.phase = Phase.DAMAGED; s.error = r.damaged; s.damagedPkg = pkg.getPath(); });
++                return;
++            }
++            if (!r.ok) {
++                String problem = r.problem == null ? "The PKG could not be installed." : r.problem;
++                update(s -> { s.phase = Phase.FAILED; s.error = pkg.getName() + ": " + problem; });
++                return;
++            }
++            last = r;
++            // The update merges into the folder the base game went to.
++            if (r.gameDir != null) dest = new File(r.gameDir).getParentFile();
++        }
++        final PkgInstaller.GameResult done = last;
++        update(s -> {
++            s.phase = Phase.DONE; s.label = "Installed"; s.permille = 1000; s.detail = "";
++            s.gameDir = done.gameDir; s.titleId = done.titleId; s.appVer = done.appVer; s.ready = done.ready;
++            s.elapsedMs = System.currentTimeMillis() - s.startMs;
++        });
++    }
++
++    private void notifyProgress() {
++        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
++        nm.notify(NOTIFICATION, notification(status));
++    }
++
++    /** The last notification (the ending), then the service ends. */
++    private void finish() {
++        Status s = status;
++        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
++        stopForeground(Service.STOP_FOREGROUND_DETACH);
++        if (s.phase == Phase.DONE || s.phase == Phase.FAILED || s.phase == Phase.DAMAGED) nm.notify(NOTIFICATION, notification(s));
++        else nm.cancel(NOTIFICATION);
++        stopSelf();
++    }
++
++    private Notification notification(Status s) {
++        Intent open = new Intent(this, MainActivity.class).putExtra("ui_action", "pkg-install").addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_NEW_TASK);
++        PendingIntent content = PendingIntent.getActivity(this, 2, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
++        Notification.Builder b = new Notification.Builder(this, CHANNEL).setContentIntent(content).setOnlyAlertOnce(true).setShowWhen(false)
++            .setSmallIcon(android.R.drawable.stat_sys_download);
++        if (s.phase == Phase.DONE) {
++            b.setContentTitle("Game installed").setContentText("Tap to continue the setup.").setAutoCancel(true);
++        } else if (s.phase == Phase.FAILED || s.phase == Phase.DAMAGED) {
++            b.setContentTitle(s.phase == Phase.DAMAGED ? "The PKG is damaged" : "Game install failed").setContentText(s.error == null ? "" : s.error).setAutoCancel(true);
++        } else {
++            String step = s.count > 1 ? " (" + s.index + " of " + s.count + ")" : "";
++            b.setContentTitle("Installing the game" + step).setContentText(s.label + (s.detail.isEmpty() ? "" : " · " + s.detail)).setOngoing(true);
++            if (s.permille >= 0) b.setProgress(1000, s.permille, false); else b.setProgress(0, 0, true);
++            Intent cancel = new Intent(this, PkgInstallService.class).setAction(actionCancel());
++            b.addAction(new Notification.Action.Builder(null, "Cancel",
++                PendingIntent.getService(this, 3, cancel, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE)).build());
++        }
++        return b.build();
++    }
++}
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/PkgInstaller.java b/tools/android/frontend/src/com/lazaer/ds3/PkgInstaller.java
+new file mode 100644
+index 0000000..0708d36
+--- /dev/null
++++ b/tools/android/frontend/src/com/lazaer/ds3/PkgInstaller.java
+@@ -0,0 +1,466 @@
++package com.lazaer.ds3;
++
++import java.io.BufferedReader;
++import java.io.File;
++import java.io.IOException;
++import java.io.InputStreamReader;
++import java.io.RandomAccessFile;
++import java.math.BigDecimal;
++import java.math.RoundingMode;
++import java.nio.file.Files;
++import java.nio.file.StandardCopyOption;
++import java.util.ArrayDeque;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.Comparator;
++import java.util.Deque;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.Set;
++import java.util.concurrent.CancellationException;
++import java.util.function.BooleanSupplier;
++import java.util.function.Consumer;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++
++/** PS4 fake PKG installs for the app: unpacks a PKG with ps4-pkg-tool (a Bionic program run as a process) and
++ *  installs it as the game (base game "gd" or update "gp", merged into DIR/<TITLE_ID>). Java port of
++ *  tools/android/mods_android.py's install-game; no Android classes, so it is tested on a desktop JDK.
++ *  DS3 port (0381): restored from before 0278 for Dark Souls III's titles (GameCheck.DS3_TITLES); the mod installer
++ *  (install-pkg) is not.
++ *
++ *  The installs never throw for a problem the player should read: they return a result whose `problem` is the text.
++ *  A cancelled install throws CancellationException after removing what it had made. */
++final class PkgInstaller {
++    /** `progress <bytesDone> <bytesTotal> <label>` (total 0: unknown). */
++    interface Progress { void progress(long done, long total, String label); }
++    /** Free space where a folder is (replaced in tests). */
++    interface Space { long free(File dir); }
++    /** The game check after an install (replaced in tests). */
++    interface Checker {
++        GameCheck.Found problem(File game) throws Exception;
++        String explain(GameCheck.Found found);
++    }
++
++    static final class GameResult {
++        boolean ok, ready; String gameDir, titleId, category, appVer, next, problem;
++        /** Set (with ok false, problem the same text) when the PKG did not match its own checksums: the file is
++         *  damaged or incomplete. The text lists the parts that are damaged. */
++        String damaged;
++    }
++
++    /** A problem the app shows to the player (the message is the text). */
++    static class Failure extends Exception { Failure(String message) { super(message); } }
++    /** The PKG does not match its checksums (the message lists the damaged parts). */
++    static final class Damaged extends Failure { Damaged(String message) { super(message); } }
++
++    static final long MIB = 1L << 20, GIB = 1L << 30;
++    static final long GAME_MARGIN = GIB; // free space wanted beyond the extracted size
++    static final String ENCRYPTED = "This PKG is encrypted for a retail PS4 and can't be read; only homebrew (fake) PKGs are supported";
++    /** Moved last by an update: an interrupted one still reads as the old version. */
++    private static final Set<String> LAST_NAMES = new HashSet<>(java.util.Arrays.asList("eboot.bin", "sce_sys", "param.sfo"));
++    private static final Pattern PROGRESS = Pattern.compile("Progress-bytes: (\\d+) (\\d+)");
++
++    private final File tool;
++    private final Consumer<String> log;
++    /** The title IDs a PKG may have (Dark Souls III's; a desktop test sets its own). */
++    Set<String> titles = new HashSet<>(GameCheck.DS3_TITLES);
++    Space space = new Space() { @Override public long free(File dir) { return FsUtil.freeSpace(dir); } };
++    Checker checker = new Checker() {
++        @Override public GameCheck.Found problem(File game) { return GameCheck.problem(game, GameCheck.skipped()); }
++        @Override public String explain(GameCheck.Found found) { return GameCheck.explain(found); }
++    };
++
++    /** tool: ps4-pkg-tool (files/bbport/bionic/bin/ps4-pkg-tool); log: its output and other notes. */
++    PkgInstaller(File tool, Consumer<String> log) { this.tool = tool; this.log = log != null ? log : new Consumer<String>() { @Override public void accept(String s) {} }; }
++
++    static String gigabytes(long size) {
++        return new BigDecimal((double)size / GIB).setScale(1, RoundingMode.HALF_EVEN).toPlainString() + " GB";
++    }
++
++    // ---- The PKG header ----
++
++    /** The PKG's header facts. */
++    static final class Header {
++        String contentId; long contentType, size; Map<String, Object> sfo;
++    }
++
++    /** Reads a PKG's header (big-endian): content id, size, and its unencrypted param.sfo entry (sfo null when it
++     *  cannot be read). Failure for a file that is not a complete PS4 PKG. */
++    static Header readPkg(File path) throws Failure {
++        try {
++            long fileSize = path.length();
++            if (!path.isFile()) throw new IOException(path + " (No such file or directory)");
++            try (RandomAccessFile file = new RandomAccessFile(path, "r")) {
++                byte[] head = new byte[0x440];
++                int got = 0;
++                for (int n; got < head.length && (n = file.read(head, got, head.length - got)) > 0; ) got += n;
++                if (got < 4 || head[0] != 0x7f || head[1] != 'C' || head[2] != 'N' || head[3] != 'T') throw new Failure("This is not a PS4 PKG file");
++                if (got < 0x440) throw new Failure("This PKG file is incomplete");
++                Header info = new Header();
++                int end = 0x40;
++                while (end < 0x64 && head[end] != 0) ++end;
++                info.contentId = new String(head, 0x40, end - 0x40, java.nio.charset.Charset.forName("ISO-8859-1"));
++                info.contentType = be32(head, 0x74);
++                info.size = be64(head, 0x430);
++                if (Long.compareUnsigned(info.size, fileSize) > 0) throw new Failure("This PKG file is incomplete (the download or copy was cut short)");
++                long count = be32(head, 0x10), table = be32(head, 0x18);
++                try {
++                    file.seek(table);
++                    for (long i = 0; i < Math.min(count, 4096); ++i) {
++                        byte[] entry = new byte[32];
++                        int read = 0;
++                        for (int n; read < 32 && (n = file.read(entry, read, 32 - read)) > 0; ) read += n;
++                        if (read < 32) break;
++                        long identifier = be32(entry, 0), offset = be32(entry, 16), size = be32(entry, 20);
++                        if (identifier == 0x1000 && size > 0 && size <= MIB) { // param.sfo
++                            long here = file.getFilePointer();
++                            file.seek(offset);
++                            byte[] data = new byte[(int)size];
++                            int r = 0;
++                            for (int n; r < data.length && (n = file.read(data, r, data.length - r)) > 0; ) r += n;
++                            info.sfo = Sfo.parse(r == data.length ? data : java.util.Arrays.copyOf(data, r));
++                            file.seek(here);
++                            break;
++                        }
++                    }
++                } catch (Sfo.Invalid | IOException e) {
++                    info.sfo = null;
++                }
++                return info;
++            }
++        } catch (IOException e) {
++            throw new Failure("Can't read the PKG: " + FsUtil.strerror(e));
++        }
++    }
++    private static long be32(byte[] d, int at) { return ((d[at] & 0xffL) << 24) | ((d[at + 1] & 0xffL) << 16) | ((d[at + 2] & 0xffL) << 8) | (d[at + 3] & 0xffL); }
++    private static long be64(byte[] d, int at) { return (be32(d, at) << 32) | be32(d, at + 4); }
++
++    // ---- Checking for damage ----
++
++    /** Checks the PKG against the SHA-256 digests it carries (PkgVerifier) before anything is unpacked, as the
++     *  progress label PkgVerifier.LABEL. Damaged gives the parts that do not match. The check never blocks an
++     *  install by failing itself: an error other than a read error is logged and the PKG goes on. */
++    private void verifyPkg(File pkg, Progress progress, BooleanSupplier cancelled) throws Failure {
++        PkgVerifier.Report report;
++        try {
++            progress.progress(0, 0, PkgVerifier.LABEL);
++            report = PkgVerifier.verify(pkg, progress, cancelled);
++        } catch (CancellationException e) {
++            throw e;
++        } catch (IOException e) {
++            throw new Failure("Can't read the PKG: " + FsUtil.strerror(e));
++        } catch (RuntimeException e) {
++            log.accept("PKG check skipped: " + describe(e));
++            return;
++        }
++        log.accept("PKG check: " + report.bytesRead + " bytes read, matched " + report.matched + ", damaged " + report.damaged.size());
++        if (!report.ok()) throw new Damaged(report.describe());
++    }
++
++    // ---- Staging ----
++
++    /** Deletes the .staging-* folders (left by an install that was killed) of `parent`. */
++    static void removeStaging(File parent) {
++        String[] names = parent.list();
++        if (names != null) for (String n : names) if (n.startsWith(".staging-")) FsUtil.deleteTree(new File(parent, n));
++    }
++    private static String randomHex() {
++        byte[] b = new byte[4];
++        new java.security.SecureRandom().nextBytes(b);
++        StringBuilder s = new StringBuilder();
++        for (byte x : b) s.append(String.format(Locale.ROOT, "%02x", x & 0xff));
++        return s.toString();
++    }
++    private static File newStaging(File parent) throws IOException {
++        while (true) {
++            File staging = new File(parent, ".staging-" + randomHex());
++            try { Files.createDirectory(staging.toPath()); return staging; }
++            catch (java.nio.file.FileAlreadyExistsException e) { /* another name */ }
++        }
++    }
++    /** The folder the tool made in `staging` (<TITLE_ID>), or null. */
++    static File extractedRoot(File staging) {
++        List<File> folders = new ArrayList<>();
++        for (String n : FsUtil.names(staging)) {
++            File f = new File(staging, n);
++            if (f.isDirectory() && !FsUtil.isSymlink(f)) folders.add(f);
++        }
++        return folders.size() == 1 ? folders.get(0) : null;
++    }
++
++    // ---- The tool ----
++
++    /** Runs ps4-pkg-tool PKG STAGING, relaying its `Progress-bytes: done total` lines as progress. Failure when it
++     *  fails or the disk is too small (judged when it reports the total). Cancelling kills it. */
++    private void runTool(File pkg, File staging, long margin, File spaceDir, Progress progress, BooleanSupplier cancelled) throws Failure {
++        if (tool == null || !tool.isFile() || !tool.canExecute())
++            throw new Failure("The PKG tool is missing from this installation (ps4-pkg-tool)");
++        Deque<String> tail = new ArrayDeque<>();
++        boolean checked = false;
++        ProcessBuilder builder = new ProcessBuilder(tool.getPath(), pkg.getPath(), staging.getPath()).redirectErrorStream(true);
++        // A Bionic program: no inherited library paths.
++        builder.environment().remove("LD_LIBRARY_PATH");
++        builder.environment().remove("LD_PRELOAD");
++        final Process process;
++        try { process = builder.start(); }
++        catch (IOException e) { throw new Failure("Can't run the PKG tool: " + FsUtil.strerror(e)); }
++        try { process.getOutputStream().close(); } catch (IOException ignored) {}
++        // Cancel stops the tool, which ends the read below. SIGTERM first, SIGKILL if it hangs.
++        Thread watch = new Thread(new Runnable() {
++            @Override public void run() {
++                while (process.isAlive()) {
++                    if (cancelled.getAsBoolean()) {
++                        process.destroy();
++                        try { if (!process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) process.destroyForcibly(); }
++                        catch (InterruptedException e) { process.destroyForcibly(); }
++                        return;
++                    }
++                    try { Thread.sleep(100); } catch (InterruptedException e) { return; }
++                }
++            }
++        }, "PkgTool-cancel");
++        watch.setDaemon(true);
++        watch.start();
++        int code;
++        try {
++            try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream(), "UTF-8"))) {
++                for (String line; (line = reader.readLine()) != null; ) {
++                    Matcher match = PROGRESS.matcher(line);
++                    long done = 0, total = 0;
++                    boolean parsed = false;
++                    if (match.matches()) {
++                        try { done = Long.parseLong(match.group(1)); total = Long.parseLong(match.group(2)); parsed = true; }
++                        catch (NumberFormatException e) { parsed = false; }
++                    }
++                    if (!parsed) {
++                        if (!line.trim().isEmpty()) {
++                            if (tail.size() >= 12) tail.removeFirst();
++                            tail.addLast(line);
++                            log.accept(line);
++                        }
++                        continue;
++                    }
++                    if (!checked && total != 0) {
++                        checked = true;
++                        long free = space.free(spaceDir);
++                        if (free < total + margin) {
++                            process.destroyForcibly();
++                            throw new Failure("Not enough free space: " + gigabytes(total + margin) + " needed (the files take "
++                                + gigabytes(total) + "), " + gigabytes(free) + " available");
++                        }
++                    }
++                    progress.progress(done, total, "Extracting");
++                }
++            } catch (IOException e) {
++                if (!cancelled.getAsBoolean()) throw new Failure("Can't run the PKG tool: " + FsUtil.strerror(e));
++            }
++            try { code = process.waitFor(); }
++            catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new CancellationException(); }
++        } finally {
++            if (process.isAlive()) {
++                process.destroyForcibly();
++                try { process.waitFor(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
++            }
++            watch.interrupt();
++        }
++        if (cancelled.getAsBoolean()) throw new CancellationException();
++        if (code != 0) {
++            StringBuilder text = new StringBuilder();
++            for (String l : tail) { if (text.length() > 0) text.append('\n'); text.append(l); }
++            if (space.free(spaceDir) < 16 * MIB) throw new Failure("Not enough free space to unpack the PKG");
++            String all = text.toString();
++            if (all.contains("file size is different") || all.contains("bigger than pkg size"))
++                throw new Failure("This PKG file is damaged or incomplete");
++            throw new Failure(ENCRYPTED);
++        }
++    }
++
++    private static Map<String, Object> extractedSfo(File root) {
++        try { return Sfo.parse(Files.readAllBytes(new File(new File(root, "sce_sys"), "param.sfo").toPath())); }
++        catch (IOException | Sfo.Invalid e) { return null; }
++    }
++
++    private static String describe(Exception e) { return e.getClass().getSimpleName() + ": " + e.getMessage(); }
++
++    // ---- install-game ----
++
++    private static long treeBytes(File folder) {
++        long total = 0;
++        File[] entries = folder.listFiles();
++        if (entries != null) for (File e : entries) {
++            try {
++                if (FsUtil.isSymlink(e) || !e.isDirectory()) total += Files.readAttributes(e.toPath(), java.nio.file.attribute.BasicFileAttributes.class,
++                    java.nio.file.LinkOption.NOFOLLOW_LINKS).size();
++                else total += treeBytes(e);
++            } catch (IOException ignored) {}
++        }
++        return total;
++    }
++
++    private interface Moved { void moved(long size); }
++
++    /** Moves the files of `source` over the folder `target` (rename each, replacing; same filesystem). Names match
++     *  the existing ones case-insensitively; eboot.bin and sce_sys go last. `moved(size)` after each file. */
++    private static void mergeTree(File source, File target, Moved moved, BooleanSupplier cancelled) throws IOException {
++        if (FsUtil.isSymlink(target) || (target.exists() && !target.isDirectory())) Files.delete(target.toPath());
++        if (!target.isDirectory() && !target.mkdir()) throw new IOException("Cannot create " + target);
++        // One listing per folder: an update's ~13,000 files took many minutes over Android's shared storage when
++        // every name listed the folder.
++        Map<String, String> existing = new HashMap<>();
++        for (String n : FsUtil.names(target)) if (!existing.containsKey(FsUtil.casefold(n))) existing.put(FsUtil.casefold(n), n);
++        List<String> entries = FsUtil.names(source);
++        Collections.sort(entries, new Comparator<String>() {
++            @Override public int compare(String a, String b) {
++                boolean x = LAST_NAMES.contains(FsUtil.casefold(a)), y = LAST_NAMES.contains(FsUtil.casefold(b));
++                if (x != y) return x ? 1 : -1;
++                return FsUtil.compare(a, b);
++            }
++        });
++        for (String name : entries) {
++            File entry = new File(source, name);
++            String there = existing.get(FsUtil.casefold(name));
++            File destination = new File(target, there != null ? there : name);
++            if (entry.isDirectory() && !FsUtil.isSymlink(entry)) {
++                mergeTree(entry, destination, moved, cancelled);
++            } else {
++                if (cancelled.getAsBoolean()) throw new CancellationException();
++                long size = Files.readAttributes(entry.toPath(), java.nio.file.attribute.BasicFileAttributes.class,
++                    java.nio.file.LinkOption.NOFOLLOW_LINKS).size();
++                if (destination.isDirectory() && !FsUtil.isSymlink(destination)) FsUtil.deleteTree(destination);
++                Files.move(entry.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE);
++                if (moved != null) moved.moved(size);
++            }
++        }
++    }
++
++    /** `progress` for mergeTree: bytes moved of `total`, every 32 MiB and at the end. */
++    private static final class MoveProgress implements Moved {
++        static final long STEP = 32 * MIB;
++        final long total; final String label; final Progress progress; long done, shown = -1;
++        MoveProgress(long total, String label, Progress progress) {
++            this.total = total; this.label = label; this.progress = progress;
++            progress.progress(0, total, label);
++        }
++        @Override public void moved(long size) {
++            done += size;
++            if (done - shown >= STEP || done >= total) {
++                shown = done;
++                progress.progress(Math.min(done, total), total, label);
++            }
++        }
++    }
++
++    /** {parent, game}: where the staging goes and the folder of the game. `dest` is the game folder itself (it holds
++     *  eboot.bin, or is named like a serial) or the folder that holds it. */
++    private File[] gameLayout(File dest, String title) throws Failure {
++        if (new File(dest, "eboot.bin").isFile() || titles.contains(dest.getName())) {
++            if (titles.contains(dest.getName()) && !dest.getName().equals(title))
++                throw new Failure("This PKG is for " + title + ", but the folder " + dest.getName() + " is for another release");
++            File parent = dest.getAbsoluteFile().getParentFile();
++            return new File[]{parent, dest};
++        }
++        return new File[]{dest, new File(dest, title)};
++    }
++
++    /** Unpacks a game PKG (base game "gd" or update "gp") into dest/<TITLE_ID> (dest may be that folder itself),
++     *  merging an update into the installed game. */
++    GameResult installGame(File pkg, File dest, boolean replace, Progress progress, BooleanSupplier cancelled) {
++        return installGame(pkg, dest, replace, progress, cancelled, true);
++    }
++
++    /** As above; `check` false skips the check of the PKG against its own checksums ("Install anyway"). A damaged
++     *  PKG is not installed: the result has `damaged` (and `problem`) set. */
++    GameResult installGame(File pkg, File dest, boolean replace, Progress progress, BooleanSupplier cancelled, boolean check) {
++        GameResult result = new GameResult();
++        File[] state = {null, null};
++        try {
++            installGame(result, state, pkg, dest, replace, progress, cancelled, check);
++            result.ok = true;
++        } catch (Damaged damage) {
++            result.damaged = result.problem = damage.getMessage();
++        } catch (Failure failure) {
++            result.problem = failure.getMessage();
++        } catch (CancellationException e) {
++            throw e;
++        } catch (Exception e) {
++            result.problem = "Install failed: " + describe(e);
++        } finally {
++            for (File f : state) if (f != null) FsUtil.deleteTree(f);
++        }
++        return result;
++    }
++
++    private String[] identify(GameResult result, Map<String, Object> sfo, String contentId) throws Failure {
++        String title = Sfo.text(sfo, "TITLE_ID");
++        if (title == null) title = contentId.length() > 7 ? contentId.substring(7, Math.min(16, contentId.length())) : "";
++        String category = Sfo.text(sfo, "CATEGORY");
++        result.titleId = title;
++        result.category = "gd".equals(category) || "gp".equals(category) ? category : null;
++        result.appVer = Sfo.text(sfo, "APP_VER");
++        if (!titles.contains(title)) throw new Failure("This PKG is for " + title + ", which isn't a Dark Souls III release this app supports");
++        if (!"gd".equals(category) && !"gp".equals(category))
++            throw new Failure("This PKG is " + (category == null ? "unknown" : category) + " content; only the game (gd) and its update (gp) can be installed");
++        return new String[]{title, category};
++    }
++
++    private void installGame(GameResult result, File[] state, File pkg, File dest, boolean replace, Progress progress,
++                             BooleanSupplier cancelled, boolean check) throws Exception {
++        Header info = readPkg(pkg);
++        if (info.sfo == null) throw new Failure("This PKG is damaged: its param.sfo can't be read");
++        String[] id = identify(result, info.sfo, info.contentId);
++        String title = id[0], category = id[1];
++        File[] layout = gameLayout(dest, title);
++        File parent = layout[0], game = layout[1];
++        boolean installed = new File(game, "eboot.bin").isFile();
++        if (installed) {
++            String have = null;
++            try { have = Sfo.text(Sfo.parse(Files.readAllBytes(new File(new File(game, "sce_sys"), "param.sfo").toPath())), "TITLE_ID"); }
++            catch (IOException | Sfo.Invalid ignored) {}
++            if (have != null && !have.equals(title)) throw new Failure("The game in " + game.getName() + " is " + have + ", but this PKG is for " + title);
++        }
++        if (category.equals("gd") && installed && !replace) throw new Failure("A game is already installed there");
++        if (category.equals("gp") && !installed)
++            throw new Failure("There is no game to update in " + game.getPath() + ": install the base game PKG for " + title + " first");
++        if (!parent.isDirectory() && !parent.mkdirs()) throw new Failure("Can't create the folder: " + (parent.exists() ? "File exists" : "Permission denied"));
++        removeStaging(parent);
++        long need = info.size + GAME_MARGIN;
++        if (space.free(parent) < need)
++            throw new Failure("Not enough free space: " + gigabytes(need) + " needed, " + gigabytes(space.free(parent)) + " available");
++        if (check) verifyPkg(pkg, progress, cancelled);
++        File staging = state[0] = newStaging(parent);
++        runTool(pkg, staging, GAME_MARGIN, parent, progress, cancelled);
++        progress.progress(0, 0, "Installing");
++        File root = extractedRoot(staging);
++        Map<String, Object> sfo = root != null ? extractedSfo(root) : null;
++        if (root == null || sfo == null) throw new Failure(info.sfo != null ? ENCRYPTED : "This PKG has no param.sfo");
++        String[] again = identify(result, sfo, info.contentId);
++        if (!again[0].equals(title) || !again[1].equals(category)) throw new Failure("The PKG changed while it was unpacked");
++        if (category.equals("gd")) {
++            File aside = null;
++            if (game.exists() || FsUtil.isSymlink(game)) {
++                aside = state[1] = new File(parent, ".staging-old-" + randomHex());
++                Files.move(game.toPath(), aside.toPath());
++            }
++            try { Files.move(root.toPath(), game.toPath()); }
++            catch (IOException e) {
++                if (aside != null) Files.move(aside.toPath(), game.toPath());
++                throw e;
++            }
++            result.gameDir = game.getPath();
++        } else {
++            mergeTree(root, game, new MoveProgress(treeBytes(root), "Installing", progress), cancelled);
++            result.gameDir = game.getPath();
++        }
++        progress.progress(0, 0, "Checking");
++        GameCheck.Found found;
++        try { found = checker.problem(game); }
++        catch (Exception e) { throw new Failure("Couldn't check the game files: " + describe(e)); }
++        if (found == null) result.ready = true;
++        else if (found.kind.equals("missing_update")) result.next = "Install the update PKG for " + title;
++        else throw new Failure(checker.explain(found));
++    }
++}
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/PkgProgress.java b/tools/android/frontend/src/com/lazaer/ds3/PkgProgress.java
+new file mode 100644
+index 0000000..0e96f07
+--- /dev/null
++++ b/tools/android/frontend/src/com/lazaer/ds3/PkgProgress.java
+@@ -0,0 +1,79 @@
++package com.lazaer.ds3;
++
++import java.util.Locale;
++
++/** The progress of a PKG command (no Android classes, so it is tested on a desktop JDK): parses its
++ *  "progress <bytesDone> <bytesTotal> <label>" lines (the older "progress <done> <total>" too) and
++ *  works out a smoothed rate for a rough time left. */
++final class PkgProgress {
++    long done, total;
++    String label="";
++    private double rate; // bytes per second, smoothed
++    private long sampleAt=-1, sampleDone, firstAt=-1;
++    private static final long WINDOW=1000; // ms between rate samples
++    private static final double SMOOTHING=0.25;
++
++    /** Takes a line; false when it is not a progress line. `now` in ms (any clock). */
++    boolean feed(String line,long now) {
++        line=line.trim();
++        if (!line.startsWith("progress ")) return false;
++        String[] f=line.split("\\s+",4);
++        long d, t;
++        try { d=Long.parseLong(f[1]); t=Long.parseLong(f[2]); }
++        catch (RuntimeException e) { return false; }
++        if (d<0 || t<0) return false;
++        update(d,t,f.length>3 ? f[3].trim() : null,now);
++        return true;
++    }
++
++    /** Takes the progress itself (what feed parses from a line); label null keeps the last one. */
++    void update(long d,long t,String name,long now) {
++        done=Math.min(d,t>0 ? t : d); total=t;
++        if (name!=null && !name.equals(label)) { // a new phase (checking, extracting, ...): its own rate and estimate
++            label=name; rate=0; firstAt=-1; sampleAt=-1;
++        }
++        if (firstAt<0) { firstAt=now; sampleAt=now; sampleDone=done; }
++        else if (now-sampleAt>=WINDOW) {
++            double instant=(done-sampleDone)*1000.0/(now-sampleAt);
++            rate=rate==0 ? instant : rate+(instant-rate)*SMOOTHING;
++            sampleAt=now; sampleDone=done;
++        }
++    }
++
++    /** 0..1000, or -1 when the total is unknown. */
++    int permille() { return total>0 ? (int)Math.min(1000,done*1000/total) : -1; }
++    int percent() { return total>0 ? (int)Math.min(100,done*100/total) : 0; }
++
++    /** "12.3 / 41.0 GB" (both in the unit that suits the total). */
++    String amount() {
++        if (total<=0) return bytes(done);
++        double unit=total>=1L<<30 ? 1073741824.0 : 1048576.0;
++        String name=total>=1L<<30 ? "GB" : "MB";
++        return String.format(Locale.ROOT,"%.1f / %.1f %s",done/unit,total/unit,name);
++    }
++    static String bytes(long n) {
++        if (n>=1L<<30) return String.format(Locale.ROOT,"%.1f GB",n/1073741824.0);
++        return String.format(Locale.ROOT,"%.1f MB",n/1048576.0);
++    }
++
++    /** Seconds left at the smoothed rate, or -1 until there is a fair estimate (some seconds in). */
++    long secondsLeft(long now) {
++        if (total<=0 || rate<=0 || firstAt<0 || now-firstAt<3000 || done>=total) return -1;
++        return Math.round((total-done)/rate);
++    }
++    static String left(long seconds) {
++        if (seconds<0) return "";
++        if (seconds<60) return "less than a minute left";
++        long minutes=(seconds+30)/60;
++        if (minutes<90) return "about "+minutes+" min left";
++        return "about "+minutes/60+" h "+minutes%60+" min left";
++    }
++    /** "12.3 / 41.0 GB · 30% · about 4 min left". */
++    String detail(long now) {
++        StringBuilder s=new StringBuilder(amount());
++        if (total>0) s.append(" · ").append(percent()).append('%');
++        String l=left(secondsLeft(now));
++        if (!l.isEmpty()) s.append(" · ").append(l);
++        return s.toString();
++    }
++}
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/PkgProgressDialog.java b/tools/android/frontend/src/com/lazaer/ds3/PkgProgressDialog.java
+new file mode 100644
+index 0000000..dceb535
+--- /dev/null
++++ b/tools/android/frontend/src/com/lazaer/ds3/PkgProgressDialog.java
+@@ -0,0 +1,67 @@
++package com.lazaer.ds3;
++
++import android.app.Activity;
++import android.app.AlertDialog;
++import android.view.KeyEvent;
++import android.view.WindowManager;
++import android.widget.Button;
++import android.widget.LinearLayout;
++import android.widget.ProgressBar;
++import android.widget.TextView;
++import java.util.concurrent.atomic.AtomicBoolean;
++
++/** One progress dialog for installs (mod archives, mod and game PKGs): a line of text, a bar, a detail
++ *  line ("12.3 / 41.0 GB · 30% · about 4 min left") and Cancel (sets the flag the work polls; a running
++ *  process is destroyed by its runner). All methods on the UI thread. It keeps the screen on, as the
++ *  activity does: a PKG takes minutes and the phone must not sleep. */
++final class PkgProgressDialog {
++    private final AlertDialog dialog;
++    private final TextView message, detail;
++    private final ProgressBar bar;
++    private final Button stop;
++
++    PkgProgressDialog(Activity activity,String title,String first,AtomicBoolean cancel) {
++        float density=activity.getResources().getDisplayMetrics().density;
++        LinearLayout box=new LinearLayout(activity); box.setOrientation(LinearLayout.VERTICAL);
++        box.setPadding(Math.round(24*density),Math.round(12*density),Math.round(24*density),Math.round(8*density));
++        message=new TextView(activity); message.setTextSize(15); message.setText(first);
++        bar=new ProgressBar(activity,null,android.R.attr.progressBarStyleHorizontal); bar.setMax(1000);
++        bar.setIndeterminate(true);
++        detail=new TextView(activity); detail.setTextSize(13); detail.setAlpha(0.75f);
++        box.addView(message); box.addView(bar,new LinearLayout.LayoutParams(-1,-2)); box.addView(detail);
++        dialog=new AlertDialog.Builder(activity).setTitle(title).setView(box).setCancelable(false)
++            .setNegativeButton("Cancel",null).create();
++        dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
++        dialog.show();
++        stop=dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
++        stop.setOnClickListener(v -> { cancel.set(true); stop.setEnabled(false); message.setText("Cancelling…"); });
++        dialog.setOnKeyListener((d,code,e) -> {
++            if (code==KeyEvent.KEYCODE_BUTTON_A || e.getScanCode()==304) {
++                if (e.getAction()==KeyEvent.ACTION_UP) stop.performClick();
++                return true;
++            }
++            return false;
++        });
++    }
++
++    void indeterminate(String text) { bar.setIndeterminate(true); message.setText(text); detail.setText(""); }
++    /** Cancelling is no longer possible (the last step). */
++    void locked(String text) { stop.setEnabled(false); indeterminate(text); }
++    /** A step with a known total: "text 40%". */
++    void fraction(String text,long done,long of) {
++        if (!stop.isEnabled()) return;
++        if (of>0) {
++            bar.setIndeterminate(false); bar.setProgress((int)Math.min(1000,done*1000/of));
++            message.setText(text+" "+Math.min(100,done*100/of)+"%"); detail.setText("");
++        } else message.setText(text+" "+PkgProgress.bytes(done));
++    }
++    /** A PKG step: its label (or `fallback`), the bar (permille -1: unknown), "12.3 / 41.0 GB · 30% · about 4 min left". */
++    void pkg(String label,String fallback,int permille,String text) {
++        if (!stop.isEnabled()) return;
++        message.setText(label.isEmpty() ? fallback : label);
++        if (permille<0) bar.setIndeterminate(true);
++        else { bar.setIndeterminate(false); bar.setProgress(permille); }
++        detail.setText(text);
++    }
++    void dismiss() { try { dialog.dismiss(); } catch (Exception ignored) {} }
++}
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/PkgVerifier.java b/tools/android/frontend/src/com/lazaer/ds3/PkgVerifier.java
+new file mode 100644
+index 0000000..f2d6bcb
+--- /dev/null
++++ b/tools/android/frontend/src/com/lazaer/ds3/PkgVerifier.java
+@@ -0,0 +1,197 @@
++package com.lazaer.ds3;
++
++import java.io.IOException;
++import java.io.RandomAccessFile;
++import java.nio.ByteBuffer;
++import java.nio.channels.FileChannel;
++import java.security.MessageDigest;
++import java.security.NoSuchAlgorithmException;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
++import java.util.concurrent.CancellationException;
++import java.util.function.BooleanSupplier;
++
++/** Checks a PS4 PKG for damage (a cut-short or corrupted download or copy) before it is unpacked, from the SHA-256
++ *  digests the PKG carries itself. No Android classes, so it is tested on a desktop JDK.
++ *
++ *  What is checked (all big-endian; every check was run on real fake PKGs - the Bloodborne game, its 1.09 update and
++ *  a mod - and matches on all of them):
++ *   - the file is at least pkg_size (0x430) bytes long;
++ *   - the header: SHA-256 of bytes 0x000..0xFE0 against pkg_digest (0xFE0);
++ *   - the body (the entry table's data, body_offset/body_size at 0x20/0x28): against digest_body (0x160);
++ *   - the digest table (the entry with id 0x0001): against digest_table (0x140);
++ *   - the game data, the PFS image (pfs_image_offset/size at 0x410/0x418): against pfs_image_digest (0x440), and its
++ *     first pfs_signed_size (0x438) bytes against pfs_signed_digest (0x460).
++ *  An all-zero digest means "not present" (the mod PKG has no pfs_image_digest): skipped. A field that does not
++ *  make sense (an offset outside the file) is skipped too: only a digest that can be computed and differs is damage.
++ *  The per-entry digests (inside the digest table) are not checked: the body digest covers those entries, and one
++ *  entry (0x403) does not match its slot in any of the real PKGs. */
++final class PkgVerifier {
++    static final String LABEL = "Checking the PKG for damage…";
++    static final int CHUNK = 8 << 20;
++    private static final int HEADER = 0x1000, HEADER_DIGESTED = 0xFE0;
++    private static final long MAX_BODY = 1L << 30; // the real ones are 10-12 MB
++
++    /** What was found: the parts that do not match their digest, and the ones that matched. */
++    static final class Report {
++        final List<String> damaged = new ArrayList<>(), matched = new ArrayList<>();
++        /** The PFS image was not read because the PKG's header or body is already damaged. */
++        boolean skippedImage;
++        long bytesRead;
++        boolean ok() { return damaged.isEmpty(); }
++        /** The text for the player: which parts are damaged. */
++        String describe() {
++            StringBuilder s = new StringBuilder();
++            for (String d : damaged) { if (s.length() > 0) s.append('\n'); s.append("- ").append(d); }
++            return s.toString();
++        }
++    }
++
++    private final java.nio.channels.FileChannel channel;
++    private final long fileSize;
++    private final PkgInstaller.Progress progress;
++    private final BooleanSupplier cancelled;
++    private final ByteBuffer buffer = ByteBuffer.allocateDirect(CHUNK);
++    private long total, done, lastReport;
++    private final Report report = new Report();
++
++    private PkgVerifier(FileChannel channel, long fileSize, PkgInstaller.Progress progress, BooleanSupplier cancelled) {
++        this.channel = channel; this.fileSize = fileSize; this.progress = progress; this.cancelled = cancelled;
++    }
++
++    /** Checks `pkg`. IOException when it cannot be read; CancellationException when cancelled. A file that is not
++     *  a PKG (or too short for its header) gives an empty report: PkgInstaller.readPkg reports that. */
++    static Report verify(java.io.File pkg, PkgInstaller.Progress progress, BooleanSupplier cancelled) throws IOException {
++        try (RandomAccessFile file = new RandomAccessFile(pkg, "r"); FileChannel channel = file.getChannel()) {
++            return new PkgVerifier(channel, channel.size(), progress, cancelled).run();
++        }
++    }
++
++    private static MessageDigest sha256() {
++        try { return MessageDigest.getInstance("SHA-256"); }
++        catch (NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
++    }
++    private static long be32(byte[] d, int at) { return ((d[at] & 0xffL) << 24) | ((d[at + 1] & 0xffL) << 16) | ((d[at + 2] & 0xffL) << 8) | (d[at + 3] & 0xffL); }
++    private static long be64(byte[] d, int at) { return (be32(d, at) << 32) | be32(d, at + 4); }
++    private static byte[] slice(byte[] d, int at, int n) { return Arrays.copyOfRange(d, at, at + n); }
++    private static boolean zero(byte[] d) { for (byte b : d) if (b != 0) return false; return true; }
++    /** [offset, offset + size) lies inside the file (both unsigned 64-bit from the header). */
++    private boolean inside(long offset, long size) {
++        return offset >= 0 && size > 0 && offset <= fileSize && size <= fileSize - offset;
++    }
++
++    private void tick(boolean force) {
++        long now = System.nanoTime();
++        if (!force && now - lastReport < 100_000_000L) return;
++        lastReport = now;
++        progress.progress(Math.min(done, total), total, LABEL);
++    }
++    private void checkCancelled() { if (cancelled.getAsBoolean()) throw new CancellationException(); }
++
++    /** Reads `size` bytes at `offset` (inside the file) in chunks, feeding each digest in `digests` (and the first
++     *  `signedLength` of them to `signed`, when not null); returns when all were read. */
++    private void hash(long offset, long size, MessageDigest main, MessageDigest signed, long signedLength) throws IOException {
++        long position = offset, remaining = size;
++        while (remaining > 0) {
++            checkCancelled();
++            buffer.clear();
++            buffer.limit((int)Math.min(CHUNK, remaining));
++            while (buffer.hasRemaining()) {
++                int n = channel.read(buffer, position + buffer.position());
++                if (n < 0) throw new IOException("The PKG ended early (file size changed while it was read)");
++            }
++            buffer.flip();
++            int got = buffer.remaining();
++            if (signed != null && position - offset < signedLength) {
++                ByteBuffer head = buffer.duplicate();
++                head.limit((int)Math.min(got, signedLength - (position - offset)));
++                signed.update(head);
++            }
++            if (main != null) main.update(buffer);
++            position += got; remaining -= got; done += got; report.bytesRead += got;
++            tick(false);
++        }
++    }
++
++    private byte[] read(long offset, int size) throws IOException {
++        ByteBuffer b = ByteBuffer.allocate(size);
++        while (b.hasRemaining()) {
++            int n = channel.read(b, offset + b.position());
++            if (n < 0) throw new IOException("The PKG ended early (file size changed while it was read)");
++        }
++        return b.array();
++    }
++
++    private Report run() throws IOException {
++        if (fileSize < HEADER) return report;
++        byte[] head = read(0, HEADER);
++        if (head[0] != 0x7f || head[1] != 'C' || head[2] != 'N' || head[3] != 'T') return report;
++
++        // Plan: the digests present and the bytes they cover.
++        long bodyOffset = be64(head, 0x20), bodySize = be64(head, 0x28);
++        long pfsOffset = be64(head, 0x410), pfsSize = be64(head, 0x418), signedLength = be32(head, 0x438);
++        byte[] headerDigest = slice(head, 0xFE0, 32), tableDigest = slice(head, 0x140, 32), bodyDigest = slice(head, 0x160, 32);
++        byte[] imageDigest = slice(head, 0x440, 32), signedDigest = slice(head, 0x460, 32);
++        boolean doBody = !zero(bodyDigest) && inside(bodyOffset, bodySize) && bodySize <= MAX_BODY;
++        long tableOffset = 0, tableSize = 0;
++        if (!zero(tableDigest)) {
++            long count = be32(head, 0x10), table = be32(head, 0x18);
++            if (count > 0 && count <= 4096 && inside(table, count * 32)) {
++                byte[] entries = read(table, (int)(count * 32));
++                for (int i = 0; i < count; ++i) {
++                    if (be32(entries, i * 32) == 1) { // DIGESTS
++                        long off = be32(entries, i * 32 + 16), size = be32(entries, i * 32 + 20);
++                        if (size <= 1 << 20 && inside(off, size)) { tableOffset = off; tableSize = size; }
++                        break;
++                    }
++                }
++            }
++        }
++        boolean imageKnown = inside(pfsOffset, pfsSize);
++        boolean doImage = imageKnown && !zero(imageDigest);
++        boolean doSigned = imageKnown && !zero(signedDigest) && signedLength > 0 && signedLength <= pfsSize;
++        long imageBytes = doImage ? pfsSize : doSigned ? signedLength : 0;
++        long packageSize = be64(head, 0x430); // the size the PKG says it has (PkgInstaller.readPkg rejects a shorter file too)
++        if (Long.compareUnsigned(packageSize, fileSize) > 0)
++            report.damaged.add("The file is shorter than the PKG says it should be (" + PkgProgress.bytes(fileSize) + " of "
++                + PkgProgress.bytes(packageSize) + "): it is incomplete");
++        total = HEADER_DIGESTED + (doBody ? bodySize : 0) + tableSize + imageBytes;
++        if (total <= HEADER_DIGESTED && zero(headerDigest)) return report;
++        tick(true);
++
++        // The header, the body and the digest table: a few MB, first, so a damaged one stops before the long read.
++        if (!zero(headerDigest)) {
++            MessageDigest d = sha256();
++            d.update(head, 0, HEADER_DIGESTED);
++            done += HEADER_DIGESTED;
++            note(Arrays.equals(d.digest(), headerDigest), "header", "the PKG header doesn't match its checksum");
++        }
++        if (doBody) {
++            MessageDigest d = sha256();
++            hash(bodyOffset, bodySize, d, null, 0);
++            note(Arrays.equals(d.digest(), bodyDigest), "body", "the PKG's file table and its small files (the body) don't match their checksum");
++        }
++        if (tableSize > 0) {
++            MessageDigest d = sha256();
++            hash(tableOffset, tableSize, d, null, 0);
++            note(Arrays.equals(d.digest(), tableDigest), "digest table", "the PKG's list of checksums (digest table) doesn't match its own checksum");
++        }
++        if (imageBytes > 0) {
++            if (!report.ok()) { report.skippedImage = true; return report; }
++            MessageDigest full = doImage ? sha256() : null;
++            MessageDigest signed = doSigned ? sha256() : null;
++            hash(pfsOffset, imageBytes, full, signed, doSigned ? signedLength : 0);
++            if (doImage) note(Arrays.equals(full.digest(), imageDigest), "image", "the game data (PFS image) doesn't match its checksum");
++            if (doSigned) note(Arrays.equals(signed.digest(), signedDigest), "image start", "the start of the game data (PFS image) doesn't match its checksum");
++        }
++        done = total;
++        tick(true);
++        return report;
++    }
++
++    private void note(boolean same, String part, String problem) {
++        if (same) report.matched.add(part);
++        else report.damaged.add(problem.substring(0, 1).toUpperCase(java.util.Locale.ROOT) + problem.substring(1));
++    }
++}
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/RuntimeInstaller.java b/tools/android/frontend/src/com/lazaer/ds3/RuntimeInstaller.java
+index 7185257..c0cb011 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/RuntimeInstaller.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/RuntimeInstaller.java
+@@ -28,7 +28,8 @@ final class RuntimeInstaller {
+     }
+ 
+     /** The runtime's key files are there and executable: the game process, the preparation tool and the script.
+-     *  DS3 port (0281): no PKG tool or patch parts any more (0279 stopped shipping them). */
++     *  DS3 port (0281): no PKG tool or patch parts any more (0279 stopped shipping them); 0381 ships the PKG tool again
++     *  (PkgInstallService checks for it itself, so an older runtime is not refused here). */
+     private static boolean installed(File files) {
+         return new File(files, "bbport/bionic/bin/bb-probe").canExecute() &&
+                 new File(files, "bbport/bionic/bin/bb-prepare").canExecute() &&

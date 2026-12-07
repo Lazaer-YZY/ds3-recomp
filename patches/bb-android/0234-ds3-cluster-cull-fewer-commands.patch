@@ -1,0 +1,232 @@
+diff --git a/gpu/shadps4/video_core/host_shaders/ds3_cluster_cull.comp b/gpu/shadps4/video_core/host_shaders/ds3_cluster_cull.comp
+index 33bb3ea..ed3fe2a 100644
+--- a/gpu/shadps4/video_core/host_shaders/ds3_cluster_cull.comp
++++ b/gpu/shadps4/video_core/host_shaders/ds3_cluster_cull.comp
+@@ -25,6 +25,11 @@
+ // bit operations, a lane's block of words, an exclusive prefix sum of the lanes' counts, then the commands in
+ // element order (the same commands as before). 0230 still had a done counter and the last chunk's compaction
+ // (2.3 ms on the S10; its driver statistics: 4,168 instructions, 18 loops, mostly stalled on memory).
++// 0234: fewer commands. On the Thor at 720p the pass made 4,200 commands a frame and the G-buffer got 4.8 ms
++// slower although 4 M of 7 M vertices were culled: each command costs the command processor ~2 us. Job flag bits
++// 8..15 hold a gap: runs of one record apart by at most that many culled clusters become one command (the
++// clusters between are drawn); FlagPropsWhole: an instanced object's record with any kept cluster is drawn whole,
++// so whole instances merge into group commands. Both draw a superset of the kept clusters (still conservative).
+ // Conservative throughout: an element is culled only on a margin wider than float's error; any doubt keeps it.
+ 
+ #version 450
+@@ -73,6 +78,8 @@ const uint FlagBackface = 1u;
+ const uint FlagOcclusion = 2u;
+ const uint FlagMerge = 4u;
+ const uint FlagProps = 8u;
++const uint FlagPropsWhole = 16u; // 0234: an instanced record with any kept cluster is drawn whole
++const uint GapShift = 8u;        // 0234: flag bits 8..15: the gap merged into a run
+ 
+ #ifndef DS3_EMIT
+ shared uint s_mask[2];  // LaneMask's words when the workgroup has several subgroups
+@@ -371,12 +378,68 @@ uint RunEnd(uint e, uint last) {
+     return x;
+ }
+ 
++// 0234: whether any of the elements [first, last] (inclusive) is kept.
++bool AnyKeptRange(uint first, uint last) {
++    uint e = first;
++    while (e <= last) {
++        const uint sh = e & 31u;
++        const uint take = min(32u - sh, last - e + 1u);
++        const uint mask = take == 32u ? 0xffffffffu : ((1u << take) - 1u);
++        if (((s_bits[e >> 5u] >> sh) & mask) != 0u) {
++            return true;
++        }
++        e += take;
++    }
++    return false;
++}
++
++// 0234: the first kept element in [from, to] (inclusive), or 0xffffffff.
++uint NextKept(uint from, uint to) {
++    uint e = from;
++    while (e <= to) {
++        const uint sh = e & 31u;
++        const uint bits = s_bits[e >> 5u] >> sh;
++        if (bits != 0u) {
++            const uint y = e + uint(findLSB(bits));
++            return y <= to ? y : 0xffffffffu;
++        }
++        e += 32u - sh;
++    }
++    return 0xffffffffu;
++}
++
++// 0234: RunEnd across gaps of at most `gap` culled elements, up to `last` (the record's last element).
++uint RunEndGap(uint e, uint last, uint gap) {
++    uint x = RunEnd(e, last);
++    while (gap > 0u && x < last) {
++        const uint y = NextKept(x + 1u, min(x + gap + 1u, last));
++        if (y == 0xffffffffu) {
++            break;
++        }
++        x = RunEnd(y, last);
++    }
++    return x;
++}
++
++// 0234: sets the elements [first, first + count) (atomics: neighbouring records share words).
++void SetAll(uint first, uint count) {
++    uint e = first;
++    const uint end = first + count;
++    while (e < end) {
++        const uint sh = e & 31u;
++        const uint take = min(32u - sh, end - e);
++        const uint mask = take == 32u ? 0xffffffffu : ((1u << take) - 1u);
++        atomicOr(s_bits[e >> 5u], mask << sh);
++        e += take;
++    }
++}
++
+ // ---- Pass 2: the commands ----
+ 
+ // The run starts among the kept elements of word `wi` (bit b: element wi * 32 + b): a kept element whose predecessor
+ // is not kept, or the first of its record; with the merge flag, the first of a wholly kept record that follows a wholly
+ // kept record is not a start (it joins the whole-instance group of the records before it).
+-uint Starts(uint wi, uint nc, bool merge) {
++uint Starts(uint wi, uint nc, bool merge, uint gap) {
+     const uint bits = s_bits[wi];
+     if (bits == 0u) {
+         return 0u;
+@@ -388,6 +451,22 @@ uint Starts(uint wi, uint nc, bool merge) {
+         firsts |= 1u << b;
+     }
+     uint starts = bits & (~before | firsts);
++    if (gap > 0u) {
++        // 0234: a run start within `gap` culled elements of the record's previous kept one joins that run.
++        uint cand = starts & ~firsts;
++        while (cand != 0u) {
++            const uint b = uint(findLSB(cand));
++            cand &= cand - 1u;
++            const uint el = e0 + b;
++            const uint rs = el - el % nc; // the record's first element
++            if (el >= rs + 2u) {
++                const uint lo = max(rs, el >= gap + 1u ? el - gap - 1u : 0u);
++                if (AnyKeptRange(lo, el - 2u)) {
++                    starts &= ~(1u << b);
++                }
++            }
++        }
++    }
+     if (merge) {
+         uint cand = starts & firsts;
+         while (cand != 0u) {
+@@ -423,6 +502,7 @@ void main() {
+     const uint bits_word = j4.x;
+     const uint total = nc * records;
+     const bool merge = (flags & FlagMerge) != 0u;
++    const uint gap = (flags >> GapShift) & 0xffu;
+     const bool stats_on = pc.stats != 0xffffffffu;
+     const uint stats = stats_on ? pc.stats + (job % StatSets) * 2u * Counters + ((flags & FlagProps) != 0u ? Counters : 0u)
+                                 : 0u;
+@@ -436,6 +516,16 @@ void main() {
+     }
+     memoryBarrierShared();
+     barrier();
++    if ((flags & FlagPropsWhole) != 0u) {
++        // 0234: a record with any kept cluster is drawn whole.
++        for (uint r = lid; r < records; r += 64u) {
++            if (AnyKeptRange(r * nc, r * nc + nc - 1u)) {
++                SetAll(r * nc, nc);
++            }
++        }
++        memoryBarrierShared();
++        barrier();
++    }
+ 
+     // Each lane's contiguous block of words, its run starts, and its first slot (the starts of the blocks before).
+     const uint per = (words + 63u) / 64u;
+@@ -443,7 +533,7 @@ void main() {
+     const uint w1 = min(w0 + per, words);
+     uint mine = 0u;
+     for (uint wi = w0; wi < w1; ++wi) {
+-        mine += bitCount(Starts(wi, nc, merge));
++        mine += bitCount(Starts(wi, nc, merge, gap));
+     }
+     s_tot[lid] = mine;
+     memoryBarrierShared();
+@@ -456,7 +546,7 @@ void main() {
+     // The commands, in element order.
+     uint groups = 0u;
+     for (uint wi = w0; wi < w1; ++wi) {
+-        uint starts = Starts(wi, nc, merge);
++        uint starts = Starts(wi, nc, merge, gap);
+         while (starts != 0u) {
+             const uint b = uint(findLSB(starts));
+             starts &= starts - 1u;
+@@ -477,7 +567,7 @@ void main() {
+                 last_li = nc - 1u;
+                 ++groups;
+             } else {
+-                last_li = RunEnd(el, r * nc + nc - 1u) - r * nc;
++                last_li = RunEndGap(el, r * nc + nc - 1u, gap) - r * nc;
+             }
+             if (slot < max_cmds) {
+                 const uint first = floatBitsToUint(cd.v[(c0 + li) * ClusterVec4 + 1u].w);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp
+index 6ea48c3..b51fa97 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp
+@@ -157,6 +157,9 @@ const Ds3ClusterCull::Settings& Ds3ClusterCull::Read() {
+         s.out_cached = EnvBool("DS3_CLUSTER_CULL_OUT_CACHED", false);
+         // 0230: the shader's counts per test (shared atomics) on one frame in N; 1: every frame.
+         s.stats_every = EnvU32("DS3_CLUSTER_CULL_STATS_EVERY", 128, 1, 1u << 20);
++        // 0234: fewer indirect commands (each costs the command processor ~2 us on the Thor).
++        s.gap = EnvU32("DS3_CLUSTER_CULL_GAP", 0, 0, 30);
++        s.props_whole = EnvBool("DS3_CLUSTER_CULL_PROPS_WHOLE", false);
+         return s;
+     }();
+     return settings;
+@@ -208,7 +211,9 @@ Ds3ClusterCull::Ds3ClusterCull(const Instance& instance_, Scheduler& scheduler_,
+         !settings.occlusion ? "off, DS3_CLUSTER_CULL_OCCLUSION=0"
+         : hidden            ? "on, 0219's rules with wider margins"
+                             : "off: no depth tiles",
+-        settings.merge ? "in one command" : "apart (DS3_CLUSTER_CULL_MERGE=0)",
++        settings.merge ? (settings.props_whole ? "in one command (DS3_CLUSTER_CULL_PROPS_WHOLE: instances drawn whole)"
++                                               : "in one command")
++                       : "apart (DS3_CLUSTER_CULL_MERGE=0)",
+         settings.segment ? "on" : "off (DS3_CLUSTER_CULL_SEGMENT=0)",
+         props_ok          ? "too, one command per run and instance"
+         : !settings.props ? "drawn whole (DS3_CLUSTER_CULL_PROPS=0)"
+@@ -654,7 +659,8 @@ bool Ds3ClusterCull::Prepare(const Ds3LodGen::Mesh& mesh, std::span<const std::a
+                       readable);
+     }
+     plan.flags = (map_piece ? 0u : Ds3Cull::FlagProps | (settings.merge ? Ds3Cull::FlagMerge : 0u)) |
+-                 (occlusion ? Ds3Cull::FlagOcclusion : 0u) | (cone && backface_on ? Ds3Cull::FlagBackface : 0u);
++                 (occlusion ? Ds3Cull::FlagOcclusion : 0u) | (cone && backface_on ? Ds3Cull::FlagBackface : 0u) |
++                 (!map_piece && settings.props_whole ? Ds3Cull::FlagPropsWhole : 0u) | (settings.gap << Ds3Cull::GapShift);
+     plan.map_piece = map_piece;
+     plan.vs = vs;
+     plan.instances = instances;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h
+index 804672e..d3523ff 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h
+@@ -97,6 +97,8 @@ public:
+         u32 arena_mb = 8;      ///< DS3_CLUSTER_CULL_ARENA_MB: the largest arena buffer
+         bool out_cached = false; ///< DS3_CLUSTER_CULL_OUT_CACHED: the outputs in host-cached memory (0226/0227)
+         u32 stats_every = 128; ///< DS3_CLUSTER_CULL_STATS_EVERY: the GPU's counts per test on one frame in N (0230)
++        u32 gap = 0;            ///< DS3_CLUSTER_CULL_GAP: culled clusters a run may span (0234; fewer commands)
++        bool props_whole = false; ///< DS3_CLUSTER_CULL_PROPS_WHOLE: instanced objects culled per instance (0234)
+     };
+     /// The switches (read once).
+     [[nodiscard]] static const Settings& Read();
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_math.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_math.h
+index 964de59..1f3c880 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_math.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_math.h
+@@ -38,7 +38,8 @@ constexpr std::uint32_t Counters = 10;       ///< per kind in a statistics set
+ constexpr std::uint32_t StatSets = 16;       ///< 0227: copies of the counters (fewer atomics on one address)
+ constexpr std::uint32_t ChunkElements = 64;  ///< 0227: a workgroup's elements
+ constexpr std::uint32_t CommandWords = 5;    ///< VkDrawIndexedIndirectCommand
+-enum Flag : std::uint32_t { FlagBackface = 1, FlagOcclusion = 2, FlagMerge = 4, FlagProps = 8 };
++enum Flag : std::uint32_t { FlagBackface = 1, FlagOcclusion = 2, FlagMerge = 4, FlagProps = 8, FlagPropsWhole = 16 };
++constexpr std::uint32_t GapShift = 8; ///< 0234: job flag bits 8..15: culled clusters merged into a run
+ /// The statistics block's counters (per kind: map pieces, instanced objects).
+ enum Counter : std::uint32_t {
+     CountElements,

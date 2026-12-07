@@ -1,0 +1,307 @@
+bb-android 0447 (test only, not for the play line): switches for the dispatch guards' device checks
+(docs/design/dispatch_guards_device_checks.md; rebuild-tool 0009, Fable's code review item 4 and its design check).
+
+- BB_VARIANT_FLIP=<off1>:<bytes1>,<off2>:<bytes2>[,<period ms>[,<delay s>]]: after `delay` s (90) a thread writes bytes1 (the
+  function goes from its original bytes to variant A, which the library must hold), then every `period` ms (2000) bytes2 or
+  off2's original bytes in turn (variant B, A, B, ...); never back to the original (SetOriginal clears the redirect before the
+  dirty bytes: a racing entry would find no variant). Each write under the engine lock, the page made writable and put back,
+  then guest_cpu_invalidate. The function's state is checked after each switch. bbr_dirty_entry counts the function's entries
+  as "from the dispatcher" (the target DispatchCounted runs: every dispatcher hit with BB_AOT_STATS=1) or "direct" (guarded
+  hits and direct calls) and, while the flip runs, settles a null redirect under the lock (the unit's plain load of its dirty
+  byte does not order the redirect load on ARM). A line every 20 s.
+- BB_DISPATCH_CENSUS=1: kind 5 = a kind-0 call whose unit came back with rip other than its return address (an unwind passed
+  through it), keyed (site, target); not in the T lines' totals.
+- BB_UNWIND_CALLERS=1: bbr_unwound's callers by calling unit (E.by_address), logs/unwind_callers.tsv every 30 s.
+- Off: one relaxed load in DispatchCounted (the stats/census path only), in bbr_dirty_entry and in bbr_unwound (cold paths).
+  Needs 0440 and 0446. Runtime only.
+
+diff -ruN a/cpu/guest_cpu_aot.cpp b/cpu/guest_cpu_aot.cpp
+--- a/cpu/guest_cpu_aot.cpp
++++ b/cpu/guest_cpu_aot.cpp
+@@ -29,6 +29,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <cctype>
+ #include <cerrno>
+ #include <chrono>
+ #include <cstdio>
+@@ -898,6 +899,181 @@ uint64_t UnitEnd(uint64_t i) {
+ 
+ #include "guest_cpu_aot_hooks.inc"  // patch variants and native hook slots (docs/RECOMP_ABI.md)
+ 
++// ------------------------------------------------------------------------- 0447: BB_VARIANT_FLIP (test only) ----
++// docs/design/dispatch_guards_device_checks.md: a patch variant switched on while the game runs, on a function the guarded callers
++// reach (rebuild-tool 0009). BB_VARIANT_FLIP=<off1>:<bytes1>,<off2>:<bytes2>[,<period ms>[,<delay s>]] (hex image offsets, hex
++// bytes, at most 16 each, both in one function; period 2000, delay 90). After `delay` seconds the thread writes bytes1 (the
++// function goes from its original to variant A, which the library must hold), then every `period` writes bytes2 or the original
++// bytes at off2 in turn (variant B, then A again, ...). It never writes the function back to its original bytes: SetOriginal clears
++// the redirect before the dirty bytes, so a thread that read a dirty byte just before could find no variant (a STOP that would be the
++// switch-back's, not the test's subject). Each write: the engine lock, the page made writable and put back, then
++// guest_cpu_invalidate (the path every runtime code patch takes). After each write the function's state is read and must be
++// "variant", A after a write of off2's original bytes and B (another variant) after bytes2. bbr_dirty_entry counts the entries of
++// the function's units. A line every 20 s: switches, wrong states, entries.
++struct VariantFlipState {
++    std::atomic<bool> on {false};
++    uint64_t lo = 0, hi = 0;   // the function's range (image offsets), set before `on`
++    std::atomic<uint64_t> direct {0}, dispatched {0}, settled {0};   // entries of the function's units (see bbr_dirty_entry)
++} VF;
++thread_local uint64_t vf_dispatched = 0;   // the target DispatchCounted runs (BB_AOT_STATS or the census: every dispatcher hit)
++struct FlipWrite { uint64_t off = 0; std::vector<uint8_t> bytes, orig; };
++
++bool ParseFlipWrite(const char*& p, FlipWrite& w) {
++    char* end = nullptr;
++    w.off = std::strtoull(p, &end, 16);
++    if (end == p || *end != ':') return false;
++    p = end + 1;
++    while (std::isxdigit(uint8_t(p[0])) && std::isxdigit(uint8_t(p[1]))) {
++        const char hex[3] = {p[0], p[1], 0};
++        w.bytes.push_back(uint8_t(std::strtoul(hex, nullptr, 16)));
++        p += 2;
++    }
++    if (*p == ',') ++p;
++    return !w.bytes.empty() && w.bytes.size() <= 16;
++}
++
++int ProtOfAddress(uintptr_t a) {   // the protection of the mapping holding a, from /proc/self/maps (-1: not found)
++    FILE* f = std::fopen("/proc/self/maps", "r");
++    if (!f) return -1;
++    char line[512];
++    int prot = -1;
++    while (std::fgets(line, sizeof(line), f)) {
++        unsigned long long lo = 0, hi = 0;
++        char perms[8] = {0};
++        if (std::sscanf(line, "%llx-%llx %4s", &lo, &hi, perms) != 3 || a < lo || a >= hi) continue;
++        prot = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) | (perms[2] == 'x' ? PROT_EXEC : 0);
++        break;
++    }
++    std::fclose(f);
++    return prot;
++}
++
++bool FlipWriteBytes(uint64_t off, const std::vector<uint8_t>& b) {
++    auto* p = reinterpret_cast<uint8_t*>(E.base + off);
++    const uintptr_t page = uintptr_t(sysconf(_SC_PAGESIZE));
++    const uintptr_t lo = uintptr_t(p) & ~(page - 1), hi = (uintptr_t(p) + b.size() + page - 1) & ~(page - 1);
++    const int prot = ProtOfAddress(uintptr_t(p));
++    if (prot < 0) return false;
++    {
++        std::lock_guard<std::mutex> guard(E.lock);
++        if (!(prot & PROT_WRITE) && mprotect(reinterpret_cast<void*>(lo), hi - lo, prot | PROT_WRITE) != 0) return false;
++        std::memcpy(p, b.data(), b.size());
++        if (!(prot & PROT_WRITE)) mprotect(reinterpret_cast<void*>(lo), hi - lo, prot);
++    }
++    guest_cpu_invalidate(uintptr_t(p), b.size());
++    return true;
++}
++
++void VariantFlipThread(FlipWrite a, FlipWrite b, unsigned period_ms, unsigned delay_s) {
++    pthread_setname_np(pthread_self(), "bb:vflip");
++    std::this_thread::sleep_for(std::chrono::seconds(delay_s));
++    const int64_t f = FuncOfAddress(a.off);
++    if (!V.enabled || f < 0 || FuncOfAddress(b.off) != f || a.off + a.bytes.size() > V.funcs[f].end || b.off + b.bytes.size() > V.funcs[f].end) {
++        std::printf("AOT: variant flip refused: no variants in the library, or the two writes are not in one function\n");
++        return;
++    }
++    a.orig.assign(reinterpret_cast<const uint8_t*>(E.base + a.off), reinterpret_cast<const uint8_t*>(E.base + a.off) + a.bytes.size());
++    b.orig.assign(reinterpret_cast<const uint8_t*>(E.base + b.off), reinterpret_cast<const uint8_t*>(E.base + b.off) + b.bytes.size());
++    if (a.orig == a.bytes || b.orig == b.bytes) { std::printf("AOT: variant flip refused: the bytes are already in the image\n"); return; }
++    VF.lo = V.funcs[f].start;
++    VF.hi = V.funcs[f].end;
++    VF.on.store(true, std::memory_order_release);
++    auto state = [&](int32_t* act) { std::lock_guard<std::mutex> g(E.lock); *act = V.active[f]; return V.state[f]; };
++    if (!FlipWriteBytes(a.off, a.bytes)) { std::printf("AOT: variant flip: cannot write +%#llx\n", (unsigned long long)a.off); return; }
++    int32_t va = -1, vb = -1;
++    if (state(&va) != 1) { std::printf("AOT: variant flip: +%#llx's function is not a variant after the first write (state %u): the library lacks the test variant\n", (unsigned long long)a.off, unsigned(state(&va))); return; }
++    std::printf("AOT: variant flip on: function +%#llx..+%#llx is variant %d now; +%#llx alternates every %u ms\n",
++                (unsigned long long)VF.lo, (unsigned long long)VF.hi, int(va), (unsigned long long)b.off, period_ms);
++    uint64_t switches = 1, wrong = 0, last_entries = 0;
++    auto last_report = std::chrono::steady_clock::now();
++    for (uint64_t k = 1;; ++k) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(period_ms));
++        const bool toB = k & 1;
++        if (!FlipWriteBytes(b.off, toB ? b.bytes : b.orig)) { std::printf("AOT: variant flip: cannot write +%#llx: stopped\n", (unsigned long long)b.off); return; }
++        ++switches;
++        int32_t act = -1;
++        const uint8_t st = state(&act);
++        if (toB && vb < 0 && st == 1 && act != va) vb = act;
++        if (st != 1 || (toB ? act != vb || act == va : act != va)) {
++            if (++wrong <= 8) std::printf("AOT: variant flip: wrong state after switch %llu: state %u, variant %d (A %d, B %d)\n",
++                                          (unsigned long long)switches, unsigned(st), int(act), int(va), int(vb));
++        }
++        const auto now = std::chrono::steady_clock::now();
++        if (now - last_report >= std::chrono::seconds(20)) {
++            const uint64_t d = VF.direct.load(std::memory_order_relaxed), x = VF.dispatched.load(std::memory_order_relaxed);
++            std::printf("AOT: variant flip: %llu switches (variants %d and %d), %llu wrong states; entries of the variants: %llu direct "
++                        "(guarded hits, direct calls), %llu from the dispatcher, %llu settled under the lock (+%llu in this window)\n",
++                        (unsigned long long)switches, int(va), int(vb), (unsigned long long)wrong, (unsigned long long)d,
++                        (unsigned long long)x, (unsigned long long)VF.settled.load(std::memory_order_relaxed),
++                        (unsigned long long)(d + x - last_entries));
++            std::fflush(stdout);
++            last_entries = d + x;
++            last_report = now;
++        }
++    }
++}
++
++// A dirty unit whose redirect read null while the flip runs: settle it under the lock (Fable, design check: the unit's plain load
++// of its dirty byte does not order the later acquire load of the redirect on ARM). The original unit when the byte is clear now,
++// else the redirect; null: a real miss.
++UnitFn FlipSettle(uint64_t vaddr) {
++    std::lock_guard<std::mutex> guard(E.lock);
++    const int64_t i = TableIndex(vaddr);
++    if (i < 0) return nullptr;
++    if (!E.dirty_flags || !E.dirty_flags[i]) return E.units[i].fn;
++    return V.redirect[i];
++}
++
++// BB_UNWIND_CALLERS=1 (0447, test): bbr_unwound's callers, by the unit whose native code called it (E.by_address), written every
++// 30 s to logs/unwind_callers.tsv (cumulative): `unit_vaddr function_start count`, image offsets in hex.
++bool uw_on = false;
++std::mutex uw_lock;
++std::unordered_map<uint32_t, uint64_t> uw_counts;
++void NoteUnwoundCaller(uintptr_t pc) {
++    auto at = std::upper_bound(E.by_address.begin(), E.by_address.end(), pc, [](uintptr_t v, const Engine::Where& w) { return v < w.fn; });
++    const uint32_t unit = at == E.by_address.begin() ? 0xFFFFFFFFu : (at - 1)->vaddr;
++    std::lock_guard<std::mutex> guard(uw_lock);
++    ++uw_counts[unit];
++}
++void UnwindCallersThread() {
++    pthread_setname_np(pthread_self(), "bb:uwcallers");
++    for (;;) {
++        std::this_thread::sleep_for(std::chrono::seconds(30));
++        std::vector<std::pair<uint32_t, uint64_t>> rows;
++        { std::lock_guard<std::mutex> guard(uw_lock); rows.assign(uw_counts.begin(), uw_counts.end()); }
++        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
++        FILE* f = std::fopen("logs/unwind_callers.tsv.part", "w");
++        if (!f) continue;
++        std::fprintf(f, "# bbr_unwound callers (bb-android 0447): unit_vaddr function_start count; dispatch guards %s\n",
++                     E.guard_hash ? "on" : "none");
++        for (const auto& r : rows) {
++            const int64_t fi = V.enabled && r.first != 0xFFFFFFFFu ? FuncOfAddress(r.first) : -1;
++            std::fprintf(f, "%x\t%x\t%llu\n", unsigned(r.first), fi >= 0 ? unsigned(V.funcs[fi].start) : 0xFFFFFFFFu, (unsigned long long)r.second);
++        }
++        std::fclose(f);
++        std::rename("logs/unwind_callers.tsv.part", "logs/unwind_callers.tsv");
++    }
++}
++
++void SetupVariantFlip() {
++    if (const char* u = std::getenv("BB_UNWIND_CALLERS"); u && std::strcmp(u, "1") == 0) {
++        uw_on = true;
++        std::printf("AOT: BB_UNWIND_CALLERS (test): bbr_unwound's callers to logs/unwind_callers.tsv every 30 s\n");
++        std::thread(UnwindCallersThread).detach();
++    }
++    const char* v = std::getenv("BB_VARIANT_FLIP");
++    if (!v || !*v) return;
++    const char* p = v;
++    FlipWrite a, b;
++    if (!ParseFlipWrite(p, a) || !ParseFlipWrite(p, b)) { std::printf("AOT: BB_VARIANT_FLIP=%s: not <off>:<bytes>,<off>:<bytes>[,<ms>[,<s>]]: off\n", v); return; }
++    unsigned period = 2000, delay = 90;
++    if (*p) { period = unsigned(std::strtoul(p, const_cast<char**>(&p), 10)); if (*p == ',') delay = unsigned(std::strtoul(p + 1, nullptr, 10)); }
++    if (period < 10) period = 10;
++    std::printf("AOT: BB_VARIANT_FLIP (test): +%#llx and +%#llx, every %u ms after %u s\n", (unsigned long long)a.off,
++                (unsigned long long)b.off, period, delay);
++    std::thread(VariantFlipThread, a, b, period, delay).detach();
++}
++
+ void MarkDirty(uintptr_t address, size_t size) {
+     if (!E.on || !E.base || !size || address + size <= E.base || address >= E.base + E.size) return;
+     const uint64_t lo = std::max<uintptr_t>(address, E.base) - E.base;
+@@ -1052,6 +1228,9 @@ void OpenImage(uintptr_t base, size_t size) {
+ // by that thread (relaxed atomics, so the writer thread's reads are defined); a key that finds no slot within 64 probes is
+ // counted as dropped. Every BB_DISPATCH_CENSUS_S seconds (default 30) a thread writes all tables, cumulative, to
+ // logs/dispatch_census_<unix seconds>.tsv (tools/analysis/dispatch_census.py diffs two of them).
++// 0447 (test, docs/design/dispatch_guards_device_checks.md): kind 5 = a kind-0 call whose unit came back with s->rip other than
++// the return address it pushed (an unwind, longjmp or landing pad, passed through that call), keyed by the same site and target.
++// Kind 5 is not in the T lines' per-kind totals (their columns stay 0440's).
+ struct CensusTable {
+     static constexpr uint32_t Bits = 16, Size = 1u << Bits, Probes = 64;
+     std::atomic<uint64_t> key[Size];     // key + 1 (0: empty)
+@@ -1115,7 +1294,8 @@ void CensusDump() {
+     if (E.guard_hash) std::snprintf(guards, sizeof(guards), "%#llx", (unsigned long long)*E.guard_hash);
+     std::fprintf(f, "# dispatch census (bb-android 0440) unix %lld.%03ld image_base %#llx image_size %#llx stub_base %#llx dispatch_guard_hash %s\n"
+                     "# T tid comm calls_in tails_in calls_host tails_host other dropped\n"
+-                    "# P tid kind site target count (image offsets in hex; kind 2/3: target = host stub offset; site 1fffffff, target ffffffff: none)\n",
++                    "# P tid kind site target count (image offsets in hex; kind 2/3: target = host stub offset; site 1fffffff, target ffffffff: none;\n"
++                    "#   kind 5 (0447): a kind-0 call that came back with rip other than its return address, i.e. an unwind passed through it)\n",
+                  (long long)ts.tv_sec, ts.tv_nsec / 1000000, (unsigned long long)H.base, (unsigned long long)H.size,
+                  (unsigned long long)H.stub_base, guards);
+     for (CensusTable* t = census_all.load(); t; t = t->next) {
+@@ -1149,10 +1329,44 @@ void CensusThread(unsigned every) {
+ }
+ 
+ // 0440: the dispatchers' cold paths, out of line and called in tail position, so the hit path keeps no frame.
++// 0447: a kind-0 call that came back elsewhere (kind 5; ret = the return address the call pushed).
++void CensusNoteUnwound(uint64_t ret, uint64_t target) {
++    CensusTable* t = census_self ? census_self : CensusMine();
++    if (!t) return;
++    uint64_t site = ret - H.base;
++    if (site >= H.size || site >= 0x1FFFFFFFull) site = 0x1FFFFFFFull;
++    uint64_t tgt = target - H.base;
++    if (tgt >= H.size) tgt = 0xFFFFFFFFull;
++    const uint64_t k = (uint64_t(5) << 61 | site << 32 | tgt) + 1;
++    uint32_t h = uint32_t((k * 0x9E3779B97F4A7C15ull) >> (64 - CensusTable::Bits));
++    for (uint32_t i = 0; i < CensusTable::Probes; ++i, h = (h + 1) & (CensusTable::Size - 1)) {
++        const uint64_t have = t->key[h].load(std::memory_order_relaxed);
++        if (have == k) {
++            t->count[h].store(t->count[h].load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
++            return;
++        }
++        if (have == 0) {
++            t->count[h].store(1, std::memory_order_relaxed);
++            t->key[h].store(k, std::memory_order_release);
++            return;
++        }
++    }
++    t->dropped.store(t->dropped.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
++}
+ // A hit with statistics or the census on: count, then run the unit (the same unit as without them).
+ [[gnu::noinline]] void DispatchCounted(GuestState* s, UnitFn fn, uint64_t target, unsigned kind) {
+     if (E.stats) ++Current()->unit_dispatch;
+-    if (census_on) CensusNote(s, kind, target);
++    if (census_on) {
++        CensusNote(s, kind, target);
++        if (kind == 0) {   // 0447: did the call come back to its site? (the census mode only: a host frame per call)
++            const uint64_t ret = *reinterpret_cast<const uint64_t*>(s->gregs[RSP]);
++            if (VF.on.load(std::memory_order_relaxed)) vf_dispatched = target;
++            fn(s);
++            if (s->rip != ret && ret - H.base < H.size) CensusNoteUnwound(ret, target);
++            return;
++        }
++    }
++    if (VF.on.load(std::memory_order_relaxed)) vf_dispatched = target;   // 0447 (test): bbr_dirty_entry tells these entries apart
+     fn(s);
+ }
+ // A target in the image the cache does not hold (or the cache off): the table, as before 0440; no unit there: Slow.
+@@ -1209,6 +1423,7 @@ BBR_EXPORT void bbr_dispatch(GuestState* s, uint64_t target) {
+ // returns, the rip check of a caller further up (whose host frame is still there) matches. Otherwise the unit returns and
+ // its callers unwind as before. Nesting is capped so repeated jumps cannot grow the host stack without end.
+ BBR_EXPORT void bbr_unwound(GuestState* s) {
++    if (__builtin_expect(uw_on, 0)) NoteUnwoundCaller(uintptr_t(__builtin_return_address(0)));   // 0447 (test): BB_UNWIND_CALLERS
+     const uint64_t offset = s->rip - E.base;
+     if (offset >= E.size) return;
+     Thread* t = Current();
+@@ -1232,6 +1447,14 @@ BBR_EXPORT void bbr_dispatch_tail(GuestState* s) {
+ }
+ // A dirty unit's entry check (bbr_dirty[i] set): the patch variant of the function when the library has one, else the game stops.
+ BBR_EXPORT void bbr_dirty_entry(GuestState* s, uint64_t vaddr) {
++    if (__builtin_expect(VF.on.load(std::memory_order_relaxed), 0)) {   // 0447 (test): BB_VARIANT_FLIP
++        if (vaddr >= VF.lo && vaddr < VF.hi) {
++            if (vf_dispatched == E.base + vaddr) { vf_dispatched = 0; VF.dispatched.fetch_add(1, std::memory_order_relaxed); }
++            else VF.direct.fetch_add(1, std::memory_order_relaxed);
++        }
++        if (UnitFn variant = VariantRedirect(vaddr)) { variant(s); return; }
++        if (UnitFn settled = FlipSettle(vaddr)) { VF.settled.fetch_add(1, std::memory_order_relaxed); settled(s); return; }
++    }
+     if (UnitFn variant = VariantRedirect(vaddr)) { variant(s); return; }  // a patch variant of this unit is active (guest_cpu_aot_hooks.inc)
+     s->rip = E.base + vaddr;
+     NoteMiss(s, E.base + vaddr, Current(), MissKind::Patched);
+@@ -1400,6 +1623,7 @@ void guest_cpu_init(void* (*map)(size_t size, int prot)) {
+             std::thread(CensusThread, every).detach();
+         }
+     }
++    SetupVariantFlip();   // 0447 (test): BB_VARIANT_FLIP
+ }
+ 
+ void guest_cpu_set_panic_text(size_t (*get)(char* out, size_t size)) { E.panic_text = get; }

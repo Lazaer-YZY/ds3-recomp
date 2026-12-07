@@ -1,0 +1,280 @@
+diff --git a/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp b/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp
+index 5d143be..8f392be 100644
+--- a/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp
++++ b/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp
+@@ -724,9 +724,24 @@ int PS4_SYSV_ABI sceGnmDrawIndexIndirectMulti(u32* cmdbuf, u32 size, u32 data_of
+     return -1;
+ }
+ 
+-int PS4_SYSV_ABI sceGnmDrawIndexMultiInstanced() {
+-    LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
+-    UNREACHABLE();
++// bbport: no reference implementation exists (shadPS4 aborts here). The arguments are as Dark Souls III passes
++// them (size 13; index count, instance count, index buffer, per-instance object id buffer, modifier). The space
++// the game reserved becomes one NOP packet: the draw is skipped, the command buffer stays valid.
++int PS4_SYSV_ABI sceGnmDrawIndexMultiInstanced(u32* cmdbuf, u32 size, u32 index_count,
++                                               u32 instance_count, uintptr_t index_addr,
++                                               uintptr_t object_id_addr, u32 flags) {
++    static std::atomic<u32> told{0};
++    if (told.fetch_add(1, std::memory_order_relaxed) < 4) {
++        std::fprintf(stderr,
++                     "sceGnmDrawIndexMultiInstanced: not implemented, draw skipped (size %u, %u indices, "
++                     "%u instances, indices %#llx, object ids %#llx, flags %#x)\n",
++                     size, index_count, instance_count, static_cast<unsigned long long>(index_addr),
++                     static_cast<unsigned long long>(object_id_addr), flags);
++    }
++    if (!cmdbuf || size < 2) {
++        return -1;
++    }
++    WriteTrailingNop(cmdbuf, size - 1);
+     return ORBIS_OK;
+ }
+ 
+@@ -772,10 +787,38 @@ s32 PS4_SYSV_ABI sceGnmDrawIndirect(u32* cmdbuf, u32 size, u32 data_offset, u32
+     return -1;
+ }
+ 
+-int PS4_SYSV_ABI sceGnmDrawIndirectCountMulti() {
+-    LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
+-    UNREACHABLE();
+-    return ORBIS_OK;
++// bbport: shadPS4's newer implementation (DRAW_INDIRECT_COUNT_MULTI, the decoder handles it).
++s32 PS4_SYSV_ABI sceGnmDrawIndirectCountMulti(u32* cmdbuf, u32 size, u32 data_offset, u32 max_count,
++                                              u64 count_addr, u32 shader_stage,
++                                              u32 vertex_sgpr_offset, u32 instance_sgpr_offset,
++                                              u32 flags) {
++    LOG_TRACE(Lib_GnmDriver, "called");
++
++    if (cmdbuf && (size == 0x10) && (shader_stage < ShaderStages::Max) &&
++        (vertex_sgpr_offset < 0x10u) && (instance_sgpr_offset < 0x10u)) {
++
++        cmdbuf = WriteTrailingNop<2>(cmdbuf);
++
++        const auto predicate = flags & 1 ? PM4Predicate::PredEnable : PM4Predicate::PredDisable;
++        cmdbuf = WriteHeader<PM4ItOpcode::DrawIndirectCountMulti>(
++            cmdbuf, 9, PM4ShaderType::ShaderGraphics, predicate);
++
++        const auto sgpr_offset = indirect_sgpr_offsets[shader_stage];
++
++        cmdbuf[0] = data_offset;
++        cmdbuf[1] = vertex_sgpr_offset == 0 ? 0 : (vertex_sgpr_offset & 0xffffu) + sgpr_offset;
++        cmdbuf[2] = instance_sgpr_offset == 0 ? 0 : (instance_sgpr_offset & 0xffffu) + sgpr_offset;
++        cmdbuf[3] = (count_addr != 0 ? 1u : 0u) << 0x1e;
++        cmdbuf[4] = max_count;
++        *(u64*)(&cmdbuf[5]) = count_addr;
++        cmdbuf[7] = sizeof(DrawIndirectArgs);
++        cmdbuf[8] = sceKernelIsNeoMode() ? flags & 0xe0000000u | 2u : 2u; // auto index
++
++        cmdbuf += 9;
++        WriteTrailingNop<2>(cmdbuf);
++        return ORBIS_OK;
++    }
++    return -1;
+ }
+ 
+ s32 PS4_SYSV_ABI sceGnmDrawIndirectMulti(u32* cmdbuf, u32 size, u32 data_offset, u32 max_count,
+@@ -786,8 +829,9 @@ s32 PS4_SYSV_ABI sceGnmDrawIndirectMulti(u32* cmdbuf, u32 size, u32 data_offset,
+     if (cmdbuf && size == 11 && shader_stage < ShaderStages::Max && vertex_sgpr_offset < 0x10 &&
+         instance_sgpr_offset < 0x10) {
+         const auto predicate = flags & 1 ? PM4Predicate::PredEnable : PM4Predicate::PredDisable;
++        // bbport: 6 body dwords (shadPS4's fix of the 4 this had: the decoder read the stride as a header).
+         cmdbuf = WriteHeader<PM4ItOpcode::DrawIndirectMulti>(
+-            cmdbuf, 4, PM4ShaderType::ShaderGraphics, predicate);
++            cmdbuf, 6, PM4ShaderType::ShaderGraphics, predicate);
+ 
+         const auto sgpr_offset = indirect_sgpr_offsets[shader_stage];
+         cmdbuf[0] = data_offset;
+@@ -960,9 +1004,29 @@ u32 PS4_SYSV_ABI sceGnmDrawInitToDefaultContextState400(u32* cmdbuf, u32 size) {
+     return CtxInitPacketSize;
+ }
+ 
+-int PS4_SYSV_ABI sceGnmDrawOpaqueAuto() {
+-    LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
+-    return ORBIS_OK;
++// bbport: the stream-out ("opaque") draw, laid out as sceGnmDrawIndexAuto (Dark Souls III passes size 7 and the
++// modifier): DRAW_INDEX_AUTO with VGT_DRAW_INITIATOR.USE_OPAQUE (bit 6) and no index count, then a NOP. Its vertex
++// count would come from the stream-out buffer's filled size, which the decoder does not track: it skips the draw.
++s32 PS4_SYSV_ABI sceGnmDrawOpaqueAuto(u32* cmdbuf, u32 size, u32 flags) {
++    LOG_TRACE(Lib_GnmDriver, "called");
++
++    if (cmdbuf && (size == 7) && (flags & 0x1ffffffe) == 0) {
++        const auto predicate = flags & 1 ? PM4Predicate::PredEnable : PM4Predicate::PredDisable;
++        cmdbuf = WriteHeader<PM4ItOpcode::DrawIndexAuto>(cmdbuf, 2, PM4ShaderType::ShaderGraphics,
++                                                          predicate);
++        cmdbuf[0] = 0u;
++        cmdbuf[1] = (sceKernelIsNeoMode() ? flags & 0xe0000000u : 0u) | 2u | (1u << 6);
++        WriteTrailingNop<3>(cmdbuf + 2);
++        return ORBIS_OK;
++    }
++    static std::atomic<u32> told{0};
++    if (told.fetch_add(1, std::memory_order_relaxed) < 4) {
++        std::fprintf(stderr, "sceGnmDrawOpaqueAuto: size %u (7 expected), flags %#x: a NOP instead\n", size, flags);
++    }
++    if (cmdbuf && size >= 2) {
++        WriteTrailingNop(cmdbuf, size - 1);
++    }
++    return -1;
+ }
+ 
+ bool PS4_SYSV_ABI sceGnmDriverCaptureInProgress() {
+diff --git a/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.h b/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.h
+index 5f1f724..68af5dd 100644
+--- a/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.h
++++ b/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.h
+@@ -54,12 +54,17 @@ s32 PS4_SYSV_ABI sceGnmDrawIndexIndirectCountMulti(u32* cmdbuf, u32 size, u32 da
+ int PS4_SYSV_ABI sceGnmDrawIndexIndirectMulti(u32* cmdbuf, u32 size, u32 data_offset, u32 max_count,
+                                               u32 shader_stage, u32 vertex_sgpr_offset,
+                                               u32 instance_sgpr_offset, u32 flags);
+-int PS4_SYSV_ABI sceGnmDrawIndexMultiInstanced();
++int PS4_SYSV_ABI sceGnmDrawIndexMultiInstanced(u32* cmdbuf, u32 size, u32 index_count,
++                                               u32 instance_count, uintptr_t index_addr,
++                                               uintptr_t object_id_addr, u32 flags);
+ s32 PS4_SYSV_ABI sceGnmDrawIndexOffset(u32* cmdbuf, u32 size, u32 index_offset, u32 index_count,
+                                        u32 flags);
+ s32 PS4_SYSV_ABI sceGnmDrawIndirect(u32* cmdbuf, u32 size, u32 data_offset, u32 shader_stage,
+                                     u32 vertex_sgpr_offset, u32 instance_sgpr_offset, u32 flags);
+-int PS4_SYSV_ABI sceGnmDrawIndirectCountMulti();
++s32 PS4_SYSV_ABI sceGnmDrawIndirectCountMulti(u32* cmdbuf, u32 size, u32 data_offset, u32 max_count,
++                                              u64 count_addr, u32 shader_stage,
++                                              u32 vertex_sgpr_offset, u32 instance_sgpr_offset,
++                                              u32 flags);
+ s32 PS4_SYSV_ABI sceGnmDrawIndirectMulti(u32* cmdbuf, u32 size, u32 data_offset, u32 max_count,
+                                          u32 shader_stage, u32 vertex_sgpr_offset,
+                                          u32 instance_sgpr_offset, u32 flags);
+@@ -69,7 +74,7 @@ u32 PS4_SYSV_ABI sceGnmDrawInitDefaultHardwareState200(u32* cmdbuf, u32 size);
+ u32 PS4_SYSV_ABI sceGnmDrawInitDefaultHardwareState350(u32* cmdbuf, u32 size);
+ u32 PS4_SYSV_ABI sceGnmDrawInitToDefaultContextState(u32* cmdbuf, u32 size);
+ u32 PS4_SYSV_ABI sceGnmDrawInitToDefaultContextState400(u32* cmdbuf, u32 size);
+-int PS4_SYSV_ABI sceGnmDrawOpaqueAuto();
++s32 PS4_SYSV_ABI sceGnmDrawOpaqueAuto(u32* cmdbuf, u32 size, u32 flags);
+ bool PS4_SYSV_ABI sceGnmDriverCaptureInProgress();
+ u32 PS4_SYSV_ABI sceGnmDriverInternalRetrieveGnmInterface();
+ u32 PS4_SYSV_ABI sceGnmDriverInternalRetrieveGnmInterfaceForGpuDebugger();
+diff --git a/gpu/shadps4/video_core/amdgpu/liverpool.cpp b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+index d3e5b5c..394c645 100644
+--- a/gpu/shadps4/video_core/amdgpu/liverpool.cpp
++++ b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <atomic>
+ #include <chrono>
+ #include <thread>
+ #include <pthread.h>
+@@ -383,6 +384,7 @@ bool PipelinedOpcode(PM4ItOpcode opcode) {
+     case PM4ItOpcode::DispatchDirect: // handed over like draws (PipelinedDispatch)
+     case PM4ItOpcode::DrawIndirect:   // likewise (PipelinedIndirectDraws; else drains itself)
+     case PM4ItOpcode::DrawIndirectMulti:
++    case PM4ItOpcode::DrawIndirectCountMulti:
+     case PM4ItOpcode::DrawIndexIndirect:
+     case PM4ItOpcode::DrawIndexIndirectMulti:
+     case PM4ItOpcode::DrawIndexIndirectCountMulti:
+@@ -1064,6 +1066,7 @@ bool IsDrawOpcode(PM4ItOpcode op) {
+     case PM4ItOpcode::DrawIndexAuto:
+     case PM4ItOpcode::DrawIndirect:
+     case PM4ItOpcode::DrawIndirectMulti:
++    case PM4ItOpcode::DrawIndirectCountMulti:
+     case PM4ItOpcode::DrawIndexIndirect:
+     case PM4ItOpcode::DrawIndexIndirectMulti:
+     case PM4ItOpcode::DrawIndexIndirectCountMulti:
+@@ -1753,6 +1756,15 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+                 if (PredicationSkips(header)) {
+                     break;
+                 }
++                // bbport: a stream-out draw (VGT_DRAW_INITIATOR.USE_OPAQUE, sceGnmDrawOpaqueAuto) takes its
++                // vertex count from the stream-out buffer's filled size, which is not tracked: skipped.
++                if (draw_index->draw_initiator & (1u << 6)) {
++                    static std::atomic<u32> told{0};
++                    if (told.fetch_add(1, std::memory_order_relaxed) == 0) {
++                        LOG_WARNING(Render, "Opaque (stream-out) draw skipped: its vertex count is not tracked");
++                    }
++                    break;
++                }
+                 rasterizer->ScopeMarker("gfx:{}:DrawIndexAuto", fmt::make_format_args(cmd_address),
+                                         [&] { rasterizer->Draw(false, 0, prepared); });
+                 break;
+@@ -1802,6 +1814,32 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+                     });
+                 break;
+             }
++            case PM4ItOpcode::DrawIndirectCountMulti: {
++                // bbport: from shadPS4 (sceGnmDrawIndirectCountMulti); like DrawIndexIndirectCountMulti.
++                if (PredicationSkips(header)) {
++                    break;
++                }
++                const auto* draw_indirect =
++                    reinterpret_cast<const PM4CmdDrawIndirectCountMulti*>(header);
++                const auto offset = draw_indirect->data_offset;
++                if (DebugState.DumpingCurrentReg()) {
++                    DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
++                }
++                if (!rasterizer) {
++                    break;
++                }
++                const auto cmd_address = reinterpret_cast<const void*>(header);
++                rasterizer->ScopeMarker(
++                    "gfx:{}:DrawIndirectCountMulti", fmt::make_format_args(cmd_address), [&] {
++                        rasterizer->DrawIndirect(
++                            false, indirect_args_addr, offset, draw_indirect->stride,
++                            draw_indirect->count,
++                            draw_indirect->count_indirect_enable.Value() ? draw_indirect->count_addr
++                                                                         : 0,
++                            draw_indirect->base_vtx_loc, draw_indirect->start_inst_loc);
++                    });
++                break;
++            }
+             case PM4ItOpcode::DrawIndexIndirect: {
+                 if (PredicationSkips(header)) {
+                     break;
+diff --git a/gpu/shadps4/video_core/amdgpu/pm4_cmds.h b/gpu/shadps4/video_core/amdgpu/pm4_cmds.h
+index ac8db24..84dde25 100644
+--- a/gpu/shadps4/video_core/amdgpu/pm4_cmds.h
++++ b/gpu/shadps4/video_core/amdgpu/pm4_cmds.h
+@@ -1070,6 +1070,34 @@ struct PM4CmdDrawIndirect {
+     u32 draw_initiator; ///< Draw Initiator Register
+ };
+ 
++// bbport: from shadPS4 (sceGnmDrawIndirectCountMulti).
++struct PM4CmdDrawIndirectCountMulti {
++    PM4Type3Header header; ///< header
++    u32 data_offset;       ///< Byte aligned offset where the required data structure starts
++    union {
++        u32 dw2;
++        BitField<0, 16, u32> base_vtx_loc; ///< Offset where the CP will write the
++                                           ///< BaseVertexLocation it fetched from memory
++    };
++    union {
++        u32 dw3;
++        BitField<0, 16, u32> start_inst_loc; ///< Offset where the CP will write the
++                                             ///< StartInstanceLocation it fetched from memory
++    };
++    union {
++        u32 dw4;
++        BitField<0, 16, u32> draw_index_loc; ///< register offset to write the Draw Index count
++        BitField<30, 1, u32>
++            count_indirect_enable; ///< Indicates the data structure count is in memory
++        BitField<31, 1, u32>
++            draw_index_enable; ///< Enables writing of Draw Index count to DRAW_INDEX_LOC
++    };
++    u32 count;          ///< Count of data structures to loop through before going to next packet
++    u64 count_addr;     ///< DWord aligned Address[31:2]; Valid if countIndirectEnable is set
++    u32 stride;         ///< Stride in memory from one data structure to the next
++    u32 draw_initiator; ///< Draw Initiator Register
++};
++
+ struct PM4CmdDrawIndirectMulti {
+     PM4Type3Header header; ///< header
+     u32 data_offset;       ///< Byte aligned offset where the required data structure starts
+diff --git a/gpu/shadps4/video_core/amdgpu/pm4_opcodes.h b/gpu/shadps4/video_core/amdgpu/pm4_opcodes.h
+index 4a5f2be..6678afd 100644
+--- a/gpu/shadps4/video_core/amdgpu/pm4_opcodes.h
++++ b/gpu/shadps4/video_core/amdgpu/pm4_opcodes.h
+@@ -72,6 +72,7 @@ enum class PM4ItOpcode : u32 {
+     WaitOnCeCounter = 0x86,
+     WaitOnDeCounterDiff = 0x88,
+     GetLodStats = 0x8E,
++    DrawIndirectCountMulti = 0x9c,
+     DrawIndexIndirectCountMulti = 0x9d,
+ };
+ 

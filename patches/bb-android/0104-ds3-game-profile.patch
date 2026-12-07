@@ -1,0 +1,391 @@
+diff --git a/gpu/shim/bbgpu.cpp b/gpu/shim/bbgpu.cpp
+index 586ac96..6c9ecd2 100644
+--- a/gpu/shim/bbgpu.cpp
++++ b/gpu/shim/bbgpu.cpp
+@@ -21,6 +21,7 @@
+ #include <boost/asio/io_context.hpp>
+ #include "common/polyfill_thread.h"
+ #include "video_core/renderdoc.h"
++#include <cstdio>
+ #include <cstring>
+ #include <mutex>
+ #include <string>
+@@ -61,6 +62,8 @@ void runtime_memory_set_gpu_hooks(RuntimeGpuRange map, RuntimeGpuRange unmap, Ru
+ void runtime_memory_set_note_write_hook(RuntimeGpuRange note);
+ void runtime_memory_set_cpu_write_hook(RuntimeGpuRange hook);
+ void runtime_memory_set_prepare_write_hook(RuntimeGpuRange hook);
++// runtime_game.c: the game this process runs (1: Bloodborne)
++int runtime_game(void);
+ }
+ 
+ Frontend::WindowSDL* g_window = nullptr;
+@@ -354,6 +357,13 @@ extern "C" int bbgpu_handle_fault(void* ucontext, void* address) {
+ }
+ 
+ extern "C" void bbgpu_patch_image(unsigned char* image, uint64_t size) {
++    // bbport: hooks and patches at offsets of Bloodborne 1.09's executable: for that game only (the runtime's
++    // choice, src/runtime_game.c; 1 is RUNTIME_GAME_BLOODBORNE). Another game runs without them.
++    if (runtime_game() != 1) {
++        std::printf("Image patches: none (Bloodborne's GNM hooks, game menu, frame rate, display, guards and engine "
++                    "fixes are for its executable only)\n");
++        return;
++    }
+     BbGnmHooks::PatchImage(image, size);
+     BbGameMenu::PatchImage(image, size);
+     BbFrameRate::PatchImage(image, size);
+diff --git a/src/probe.c b/src/probe.c
+index 7e1b4f5..e6d710b 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -736,6 +736,12 @@ void runtime_restart(void) {
+ 
+ int main(int argc, char **argv) {
+     setvbuf(stdout, NULL, _IONBF, 0);
++    /* --game-id <game dir>: which game the folder holds (bloodborne, ds3, other; runtime_game.c), for run-bionic.sh.
++     * Before the guest CPU starts: it needs no native code library. */
++    if (argc == 3 && !strcmp(argv[1], "--game-id")) {
++        printf("%s\n", runtime_game_key_of(argv[2]));
++        return 0;
++    }
+ #ifndef _WIN32
+     /* Keep host heap objects handed to the guest (thread handles, TLS) in the
+        non-PIE brk heap, i.e. below 1 TiB: the guest packs pointers into 40 bits. */
+@@ -1034,9 +1040,19 @@ int main(int argc, char **argv) {
+         _exit(0);
+     }
+     runtime_net_image_mapped(image, size); /* online modules that read the original code */
++    /* The patch files (BBPATCH2: byte writes at image offsets) are compiled for Bloodborne 1.09's executable. */
++    if (patch_count && runtime_game() != RUNTIME_GAME_BLOODBORNE) {
++        printf("Patches: %d patch files not applied: they are for Bloodborne's executable, this is %s\n", patch_count, runtime_game_name());
++        patch_count = 0;
++    }
+     for (int i=0;i<patch_count;++i) apply_patches(patch_files[i], segments, ns, relocs, nr);
+     if (!cpu_only) {
+-        bbgpu_patch_image(image, size);
++        bbgpu_patch_image(image, size); /* Bloodborne's hooks and patches only (bbgpu.cpp) */
++        /* The fallback patches are Bloodborne's frame rate patch. */
++        if (runtime_game() != RUNTIME_GAME_BLOODBORNE && fallback_count) {
++            printf("Frame rate: the fallback patches are Bloodborne's: not applied to %s\n", runtime_game_name());
++            fallback_count = 0;
++        }
+         if (fallback_count && !bbgpu_frame_hooks_installed()) {
+             printf("Frame rate: hooks not installed: the fallback patches (the game's frame rate patch) apply\n");
+             for (int i=0;i<fallback_count;++i) apply_patches(fallback_files[i], segments, ns, relocs, nr);
+@@ -1054,8 +1070,11 @@ int main(int argc, char **argv) {
+     printf("Mapped %" PRIu64 " bytes, %" PRIu64 " segments; applied %" PRIu64 " relocations\n", size, ns, nr);
+     runtime_net_image_ready((uintptr_t)image, size); /* online game modules (BBSC) hook it now */
+ #ifndef _WIN32
+-    start_cheats(segments, ns);
+-    runtime_atlas_start(image, size);
++    /* Bloodborne only: the cheats' flag bytes and the map's reads are at offsets of its executable. */
++    if (runtime_game() == RUNTIME_GAME_BLOODBORNE) {
++        start_cheats(segments, ns);
++        runtime_atlas_start(image, size);
++    }
+     /* The guest main thread runs on a stack below 1 TiB like PS4 stacks. */
+     enum { MAIN_STACK=8*1024*1024 };
+     unsigned char *stack=runtime_low_map(MAIN_STACK,PROT_READ|PROT_WRITE);
+diff --git a/src/runtime.h b/src/runtime.h
+index 16d5e9b..82183d9 100644
+--- a/src/runtime.h
++++ b/src/runtime.h
+@@ -243,6 +243,7 @@ enum { RUNTIME_GAME_OTHER, RUNTIME_GAME_BLOODBORNE, RUNTIME_GAME_DS3 };
+ void runtime_game_select(const char *app0);
+ int runtime_game(void);
+ const char *runtime_game_key(void);  /* "bloodborne", "ds3", "other" */
++const char *runtime_game_key_of(const char *app0); /* the same for a game folder, without selecting it */
+ const char *runtime_game_name(void);
+ uint32_t runtime_game_attributes(void); /* param.sfo ATTRIBUTE */
+ /* Import names for any game (runtime_imports.c). runtime_imports_load reads the library and module tables of
+diff --git a/src/runtime_content.c b/src/runtime_content.c
+index c3eb79b..60adbe7 100644
+--- a/src/runtime_content.c
++++ b/src/runtime_content.c
+@@ -102,7 +102,8 @@ static ABI int32_t addon_list(uint32_t service,void *list,uint32_t capacity,uint
+     if (service) { fputs("STOP: nonzero AppContent service label unsupported\n",stderr); exit(21); }
+     if ((!capacity || !list) && !hits) return PARAMETER;
+     const char *dlc=getenv("BB_DLC");
+-    int builtin=!dlc || strcmp(dlc,"0");
++    /* The Old Hunters is Bloodborne's add-on: another game lists only its folders. */
++    int builtin=(!dlc || strcmp(dlc,"0")) && runtime_game()==RUNTIME_GAME_BLOODBORNE;
+     uint32_t count=0;
+     if (builtin) addon_add(list,capacity,&count,OLD_HUNTERS);
+     char root[4096];
+diff --git a/src/runtime_game.c b/src/runtime_game.c
+index e670c2b..bba7be4 100644
+--- a/src/runtime_game.c
++++ b/src/runtime_game.c
+@@ -48,27 +48,39 @@ static int listed(const char *title, const char *const *list, size_t count) {
+     return 0;
+ }
+ 
+-void runtime_game_select(const char *app0) {
++/* The game of a folder: its title id and attributes read, BB_GAME applied. */
++static int detect(const char *app0, char *title, size_t size, uint32_t *attrs) {
+     char path[4096];
+     snprintf(path,sizeof(path),"%s/sce_sys/param.sfo",app0 && *app0 ? app0 : ".");
+-    serial[0]=0; attributes=0;
+-    sfo_read(path,"TITLE_ID",serial,sizeof(serial),NULL);
+-    sfo_read(path,"ATTRIBUTE",NULL,0,&attributes);
+-    game=listed(serial,bloodborne_titles,sizeof(bloodborne_titles)/sizeof(*bloodborne_titles)) ? RUNTIME_GAME_BLOODBORNE
+-       : listed(serial,ds3_titles,sizeof(ds3_titles)/sizeof(*ds3_titles)) ? RUNTIME_GAME_DS3 : RUNTIME_GAME_OTHER;
++    title[0]=0; *attrs=0;
++    sfo_read(path,"TITLE_ID",title,size,NULL);
++    sfo_read(path,"ATTRIBUTE",NULL,0,attrs);
++    int found=listed(title,bloodborne_titles,sizeof(bloodborne_titles)/sizeof(*bloodborne_titles)) ? RUNTIME_GAME_BLOODBORNE
++            : listed(title,ds3_titles,sizeof(ds3_titles)/sizeof(*ds3_titles)) ? RUNTIME_GAME_DS3 : RUNTIME_GAME_OTHER;
+     const char *forced=getenv("BB_GAME");
+     if (forced && *forced) {
+-        if (!strcmp(forced,"bloodborne")) game=RUNTIME_GAME_BLOODBORNE;
+-        else if (!strcmp(forced,"ds3")) game=RUNTIME_GAME_DS3;
+-        else game=RUNTIME_GAME_OTHER;
++        if (!strcmp(forced,"bloodborne")) found=RUNTIME_GAME_BLOODBORNE;
++        else if (!strcmp(forced,"ds3")) found=RUNTIME_GAME_DS3;
++        else found=RUNTIME_GAME_OTHER;
+     }
++    return found;
++}
++static const char *key(int which) {
++    return which==RUNTIME_GAME_BLOODBORNE ? "bloodborne" : which==RUNTIME_GAME_DS3 ? "ds3" : "other";
++}
++void runtime_game_select(const char *app0) {
++    game=detect(app0,serial,sizeof(serial),&attributes);
++    const char *forced=getenv("BB_GAME");
+     printf("Game: %s (title %s%s)\n",runtime_game_name(),serial[0] ? serial : "unknown",forced && *forced ? ", set by BB_GAME" : "");
+ }
++/* The same for a game folder, without selecting it (bb-probe --game-id, run-bionic.sh). */
++const char *runtime_game_key_of(const char *app0) {
++    char title[16]; uint32_t attrs;
++    return key(detect(app0,title,sizeof(title),&attrs));
++}
+ 
+ int runtime_game(void) { return game; }
+-const char *runtime_game_key(void) {
+-    return game==RUNTIME_GAME_BLOODBORNE ? "bloodborne" : game==RUNTIME_GAME_DS3 ? "ds3" : "other";
+-}
++const char *runtime_game_key(void) { return key(game); }
+ const char *runtime_game_name(void) {
+     return game==RUNTIME_GAME_BLOODBORNE ? "Bloodborne" : game==RUNTIME_GAME_DS3 ? "Dark Souls III" : "another game";
+ }
+diff --git a/src/runtime_kernel.c b/src/runtime_kernel.c
+index ba6d645..de5ea6e 100644
+--- a/src/runtime_kernel.c
++++ b/src/runtime_kernel.c
+@@ -165,7 +165,7 @@ static void guest_call_sites(uint64_t out[3]);
+ static int game_assert_ignored(uint32_t code) {
+     static int stop=-1;
+     if (stop<0) { const char *e=getenv("BB_GAME_ASSERT_STOP"); stop=e && e[0]=='1'; }
+-    if (code!=0xa0020007u || stop) return 0;
++    if (code!=0xa0020007u || stop || runtime_game()!=RUNTIME_GAME_BLOODBORNE) return 0;
+     uint64_t sites[3]={0,0,0};
+     guest_call_sites(sites);
+     if (sites[0]<0xc33000 || sites[0]>=0xc34200) return 0;
+diff --git a/tests/test_content.c b/tests/test_content.c
+index 1866692..3bb22a7 100644
+--- a/tests/test_content.c
++++ b/tests/test_content.c
+@@ -12,6 +12,8 @@ const char *runtime_file_user_dir(void) { return user_dir; }
+ /* Add-on mounts (runtime_file.c in the game): not exercised here. */
+ int runtime_file_mount(const char *guest, const char *host) { (void)guest; (void)host; return 0; }
+ void runtime_file_unmount(const char *guest) { (void)guest; }
++/* The game (runtime_game.c): Bloodborne, whose The Old Hunters add-on is listed. */
++int runtime_game(void) { return RUNTIME_GAME_BLOODBORNE; }
+ typedef int32_t (ABI *Module)(uint16_t);
+ typedef int32_t (ABI *Init)(const void *,void *);
+ typedef int32_t (ABI *Param)(uint32_t,int32_t *);
+diff --git a/tests/test_gpu_runtime_stubs.cpp b/tests/test_gpu_runtime_stubs.cpp
+index 876042d..da02a86 100644
+--- a/tests/test_gpu_runtime_stubs.cpp
++++ b/tests/test_gpu_runtime_stubs.cpp
+@@ -19,6 +19,7 @@ void runtime_memory_set_gpu_hooks(void (*)(uintptr_t, uint64_t),
+ void runtime_thread_attach_host(const char*) {}
+ void runtime_memory_gpu_protect(uintptr_t, uint64_t, int, int) { std::abort(); }
+ void runtime_restart() { std::abort(); }
++int runtime_game() { return 1; } // Bloodborne (src/runtime_game.c)
+ uint64_t runtime_process_time_counter() { return runtime_process_time_us() * 1000; }
+ int32_t* runtime_errno() { std::abort(); }
+ int runtime_memory_write_backing(uintptr_t, const void*, uint64_t) { std::abort(); }
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/GameCheck.java b/tools/android/frontend/src/com/ducvd89/bloodborne/GameCheck.java
+index 811ebb4..a780f5b 100644
+--- a/tools/android/frontend/src/com/ducvd89/bloodborne/GameCheck.java
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/GameCheck.java
+@@ -30,6 +30,12 @@ final class GameCheck {
+     static final List<String> SUPPORTED_TITLES = Collections.unmodifiableList(Arrays.asList("CUSA00900", "CUSA00207",
+         "CUSA00208", "CUSA00299", "CUSA01363", "CUSA03179", "CUSA03173", "CUSA03014", "CUSA03023"));
+     static final String SUPPORTED_VERSION = "01.09";
++    /** Dark Souls III (the US and European releases, The Fire Fades Edition): the DS3 port of this runtime. Its executable is
++     *  checked where it runs: the native code library must match its image (NativeCpu), and the runtime keeps Bloodborne's
++     *  patches and hooks away from it (src/runtime_game.c). */
++    static final List<String> DS3_TITLES = Collections.unmodifiableList(Arrays.asList("CUSA03388", "CUSA03365", "CUSA07439"));
++    /** A title id of a game this app runs (Bloodborne or Dark Souls III). */
++    static boolean knownTitle(String titleId) { return SUPPORTED_TITLES.contains(titleId) || DS3_TITLES.contains(titleId); }
+     static final String SUPPORTED_IMAGE = "071df19c8880086d97182dbc057bc8cb37badaca57d9112683836b24a0444c0a";
+     /** The 1.09 executable with Lance McDonald's 60 fps patch applied to it, as some dumps ship it (seen on US
+      *  CUSA00900): one of its edits inverts a branch in the menu code (+0xf6d90d) and the gestures menu crashes the
+@@ -289,6 +295,7 @@ final class GameCheck {
+         String title = Sfo.text(info, "TITLE_ID"), version = Sfo.text(info, "APP_VER");
+         if (title == null) title = "?";
+         if (version == null) version = "?";
++        if (DS3_TITLES.contains(title)) return null; // Dark Souls III: no Bloodborne executable or shader check (DS3_TITLES)
+         try {
+             if (imageHash == null) imageHash = imageSha256(game);
+             if (imageHash.equals(supported)) {
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/MainActivity.java b/tools/android/frontend/src/com/ducvd89/bloodborne/MainActivity.java
+index b1fa08d..da33eea 100644
+--- a/tools/android/frontend/src/com/ducvd89/bloodborne/MainActivity.java
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/MainActivity.java
+@@ -1094,9 +1094,10 @@ public final class MainActivity extends Activity {
+         if (!imePolling) { imePolling=true; pollIme(); }
+     }
+     // ---- Game folder: the extracted game (any retail release with 1.09) in shared storage ----
+-    /** The retail releases' folder names (scripts/game_check.py SUPPORTED_TITLES): one 1.09 executable. */
++    /** The retail releases' folder names (scripts/game_check.py SUPPORTED_TITLES): one 1.09 executable; then Dark Souls III's
++     *  (GameCheck.DS3_TITLES). */
+     private static final String[] SERIALS={"CUSA03173","CUSA00900","CUSA00207","CUSA00208","CUSA00299",
+-        "CUSA01363","CUSA03179","CUSA03014","CUSA03023"};
++        "CUSA01363","CUSA03179","CUSA03014","CUSA03023","CUSA07439","CUSA03388","CUSA03365"};
+     private static boolean isGame(File dir) { return dir!=null && new File(dir,"eboot.bin").isFile(); }
+     private boolean hasGame() {
+         if (Build.VERSION.SDK_INT>=23 && checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+@@ -1611,6 +1612,12 @@ public final class MainActivity extends Activity {
+         String gameFolder=gameDir;
+         if (gameFolder==null) return null;
+         File overlays=new File(BASE,"mod-game");
++        // The mods folder holds Bloodborne's mods: another game (Dark Souls III) runs from its own folder.
++        String titleId=NativeCpu.identity(new File(gameFolder))[0];
++        if (titleId!=null && GameCheck.DS3_TITLES.contains(titleId)) {
++            log.add("Mods: not applied to "+titleId+" (the mods are Bloodborne's)");
++            return gameFolder;
++        }
+         if ("0".equals(setting("mods_enabled"))) {
+             log.add("Mods: off");
+             FsUtil.deleteTree(overlays);
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/NativeCpu.java b/tools/android/frontend/src/com/ducvd89/bloodborne/NativeCpu.java
+index a5ac79f..4a3d5ad 100644
+--- a/tools/android/frontend/src/com/ducvd89/bloodborne/NativeCpu.java
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/NativeCpu.java
+@@ -150,6 +150,21 @@ final class NativeCpu {
+ 
+     private static File hashCache(File base) { return new File(new File(base, "data"), "boot-linked.fnv"); }
+ 
++    /** deviceImageHash for the game folder `gameDir`: null as well when the image was prepared from another folder
++     *  (data/game-source.json, bb-prepare's marker: its "path"), as after switching between Bloodborne and Dark Souls III: the
++     *  game's start prepares it again, and the runtime checks the library against it then. `gameDir` null: any image. */
++    static String deviceImageHash(File base, boolean compute, String gameDir) {
++        if (gameDir != null) {
++            try {
++                String marker = SafeWrite.readText(new File(new File(base, "data"), "game-source.json"));
++                Object root = marker == null ? null : MiniJson.parse(marker);
++                Object path = root instanceof Map ? ((Map<?, ?>) root).get("path") : null;
++                if (path instanceof String && !path.equals(new File(gameDir).getCanonicalPath())) return null;
++            } catch (IOException | MiniJson.ParseException | RuntimeException ignored) {}
++        }
++        return deviceImageHash(base, compute);
++    }
++
+     /** The image hash, from its cache when the image file is the one the cache was made for (size and time), else computed
+      *  and cached. Null when there is no image yet (the game was not prepared). */
+     static String deviceImageHash(File base, boolean compute) {
+@@ -182,9 +197,10 @@ final class NativeCpu {
+                 + "; this phone has image " + imageHash + (gameId != null ? ", " + describe(gameId, gameVersion) : "")
+                 + "). Build it from the same game folder the app uses, with the 1.09 update merged in.";
+         }
+-        if (info.gameId != null && !GameCheck.SUPPORTED_TITLES.contains(info.gameId))
+-            return "It was built from " + info.gameId + ", which is not a Bloodborne game folder the app supports.";
+-        if (info.gameVersion != null && !GameCheck.SUPPORTED_VERSION.equals(info.gameVersion))
++        if (info.gameId != null && !GameCheck.knownTitle(info.gameId))
++            return "It was built from " + info.gameId + ", which is not a game folder the app supports.";
++        // Bloodborne runs as version 1.09 only; Dark Souls III's library is checked against its own image (above) once prepared.
++        if (info.gameVersion != null && GameCheck.SUPPORTED_TITLES.contains(info.gameId) && !GameCheck.SUPPORTED_VERSION.equals(info.gameVersion))
+             return "It was built from game version " + info.gameVersion + "; the app runs version " + GameCheck.SUPPORTED_VERSION + ".";
+         if (gameVersion != null && info.gameVersion != null && !gameVersion.equals(info.gameVersion))
+             return "It was built from game version " + info.gameVersion + ", but the game on this phone is version " + gameVersion + ".";
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/NativeCpuDialog.java b/tools/android/frontend/src/com/ducvd89/bloodborne/NativeCpuDialog.java
+index 7241cee..7fbb960 100644
+--- a/tools/android/frontend/src/com/ducvd89/bloodborne/NativeCpuDialog.java
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/NativeCpuDialog.java
+@@ -86,14 +86,14 @@ final class NativeCpuDialog {
+     /** The state for the drawer row and the activity (cached image hash only: cheap). */
+     NativeCpu.State quickState() {
+         String[] id = gameIdentity();
+-        return NativeCpu.state(host.base(), NativeCpu.deviceImageHash(host.base(), false), id[0], id[1]);
++        return NativeCpu.state(host.base(), NativeCpu.deviceImageHash(host.base(), false, host.gameDir()), id[0], id[1]);
+     }
+ 
+     /** The state the game's start is decided by: the image hash computed when it is not cached yet, and the library's checksum checked. Blocking
+      *  (about a second on a phone, once per file): not for the UI thread. */
+     NativeCpu.State startState() {
+         String[] id = gameIdentity();
+-        NativeCpu.State s = NativeCpu.state(host.base(), NativeCpu.deviceImageHash(host.base(), true), id[0], id[1]);
++        NativeCpu.State s = NativeCpu.state(host.base(), NativeCpu.deviceImageHash(host.base(), true, host.gameDir()), id[0], id[1]);
+         if (s.installed && s.info != null && s.problem == null && !s.manualOverride) {
+             String bad = NativeCpu.checksumProblem(host.base(), s.info);
+             if (bad != null) s.problem = bad;
+@@ -143,7 +143,7 @@ final class NativeCpuDialog {
+     private void refresh() {
+         final String[] id = gameIdentity();
+         Thread t = new Thread(() -> {
+-            String hash = NativeCpu.deviceImageHash(host.base(), true);
++            String hash = NativeCpu.deviceImageHash(host.base(), true, host.gameDir());
+             NativeCpu.State s = NativeCpu.state(host.base(), hash, id[0], id[1]);
+             boolean upd = s.installed && s.info != null && s.problem == null && !s.manualOverride && s.match != NativeCpu.Match.MISMATCH
+                 && NativeCpu.outdated(s.info, RecompAssets.catalogHash(activity));
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index feb56ce..10eac70 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -111,6 +111,19 @@ if [ "$render" = 1920x1080 ]; then render=; preset=0; fi
+ dmem_mb=5056; big_scene=0
+ if [ $((scene_w * scene_h)) -gt $((1920 * 1080)) ]; then big_scene=1; dmem_mb=${BB_DMEM_MB_HIGH:-9152}; fi
+ echo "Scene ${render:-1920x1080} for $output at preset $preset$([ "$big_scene" = 1 ] && echo "; larger than 1080p: $dmem_mb MB direct memory")"
++# The game in the chosen folder (bb-probe --game-id: its param.sfo's title id, BB_GAME overrides; src/runtime_game.c):
++# bloodborne, ds3 or other. Bloodborne's pre-compiled patches (scene size, heaps, effects, frame rate, cheats) and its
++# texture packs are for its executable only: another game runs at its own render size, without them. If the query
++# fails, the game is taken for Bloodborne, as before it existed.
++game_kind=bloodborne
++if [ "${1:-game}" = game ] && [ -x "$bionic/bin/bb-probe" ]; then
++    game_kind=$(LD_LIBRARY_PATH="$bionic/lib" "$bionic/bin/bb-probe" --game-id "${BB_GAME_DIR:-$base/game}" 2>/dev/null | tail -n 1) || game_kind=
++    case $game_kind in bloodborne|ds3|other) ;; *) echo "Game: the game query failed: taken for Bloodborne"; game_kind=bloodborne ;; esac
++fi
++if [ "$game_kind" != bloodborne ]; then
++    render=; preset=0; big_scene=0
++    echo "Game: $game_kind: Bloodborne's patches, cheats and scene size are off; the game's own render size"
++fi
+ # Texture packs (upscaled map textures, in the game folder or from the mods folder) fill the game's graphics heaps
+ # where the retail game fits: its GPU allocations fail, textures flicker, then it crashes (#240). They get the larger
+ # heaps and direct memory whatever the scene's size. bb-texpack finds a map texture larger than the retail game's
+@@ -118,7 +131,7 @@ echo "Scene ${render:-1920x1080} for $output at preset $preset$([ "$big_scene" =
+ large_heaps=${BB_LARGE_HEAPS:-}
+ if [ "$large_heaps" != 0 ] && [ "$large_heaps" != 1 ]; then
+     large_heaps=0; pack=
+-    if [ "${1:-game}" = game ] && [ -x "$bionic/bin/bb-texpack" ]; then
++    if [ "${1:-game}" = game ] && [ "$game_kind" = bloodborne ] && [ -x "$bionic/bin/bb-texpack" ]; then
+         pack=$("$bionic/bin/bb-texpack" "${BB_APP0_DIR:-${BB_GAME_DIR:-$base/game}}" "$base/texture-pack.cache" 2>&1 | tail -n 1) || pack=
+         case $pack in "1 "*) large_heaps=1 ;; esac
+     fi
+@@ -454,7 +467,13 @@ cd "$base"
+ if [ "${1:-game}" = game ]; then
+     game_dir=${BB_GAME_DIR:-$base/game}
+     [ -f "$game_dir/eboot.bin" ] || { echo "Game missing: $game_dir"; exit 2; }
+-    "$bionic/bin/bb-prepare" "$game_dir" "$base/data"
++    # bb-prepare's game check (game_check.cpp) accepts Bloodborne 1.09 only: another game's image is checked against
++    # its native code library by the runtime instead (cpu/guest_cpu_aot.cpp).
++    if [ "$game_kind" = bloodborne ]; then
++        "$bionic/bin/bb-prepare" "$game_dir" "$base/data"
++    else
++        BB_SKIP_GAME_CHECK=1 "$bionic/bin/bb-prepare" "$game_dir" "$base/data"
++    fi
+     mods_dir=$(setting mods_dir)
+     [ -n "$mods_dir" ] || mods_dir=/storage/emulated/0/Bloodborne/mods
+     export BB_MODS_DIR="$mods_dir"
+@@ -508,6 +527,10 @@ if [ "${1:-game}" = game ]; then
+                 "$([ "$(setting cheat_items)" = 1 ] && echo 1 || echo 0)" > "$BB_CHEATS_FILE"
+         fi
+     fi
++    # Every patch part above is for Bloodborne's executable (game_kind): another game gets none of them.
++    if [ "$game_kind" != bloodborne ]; then
++        patch_args=; unset BB_CHEATS_FILE
++    fi
+ fi
+ 
+ # The game's code runs as ahead-of-time recompiled native code and nothing else (docs/STATIC_RECOMPILE_PLAN.md): the Bloodborne Android

@@ -1,0 +1,252 @@
+diff --git a/src/probe.c b/src/probe.c
+index 22f0275..b4a26cb 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -34,6 +34,7 @@
+ #include <time.h>
+ #include <sys/syscall.h>
+ #include <sys/uio.h>
++#include <sys/stat.h>
+ #include <sys/prctl.h>
+ #include <errno.h>
+ #endif
+@@ -854,16 +855,23 @@ static void ds3_lod_level(uint64_t image_size) {
+  *                                 +0x4adf3b4; one value: both); negative: lower detail from nearer
+  *   DS3_DRAW_DIST_BIAS=m          metres added to the normal draw distance (+0x4adf3c0)
+  *   DS3_SHADOW_DIST_BIAS=m        metres added to the shadow draw distance (+0x4adf3c4)
++ *   DS3_MOTION_BLUR_DIST_BIAS=m   (0190) metres added to the per-object motion blur distance (+0x4adf3c8, debug
++ *                                 label "motion blur effective distance"; read at +0x15e7d4e): a model instance
++ *                                 within it gets its own motion blur (flag +0x94 of the instance). -10000: none
++ *                                 does (the camera's blur stays: it is a field of the scene pipeline, not a static)
+  * A value in the image other than the expected one (another build of the game) is left alone. A watcher
+- * reads the written values back once a minute and says if the game changed one. */
++ * reads the written values back once a minute and says if the game changed one. The CTRL menu changes them
++ * while the game runs (DS3_CTRL_LIVE, below). */
+ typedef struct {
+     uint32_t at;
+     int is_float;
+     uint32_t bits;
+     const char *name;
+ } Ds3LodWrite;
+-static Ds3LodWrite ds3_lod_writes[6];
++static Ds3LodWrite ds3_lod_writes[8];
+ static int ds3_lod_write_count;
++/* The watcher's view of the written values, shared with the CTRL thread's writes (0190). */
++static pthread_mutex_t ds3_lod_lock = PTHREAD_MUTEX_INITIALIZER;
+ static void ds3_lod_print(const Ds3LodWrite *w, uint32_t bits, char *out, size_t size) {
+     if (w->is_float) {
+         float value;
+@@ -878,6 +886,7 @@ static void *ds3_lod_watch(void *arg) {
+     for (;;) {
+         struct timespec pause = {60, 0};
+         nanosleep(&pause, NULL);
++        pthread_mutex_lock(&ds3_lod_lock);
+         for (int i = 0; i < ds3_lod_write_count; ++i) {
+             Ds3LodWrite *w = &ds3_lod_writes[i];
+             uint32_t now;
+@@ -891,6 +900,7 @@ static void *ds3_lod_watch(void *arg) {
+                 w->bits = now; /* said once per change */
+             }
+         }
++        pthread_mutex_unlock(&ds3_lod_lock);
+     }
+     return NULL;
+ }
+@@ -965,11 +975,157 @@ static void ds3_lod_settings(uint64_t image_size) {
+     env = getenv("DS3_SHADOW_DIST_BIAS");
+     if (env && *env && ds3_lod_metres("DS3_SHADOW_DIST_BIAS", env, &metres))
+         ds3_lod_write(image_size, 0x4adf3c4u, 1, ds3_float_bits(metres), 0, "shadow draw distance bias (DS3_SHADOW_DIST_BIAS)");
++    env = getenv("DS3_MOTION_BLUR_DIST_BIAS");
++    if (env && *env && ds3_lod_metres("DS3_MOTION_BLUR_DIST_BIAS", env, &metres))
++        ds3_lod_write(image_size, 0x4adf3c8u, 1, ds3_float_bits(metres), 0, "object motion blur distance bias (DS3_MOTION_BLUR_DIST_BIAS)");
+     if (ds3_lod_write_count) {
+         pthread_t thread;
+         if (pthread_create(&thread, NULL, ds3_lod_watch, NULL) == 0) pthread_detach(thread);
+     }
+ }
++/* DS3 port (0190): the CTRL menu's detail choices while the game runs. DS3_CTRL_LIVE names a small file of
++ * NAME=value lines, the variables above (the app's files/bbport/ctrl-live.state, rewritten whole when the player
++ * applies a detail choice). A thread looks at the file once a second. What it holds when the thread starts is
++ * what the variables gave at load (the app writes both before the start), so only a later change is applied: a
++ * test's value in bionic-local.sh stays until someone applies a choice in the menu. A name the file no longer
++ * has puts the image's own value back. Only statics that held their expected value at load are written (the
++ * build check above), with single aligned 4-byte stores, as the game's debug menu would. */
++typedef struct {
++    const char *env;
++    int part; /* DS3_LOD_DIST_BIAS=a,b: 0 is a, 1 is b (one value: both) */
++    uint32_t at;
++    int is_float;
++    uint32_t expected; /* the image's own value */
++    long low, high;
++    const char *name;
++} Ds3CtrlStatic;
++static const Ds3CtrlStatic ds3_ctrl_statics[] = {
++    {"DS3_LOD_OVERRIDE", 0, 0x4a16424u, 0, 0xffffffffu, -1, 2, "LOD level override"},
++    {"DS3_LOD_BIAS", 0, 0x4adf3ccu, 0, 0, -2, 2, "LOD level bias"},
++    {"DS3_LOD_DIST_BIAS", 0, 0x4adf3b0u, 1, 0, -10000, 10000, "LOD switch distance bias Lv0<->Lv1"},
++    {"DS3_LOD_DIST_BIAS", 1, 0x4adf3b4u, 1, 0, -10000, 10000, "LOD switch distance bias Lv1<->Lv2"},
++    {"DS3_DRAW_DIST_BIAS", 0, 0x4adf3c0u, 1, 0, -10000, 10000, "draw distance bias"},
++    {"DS3_SHADOW_DIST_BIAS", 0, 0x4adf3c4u, 1, 0, -10000, 10000, "shadow draw distance bias"},
++    {"DS3_MOTION_BLUR_DIST_BIAS", 0, 0x4adf3c8u, 1, 0, -10000, 10000, "object motion blur distance bias"},
++};
++#define DS3_CTRL_STATICS ((int)(sizeof(ds3_ctrl_statics) / sizeof(ds3_ctrl_statics[0])))
++static int ds3_ctrl_ok[DS3_CTRL_STATICS];
++static char ds3_ctrl_path[512];
++/* The file's identity (inode, size, time): a change of any is a new content. */
++static int ds3_ctrl_stamp(uint64_t out[4]) {
++    struct stat st;
++    if (stat(ds3_ctrl_path, &st) != 0) {
++        memset(out, 0, 4 * sizeof(uint64_t));
++        return 0;
++    }
++    out[0] = (uint64_t)st.st_ino;
++    out[1] = (uint64_t)st.st_size;
++    out[2] = (uint64_t)st.st_mtim.tv_sec;
++    out[3] = (uint64_t)st.st_mtim.tv_nsec;
++    return 1;
++}
++/* The value for one static in the file's text: its bits, or the image's own value when the name is missing.
++ * Returns 0 for a value that is not valid (the static is then left as it is). */
++static int ds3_ctrl_value(const Ds3CtrlStatic *s, const char *text, uint32_t *bits) {
++    *bits = s->expected;
++    const size_t length = strlen(s->env);
++    for (const char *line = text; line && *line; line = strchr(line, '\n') ? strchr(line, '\n') + 1 : NULL) {
++        if (strncmp(line, s->env, length) || line[length] != '=') continue;
++        const char *value = line + length + 1;
++        char *end;
++        if (!s->is_float) {
++            const long number = strtol(value, &end, 10);
++            if (end == value || (*end && *end != '\n' && *end != '\r') || number < s->low || number > s->high) return 0;
++            *bits = (uint32_t)(int32_t)number;
++            return 1;
++        }
++        float metres = strtof(value, &end);
++        if (end == value) return 0;
++        if (*end == ',') {
++            const char *second = end + 1;
++            const float other = strtof(second, &end);
++            if (end == second) return 0;
++            if (s->part == 1) metres = other;
++        }
++        if ((*end && *end != '\n' && *end != '\r') || !(metres >= (float)s->low && metres <= (float)s->high)) return 0;
++        *bits = ds3_float_bits(metres);
++        return 1;
++    }
++    return 1;
++}
++static void ds3_ctrl_apply(const char *text) {
++    pthread_mutex_lock(&ds3_lod_lock);
++    for (int i = 0; i < DS3_CTRL_STATICS; ++i) {
++        const Ds3CtrlStatic *s = &ds3_ctrl_statics[i];
++        uint32_t bits, now;
++        if (!ds3_ctrl_ok[i]) continue;
++        if (!ds3_ctrl_value(s, text, &bits)) {
++            printf("CTRL: %s: the value in %s is not valid: left as it is\n", s->env, ds3_ctrl_path);
++            continue;
++        }
++        memcpy(&now, image + s->at, 4);
++        if (now == bits) continue;
++        __atomic_store_n((uint32_t *)(void *)(image + s->at), bits, __ATOMIC_RELAXED);
++        for (int k = 0; k < ds3_lod_write_count; ++k)
++            if (ds3_lod_writes[k].at == s->at) ds3_lod_writes[k].bits = bits; /* not "the game changed" */
++        Ds3LodWrite shown = {s->at, s->is_float, bits, s->name};
++        char text_now[32], was[32];
++        ds3_lod_print(&shown, bits, text_now, sizeof(text_now));
++        ds3_lod_print(&shown, now, was, sizeof(was));
++        printf("CTRL: %s = %s (while the game runs; was %s; +%#x)\n", s->name, text_now, was, s->at);
++    }
++    pthread_mutex_unlock(&ds3_lod_lock);
++    fflush(stdout);
++}
++static void *ds3_ctrl_watch(void *arg) {
++    (void)arg;
++    uint64_t seen[4];
++    ds3_ctrl_stamp(seen); /* the content of the start: applied at load already */
++    for (;;) {
++        struct timespec pause = {1, 0};
++        nanosleep(&pause, NULL);
++        uint64_t now[4];
++        const int exists = ds3_ctrl_stamp(now);
++        if (!memcmp(now, seen, sizeof(now))) continue;
++        memcpy(seen, now, sizeof(seen));
++        if (!exists) continue; /* removed (between the app's write and rename): the next content counts */
++        char text[4096];
++        const int fd = open(ds3_ctrl_path, O_RDONLY | O_CLOEXEC);
++        if (fd < 0) continue;
++        const ssize_t got = read(fd, text, sizeof(text) - 1);
++        close(fd);
++        if (got < 0) continue;
++        text[got] = 0;
++        ds3_ctrl_apply(text);
++    }
++    return NULL;
++}
++static void ds3_ctrl_live(uint64_t image_size) {
++    const char *path = getenv("DS3_CTRL_LIVE");
++    if (!path || !*path) return;
++    if (strlen(path) >= sizeof(ds3_ctrl_path)) {
++        puts("CTRL: DS3_CTRL_LIVE is too long: detail changes apply at the next start");
++        return;
++    }
++    strcpy(ds3_ctrl_path, path);
++    int usable = 0;
++    for (int i = 0; i < DS3_CTRL_STATICS; ++i) {
++        const Ds3CtrlStatic *s = &ds3_ctrl_statics[i];
++        if (image_size < (uint64_t)s->at + 4) continue;
++        uint32_t now;
++        memcpy(&now, image + s->at, 4);
++        int ok = now == s->expected;
++        for (int k = 0; k < ds3_lod_write_count; ++k) ok |= ds3_lod_writes[k].at == s->at; /* checked at its write */
++        ds3_ctrl_ok[i] = ok;
++        usable += ok;
++        if (!ok) printf("CTRL: %s at +%#x is not the expected value (another build of the game?): not changed while the game runs\n", s->name, s->at);
++    }
++    pthread_t thread;
++    if (usable && pthread_create(&thread, NULL, ds3_ctrl_watch, NULL) == 0) {
++        pthread_detach(thread);
++        printf("CTRL: detail choices apply while the game runs (%s; %d statics)\n", ds3_ctrl_path, usable);
++    }
++}
+ #endif
+ /* DS3 port: frame-rate unlock (DS3_FPS_UNLOCK=1; docs/design/ds3_frame_rate_unlock.md in the DS3 repo).
+  * The game's own frame pacer (SprjFlipper, image +0x17fe730) defaults Game.FlipMode and Game.IsVFRMode from
+@@ -1344,6 +1500,7 @@ int main(int argc, char **argv) {
+ #ifndef _WIN32
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_lod_level(size); /* DS3 port: DS3_LOD_LEVEL */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_lod_settings(size); /* DS3 port: DS3_LOD_OVERRIDE and the biases */
++    if (runtime_game() == RUNTIME_GAME_DS3) ds3_ctrl_live(size); /* DS3 port (0190): the CTRL menu's detail choices, live */
+ #endif
+     if (!cpu_only) {
+         bbgpu_patch_image(image, size); /* Bloodborne's hooks and patches only (bbgpu.cpp) */
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 96efd4b..5cb53ba 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -459,6 +459,15 @@ if [ "${BB_ONLINE:-0}" != 1 ]; then
+     # shellcheck disable=SC2086
+     unset $online_vars
+ fi
++# DS3 port (0190): the CTRL menu's choices for Dark Souls III. The app writes ctrl-settings.sh before each start
++# from bbport.ini's ctrl_* keys: exports of DS3_FPS_UNLOCK, DS3_LOD_* and DS3_MOTION_BLUR_DIST_BIAS (nothing for a
++# choice left at its default), DS3_CTRL_LIVE (the file its detail choices reach the running game by, src/probe.c)
++# and DS3_CTRL_SET (what it set, for the defaults' line below). Sourced before bionic-local.sh, so a test's value
++# there wins; the DS3 defaults below fill only what neither set.
++unset DS3_CTRL_SET DS3_CTRL_LIVE
++if [ "$game_kind" = ds3 ] && [ -f "$base/ctrl-settings.sh" ]; then
++    . "$base/ctrl-settings.sh"
++fi
+ # Local overrides for this device (experiments, tuning): sourced last, not part of the runtime.
+ [ -f "$base/bionic-local.sh" ] && . "$base/bionic-local.sh"
+ # FPS limit (fps_limit: 30, 40, 45, 60 or 0 for none) and the game's frame rate. Hooks in the game's code
+@@ -679,7 +688,10 @@ if [ "$game_kind" = ds3 ]; then
+         esac
+     fi
+     if [ -n "${DS3_FPS_UNLOCK:-}" ]; then
+-        ds3_defaults="$ds3_defaults DS3_FPS_UNLOCK=$DS3_FPS_UNLOCK (set by hand);"
++        case " ${DS3_CTRL_SET:-} " in
++            *" DS3_FPS_UNLOCK=$DS3_FPS_UNLOCK "*) ds3_defaults="$ds3_defaults DS3_FPS_UNLOCK=$DS3_FPS_UNLOCK (CTRL menu);" ;;
++            *) ds3_defaults="$ds3_defaults DS3_FPS_UNLOCK=$DS3_FPS_UNLOCK (set by hand);" ;;
++        esac
+     elif [ "$ds3_family" = 7 ]; then
+         export DS3_FPS_UNLOCK=1
+         ds3_defaults="$ds3_defaults DS3_FPS_UNLOCK=1 (Adreno 7xx: $ds3_how);"

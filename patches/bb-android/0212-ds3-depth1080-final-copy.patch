@@ -1,0 +1,1046 @@
+diff --git a/gpu/shadps4/video_core/amdgpu/liverpool.cpp b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+index cf94e2b..a96c82c 100644
+--- a/gpu/shadps4/video_core/amdgpu/liverpool.cpp
++++ b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+@@ -40,6 +40,7 @@
+ #include "bbport_res_trace.h"
+ #include "video_core/amdgpu/pm4_cmds.h"
+ #include "video_core/amdgpu/pm4_selftest.h"
++#include "video_core/renderer_vulkan/vk_ds3_depth1080.h"
+ #include "cp_decoder.h"
+ #include "video_core/renderdoc.h"
+ #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+@@ -2088,6 +2089,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+                 } else if (event->event_index.Value() == EventIndex::ZpassDone) {
+                     if (event->event_type.Value() == EventType::PixelPipeStatDump ||
+                         event->event_type.Value() == EventType::ZpassDone) {
++                        // DS3 port (0212, DS3_DEPTH1080_LOG): the game's occlusion queries, counted
++                        // whether translated or not.
++                        Vulkan::Ds3Depth1080::zpass_decoded.fetch_add(1, std::memory_order_relaxed);
+                         // bbport: the samples that passed, counted by Vulkan occlusion queries
+                         // and written by the GPU in stream order (vk_occlusion.h).
+                         if (rasterizer && Vulkan::Rasterizer::OcclusionTranslated()) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_depth1080.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_depth1080.h
+new file mode 100644
+index 0000000..6a5ae0f
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_depth1080.h
+@@ -0,0 +1,585 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0212): the 1080p depth-only pass in a frame whose scene runs at a smaller view size (DS3_SCENE_RES), and
++// the final 1080p pass (the DS3 repo's PLAN.md section 12, item 8.3). Measurement and test switches; nothing changes unless
++// one is set, and no setting of the app sets them (bionic-local.sh or the environment).
++//
++// The pass: 40-45 draws of vs 97da3cbc, which is GXSimple_Transform_V of the game's shader/gxshader.shaderbnd (one
++// world-view-projection matrix, cbuffer "cbwvpmatrix"; a position and a colour in, both out), with no pixel shader
++// and no colour target, 14 indices a draw (a box as a triangle strip), into a 1920x1080 D32S8 target right after the
++// deferred lighting, before the forward draws. Box-shaped, depth-only and coverage-only: the shape of the game's
++// occlusion queries' test geometry. The port does not translate those queries by default (BB_OCCLUSION_QUERIES
++// off): their counters are a fixed sequence written when the PM4 is decoded, so the boxes then matter only through
++// what they write into their target.
++//
++//   DS3_DEPTH1080=keep|exact|skip|view: what the renderer does with the pass's draws (vs 97da3cbc, no pixel shader,
++//     no colour target, a depth target):
++//     keep (the default): as the game draws them;
++//     exact: a draw is left out only when it can change nothing: no depth write, no stencil write (stencil off, or
++//       a write mask of 0, or every op KEEP), no shader writing memory, and the game's occlusion queries not
++//       translated. Exact by construction; the log says how many it kept and why;
++//     skip: every one left out (a test: not exact when they write depth or stencil that something reads);
++//     view: each drawn into the target's top-left rectangle of the view's size (viewport and scissor scaled by the
++//       view over the display: DS3_SCENE_RES), the pixel work of a view-size pass (a test: never exact when
++//       something reads that depth at 1080p; the queries' sample counts scale with it).
++//     A draw left out begins no render pass unless the pass clears a target (then the clear is kept), as with
++//     DS3_SKIP_PASS. Indirect draws are logged, never changed.
++//   DS3_DEPTH1080_LOG=1 (on too with any DS3_DEPTH1080 value, keep included): "Depth1080:" lines every
++//     DS3_DEPTH1080_EVERY frames (600): the pass (draws, indices, target, depth and stencil state, clears,
++//     DB_COUNT_CONTROL, the ZPASS_DONE events decoded per frame), every use of its target from the pass to the next
++//     one (draws with it as their depth target, by shader pair, with what of it they test, write or clear; shaders
++//     sampling it; image downloads, copies and clears), the first use after each pass, a verdict, and the mode's
++//     count of draws left out or scaled.
++//   DS3_FINAL_COPY_LOG=1: the final pass (ps e87c9e42, the game's display pass: it loads the back buffer per pixel,
++//     puts each channel through its own layer of a 3-layer 1D look-up table of 1025 texels, rebuilt every frame by
++//     cs 2d9532b7, and writes the sRGB display buffer): a "FinalCopy:" line per window with its source, table and
++//     target images; and the presenter's post process (the display buffer into the presentation frame) gets a GPU
++//     profile label of its own: without it, its time is charged to e87c9e42's label, the last one before it.
++//
++// Included by vk_rasterizer.cpp (the pass, its target's uses, the final pass), vk_runtime.cpp (downloads, copies and
++// clears of the target), vk_presenter.cpp (the presenter's label) and liverpool.cpp (ZPASS_DONE events). Never
++// names a person.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "bbport_toggles.h"
++#include "common/types.h"
++
++namespace Vulkan::Ds3Depth1080 {
++
++enum class Mode : u8 { Keep, Exact, Skip, View };
++
++inline constexpr u64 PassVs = 0x97da3cbcull;  ///< GXSimple_Transform_V (shader/gxshader.shaderbnd)
++inline constexpr u64 FinalPs = 0xe87c9e42ull; ///< the display pass: the back buffer through a 3-layer LUT
++inline constexpr u32 DisplayWidth = 1920, DisplayHeight = 1080;
++
++struct Config {
++    Mode mode = Mode::Keep;
++    bool log = false;
++    bool final_log = false;
++    u32 every = 600;
++    u32 view_w = 0, view_h = 0; ///< DS3_SCENE_RES (0: the game's 1920x1080)
++    [[nodiscard]] bool Any() const noexcept {
++        return log || final_log || mode != Mode::Keep;
++    }
++};
++
++inline const char* ModeName(Mode mode) {
++    switch (mode) {
++    case Mode::Exact:
++        return "exact";
++    case Mode::Skip:
++        return "skip";
++    case Mode::View:
++        return "view";
++    default:
++        return "keep";
++    }
++}
++
++/// The switches, read once.
++inline const Config& Get() {
++    static const Config config = [] {
++        Config c;
++        const char* mode = std::getenv("DS3_DEPTH1080");
++        const bool mode_set = mode && mode[0];
++        if (mode_set) {
++            if (!std::strcmp(mode, "exact")) {
++                c.mode = Mode::Exact;
++            } else if (!std::strcmp(mode, "skip")) {
++                c.mode = Mode::Skip;
++            } else if (!std::strcmp(mode, "view")) {
++                c.mode = Mode::View;
++            } else if (std::strcmp(mode, "keep") != 0) {
++                std::printf("Depth1080: DS3_DEPTH1080=%s is not keep, exact, skip or view: keep\n", mode);
++            }
++        }
++        const char* log = std::getenv("DS3_DEPTH1080_LOG");
++        c.log = mode_set || (log && log[0] == '1');
++        if (const char* every = std::getenv("DS3_DEPTH1080_EVERY"); every && every[0]) {
++            c.every = std::max<u32>(60, u32(std::strtoul(every, nullptr, 10)));
++        }
++        const char* final_log = std::getenv("DS3_FINAL_COPY_LOG");
++        c.final_log = final_log && final_log[0] == '1';
++        u32 w = 0, h = 0;
++        if (const char* scene = std::getenv("DS3_SCENE_RES");
++            scene && std::sscanf(scene, "%ux%u", &w, &h) == 2 && w >= 16 && h >= 16 && w <= DisplayWidth &&
++            h <= DisplayHeight && (w != DisplayWidth || h != DisplayHeight)) {
++            c.view_w = w;
++            c.view_h = h;
++        }
++        if (c.mode == Mode::View && !c.view_w) {
++            std::printf("Depth1080: DS3_DEPTH1080=view needs a scene smaller than the display (DS3_SCENE_RES): "
++                        "keep\n");
++            c.mode = Mode::Keep;
++        }
++        if (c.Any()) {
++            std::printf("Depth1080: mode %s (DS3_DEPTH1080), log %s every %u frames (DS3_DEPTH1080_LOG), view %ux%u "
++                        "(DS3_SCENE_RES), final pass log %s (DS3_FINAL_COPY_LOG)\n",
++                        ModeName(c.mode), c.log ? "on" : "off", c.every, c.view_w ? c.view_w : DisplayWidth,
++                        c.view_h ? c.view_h : DisplayHeight, c.final_log ? "on" : "off");
++        }
++        return c;
++    }();
++    return config;
++}
++
++/// ZPASS_DONE events (the game's occlusion queries) decoded, translated or not (liverpool.cpp).
++inline std::atomic<u64> zpass_decoded{0};
++
++/// What a draw does with its depth target, from its registers and render state.
++struct DepthUse {
++    bool depth_test = false;    ///< the depth test on with a function other than ALWAYS, or the depth bounds test
++    bool depth_write = false;   ///< depth writes on (and not a clear)
++    bool stencil_test = false;  ///< stencil on with a function other than ALWAYS (front or back)
++    bool stencil_write = false; ///< stencil on with a write mask and an op other than KEEP
++    bool depth_clear = false;   ///< the render state clears depth (a clear draw)
++    bool stencil_clear = false; ///< the render state clears stencil
++};
++
++inline std::string DescribeUse(const DepthUse& u) {
++    std::string s;
++    const auto add = [&s](bool on, const char* what) {
++        if (on) {
++            s += s.empty() ? "" : ", ";
++            s += what;
++        }
++    };
++    add(u.depth_clear, "clears depth");
++    add(u.stencil_clear, "clears stencil");
++    add(u.depth_test, "tests depth");
++    add(u.depth_write, "writes depth");
++    add(u.stencil_test, "tests stencil");
++    add(u.stencil_write, "writes stencil");
++    return s.empty() ? std::string{"neither tests nor writes it"} : s;
++}
++
++inline const char* FuncName(u32 func) {
++    static constexpr std::array<const char*, 8> names{"NEVER",   "LESS",     "EQUAL",  "LEQUAL",
++                                                      "GREATER", "NOTEQUAL", "GEQUAL", "ALWAYS"};
++    return names[func & 7];
++}
++
++/// One pass draw, as the rasterizer sees it.
++struct PassDraw {
++    VAddr z_address = 0;
++    u64 z_size = 0;
++    VAddr s_address = 0;
++    u64 s_size = 0;
++    u32 indices = 0;
++    u32 instances = 0;
++    DepthUse use{};
++    u32 depth_func = 7;
++    bool depth_enable = false;
++    u32 count_control = 0; ///< DB_COUNT_CONTROL (context register 0x001)
++    bool writes_memory = false;
++    bool queries_translated = false;
++    bool indirect = false;
++    u8 action = 0; ///< Action
++};
++
++enum Action : u8 {
++    Drawn = 0,
++    LeftOut = 1,
++    Scaled = 2,
++    ExactKept = 3, ///< DS3_DEPTH1080=exact kept it: it writes something
++};
++
++class Tracker {
++public:
++    static Tracker& Get() {
++        static Tracker tracker;
++        return tracker;
++    }
++
++    /// Whether the log is on and the pass's target is known (the uses are noted).
++    [[nodiscard]] bool Watching() const noexcept {
++        return z_begin.load(std::memory_order_relaxed) != 0;
++    }
++
++    /// Whether [begin, end) overlaps the target's depth or stencil memory.
++    [[nodiscard]] bool Overlaps(VAddr begin, VAddr end) const noexcept {
++        const VAddr zb = z_begin.load(std::memory_order_relaxed);
++        if (!zb || begin >= end) {
++            return false;
++        }
++        const VAddr ze = z_end.load(std::memory_order_relaxed);
++        const VAddr sb = s_begin.load(std::memory_order_relaxed);
++        const VAddr se = s_end.load(std::memory_order_relaxed);
++        return (begin < ze && end > zb) || (sb && begin < se && end > sb);
++    }
++
++    [[nodiscard]] bool InStencil(VAddr address) const noexcept {
++        const VAddr sb = s_begin.load(std::memory_order_relaxed);
++        return sb && address >= sb && address < s_end.load(std::memory_order_relaxed);
++    }
++
++    /// A pass draw; `describe` names the target (called when it changes).
++    template <typename Describe>
++    void Pass(const PassDraw& d, Describe&& describe) {
++        if (!Ds3Depth1080::Get().log) {
++            return;
++        }
++        std::scoped_lock lock{mutex};
++        const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
++        if (d.z_address != z_begin.load(std::memory_order_relaxed)) {
++            ++target_changes;
++            target = describe();
++            z_end.store(d.z_address + std::max<u64>(d.z_size, 1), std::memory_order_relaxed);
++            s_begin.store(d.s_address, std::memory_order_relaxed);
++            s_end.store(d.s_address + (d.s_address ? std::max<u64>(d.s_size, 1) : 0), std::memory_order_relaxed);
++            z_begin.store(d.z_address, std::memory_order_relaxed);
++        }
++        if (!in_pass) { // a new run of pass draws: one pass
++            EndInstance();
++            ++passes;
++            after = true;
++            depth_live = stencil_live = true;
++            first_pending = true;
++            instance_read = false;
++            instance_frame = frame;
++            in_pass = true;
++        }
++        ++draws;
++        indices += d.indices;
++        instances += d.instances;
++        indirect += d.indirect ? 1 : 0;
++        depth_tests += d.use.depth_test ? 1 : 0;
++        depth_writes += d.use.depth_write ? 1 : 0;
++        stencil_tests += d.use.stencil_test ? 1 : 0;
++        stencil_writes += d.use.stencil_write ? 1 : 0;
++        depth_clears += d.use.depth_clear ? 1 : 0;
++        stencil_clears += d.use.stencil_clear ? 1 : 0;
++        memory_writes += d.writes_memory ? 1 : 0;
++        queries_translated |= d.queries_translated;
++        if (d.depth_enable) {
++            ++funcs[d.depth_func & 7];
++        }
++        if (count_controls.size() < 8 || count_controls.contains(d.count_control)) {
++            ++count_controls[d.count_control];
++        }
++        switch (d.action) {
++        case LeftOut:
++            ++left_out;
++            break;
++        case Scaled:
++            ++scaled;
++            break;
++        case ExactKept:
++            ++exact_kept;
++            break;
++        default:
++            break;
++        }
++    }
++
++    /// A draw, not of the pass, whose depth target is the pass's target.
++    void TargetDraw(u64 vs, u64 ps, const DepthUse& use, u32 depth_func, bool indirect_draw) {
++        std::scoped_lock lock{mutex};
++        in_pass = false;
++        if (!after) {
++            return;
++        }
++        char name[96];
++        std::snprintf(name, sizeof(name), "%sdraw vs %08llx ps %08llx", indirect_draw ? "indirect " : "",
++                      static_cast<unsigned long long>(vs), static_cast<unsigned long long>(ps));
++        std::string what = DescribeUse(use);
++        if (use.depth_test) {
++            what += std::string{" ("} + FuncName(depth_func) + ")";
++        }
++        const bool reads_depth = use.depth_test && !use.depth_clear;
++        const bool reads_stencil = use.stencil_test && !use.stencil_clear;
++        Note(std::string{name} + ": " + what, reads_depth, reads_stencil, use.depth_clear, use.stencil_clear);
++    }
++
++    /// A shader stage binding an image at `address` (BindTextures).
++    void Sampled(u64 hash, const char* stage, VAddr address, bool written) {
++        if (!Overlaps(address, address + 1)) {
++            return;
++        }
++        const bool stencil = InStencil(address);
++        std::scoped_lock lock{mutex};
++        in_pass = false;
++        if (!after) {
++            return;
++        }
++        char name[96];
++        std::snprintf(name, sizeof(name), "%s %08llx %s its %s", stage, static_cast<unsigned long long>(hash),
++                      written ? "binds as a storage image" : "samples", stencil ? "stencil" : "depth");
++        Note(name, !stencil, stencil, false, false);
++    }
++
++    /// A transfer: `src` read (a download into the game's memory, a copy), `dst` written; `clear`: dst cleared.
++    void Transfer(const char* what, VAddr src, u64 src_size, VAddr dst, u64 dst_size, bool clear) {
++        const bool reads = src && Overlaps(src, src + std::max<u64>(src_size, 1));
++        const bool writes = dst && Overlaps(dst, dst + std::max<u64>(dst_size, 1));
++        if (!reads && !writes) {
++            return;
++        }
++        std::scoped_lock lock{mutex};
++        in_pass = false;
++        if (!after) {
++            return;
++        }
++        if (reads) {
++            Note(std::string{what} + " reads it", true, true, false, false);
++        }
++        if (writes) {
++            Note(std::string{what} + (clear ? " clears it" : " writes it"), false, false, clear, clear);
++        }
++    }
++
++    /// DS3_FINAL_COPY_LOG: the final pass's draw; `describe` (once a window) names its images and notes the
++    /// address of its source (the back buffer).
++    template <typename Describe>
++    void FinalPass(Describe&& describe) {
++        std::scoped_lock lock{mutex};
++        ++final_draws;
++        if (final_desc.empty()) {
++            VAddr source = 0;
++            final_desc = describe(source);
++            back_buffer.store(source, std::memory_order_relaxed);
++        }
++    }
++
++    /// DS3_FINAL_COPY_LOG: a draw into a colour target at `address`; the back buffer's description (once a window).
++    template <typename Describe>
++    void ColorTarget(VAddr address, Describe&& describe) {
++        const VAddr back = back_buffer.load(std::memory_order_relaxed);
++        if (!back || address != back) {
++            return;
++        }
++        std::scoped_lock lock{mutex};
++        if (back_desc.empty()) {
++            back_desc = describe();
++        }
++    }
++
++    /// Every draw: the window's lines once DS3_DEPTH1080_EVERY frames have passed.
++    void Tick() {
++        const Config& config = Ds3Depth1080::Get();
++        const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
++        if (started.load(std::memory_order_relaxed) &&
++            frame - window_start.load(std::memory_order_relaxed) < config.every) {
++            return;
++        }
++        std::scoped_lock lock{mutex};
++        if (!started.load(std::memory_order_relaxed)) {
++            window_start.store(frame, std::memory_order_relaxed);
++            zpass_start = zpass_decoded.load(std::memory_order_relaxed);
++            started.store(true, std::memory_order_relaxed);
++            return;
++        }
++        const u32 frames = frame - window_start.load(std::memory_order_relaxed);
++        if (frames < config.every) {
++            return;
++        }
++        Print(config, frames);
++        Reset(frame);
++    }
++
++private:
++    Tracker() = default;
++
++    /// One use of the target after a pass: counted by `key`; whether it reads what the pass left (its depth or
++    /// stencil not cleared since) and whether it clears it.
++    void Note(const std::string& key, bool reads_depth, bool reads_stencil, bool clears_depth, bool clears_stencil) {
++        const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
++        const bool next_frame = frame != instance_frame;
++        std::string state;
++        if (reads_depth || reads_stencil) {
++            const bool live = (reads_depth && depth_live) || (reads_stencil && stencil_live);
++            state = live ? " [reads what the pass left]" : " [after a clear]";
++        }
++        const std::string full = std::string{next_frame ? "next frame: " : "same frame: "} + key + state;
++        if (uses.size() < 64 || uses.contains(full)) {
++            ++uses[full];
++        } else {
++            ++uses_other;
++        }
++        if (first_pending) {
++            first_pending = false;
++            if (firsts.size() < 16 || firsts.contains(full)) {
++                ++firsts[full];
++            }
++        }
++        if (reads_depth && depth_live) {
++            ++depth_reads;
++            instance_read = true;
++        }
++        if (reads_stencil && stencil_live) {
++            ++stencil_reads;
++            instance_read = true;
++        }
++        if (clears_depth && depth_live) {
++            depth_live = false;
++            if (!instance_read) {
++                ++cleared_unread;
++            }
++        }
++        if (clears_stencil) {
++            stencil_live = false;
++        }
++    }
++
++    /// The pass before the one beginning now: what became of it.
++    void EndInstance() {
++        if (!after) {
++            return;
++        }
++        if (first_pending) {
++            ++firsts["nothing until the next pass"];
++        }
++        if (!instance_read) {
++            ++unread;
++        }
++    }
++
++    void Print(const Config& config, u32 frames) {
++        const double n = double(std::max<u32>(frames, 1));
++        const u64 zpass = zpass_decoded.load(std::memory_order_relaxed) - zpass_start;
++        if (config.log) {
++            if (!draws) {
++                std::printf("Depth1080: %u frames: no draw of the pass (vs %08llx, no pixel shader, no colour "
++                            "target); %.1f ZPASS_DONE events a frame\n",
++                            frames, static_cast<unsigned long long>(PassVs), double(zpass) / n);
++            } else {
++                std::printf("Depth1080: %u frames: the 1080p depth-only pass (vs %08llx, GXSimple_Transform_V; no "
++                            "pixel shader, no colour target) %.2f times a frame, %.1f draws a frame (%.1f indices, "
++                            "%.2f instances a draw), %.1f indirect; target %s%s\n",
++                            frames, static_cast<unsigned long long>(PassVs), double(passes) / n, double(draws) / n,
++                            double(indices) / double(draws), double(instances) / double(draws),
++                            double(indirect) / n, target.c_str(),
++                            target_changes > 1 ? " (it changed in the window)" : "");
++                std::string funcs_text;
++                for (u32 f = 0; f < funcs.size(); ++f) {
++                    if (funcs[f]) {
++                        char part[48];
++                        std::snprintf(part, sizeof(part), "%s%s %.1f", funcs_text.empty() ? "" : ", ", FuncName(f),
++                                      double(funcs[f]) / n);
++                        funcs_text += part;
++                    }
++                }
++                std::string counts_text;
++                for (const auto& [value, count] : count_controls) {
++                    char part[64];
++                    std::snprintf(part, sizeof(part), "%s%#x (%s) in %.1f", counts_text.empty() ? "" : ", ", value,
++                                  (value & 1) ? "counting off" : "counting on", double(count) / n);
++                    counts_text += part;
++                }
++                std::printf("Depth1080:   per frame: depth test %.1f draws (%s), depth write %.1f, stencil test %.1f, "
++                            "stencil write %.1f, clears depth %.2f stencil %.2f, shaders writing memory %.1f; "
++                            "DB_COUNT_CONTROL %s; ZPASS_DONE events decoded %.1f a frame (the game's occlusion "
++                            "queries %s)\n",
++                            double(depth_tests) / n, funcs_text.empty() ? "-" : funcs_text.c_str(),
++                            double(depth_writes) / n, double(stencil_tests) / n, double(stencil_writes) / n,
++                            double(depth_clears) / n, double(stencil_clears) / n, double(memory_writes) / n,
++                            counts_text.c_str(), double(zpass) / n,
++                            queries_translated ? "translated: BB_OCCLUSION_QUERIES=1"
++                                               : "not translated: fixed counters written at decode");
++                std::vector<std::pair<u64, std::string>> sorted;
++                for (const auto& [key, count] : uses) {
++                    sorted.emplace_back(count, key);
++                }
++                std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
++                std::printf("Depth1080:   uses of its target from each pass to the next, per frame (%zu kinds%s):%s\n",
++                            sorted.size(), uses_other ? ", more not kept" : "", sorted.empty() ? " none" : "");
++                for (size_t i = 0; i < sorted.size() && i < 24; ++i) {
++                    std::printf("Depth1080:     %7.2f %s\n", double(sorted[i].first) / n, sorted[i].second.c_str());
++                }
++                std::string first_text;
++                for (const auto& [key, count] : firsts) {
++                    first_text += (first_text.empty() ? "" : "; ") + key + " x" + std::to_string(count);
++                }
++                std::printf("Depth1080:   first use after a pass: %s\n", first_text.empty() ? "-" : first_text.c_str());
++                const bool writes = depth_writes || stencil_writes || memory_writes;
++                const char* verdict =
++                    !writes && !queries_translated
++                        ? "its draws write nothing and the queries are not translated: they change nothing (waste); "
++                          "DS3_DEPTH1080=exact leaves them out exactly"
++                    : !writes
++                        ? "its draws write nothing; their only product is the translated queries' sample counts"
++                    : (depth_reads || stencil_reads)
++                        ? "what it writes is read (the uses marked [reads what the pass left])"
++                        : "what it writes is never read before a clear or the next pass (waste)";
++                std::printf("Depth1080:   reads of what a pass left: depth %.2f, stencil %.2f a frame; passes never "
++                            "read %.2f a frame, cleared unread %.2f; %s\n",
++                            double(depth_reads) / n, double(stencil_reads) / n, double(unread) / n,
++                            double(cleared_unread) / n, verdict);
++                std::printf("Depth1080:   DS3_DEPTH1080=%s: %.1f draws a frame left out, %.1f scaled to the view "
++                            "(%ux%u), %.1f kept by exact (they write depth or stencil, a shader writes memory, or the "
++                            "queries are translated), of %.1f\n",
++                            ModeName(config.mode), double(left_out) / n, double(scaled) / n, config.view_w,
++                            config.view_h, double(exact_kept) / n, double(draws) / n);
++            }
++        }
++        if (config.final_log) {
++            std::printf("FinalCopy: %u frames, %.2f a frame: %s; its source as a colour target: %s\n", frames,
++                        double(final_draws) / n, final_desc.empty() ? "not seen" : final_desc.c_str(),
++                        back_desc.empty() ? "not seen" : back_desc.c_str());
++        }
++    }
++
++    void Reset(u32 frame) {
++        window_start.store(frame, std::memory_order_relaxed);
++        zpass_start = zpass_decoded.load(std::memory_order_relaxed);
++        passes = draws = indices = instances = indirect = 0;
++        depth_tests = depth_writes = stencil_tests = stencil_writes = depth_clears = stencil_clears = 0;
++        memory_writes = 0;
++        funcs = {};
++        count_controls.clear();
++        left_out = scaled = exact_kept = 0;
++        uses.clear();
++        uses_other = 0;
++        firsts.clear();
++        depth_reads = stencil_reads = unread = cleared_unread = 0;
++        target_changes = target.empty() ? 0 : 1;
++        final_draws = 0;
++        final_desc.clear();
++        back_desc.clear();
++    }
++
++    std::mutex mutex;
++    std::atomic<VAddr> z_begin{0}, z_end{0}, s_begin{0}, s_end{0};
++    std::atomic<VAddr> back_buffer{0};
++    std::string target;
++    u32 target_changes = 0;
++    std::atomic<bool> started{false};
++    std::atomic<u32> window_start{0};
++    u64 zpass_start = 0;
++    // The pass in the window.
++    u64 passes = 0, draws = 0, indices = 0, instances = 0, indirect = 0;
++    u64 depth_tests = 0, depth_writes = 0, stencil_tests = 0, stencil_writes = 0;
++    u64 depth_clears = 0, stencil_clears = 0, memory_writes = 0;
++    bool queries_translated = false;
++    std::array<u64, 8> funcs{};
++    std::map<u32, u64> count_controls;
++    u64 left_out = 0, scaled = 0, exact_kept = 0;
++    // From a pass to the next.
++    bool in_pass = false;
++    bool after = false;
++    bool depth_live = false, stencil_live = false;
++    bool first_pending = false;
++    bool instance_read = false;
++    u32 instance_frame = 0;
++    std::map<std::string, u64> uses;
++    u64 uses_other = 0;
++    std::map<std::string, u64> firsts;
++    u64 depth_reads = 0, stencil_reads = 0, unread = 0, cleared_unread = 0;
++    // DS3_FINAL_COPY_LOG.
++    u64 final_draws = 0;
++    std::string final_desc;
++    std::string back_desc;
++};
++
++} // namespace Vulkan::Ds3Depth1080
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+index a428284..d6e52f2 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+@@ -20,6 +20,8 @@
+ #include "video_core/renderer_vulkan/vk_presenter.h"
+ #include "core/libraries/avplayer/avplayer.h"
+ #include "video_core/renderer_vulkan/vk_rasterizer.h"
++#include "video_core/renderer_vulkan/vk_gpu_profiler.h"
++#include "video_core/renderer_vulkan/vk_ds3_depth1080.h"
+ #include "video_core/texture_cache/image.h"
+ 
+ #include <algorithm>
+@@ -438,6 +440,20 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
+         const bool crumbs = Breadcrumbs::Enabled();
+         const u32 fsr_crumb = crumbs ? Breadcrumbs::Note(stream, {.name = "presenter FSR"}) : 0;
+         const u32 pp_crumb = crumbs ? Breadcrumbs::Note(stream, {.name = "presenter post process"}) : 0;
++        // DS3 port (0212, DS3_FINAL_COPY_LOG=1, measurement only; vk_ds3_depth1080.h): the presenter's passes
++        // (FSR when it upscales, the post process into the presentation frame) under a GPU profile label of their
++        // own; without one their time goes to the last label before them, the game's display pass (DS3: ps
++        // e87c9e42).
++        if (Ds3Depth1080::Get().final_log) {
++            if (auto* profiler = GpuProfiler::Get(); profiler && profiler->Records(&draw_scheduler)) {
++                profiler->Mark(0x9E5E47E2ull, [&] {
++                    return std::string{"presenter post process "} + vk::to_string(view_info.format) + " " +
++                           std::to_string(image_size.width) + "x" + std::to_string(image_size.height) +
++                           " to the presentation frame " + std::to_string(frame->width) + "x" +
++                           std::to_string(frame->height);
++                });
++            }
++        }
+         draw_scheduler.Record([this, frame, image_view, image_size, frame_subresources, stream,
+                                fsr_crumb, pp_crumb, fsr = fsr_settings,
+                                pp = pp_settings](vk::CommandBuffer cmdbuf) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 540578c..2a1aeb3 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -48,6 +48,7 @@
+ #include "video_core/renderer_vulkan/vk_ds3_upscale.h"
+ #include "video_core/renderer_vulkan/vk_ds3_temporal.h"
+ #include "video_core/renderer_vulkan/vk_ds3_geometry_stats.h"
++#include "video_core/renderer_vulkan/vk_ds3_depth1080.h"
+ #include "bbport_settings.h"
+ #include "bbport_overlay.h" // 0202: the FPS counter's upscaler label (Ds3UpscaleFollow)
+ #include <sys/stat.h>
+@@ -3067,8 +3068,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     // name is not recorded either; it begins no render pass unless the pass clears a target.
+     const bool measure_skip =
+         !empty_draw && MeasureSkipDraw(pipeline, state, texture_cache, cb_descs, db_desc);
+-    bool no_effect = empty_draw || measure_skip; // DS3_FRUSTUM_SKIP below may set both
+-    bool no_pass = (empty_draw && SkipEmptyPasses()) || (measure_skip && !StateClears(state));
++    // DS3 port (0212, DS3_DEPTH1080; vk_ds3_depth1080.h): the 1080p depth-only pass's draw left out (as a
++    // measurement skip: its pass begins only when that clears a target) or scaled to the view's rectangle.
++    const u8 depth1080 = Ds3Depth1080Draw(pipeline, state, false);
++    const bool depth1080_skip = !empty_draw && !measure_skip && depth1080 == Ds3Depth1080::LeftOut;
++    ds3_depth1080_view = !empty_draw && !measure_skip && depth1080 == Ds3Depth1080::Scaled;
++    bool no_effect = empty_draw || measure_skip || depth1080_skip; // DS3_FRUSTUM_SKIP below may set both
++    bool no_pass = (empty_draw && SkipEmptyPasses()) ||
++                   ((measure_skip || depth1080_skip) && !StateClears(state));
+ 
+     if (!inputs_resolved) {
+         ResolveVertexBuffers(pipeline, draw_prepared);
+@@ -3282,7 +3289,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     }
+     UpdateDynamicState(pipeline, is_indexed);
+     if (no_pass) {
+-        if (!measure_skip && !cull.skip) {
++        if (!measure_skip && !cull.skip && !depth1080_skip) {
+             ++pass_counts.empty_skipped;
+             pass_counts.empty_kept_open += scheduler.IsRendering() ? 1 : 0;
+         }
+@@ -3347,10 +3354,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+             occ.End(cmdbuf);
+         });
+     }
++    ds3_depth1080_view = false; // 0212: its viewport and scissor are set (UpdateDynamicState above)
+     if (!empty_draw) {
+         // DS3 port: BB_GPU_PROFILE_ALL (a DS3_FRUSTUM_SKIP draw as a skipped one).
+-        ProfileDraw(pipeline, measure_skip || cull.skip);
+-        if (!measure_skip && !cull.skip) {
++        ProfileDraw(pipeline, measure_skip || cull.skip || depth1080_skip);
++        if (!measure_skip && !cull.skip && !depth1080_skip) {
+             u8 geo_flags = is_indexed ? GpuProfiler::GeoIndexed : 0;
+             if (LiverpoolToVK::IsPrimitiveCulled(regs.primitive_type)) {
+                 geo_flags |= regs.polygon_control.cull_front ? GpuProfiler::GeoCullFront : 0;
+@@ -3554,6 +3562,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
+     const bool empty_draw = DrawHasNoEffect(pipeline, state);
+     const bool measure_skip =
+         !empty_draw && MeasureSkipDraw(pipeline, state, texture_cache, cb_descs, db_desc);
++    // DS3 port (0212, DS3_DEPTH1080_LOG; vk_ds3_depth1080.h): noted only (an indirect draw is never changed).
++    ds3_depth1080_view = false;
++    (void)Ds3Depth1080Draw(pipeline, state, true);
+     const bool no_effect = empty_draw || measure_skip;
+     const bool no_pass =
+         (empty_draw && SkipEmptyPasses()) || (measure_skip && !StateClears(state));
+@@ -6119,6 +6130,17 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
+                               Shader::Backend::Bindings& binding, u32& write_index,
+                               bool& barrier, bool on_helper) {
+     BB_SECTION(BindTextures);
++    // DS3 port (0212, DS3_DEPTH1080_LOG; vk_ds3_depth1080.h): a shader binding the 1080p depth-only pass's target.
++    if (auto& depth1080 = Ds3Depth1080::Tracker::Get(); depth1080.Watching()) {
++        const char* stage_name = stage.sw_stage == Shader::SwStage::Compute    ? "cs"
++                                 : stage.sw_stage == Shader::SwStage::Fragment ? "ps"
++                                                                               : "vs";
++        for (u32 i = 0; i < stage.images.size(); ++i) {
++            const auto sharp = prepared ? prepared->image_sharps[i] : stage.images[i].GetSharp(stage);
++            depth1080.Sampled(stage.pgm_hash, stage_name, sharp.Address(),
++                              stage.images[i].is_written || stage.images[i].is_atomic);
++        }
++    }
+     const u32 first_image_idx = image_infos.size();
+     TextureSet* set_slot = nullptr;
+     if (!on_helper && BindTexturesFromSet(stage, prepared, first_image_idx, barrier, set_slot)) {
+@@ -8008,6 +8030,156 @@ void Rasterizer::Ds3NoteDraw(const GraphicsPipeline* pipeline, const RenderState
+                 textures.empty() ? " -" : textures.c_str(), what[0] ? ": " : "", what);
+ }
+ 
++/// DS3 port (0212, vk_ds3_depth1080.h): an image for the Depth1080 and FinalCopy lines: its guest address,
++/// format, size, stencil and tile mode, and the Vulkan image's format, tiling and usage (a storage usage keeps
++/// Turnip from compressing it on some Adreno GPUs).
++static std::string Ds3Depth1080Image(const VideoCore::Image& image) {
++    std::string text = fmt::format("{:#x} {} {}x{}", image.info.guest_address,
++                                   vk::to_string(image.info.pixel_format), image.info.size.width,
++                                   image.info.size.height);
++    if (image.info.stencil_addr) {
++        text += fmt::format(" stencil {:#x}", image.info.stencil_addr);
++    }
++    text += fmt::format(" tile mode {}", u32(image.info.tile_mode));
++    if (image.backing) {
++        const auto& ci = image.backing->image.image_ci;
++        text += fmt::format(" (Vulkan {} {} usage {})", vk::to_string(ci.format), vk::to_string(ci.tiling),
++                            vk::to_string(ci.usage));
++    }
++    return text;
++}
++
++u8 Rasterizer::Ds3Depth1080Draw(const GraphicsPipeline* pipeline, const RenderState& state, bool indirect) {
++    const auto& config = Ds3Depth1080::Get();
++    if (!config.Any()) {
++        return Ds3Depth1080::Drawn;
++    }
++    auto& tracker = Ds3Depth1080::Tracker::Get();
++    tracker.Tick();
++    const auto& regs = Regs();
++    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
++    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++    bool colour = false;
++    for (u32 i = 0; i < state.num_color_attachments && i < state.color_attachments.size(); ++i) {
++        colour |= bool(state.color_attachments[i].image_view);
++    }
++    // DS3_FINAL_COPY_LOG: the final pass, and its source's description when it is drawn into as a colour target.
++    if (config.final_log) {
++        if (colour && cb_descs[0].first && regs.color_buffers[0]) {
++            tracker.ColorTarget(regs.color_buffers[0].Address(), [&] {
++                return Ds3Depth1080Image(texture_cache.GetImage(cb_descs[0].first));
++            });
++        }
++        if (ps && ps->pgm_hash == Ds3Depth1080::FinalPs) {
++            tracker.FinalPass([&](VAddr& source) {
++                std::string text = fmt::format("vs {:08x} ps {:08x}, {} indices", vs.pgm_hash, ps->pgm_hash,
++                                               regs.num_indices);
++                for (size_t i = 0; i < ps->images.size(); ++i) {
++                    const auto sharp = ps->images[i].GetSharp(*ps);
++                    if (i == 0) {
++                        source = sharp.Address();
++                    }
++                    text += fmt::format("; image {}: {:#x} {}x{} type {} layers {} format {}/{} tile {}{}", i,
++                                        sharp.Address(), u32(sharp.width) + 1, u32(sharp.height) + 1,
++                                        u32(sharp.type), u32(sharp.last_array) - u32(sharp.base_array) + 1,
++                                        u32(sharp.GetDataFmt()), u32(sharp.GetNumberFmt()),
++                                        u32(sharp.GetTileMode()), ps->images[i].needs_native ? " (loads)" : "");
++                }
++                if (cb_descs[0].first) {
++                    text += "; writes " + Ds3Depth1080Image(texture_cache.GetImage(cb_descs[0].first));
++                }
++                return text;
++            });
++        }
++    }
++    if ((!config.log && config.mode == Ds3Depth1080::Mode::Keep) || !db_desc.first) {
++        return Ds3Depth1080::Drawn;
++    }
++    const auto& depth = texture_cache.GetImage(db_desc.first);
++    // What the draw does with its depth target (UpdateDepthStencilState's rules).
++    const auto& dc = regs.depth_control;
++    Ds3Depth1080::DepthUse use{};
++    const bool depth_on = dc.depth_enable && regs.depth_buffer.DepthValid();
++    use.depth_clear = state.depth_stencil_attachment.depth_clear;
++    use.stencil_clear = state.depth_stencil_attachment.stencil_clear;
++    use.depth_test = (depth_on && dc.depth_func != AmdGpu::CompareFunc::Always) || dc.depth_bounds_enable;
++    use.depth_write =
++        depth_on && dc.depth_write_enable && !regs.depth_render_control.depth_clear_enable;
++    if (dc.stencil_enable && regs.depth_buffer.StencilValid()) {
++        const bool back = dc.backface_enable;
++        const auto& sc = regs.stencil_control;
++        using SF = AmdGpu::StencilFunc;
++        use.stencil_test = dc.stencil_ref_func != AmdGpu::CompareFunc::Always ||
++                           (back && dc.stencil_bf_func != AmdGpu::CompareFunc::Always);
++        const bool front_ops = sc.stencil_fail_front != SF::Keep || sc.stencil_zpass_front != SF::Keep ||
++                               sc.stencil_zfail_front != SF::Keep;
++        const bool back_ops = sc.stencil_fail_back != SF::Keep || sc.stencil_zpass_back != SF::Keep ||
++                              sc.stencil_zfail_back != SF::Keep;
++        use.stencil_write = (front_ops && regs.stencil_ref_front.stencil_write_mask != 0) ||
++                            (back && back_ops && regs.stencil_ref_back.stencil_write_mask != 0);
++    }
++    const bool pass = vs.pgm_hash == Ds3Depth1080::PassVs && !ps && !colour;
++    if (!pass) {
++        if (tracker.Overlaps(depth.info.guest_address, depth.info.guest_address + 1)) {
++            tracker.TargetDraw(vs.pgm_hash, ps ? ps->pgm_hash : 0, use, u32(dc.depth_func), indirect);
++        }
++        return Ds3Depth1080::Drawn;
++    }
++    // A shader writing memory (as DrawHasNoEffect).
++    bool writes_memory = false;
++    for (const auto* info : pipeline->GetStages()) {
++        if (!info) {
++            continue;
++        }
++        for (const auto& buffer : info->buffers) {
++            writes_memory |= bool(buffer.is_written);
++        }
++        for (const auto& image : info->images) {
++            writes_memory |= image.is_written || image.is_atomic;
++        }
++    }
++    const bool translated = OcclusionTranslated();
++    u8 action = Ds3Depth1080::Drawn;
++    if (!indirect) {
++        switch (config.mode) {
++        case Ds3Depth1080::Mode::Exact:
++            action = use.depth_write || use.stencil_write || writes_memory || translated
++                         ? Ds3Depth1080::ExactKept
++                         : Ds3Depth1080::LeftOut;
++            break;
++        case Ds3Depth1080::Mode::Skip:
++            action = Ds3Depth1080::LeftOut;
++            break;
++        case Ds3Depth1080::Mode::View:
++            action = regs.IsClipDisabled() ? Ds3Depth1080::Drawn : Ds3Depth1080::Scaled;
++            break;
++        default:
++            break;
++        }
++    }
++    Ds3Depth1080::PassDraw d{};
++    d.z_address = depth.info.guest_address;
++    d.z_size = depth.info.guest_size;
++    d.s_address = depth.info.stencil_addr;
++    d.s_size = depth.info.stencil_size;
++    d.indices = regs.num_indices;
++    d.instances = regs.num_instances.NumInstances();
++    d.use = use;
++    d.depth_func = u32(dc.depth_func);
++    d.depth_enable = depth_on;
++    d.count_control = regs.reg_array[AmdGpu::Regs::ContextRegWordOffset + 0x001]; // DB_COUNT_CONTROL
++    d.writes_memory = writes_memory;
++    d.queries_translated = translated;
++    d.indirect = indirect;
++    d.action = action;
++    tracker.Pass(d, [&] {
++        return Ds3Depth1080Image(depth) +
++               fmt::format(" (render area {}x{}, clip {})", state.width, state.height,
++                           regs.IsClipDisabled() ? "off" : "on");
++    });
++    return action;
++}
++
+ void Rasterizer::Ds3BeforeDispatch(const Shader::Info& cs, const AmdGpu::ComputeProgram* program,
+                                    u32 x, u32 y, u32 z) {
+     ds3_inplace = false;
+@@ -9057,6 +9229,19 @@ void Rasterizer::UpdateViewportScissorState() const {
+             }
+         }
+ 
++        // DS3 port (0212, DS3_DEPTH1080=view; vk_ds3_depth1080.h): the 1080p depth-only pass's draw into the
++        // target's top-left rectangle of the view's size (a pass draw has clipping on: Ds3Depth1080Draw).
++        const float depth1080_fx =
++            ds3_depth1080_view ? float(Ds3Depth1080::Get().view_w) / float(Ds3Depth1080::DisplayWidth) : 1.0f;
++        const float depth1080_fy =
++            ds3_depth1080_view ? float(Ds3Depth1080::Get().view_h) / float(Ds3Depth1080::DisplayHeight) : 1.0f;
++        if (ds3_depth1080_view && !regs.IsClipDisabled()) {
++            viewport.x *= depth1080_fx;
++            viewport.y *= depth1080_fy;
++            viewport.width *= depth1080_fx;
++            viewport.height *= depth1080_fy;
++        }
++
+         viewports.push_back(viewport);
+ 
+         auto vp_scsr = scsr;
+@@ -9101,6 +9286,15 @@ void Rasterizer::UpdateViewportScissorState() const {
+                 .extent = {vp_scsr.GetWidth(), vp_scsr.GetHeight()},
+             });
+         }
++        if (ds3_depth1080_view && !regs.IsClipDisabled()) { // 0212: the scissor follows the viewport
++            auto& s = scissors.back();
++            const s32 x0 = s32(std::floor(float(s.offset.x) * depth1080_fx));
++            const s32 y0 = s32(std::floor(float(s.offset.y) * depth1080_fy));
++            const s32 x1 = s32(std::ceil(float(s.offset.x + s32(s.extent.width)) * depth1080_fx));
++            const s32 y1 = s32(std::ceil(float(s.offset.y + s32(s.extent.height)) * depth1080_fy));
++            s.offset = vk::Offset2D{x0, y0};
++            s.extent = vk::Extent2D{u32(std::max(x1 - x0, 0)), u32(std::max(y1 - y0, 0))};
++        }
+     }
+ 
+     if (viewports.empty()) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index d85e27b..cb0d4a6 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -711,6 +711,13 @@ private:
+     void Ds3StretchView(const char* why);
+     /// The UI's full-screen fills reach the output's edges (motion_param, EmitUiEdgeStretch).
+     void UiEdgeStretch(const GraphicsPipeline* pipeline);
++    /// DS3 port (0212; DS3_DEPTH1080, DS3_DEPTH1080_LOG, DS3_FINAL_COPY_LOG; vk_ds3_depth1080.h): after the
++    /// draw's targets are known, notes it (a draw of the 1080p depth-only pass, a use of that pass's target, the
++    /// final pass) and returns what to do with it (Ds3Depth1080::Action: drawn, left out, scaled to the view).
++    u8 Ds3Depth1080Draw(const GraphicsPipeline* pipeline, const RenderState& state, bool indirect);
++    /// DS3_DEPTH1080=view: the draw being recorded is a pass draw scaled to the view's rectangle at the top left
++    /// (UpdateViewportScissorState).
++    bool ds3_depth1080_view = false;
+     const bool host_markers_enabled;
+     const bool guest_markers_enabled;
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+index f7c840c..967de9c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+@@ -12,6 +12,7 @@
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_runtime.h"
+ #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
++#include "video_core/renderer_vulkan/vk_ds3_depth1080.h"
+ #include "video_core/renderer_vulkan/vk_scene_resolution.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+ #include "video_core/texture_cache/blit_helper.h"
+@@ -338,8 +339,21 @@ Runtime::TransferMark::~TransferMark() {
+     }
+ }
+ 
++/// DS3 port (0212, DS3_DEPTH1080_LOG; vk_ds3_depth1080.h): a transfer reading or writing the 1080p depth-only
++/// pass's target (one of its uses between two passes).
++static void Ds3Depth1080Transfer(const char* what, const VideoCore::Image* src, const VideoCore::Image* dst,
++                                 bool clear = false) {
++    auto& tracker = Ds3Depth1080::Tracker::Get();
++    if (!tracker.Watching()) {
++        return;
++    }
++    tracker.Transfer(what, src ? src->info.guest_address : 0, src ? src->info.guest_size : 0,
++                     dst ? dst->info.guest_address : 0, dst ? dst->info.guest_size : 0, clear);
++}
++
+ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
+                           std::span<const vk::BufferImageCopy> upload_copies) {
++    Ds3Depth1080Transfer("image upload", nullptr, dst);
+     SetBackingSamples(dst, dst->info.num_samples, false);
+     scheduler.EndRendering();
+     const TransferMark mark{*this, "image upload", *dst};
+@@ -391,6 +405,7 @@ void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
+     SetBackingSamples(src, src->info.num_samples);
+     scheduler.EndRendering();
+     const TransferMark mark{*this, "image download", *src};
++    Ds3Depth1080Transfer("image download (to the game's memory)", src, nullptr);
+ 
+     bool needs_flush =
+         Transit(src, vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eCopy,
+@@ -420,6 +435,7 @@ void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
+ }
+ 
+ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
++    Ds3Depth1080Transfer("image copy", src, dst);
+     const u32 num_mips = std::min(src->info.resources.levels, dst->info.resources.levels);
+ 
+     // Format mismatch warning (safe but useful)
+@@ -524,6 +540,7 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
+ 
+ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
+                                   const VideoCore::Buffer* buffer, u64 offset) {
++    Ds3Depth1080Transfer("image copy through a buffer", src, dst);
+     const u32 num_mips = std::min(src->info.resources.levels, dst->info.resources.levels);
+     const u32 num_layers = std::min(src->info.resources.layers, dst->info.resources.layers);
+     ASSERT(src->info.resources.layers == dst->info.resources.layers && num_mips == 1);
+@@ -645,6 +662,7 @@ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32
+ }
+ 
+ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
++    Ds3Depth1080Transfer("colour and depth copy", src, dst);
+     if (src->info.num_samples == 1 && dst->info.num_samples == 1) {
+         if (instance.IsMaintenance8Supported() ||
+             src->info.props.is_depth == dst->info.props.is_depth) {
+@@ -680,6 +698,7 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
+ 
+ void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst,
+                                const VideoCore::SubresourceRange& sub_range) {
++    Ds3Depth1080Transfer("depth-stencil copy", src, dst);
+     scheduler.EndRendering();
+ 
+     bool needs_flush =
+@@ -725,6 +744,7 @@ void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst,
+ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
+                            const VideoCore::SubresourceRange& src_range,
+                            const VideoCore::SubresourceRange& dst_range) {
++    Ds3Depth1080Transfer("image resolve", src, dst);
+     SetBackingSamples(dst, 1, false);
+     scheduler.EndRendering();
+ 
+@@ -796,6 +816,7 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
+ 
+ void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRange& range,
+                          const vk::ClearValue& clear_value) {
++    Ds3Depth1080Transfer("image clear", nullptr, dst, true);
+     scheduler.EndRendering();
+ 
+     // DS3 port: levels cleared whole (color: every layer) replace any newer proxy content.
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 16e5eeb..5112371 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -784,6 +784,13 @@ fi
+ if [ -n "${DS3_SKIP_SHADERS:-}${DS3_SKIP_PASS:-}" ]; then
+     echo "Measurement skips: DS3_SKIP_SHADERS=${DS3_SKIP_SHADERS:-} DS3_SKIP_PASS=${DS3_SKIP_PASS:-}"
+ fi
++# DS3 port (0212, measurement and tests; vk_ds3_depth1080.h): DS3_DEPTH1080=keep|exact|skip|view (the 1080p
++# depth-only pass of vs 97da3cbc: exact leaves out only draws that write nothing; skip and view are tests),
++# DS3_DEPTH1080_LOG=1 (its "Depth1080:" lines; on too with any DS3_DEPTH1080), DS3_FINAL_COPY_LOG=1 (the final
++# pass's "FinalCopy:" line and a GPU profile label of the presenter's own).
++if [ -n "${DS3_DEPTH1080:-}${DS3_DEPTH1080_LOG:-}${DS3_FINAL_COPY_LOG:-}" ]; then
++    echo "Depth1080: DS3_DEPTH1080=${DS3_DEPTH1080:-} DS3_DEPTH1080_LOG=${DS3_DEPTH1080_LOG:-} DS3_FINAL_COPY_LOG=${DS3_FINAL_COPY_LOG:-}"
++fi
+ # DS3 port (0207-0209, measurement only; vk_ds3_geometry_stats.h): the geometry statistics' tables go to
+ # logs/geometry_stats.txt, started empty, unless DS3_GEOMETRY_STATS_FILE names another file; the mesh audit's
+ # full list to logs/mesh_audit.tsv beside it; DS3_MESH_DUMP=n's meshes (game data: they stay on the phone or in

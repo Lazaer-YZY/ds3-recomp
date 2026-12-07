@@ -1,0 +1,364 @@
+diff --git a/gpu/shadps4/video_core/amdgpu/liverpool.cpp b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+index ce83dba..cf94e2b 100644
+--- a/gpu/shadps4/video_core/amdgpu/liverpool.cpp
++++ b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+@@ -42,6 +42,7 @@
+ #include "video_core/amdgpu/pm4_selftest.h"
+ #include "cp_decoder.h"
+ #include "video_core/renderdoc.h"
++#include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+ #include "video_core/renderer_vulkan/vk_rasterizer.h"
+ #include "bbport_gaps.h"
+ 
+@@ -606,6 +607,7 @@ struct ZpassEvent {
+ void RunZpassDone(Vulkan::Rasterizer& rasterizer, const u8* data) {
+     ZpassEvent event;
+     std::memcpy(&event, data, sizeof(event));
++    Vulkan::GpuProfiler::zpass_events.fetch_add(1, std::memory_order_relaxed);
+     rasterizer.OcclusionEvent(event.address, event.pairs);
+ }
+ 
+@@ -1422,6 +1424,7 @@ bool Liverpool::PredicationSkips(const PM4Header* header) {
+     if (!predication.active || header->type3.predicate.Value() == PM4Predicate::PredDisable) {
+         return false;
+     }
++    static bool unready_drawn = false; // DS3 port (BB_GEOMETRY_STATS): of the current test
+     if (!predication.evaluated) {
+         predication.evaluated = true;
+         bool any = false, ready = true;
+@@ -1461,6 +1464,13 @@ bool Liverpool::PredicationSkips(const PM4Header* header) {
+         const bool draw = (!ready && predication.hint_no_wait) ||
+                           (predication.draw_if_true ? any : !any);
+         predication.skip = !draw;
++        unready_drawn = !ready && predication.hint_no_wait;
++    }
++    Vulkan::GpuProfiler::predicated.fetch_add(1, std::memory_order_relaxed);
++    if (predication.skip) {
++        Vulkan::GpuProfiler::predicated_skipped.fetch_add(1, std::memory_order_relaxed);
++    } else if (unready_drawn) {
++        Vulkan::GpuProfiler::predicated_unready.fetch_add(1, std::memory_order_relaxed);
+     }
+     predication.skipped += predication.skip ? 1 : 0;
+     return predication.skip;
+@@ -1754,6 +1764,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+                     predication.tests.clear();
+                 }
+                 predication.tests.push_back({u32(set->op.Value()), set->Address()});
++                Vulkan::GpuProfiler::predication_sets.fetch_add(1, std::memory_order_relaxed);
+                 predication.active = true;
+                 predication.evaluated = false;
+                 predication.draw_if_true = set->draw_if_true != 0;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
+index e42b243..655d307 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
+@@ -35,6 +35,10 @@ GpuProfiler::GpuProfiler(const Instance& instance, Scheduler& scheduler_)
+     }
+     const char* all_env = std::getenv("BB_GPU_PROFILE_ALL");
+     all = all_env && all_env[0] == '1';
++    if (const char* g = std::getenv("BB_GEOMETRY_STATS"); all && g && g[0] == '1') {
++        geometry = true;
++        std::printf("GPU profile: geometry statistics on (BB_GEOMETRY_STATS=1)\n");
++    }
+     if (const char* n = std::getenv("BB_GPU_PROFILE_FRAMES")) {
+         window_frames = u32(std::clamp(std::atol(n), 0l, 100000l));
+     }
+@@ -83,6 +87,7 @@ void GpuProfiler::BeginFrame() {
+     used[slice] = 0;
+     keys[slice].clear();
+     notes[slice].clear();
++    geo[slice].clear();
+     pending[slice] = false;
+     Print();
+ }
+@@ -125,9 +130,111 @@ void GpuProfiler::Collect(u32 which) {
+             }
+         }
+     }
++    if (geometry) {
++        for (const auto& note : geo[which]) {
++            if (note.segment + 1 >= count) {
++                continue;
++            }
++            const u64 key = keys[which][note.segment];
++            geo_by_label[key].Add(note);
++            geo_by_shader[{note.vs, note.ps}].Add(note);
++            auto& draw = geo_draws[{key, note.vs, note.ps, note.indices, note.instances, note.flags}];
++            ++draw.first;
++            draw.second += note.vertices;
++        }
++    }
+     ++frames;
+ }
+ 
++void GpuProfiler::PrintGeometry(FILE* out) {
++    const double n = double(frames);
++    GeoSum all_draws;
++    for (const auto& [key, sum] : geo_by_label) {
++        all_draws.draws += sum.draws;
++        all_draws.vertices += sum.vertices;
++        all_draws.instanced += sum.instanced;
++        all_draws.instances += sum.instances;
++        all_draws.indirect += sum.indirect;
++        all_draws.unread += sum.unread;
++    }
++    std::fprintf(out,
++                 "# geometry per frame: %.0f vertices submitted in %.1f draws; %.1f instanced draws "
++                 "with %.0f instances; %.1f indirect draws (%.1f with GPU-written arguments, their "
++                 "vertices not counted)\n",
++                 double(all_draws.vertices) / n, double(all_draws.draws) / n,
++                 double(all_draws.instanced) / n, double(all_draws.instances) / n,
++                 double(all_draws.indirect) / n, double(all_draws.unread) / n);
++    std::fprintf(out,
++                 "# conditional rendering per frame: %.2f SET_PREDICATION, %.2f predicated draws "
++                 "(%.2f skipped, %.2f drawn with counters not ready), %.2f ZPASS_DONE events, %.2f "
++                 "indirect draw packets\n",
++                 double(predication_sets.exchange(0)) / n, double(predicated.exchange(0)) / n,
++                 double(predicated_skipped.exchange(0)) / n,
++                 double(predicated_unready.exchange(0)) / n, double(zpass_events.exchange(0)) / n,
++                 double(indirect_draws.exchange(0)) / n);
++    const auto row = [&](const GeoSum& sum, const std::string& name) {
++        std::fprintf(out, "  %10.0f\t%6.1f\t%6.1f\t%8.0f\t%6u\t%5.1f\t%s\n", double(sum.vertices) / n,
++                     double(sum.draws) / n, double(sum.instanced) / n, double(sum.instances) / n,
++                     sum.max_instances, double(sum.indirect) / n, name.c_str());
++    };
++    constexpr const char* columns =
++        "vertices/frame, draws/frame, instanced draws/frame, instances/frame, max instances, "
++        "indirect draws/frame";
++    {
++        std::vector<std::pair<u64, const GeoSum*>> list;
++        for (const auto& [key, sum] : geo_by_label) {
++            list.emplace_back(key, &sum);
++        }
++        std::ranges::sort(list, [](const auto& a, const auto& b) {
++            return a.second->vertices > b.second->vertices;
++        });
++        std::fprintf(out, "# geometry by pass: %s, label\n", columns);
++        for (const auto& [key, sum] : list) {
++            row(*sum, described.contains(key) ? described[key] : std::string{"?"});
++        }
++    }
++    {
++        std::vector<std::pair<std::pair<u64, u64>, const GeoSum*>> list;
++        for (const auto& [key, sum] : geo_by_shader) {
++            list.emplace_back(key, &sum);
++        }
++        std::ranges::sort(list, [](const auto& a, const auto& b) {
++            return a.second->vertices > b.second->vertices;
++        });
++        std::fprintf(out, "# geometry by shader pair: %s, vs/ps\n", columns);
++        for (size_t i = 0; i < list.size() && i < 60; ++i) {
++            row(*list[i].second,
++                fmt::format("{:x}/{:x}", list[i].first.first, list[i].first.second));
++        }
++    }
++    {
++        using Entry = std::pair<std::tuple<u64, u64, u64, u32, u32, u8>, std::pair<u64, u64>>;
++        std::vector<Entry> list(geo_draws.begin(), geo_draws.end());
++        std::ranges::sort(list, [](const Entry& a, const Entry& b) {
++            return a.second.second > b.second.second;
++        });
++        std::fprintf(out, "# largest draws: vertices/frame, times/frame, indices, instances, kind, "
++                          "vs/ps, pass\n");
++        for (size_t i = 0; i < list.size() && i < 20; ++i) {
++            const auto& [label, vs, ps, indices, instances, flags] = list[i].first;
++            std::string kind = (flags & GeoIndexed) ? "indexed" : "auto";
++            if (flags & GeoIndirect) {
++                kind += (flags & GeoIndirectCount) ? ", indirect with count" : ", indirect";
++            }
++            if (flags & GeoUnread) {
++                kind += ", arguments GPU-written";
++            }
++            std::fprintf(out, "  %10.0f\t%6.2f\t%8u\t%6u\t%s\t%s\t%s\n",
++                         double(list[i].second.second) / n, double(list[i].second.first) / n,
++                         indices, instances, kind.c_str(), fmt::format("{:x}/{:x}", vs, ps).c_str(),
++                         described.contains(label) ? described[label].c_str() : "?");
++        }
++    }
++    geo_by_label.clear();
++    geo_by_shader.clear();
++    geo_draws.clear();
++}
++
+ void GpuProfiler::Print() {
+     const auto now = std::chrono::steady_clock::now();
+     const bool due = window_frames ? frames >= window_frames
+@@ -271,6 +378,9 @@ void GpuProfiler::PrintAll(double sum) {
+     print_group("by kind", by_kind);
+     print_group("by pass targets (size [colour targets] depth)", by_targets);
+     print_group("by compute shader", by_cs);
++    if (geometry) {
++        PrintGeometry(out);
++    }
+     std::fprintf(out, "== end of window %llu\n", static_cast<unsigned long long>(window_index));
+     if (out != stdout) {
+         std::fclose(out);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
+index 5f3837b..4dae097 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
+@@ -14,7 +14,9 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <chrono>
+ #include <cstdio>
+ #include <map>
+@@ -84,6 +86,35 @@ public:
+         notes[slice].push_back({used[slice] - 1, kind, a, b});
+     }
+ 
++    /// DS3 port (measurement only): BB_GEOMETRY_STATS=1 with BB_GPU_PROFILE_ALL=1 adds, per
++    /// window, the geometry submitted: vertices (indices x instances), instanced and indirect
++    /// draws per pass and per shader pair, the 20 largest draws, and the game's predication and
++    /// occlusion query traffic.
++    [[nodiscard]] bool Geometry() const noexcept {
++        return geometry;
++    }
++    enum GeometryFlags : u8 {
++        GeoIndexed = 1,
++        GeoIndirect = 2,      ///< draw arguments from a buffer
++        GeoIndirectCount = 4, ///< the draw count from a buffer too
++        GeoUnread = 8,        ///< arguments written by the GPU: vertices unknown (counted 0)
++    };
++    /// A draw in the open segment: `vertices` submitted in all (indices x instances, summed over
++    /// an indirect draw's commands), `indices` and `instances` of it (of its first command).
++    void NoteGeometry(u64 vs, u64 ps, u64 vertices, u32 indices, u32 instances, u8 flags) {
++        if (!geometry || used[slice] == 0) {
++            return;
++        }
++        geo[slice].push_back({used[slice] - 1, vs, ps, vertices, indices, instances, flags});
++    }
++    /// The game's conditional rendering, counted by the command processor (any thread).
++    static inline std::atomic<u64> predication_sets{0};    ///< SET_PREDICATION packets (not clears)
++    static inline std::atomic<u64> predicated{0};          ///< draws and dispatches under one
++    static inline std::atomic<u64> predicated_skipped{0};  ///< of those: skipped
++    static inline std::atomic<u64> predicated_unready{0};  ///< of those: drawn, counters not valid
++    static inline std::atomic<u64> zpass_events{0};        ///< ZPASS_DONE (occlusion query) events
++    static inline std::atomic<u64> indirect_draws{0};      ///< indirect draw packets decoded
++
+ private:
+     GpuProfiler(const Instance& instance, Scheduler& scheduler);
+     void WriteTimestamp(u64 key);
+@@ -133,6 +164,37 @@ private:
+     u64 window_index = 0;
+     std::array<std::vector<WorkNote>, NumSlices> notes;
+     std::unordered_map<u64, LabelAll> label_all;
++
++    // DS3 port: BB_GEOMETRY_STATS.
++    struct GeoNote {
++        u32 segment;
++        u64 vs, ps;
++        u64 vertices;
++        u32 indices, instances;
++        u8 flags;
++    };
++    struct GeoSum {
++        u64 draws = 0, vertices = 0, instanced = 0, instances = 0, indirect = 0, unread = 0;
++        u32 max_instances = 0;
++        void Add(const GeoNote& note) {
++            ++draws;
++            vertices += note.vertices;
++            if (note.instances > 1) {
++                ++instanced;
++                instances += note.instances;
++            }
++            indirect += (note.flags & GeoIndirect) ? 1 : 0;
++            unread += (note.flags & GeoUnread) ? 1 : 0;
++            max_instances = std::max(max_instances, note.instances);
++        }
++    };
++    bool geometry = false;
++    std::array<std::vector<GeoNote>, NumSlices> geo;
++    std::unordered_map<u64, GeoSum> geo_by_label;
++    std::map<std::pair<u64, u64>, GeoSum> geo_by_shader;
++    /// (label, vs, ps, indices, instances, flags) -> {draws, vertices} in the window
++    std::map<std::tuple<u64, u64, u64, u32, u32, u8>, std::pair<u64, u64>> geo_draws;
++    void PrintGeometry(FILE* out);
+ };
+ 
+ } // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index b54a0a7..0584852 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -217,6 +217,18 @@ void ProfileDraw(const GraphicsPipeline* pipeline, bool skipped) {
+                        pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
+                        ps_info ? ps_info->pgm_hash : 0);
+ }
++
++/// BB_GEOMETRY_STATS: notes a recorded draw's geometry in the profiler's open segment.
++void ProfileGeometry(const GraphicsPipeline* pipeline, u64 vertices, u32 indices, u32 instances,
++                     u8 flags) {
++    auto* profiler = GpuProfiler::Get();
++    if (!profiler || !profiler->Geometry()) {
++        return;
++    }
++    const auto* ps_info = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++    profiler->NoteGeometry(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
++                           ps_info ? ps_info->pgm_hash : 0, vertices, indices, instances, flags);
++}
+ } // namespace
+ 
+ bool Rasterizer::HonestLabels() {
+@@ -2101,6 +2113,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     }
+     if (!empty_draw) {
+         ProfileDraw(pipeline, measure_skip); // DS3 port: BB_GPU_PROFILE_ALL
++        if (!measure_skip) {
++            ProfileGeometry(pipeline, u64(num_indices) * std::max<u32>(num_instances, 1),
++                            num_indices, std::max<u32>(num_instances, 1),
++                            is_indexed ? GpuProfiler::GeoIndexed : 0);
++        }
+     }
+     if (FrameCapture::Active()) {
+         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+@@ -2126,6 +2143,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+                               u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
+                               u16 instance_sgpr_offset) {
+     RENDERER_TRACE;
++    GpuProfiler::indirect_draws.fetch_add(1, std::memory_order_relaxed); // BB_GEOMETRY_STATS
+     // bbport: like direct draws, handed to the recording thread after the pipeline selection
+     // (else the GPU thread waited here for a whole frame of queued draws).
+     const bool pipelined = UseDrawPipe() && FilterDrawPasses() &&
+@@ -2306,6 +2324,37 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
+     }
+     if (!empty_draw) {
+         ProfileDraw(pipeline, measure_skip); // DS3 port: BB_GPU_PROFILE_ALL
++        if (auto* profiler = GpuProfiler::Get(); profiler && profiler->Geometry() && !measure_skip) {
++            // BB_GEOMETRY_STATS: the commands' counts from the game's memory, unless the GPU
++            // writes them (then the vertices are unknown here). Both command layouts begin
++            // with the index or vertex count and the instance count.
++            u8 flags = GpuProfiler::GeoIndirect | (is_indexed ? GpuProfiler::GeoIndexed : 0) |
++                       (count_address != 0 ? GpuProfiler::GeoIndirectCount : 0);
++            u64 vertices = 0;
++            u32 first_indices = 0, first_instances = max_count;
++            const u64 args_size = u64(stride) * std::max<u32>(max_count, 1);
++            if (indirect.args == 0 || !memory->IsValidGpuMapping(indirect.args, 0) ||
++                memory->ClampRangeSize(indirect.args, args_size) != args_size ||
++                buffer_cache.IsRegionGpuModified(indirect.args, args_size) ||
++                (count_address != 0 && buffer_cache.IsRegionGpuModified(count_address, 4))) {
++                flags |= GpuProfiler::GeoUnread;
++            } else {
++                u32 commands = max_count;
++                if (count_address != 0 && memory->IsValidGpuMapping(count_address, 0)) {
++                    commands = std::min(commands, *reinterpret_cast<const u32*>(count_address));
++                }
++                for (u32 i = 0; i < commands && i < 4096; ++i) {
++                    const auto* command =
++                        reinterpret_cast<const u32*>(indirect.args + u64(i) * stride);
++                    vertices += u64(command[0]) * command[1];
++                    if (i == 0) {
++                        first_indices = command[0];
++                        first_instances = command[1];
++                    }
++                }
++            }
++            ProfileGeometry(pipeline, vertices, first_indices, first_instances, flags);
++        }
+     }
+     DebugState.IncDrawCall();
+ 

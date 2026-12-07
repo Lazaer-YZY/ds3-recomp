@@ -1,0 +1,83 @@
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 28b2910..0877aac 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -571,6 +571,8 @@ if [ "$game_kind" = ds3 ]; then
+     ds3_tu_sysmem=
+     if [ "$ds3_class" = 8 ]; then ds3_tu_sysmem="Adreno 8xx"; fi
+     case $ds3_gpu_num in 650|660|710|720|722) ds3_tu_sysmem="Adreno $ds3_gpu_num" ;; esac
++    # 0465: on an Adreno 8xx a shader discard is a plain kill (OpKill), not demote-to-helper (DS3_DISCARD_KILL; =0 turns it off).
++    if [ "$ds3_class" = 8 ] && [ -z "${DS3_DISCARD_KILL+x}" ]; then export DS3_DISCARD_KILL=1; echo "Shaders: discard as kill (DS3_DISCARD_KILL=1, Adreno 8xx)"; fi
+     if [ -n "$ds3_tu_sysmem" ]; then
+         ds3_tu=$(setting ds3_tu_debug)
+         if [ -n "${TU_DEBUG+x}" ]; then
+@@ -578,7 +580,10 @@ if [ "$game_kind" = ds3 ]; then
+         elif [ "$ds3_tu" = none ]; then
+             echo "Turnip: no TU_DEBUG (ds3_tu_debug=none)"
+         else
+-            export TU_DEBUG="${ds3_tu:-sysmem}"
++            # 0465 (the S25's hangs cluster on alpha-tested G-buffer draws, with both Turnips): an Adreno 8xx also gets nolrz
++            # (no low-resolution depth test, which works together with discard).
++            ds3_tu_def=sysmem; [ "$ds3_class" = 8 ] && ds3_tu_def=sysmem,nolrz
++            export TU_DEBUG="${ds3_tu:-$ds3_tu_def}"
+             echo "Turnip: TU_DEBUG=$TU_DEBUG ($ds3_tu_sysmem: ${ds3_tu:+ds3_tu_debug}${ds3_tu:-the default, no GMEM tiling}; ds3_tu_debug=none turns it off)"
+         fi
+     fi
+diff --git a/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_special.cpp b/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_special.cpp
+index b26563f..fbb0224 100644
+--- a/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_special.cpp
++++ b/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_special.cpp
+@@ -268,6 +268,10 @@ void EmitEpilogue(EmitContext& ctx) {
+ }
+ 
+ void EmitDiscard(EmitContext& ctx) {
++    if (ctx.profile.discard_kill) { // DS3 port (0465): a plain kill; OpKill ends a block, so as an if (true)
++        EmitDiscardCond(ctx, ctx.true_value);
++        return;
++    }
+     ctx.OpDemoteToHelperInvocationEXT();
+ }
+ 
+@@ -277,8 +281,14 @@ void EmitDiscardCond(EmitContext& ctx, Id condition) {
+     ctx.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+     ctx.OpBranchConditional(condition, kill_label, merge_label);
+     ctx.AddLabel(kill_label);
+-    ctx.OpDemoteToHelperInvocationEXT();
+-    ctx.OpBranch(merge_label);
++    if (ctx.profile.discard_kill) {
++        // DS3 port (0465, the Galaxy S25): the S25's GPU hangs cluster on the alpha-tested G-buffer draws, with both Turnip
++        // builds; on an Adreno 8xx a discard is OpKill instead of demote-to-helper (DS3_DISCARD_KILL, run-bionic.sh).
++        ctx.OpKill();
++    } else {
++        ctx.OpDemoteToHelperInvocationEXT();
++        ctx.OpBranch(merge_label);
++    }
+     ctx.AddLabel(merge_label);
+ }
+ 
+diff --git a/gpu/shadps4/shader_recompiler/profile.h b/gpu/shadps4/shader_recompiler/profile.h
+index ed3bab9..2d1447a 100644
+--- a/gpu/shadps4/shader_recompiler/profile.h
++++ b/gpu/shadps4/shader_recompiler/profile.h
+@@ -59,6 +59,9 @@ struct Profile {
+     /// DS3 port (0460): written storage images declare their format (where it maps) instead of Unknown: Qualcomm's
+     /// own driver (Adreno 830, 512.800) fails a 3D image write without format with VK_ERROR_UNKNOWN.
+     bool storage_image_formats{};
++    /// DS3 port (0465): a shader discard is OpKill, not OpDemoteToHelperInvocation (DS3_DISCARD_KILL=1; run-bionic.sh sets it
++    /// on an Adreno 8xx). Part of the profile, so shaders cached with the other form are not reused.
++    bool discard_kill{};
+     bool supports_shader_stencil_export{};
+     /// bbport BB_LAYER_MEMORY: guest buffers of IsPagedBuffer size go through the page table.
+     bool paged_buffers{};
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 739558b..a81c501 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -564,6 +564,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+         .needs_unorm_fixup = instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp,
+         .needs_clip_distance_emulation = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
+         .storage_image_formats = instance.GetDriverID() == vk::DriverId::eQualcommProprietary, // DS3 port (0460)
++        .discard_kill = [] { const char* v = std::getenv("DS3_DISCARD_KILL"); return v && v[0] == '1'; }(), // DS3 port (0465)
+         .supports_shader_stencil_export = instance_.IsShaderStencilExportSupported(),
+         // bbport BB_LAYER_MEMORY: buffers over nearly all memory go through the page table.
+         .paged_buffers = VideoCore::BufferCache::LayerPagedActive(),

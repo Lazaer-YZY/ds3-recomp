@@ -1,0 +1,226 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
+index 6afbbbb..ea82f59 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
+@@ -39,23 +39,86 @@ void CullBounds::Init() {
+     }
+     const char* oracle_env = std::getenv("BB_CULL_ORACLE");
+     const bool oracle = oracle_env && oracle_env[0] == '1';
+-    if (!oracle) {
++    const char* skip_env = std::getenv("DS3_FRUSTUM_SKIP");
++    const u32 skip = skip_env && (skip_env[0] == '1' || skip_env[0] == '2') ? u32(skip_env[0] - '0')
++                                                                             : 0;
++    if (!oracle && !skip) {
+         return;
+     }
+     auto* bounds = new CullBounds();
+     bounds->oracle = oracle;
++    bounds->frustum_skip = skip;
+     if (const char* ki = std::getenv("DS3_CULL_ANALYSIS_KI")) {
+         bounds->analysis_budget = std::clamp<u64>(std::strtoull(ki, nullptr, 10), 10, 100'000) * 1000;
+     }
+-    std::printf("Cull bounds: BB_CULL_ORACLE=1 (measurement only: nothing is culled): bounds of the "
+-                "draws of vs 612549bc from their own vertex data and matrices, meshes analysed "
+-                "while drawn (%llu indices a frame at most); with BB_GPU_PROFILE_ALL=1 and "
+-                "BB_OCCLUSION_STATS=1|2, two proxy rectangles in occlusion queries before each "
+-                "G-buffer draw it bounds (logs/gpu_profile.txt, \"# cull oracle\")\n",
+-                static_cast<unsigned long long>(bounds->analysis_budget));
++    if (oracle) {
++        std::printf("Cull bounds: BB_CULL_ORACLE=1 (measurement only: nothing is culled by it): "
++                    "bounds of the draws of vs 612549bc from their own vertex data and matrices, "
++                    "meshes analysed while drawn (%llu indices a frame at most); with "
++                    "BB_GPU_PROFILE_ALL=1 and BB_OCCLUSION_STATS=1|2, two proxy rectangles in "
++                    "occlusion queries before each G-buffer draw it bounds (logs/gpu_profile.txt, "
++                    "\"# cull oracle\")\n",
++                    static_cast<unsigned long long>(bounds->analysis_budget));
++    }
++    if (skip) {
++        std::printf("Frustum skip: DS3_FRUSTUM_SKIP=%u: draws of vs 612549bc whose bounds (their "
++                    "own vertices through their own matrices) lie wholly outside a side plane of "
++                    "the view volume, and that write no memory, %s; on the CPU only (no indirect "
++                    "draws, queries or passes): the same on every GPU; meshes analysed while drawn "
++                    "(%llu indices a frame at most); a \"Frustum skip:\" line every 5 s\n",
++                    skip,
++                    skip == 1 ? "are not recorded (the clipper would drop all of them)"
++                              : "are counted only (still drawn)",
++                    static_cast<unsigned long long>(bounds->analysis_budget));
++    }
+     instance_ptr = bounds;
+ }
+ 
++void CullBounds::NoteFrustum(const CullResult& bounds, bool blocked, u64 vertices, u32 frame) {
++    auto& f = frustum;
++    if (f.draws == 0 && f.status == std::array<u64, 8>{}) {
++        f.first_frame = frame;
++    }
++    ++f.draws;
++    f.vertices += vertices;
++    ++f.status[u32(bounds.status) & 7];
++    if (bounds.status == CullResult::Ok && bounds.outside) {
++        if (blocked) {
++            ++f.blocked;
++        } else {
++            ++f.skipped;
++            f.skipped_vertices += vertices;
++        }
++    }
++    const auto now = std::chrono::steady_clock::now();
++    if (now - f.since < std::chrono::seconds(5)) {
++        return;
++    }
++    const double frames = double(std::max<u32>(frame - f.first_frame, 1));
++    const auto [evaluations, evaluation_ns] = [&] {
++        std::scoped_lock lock{mutex};
++        return std::pair{stats.evaluations, stats.evaluation_ns};
++    }();
++    std::printf("Frustum skip: per frame %.1f draws (%.0f vertices) %s, of %.1f draws (%.0f "
++                "vertices) of vs 612549bc; bounded %.1f, outside but writing memory %.1f, mesh "
++                "analysis pending %.1f, GPU-written inputs %.1f, mesh changed %.1f, unusable %.1f, "
++                "not decoded %.1f; %.2f us a draw for its bounds\n",
++                double(f.skipped) / frames, double(f.skipped_vertices) / frames,
++                frustum_skip == 1 ? "left out" : "would be left out (=2: counted only)",
++                double(f.draws) / frames, double(f.vertices) / frames,
++                double(f.status[CullResult::Ok]) / frames, double(f.blocked) / frames,
++                double(f.status[CullResult::Pending]) / frames,
++                double(f.status[CullResult::GpuWritten]) / frames,
++                double(f.status[CullResult::Changed]) / frames,
++                double(f.status[CullResult::Unusable]) / frames,
++                double(f.status[CullResult::NotDecoded]) / frames,
++                evaluations ? double(evaluation_ns) / 1e3 / double(evaluations) : 0.0);
++    std::fflush(stdout);
++    f = {};
++    f.first_frame = frame;
++    f.since = now;
++}
++
+ size_t CullBounds::KeyHash::operator()(const Key& key) const noexcept {
+     return size_t(XXH3_64bits(&key, sizeof(key)));
+ }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
+index 3b09205..4e11397 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
+@@ -28,10 +28,16 @@
+ //
+ // Switches, read once: BB_CULL_ORACLE=1 (measurement only, vk_gpu_profiler.h: with
+ // BB_GPU_PROFILE_ALL=1 and BB_OCCLUSION_STATS=1|2, two proxy rectangles before each G-buffer draw).
++// DS3_FRUSTUM_SKIP=1 (bb-android 0188, off by default): a draw whose bounds lie wholly outside a side
++// plane of the view volume, and that writes no memory, is not recorded (Rasterizer::DrawRecord):
++// the clipper would drop all of it, so the frame is the same. On the CPU only (no indirect draws,
++// queries or passes), the same on every GPU. =2 decides and counts but draws (with BB_CULL_ORACLE
++// its decisions are checked against the draws' own queries). Every 5 s a "Frustum skip:" line.
+ #pragma once
+ 
+ #include <array>
+ #include <atomic>
++#include <chrono>
+ #include <functional>
+ #include <memory>
+ #include <mutex>
+@@ -100,6 +106,7 @@ struct CullDraw {
+     bool proxy = false;     ///< BB_CULL_ORACLE: proxy rectangles before it
+     bool proxy_stencil = false; ///< the second proxy with its stencil test (the first: depth only)
+     u32 query = ~0u;        ///< the proxies' first query (GpuProfiler::CullPool)
++    bool skip = false;      ///< DS3_FRUSTUM_SKIP=1: not recorded
+ };
+ 
+ class CullBounds {
+@@ -115,6 +122,12 @@ public:
+     [[nodiscard]] bool Oracle() const noexcept {
+         return oracle;
+     }
++    /// DS3_FRUSTUM_SKIP: 0 off, 1 skip, 2 count only.
++    [[nodiscard]] u32 FrustumSkip() const noexcept {
++        return frustum_skip;
++    }
++    /// DS3_FRUSTUM_SKIP: a decoded draw's bounds and the decision (counted, printed every 5 s).
++    void NoteFrustum(const CullResult& bounds, bool blocked, u64 vertices, u32 frame);
+ 
+     /// A draw's mesh, as its vertex shader fetches it (the caller checked every range readable).
+     struct MeshInputs {
+@@ -188,8 +201,19 @@ private:
+ 
+     static inline CullBounds* instance_ptr = nullptr;
+     bool oracle = false;
++    u32 frustum_skip = 0;
+     u64 analysis_budget = 400'000; ///< indices a frame (DS3_CULL_ANALYSIS_KI)
+ 
++    // DS3_FRUSTUM_SKIP: counts since the last line (recording thread).
++    struct FrustumCounts {
++        u64 draws = 0, vertices = 0;               ///< decoded draws
++        u64 skipped = 0, skipped_vertices = 0;     ///< left out (or, with =2, would be)
++        u64 blocked = 0;                           ///< outside, but its state writes memory
++        std::array<u64, 8> status{};               ///< draws by CullResult::Status
++        u32 first_frame = 0;
++        std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
++    } frustum{};
++
+     std::mutex mutex;
+     std::unordered_map<Key, std::unique_ptr<Mesh>, KeyHash> meshes;
+     u32 budget_frame = ~0u;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index a22dc68..4779e3b 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -2698,9 +2698,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     // name is not recorded either; it begins no render pass unless the pass clears a target.
+     const bool measure_skip =
+         !empty_draw && MeasureSkipDraw(pipeline, state, texture_cache, cb_descs, db_desc);
+-    const bool no_effect = empty_draw || measure_skip;
+-    const bool no_pass =
+-        (empty_draw && SkipEmptyPasses()) || (measure_skip && !StateClears(state));
++    bool no_effect = empty_draw || measure_skip; // DS3_FRUSTUM_SKIP below may set both
++    bool no_pass = (empty_draw && SkipEmptyPasses()) || (measure_skip && !StateClears(state));
+ 
+     if (!inputs_resolved) {
+         ResolveVertexBuffers(pipeline, draw_prepared);
+@@ -2712,8 +2711,27 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     // what of its state a cull must respect; before the merge check below (it reads the game's
+     // memory, which may merge arenas).
+     CullDraw cull{};
+-    if (CullBounds::Get() && !no_effect) {
++    if (auto* cull_bounds = CullBounds::Get(); cull_bounds && !no_effect) {
+         cull = EvaluateCull(pipeline, state, draw_prepared, is_indexed, index_offset);
++        // DS3 port (DS3_FRUSTUM_SKIP=1): a draw whose bounds lie wholly outside a side plane of
++        // the view volume has no primitive past the clipper; unless it writes memory it changes
++        // nothing and is not recorded, as a measurement skip (its pass begins only when that
++        // clears a target). =2 decides and counts only.
++        if (const u32 skip = cull_bounds->FrustumSkip();
++            skip && pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash == 0x612549bcull) {
++            const auto& b = cull.bounds;
++            const bool blocked = (cull.blockers & CullFrustumBlockers) != 0;
++            cull.skip = skip == 1 && b.status == CullResult::Ok && b.outside && !blocked;
++            cull_bounds->NoteFrustum(
++                b, blocked,
++                u64(regs.num_indices) * std::max<u32>(regs.num_instances.NumInstances(), 1),
++                BbStats::frame_number.load(std::memory_order_relaxed));
++            if (cull.skip) {
++                cull.proxy = false;
++                no_effect = true;
++                no_pass = !StateClears(state);
++            }
++        }
+     }
+     // DS3 port: every buffer of the draw is resolved now and nothing of it is recorded yet: a
+     // merge since the packet began moves the bindings taken before it to the merged arena.
+@@ -2870,7 +2888,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     }
+     UpdateDynamicState(pipeline, is_indexed);
+     if (no_pass) {
+-        if (!measure_skip) {
++        if (!measure_skip && !cull.skip) {
+             ++pass_counts.empty_skipped;
+             pass_counts.empty_kept_open += scheduler.IsRendering() ? 1 : 0;
+         }
+@@ -2936,8 +2954,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+         });
+     }
+     if (!empty_draw) {
+-        ProfileDraw(pipeline, measure_skip); // DS3 port: BB_GPU_PROFILE_ALL
+-        if (!measure_skip) {
++        // DS3 port: BB_GPU_PROFILE_ALL (a DS3_FRUSTUM_SKIP draw as a skipped one).
++        ProfileDraw(pipeline, measure_skip || cull.skip);
++        if (!measure_skip && !cull.skip) {
+             u8 geo_flags = is_indexed ? GpuProfiler::GeoIndexed : 0;
+             if (LiverpoolToVK::IsPrimitiveCulled(regs.primitive_type)) {
+                 geo_flags |= regs.polygon_control.cull_front ? GpuProfiler::GeoCullFront : 0;

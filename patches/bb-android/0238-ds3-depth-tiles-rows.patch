@@ -1,0 +1,77 @@
+diff --git a/gpu/shadps4/video_core/host_shaders/ds3_hidden_pyramid.comp b/gpu/shadps4/video_core/host_shaders/ds3_hidden_pyramid.comp
+index bf19808..76f5823 100644
+--- a/gpu/shadps4/video_core/host_shaders/ds3_hidden_pyramid.comp
++++ b/gpu/shadps4/video_core/host_shaders/ds3_hidden_pyramid.comp
+@@ -7,7 +7,10 @@
+ #version 450
+ #extension GL_EXT_samplerless_texture_functions : require
+ 
+-layout(local_size_x = 8, local_size_y = 8) in;
++// 0238: one invocation per tile row (8 pixels), eight tiles a workgroup, the rows of a tile combined in shared
++// memory (one barrier). 0219 ran one invocation per tile over its 64 pixels in turn: 0.40 ms on the S10 at 640x360 and
++// 0.55 ms on the Thor at 720p, few invocations each waiting on 64 fetches. The result is the same (min and max).
++layout(local_size_x = 8, local_size_y = 8) in; // x: the row within the tile, y: the tile within the workgroup
+ 
+ layout(binding = 0) uniform texture2D depth_tex; // the scene depth's depth aspect (General)
+ layout(binding = 1, std430) writeonly buffer Tiles {
+@@ -20,18 +23,22 @@ layout(push_constant) uniform Constants {
+     uvec2 count;  // tiles across and down
+ } pc;
+ 
++shared vec2 s_rows[8][8];
++
+ void main() {
+-    const uvec2 tile = gl_GlobalInvocationID.xy;
+-    if (tile.x >= pc.count.x || tile.y >= pc.count.y) {
+-        return;
+-    }
++    const uint row = gl_LocalInvocationID.x;
++    const uint slot = gl_LocalInvocationID.y;
++    const uint index = gl_WorkGroupID.x * 8u + slot; // the tile, row-major
++    const bool valid = index < pc.count.x * pc.count.y;
++    const uvec2 tile = valid ? uvec2(index % pc.count.x, index / pc.count.x) : uvec2(0u);
+     float lo = 3.0e38;
+     float hi = -3.0e38;
+-    for (uint y = 0u; y < 8u; ++y) {
++    const uint py = tile.y * 8u + row;
++    if (valid && py < pc.size.y) {
+         for (uint x = 0u; x < 8u; ++x) {
+-            const uvec2 p = tile * 8u + uvec2(x, y);
+-            if (p.x < pc.size.x && p.y < pc.size.y) {
+-                float d = texelFetch(depth_tex, ivec2(pc.origin + p), 0).r;
++            const uint px = tile.x * 8u + x;
++            if (px < pc.size.x) {
++                float d = texelFetch(depth_tex, ivec2(pc.origin + uvec2(px, py)), 0).r;
+                 if (isnan(d)) {
+                     d = 3.0e38; // (never expected) a pixel nobody can vouch for: as far as can be
+                 }
+@@ -40,5 +47,14 @@ void main() {
+             }
+         }
+     }
+-    tiles[tile.y * pc.count.x + tile.x] = vec2(lo, hi);
++    s_rows[slot][row] = vec2(lo, hi);
++    memoryBarrierShared();
++    barrier();
++    if (row == 0u && valid) {
++        vec2 r = s_rows[slot][0];
++        for (uint k = 1u; k < 8u; ++k) {
++            r = vec2(min(r.x, s_rows[slot][k].x), max(r.y, s_rows[slot][k].y));
++        }
++        tiles[tile.y * pc.count.x + tile.x] = r;
++    }
+ }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_hidden.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_hidden.cpp
+index c75dc35..27abeba 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_hidden.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_hidden.cpp
+@@ -545,7 +545,8 @@ bool Ds3HiddenSkip::RecordSnapshot(vk::Image depth, u64 uid, vk::Format format)
+         cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+         cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
+         cmd.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+-        cmd.dispatch((push.count[0] + 7) / 8, (push.count[1] + 7) / 8, 1);
++        // 0238: eight tiles a workgroup (one invocation per tile row).
++        cmd.dispatch((push.count[0] * push.count[1] + 7) / 8, 1, 1);
+         // Read by the CPU once the submission is done (Scheduler::IsFree).
+         const vk::MemoryBarrier2 to_host{
+             .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,

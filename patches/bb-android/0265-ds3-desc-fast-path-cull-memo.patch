@@ -1,0 +1,1012 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
+index 025b7ef..febbb7e 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
+@@ -34,8 +34,82 @@ T Load(VAddr address) {
+     std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(T));
+     return value;
+ }
++u32 RawSampleEvery() noexcept {
++    static const u32 n = [] {
++        const char* env = std::getenv("DS3_CULL_SAMPLE_EVERY");
++        return env ? std::clamp<u32>(u32(std::strtoul(env, nullptr, 10)), 1, 16) : 1u;
++    }();
++    return n;
++}
+ } // namespace
+ 
++// ---- DS3 port (0265): the cull/LOD memo's switches and line (vk_cull_bounds.h, CullMemo) ----
++
++bool CullMemo::On() noexcept {
++    static const bool on = [] {
++        const char* env = std::getenv("DS3_CULL_MEMO");
++        const bool value = env && env[0] == '1';
++        if (value) {
++            const u32 every = RawSampleEvery();
++            std::printf("Cull memo: DS3_CULL_MEMO=1: CullBounds' meshes and the map pieces' world corners, and LOD "
++                        "gen's bound bindings, kept across frames in two 4096-entry tables; every check that decides "
++                        "still runs (the same results as =0); DS3_CULL_SAMPLE_EVERY=%u (%s); a \"Cull memo:\" line "
++                        "every 5 s\n",
++                        every,
++                        every > 1 ? "a measurement, NOT exact: a validated mesh's sample hash at most every N frames"
++                                  : "the sample hash on every validated draw, as without the memo");
++            std::fflush(stdout);
++        }
++        return value;
++    }();
++    return on;
++}
++
++u32 CullMemo::SampleEvery() noexcept {
++    return On() ? RawSampleEvery() : 1u;
++}
++
++void CullMemo::Tick(u32 frame) {
++    static u32 last_frame = 0, first_frame = 0;
++    static std::chrono::steady_clock::time_point since{};
++    if (frame == last_frame) {
++        return;
++    }
++    last_frame = frame;
++    const auto now = std::chrono::steady_clock::now();
++    if (since == std::chrono::steady_clock::time_point{}) {
++        since = now;
++        first_frame = frame;
++        counts = {};
++        return;
++    }
++    if (now - since < std::chrono::seconds(5)) {
++        return;
++    }
++    const Counts c = counts;
++    counts = {};
++    const double frames = double(std::max<u32>(frame - first_frame, 1));
++    const auto pf = [&](u64 v) { return double(v) / frames; };
++    const auto pc = [](u64 part, u64 whole) { return whole ? 100.0 * double(part) / double(whole) : 0.0; };
++    std::printf("Cull memo: %.0f frames; bounds: %.1f lookups a frame, %.1f%% hits (a frame: %.1f empty, %.1f other "
++                "key, %.1f stale), corners reused %.1f%% of %.1f a frame (%.1f matrix changed), %.1f prefetches a "
++                "frame (%.1f not held), sample hashes %.1f run, %.1f skipped a frame; LOD: %.1f lookups a frame, "
++                "%.1f%% hits (a frame: %.1f empty, %.1f other key, %.1f stale, %.1f not bound, %.1f check due); "
++                "invalidations: bounds %llu (all %llu), LOD %llu (all %llu)\n",
++                frames, pf(c.lookups), pc(c.hits, c.lookups), pf(c.miss_empty), pf(c.miss_other),
++                pf(c.miss_stale), pc(c.corners_reused, c.corners_tried), pf(c.corners_tried),
++                pf(c.corners_changed), pf(c.prefetches), pf(c.prefetch_misses), pf(c.samples),
++                pf(c.samples_skipped), pf(c.lod_lookups), pc(c.lod_hits, c.lod_lookups), pf(c.lod_miss_empty),
++                pf(c.lod_miss_other), pf(c.lod_miss_stale), pf(c.lod_miss_state), pf(c.lod_miss_check),
++                static_cast<unsigned long long>(c.invalidations),
++                static_cast<unsigned long long>(c.invalidations_all),
++                static_cast<unsigned long long>(c.lod_invalidations),
++                static_cast<unsigned long long>(c.lod_invalidations_all));
++    std::fflush(stdout);
++    since = now;
++    first_frame = frame;
++}
++
+ void CullBounds::Init() {
+     if (instance_ptr) {
+         return;
+@@ -56,6 +130,11 @@ void CullBounds::Init() {
+     auto* bounds = new CullBounds();
+     bounds->oracle = oracle;
+     bounds->frustum_skip = skip;
++    // DS3 port (0265): the memo, only with DS3_CULL_MEMO=1.
++    if (CullMemo::On()) {
++        bounds->memo = std::make_unique<MemoEntry[]>(MemoSize);
++        bounds->sample_every = CullMemo::SampleEvery();
++    }
+     if (const char* ki = std::getenv("DS3_CULL_ANALYSIS_KI")) {
+         bounds->analysis_budget = std::clamp<u64>(std::strtoull(ki, nullptr, 10), 10, 100'000) * 1000;
+     }
+@@ -140,6 +219,30 @@ size_t CullBounds::KeyHash::operator()(const Key& key) const noexcept {
+     return size_t(XXH3_64bits(&key, sizeof(key)));
+ }
+ 
++CullBounds::MemoEntry& CullBounds::MemoSlot(const Key& key) noexcept {
++    // DS3 port (0265): a direct-mapped slot (a collision only misses: the whole key is compared).
++    u64 h = key.index_address * 0x9E3779B97F4A7C15ull ^ key.position_address * 0xC2B2AE3D27D4EB4Full ^
++            (u64(key.count) << 20 | key.vertex_offset) * 0x165667B19E3779F9ull;
++    h ^= h >> 29;
++    return memo[(h ^ (h >> 17)) & (MemoSize - 1)];
++}
++
++void CullBounds::MemoForget(const Key& key) noexcept {
++    if (memo) {
++        MemoEntry& slot = MemoSlot(key);
++        if (slot.mesh && slot.key == key) {
++            slot.mesh = nullptr;
++            slot.corners_valid = false;
++        }
++        ++CullMemo::counts.invalidations;
++    }
++}
++
++void CullBounds::MemoForgetAll() noexcept {
++    ++memo_generation;
++    ++CullMemo::counts.invalidations_all;
++}
++
+ void CullBounds::NoteWrite(VAddr address, u64 size) noexcept {
+     const u64 n = ring_head.fetch_add(1, std::memory_order_acq_rel);
+     auto& note = ring[n % RingSize];
+@@ -275,14 +378,9 @@ std::string CullBounds::SplitText(const Stats& s) {
+     return text;
+ }
+ 
+-u64 CullBounds::Sample(const Key& key, u32 vmin, u32 vmax) {
+-    // 0196: the windows' cache lines are all asked for first and the bytes hashed in one call: the
+-    // misses (large meshes, about 26 lines) overlap instead of following each other.
+-    struct Window {
+-        VAddr address;
+-        u32 size;
+-    };
+-    std::array<Window, 26> windows{};
++u32 CullBounds::SampleWindows(const Key& key, u32 vmin, u32 vmax,
++                              std::array<SampleWindow, 26>& windows) noexcept {
++    // DS3 port (0265): Sample's windows on their own (Prefetch asks for the same lines).
+     u32 count = 0;
+     const u64 bytes = u64(key.count) * key.index_size;
+     const auto index_window = [&](u64 offset, u64 size) {
+@@ -301,6 +399,14 @@ u64 CullBounds::Sample(const Key& key, u32 vmin, u32 vmax) {
+         windows[count++] = {key.position_address + vertex * key.position_stride, 12};
+         windows[count++] = {key.matrix_index_address + vertex * key.matrix_index_stride, 1};
+     }
++    return count;
++}
++
++u64 CullBounds::Sample(const Key& key, u32 vmin, u32 vmax) {
++    // 0196: the windows' cache lines are all asked for first and the bytes hashed in one call: the
++    // misses (large meshes, about 26 lines) overlap instead of following each other.
++    std::array<SampleWindow, 26> windows{};
++    const u32 count = SampleWindows(key, vmin, vmax, windows);
+     for (u32 i = 0; i < count; ++i) {
+         for (u32 line = 0; line < windows[i].size; line += 64) {
+             __builtin_prefetch(reinterpret_cast<const void*>(windows[i].address + line));
+@@ -437,6 +543,7 @@ CullResult CullBounds::Evaluate(const MeshInputs& in, const ViewInputs& view, u3
+     if (it == meshes.end()) {
+         if (meshes.size() >= 16384) {
+             meshes.clear();
++            MemoForgetAll(); // 0265
+         }
+         DrainNotes(frame); // its notes from here on
+         auto mesh = std::make_unique<Mesh>();
+@@ -581,6 +688,7 @@ CullResult CullBounds::Evaluate(const MeshInputs& in, const ViewInputs& view, u3
+         mesh.checked = drained;
+         lap(stats.writes_ns);
+         if (written) {
++            MemoForget(it->first); // 0265
+             meshes.erase(it);
+             ++stats.changed_by_write;
+             return done(CullResult::Changed);
+@@ -604,6 +712,7 @@ CullResult CullBounds::Evaluate(const MeshInputs& in, const ViewInputs& view, u3
+         const bool same = Sample(key, mesh.vmin, mesh.vmax) == mesh.hash;
+         lap(stats.sample_ns);
+         if (!same) {
++            MemoForget(it->first); // 0265
+             meshes.erase(it);
+             ++stats.changed_by_hash;
+             return done(CullResult::Changed);
+@@ -762,6 +871,7 @@ CullResult::Status CullBounds::EvaluateInstances(const MeshInputs& in, const Vie
+     if (it == meshes.end()) {
+         if (meshes.size() >= 16384) {
+             meshes.clear();
++            MemoForgetAll(); // 0265
+         }
+         DrainNotes(frame);
+         auto mesh = std::make_unique<Mesh>();
+@@ -832,18 +942,47 @@ CullResult::Status CullBounds::WorldCorners(const MeshInputs& in, const ViewInpu
+                   in.matrix_index_stride,
+                   u32(in.restart)};
+     const u64 index_bytes = u64(in.count) * in.index_size;
+-    auto it = meshes.find(key);
+-    if (it == meshes.end()) {
+-        if (meshes.size() >= 16384) {
+-            meshes.clear();
++    // DS3 port (0265, DS3_CULL_MEMO=1; CullMemo in vk_cull_bounds.h): the mesh from its key's slot (an erase clears
++    // it, a clear of all makes it stale); otherwise from the map as before, and the slot made again.
++    MemoEntry* slot = nullptr;
++    Mesh* found = nullptr;
++    if (memo) {
++        auto& counts = CullMemo::counts;
++        ++counts.lookups;
++        slot = &MemoSlot(key);
++        if (!slot->mesh) {
++            ++counts.miss_empty;
++        } else if (!(slot->key == key)) {
++            ++counts.miss_other;
++        } else if (slot->generation != memo_generation) {
++            ++counts.miss_stale;
++        } else {
++            ++counts.hits;
++            found = slot->mesh;
+         }
+-        DrainNotes(frame);
+-        auto mesh = std::make_unique<Mesh>();
+-        mesh->checked = drained;
+-        mesh->checked_frame = frame;
+-        it = meshes.emplace(key, std::move(mesh)).first;
+     }
+-    Mesh& mesh = *it->second;
++    if (!found) {
++        auto it = meshes.find(key);
++        if (it == meshes.end()) {
++            if (meshes.size() >= 16384) {
++                meshes.clear();
++                MemoForgetAll(); // 0265
++            }
++            DrainNotes(frame);
++            auto mesh = std::make_unique<Mesh>();
++            mesh->checked = drained;
++            mesh->checked_frame = frame;
++            it = meshes.emplace(key, std::move(mesh)).first;
++        }
++        found = it->second.get();
++        if (slot) {
++            slot->key = key;
++            slot->generation = memo_generation;
++            slot->mesh = found;
++            slot->corners_valid = false;
++        }
++    }
++    Mesh& mesh = *found;
+     if (mesh.state == Mesh::State::Analysing) {
+         if (budget_left == 0) {
+             return CullResult::Pending;
+@@ -882,7 +1021,8 @@ CullResult::Status CullBounds::WorldCorners(const MeshInputs& in, const ViewInpu
+         const bool written = WrittenSince(mesh.checked, ranges);
+         mesh.checked = drained;
+         if (written) {
+-            meshes.erase(it);
++            MemoForget(key);   // 0265
++            meshes.erase(key); // 0265: by its key (the memo may have found it without the map)
+             ++stats.changed_by_write;
+             return CullResult::Changed;
+         }
+@@ -897,18 +1037,50 @@ CullResult::Status CullBounds::WorldCorners(const MeshInputs& in, const ViewInpu
+                          : gpu_written(ranges[1].first, ranges[1].second - ranges[1].first) ||
+                                gpu_written(ranges[2].first, ranges[2].second - ranges[2].first));
+         if (streams_written) {
++            mesh.sampled_frame = 0; // 0265: its next validated draw samples (DS3_CULL_SAMPLE_EVERY)
+             return CullResult::GpuWritten;
+         }
+-        if (Sample(key, mesh.vmin, mesh.vmax) != mesh.hash) {
+-            meshes.erase(it);
+-            ++stats.changed_by_hash;
+-            return CullResult::Changed;
++        // 0265: DS3_CULL_SAMPLE_EVERY=N (a measurement with the memo, NOT exact; 1 by default: every time).
++        if (sample_every <= 1 || mesh.sampled_frame == 0 || frame - mesh.sampled_frame >= sample_every) {
++            CullMemo::counts.samples += memo ? 1 : 0;
++            if (Sample(key, mesh.vmin, mesh.vmax) != mesh.hash) {
++                MemoForget(key);   // 0265
++                meshes.erase(key); // 0265: by its key (the memo may have found it without the map)
++                ++stats.changed_by_hash;
++                return CullResult::Changed;
++            }
++            mesh.sampled_frame = frame;
++            mesh.checked_frame = frame;
++        } else {
++            ++CullMemo::counts.samples_skipped; // checked_frame stays: Evaluate's refresh does not count it
+         }
+-        mesh.checked_frame = frame;
+     }
+     if (mesh.boxes.empty()) {
+         return CullResult::Unusable;
+     }
++    // 0265 (DS3_CULL_MEMO=1): one base and one box (the map pieces): the corners kept for this mesh when the matrix
++    // they came from has the same 12 floats, bit for bit (the loop below on the same bits gives the same corners). The
++    // slot is this mesh's: found above with its generation, or made for it there.
++    const bool one = slot && bases.size() == 1 && mesh.boxes.size() == 1;
++    if (one) {
++        auto& counts = CullMemo::counts;
++        ++counts.corners_tried;
++        const u64 index = u64(bases[0]) + mesh.boxes[0].matrix;
++        if (index >= view.matrix_count) {
++            return CullResult::Unusable; // as the loop below (`out` and `matrices` are empty here)
++        }
++        const float* m = view.matrices + index * 12;
++        if (slot->corners_valid && std::memcmp(slot->row.data(), m, sizeof(slot->row)) == 0) {
++            ++counts.corners_reused;
++            if (matrices) {
++                matrices->push_back(slot->row);
++            }
++            out.assign(slot->corners.begin(), slot->corners.end());
++            per_base = 8;
++            return CullResult::Ok;
++        }
++        counts.corners_changed += slot->corners_valid ? 1 : 0;
++    }
+     out.reserve(bases.size() * mesh.boxes.size() * 8);
+     for (const u32 base : bases) {
+         for (const Box& box : mesh.boxes) {
+@@ -934,9 +1106,64 @@ CullResult::Status CullBounds::WorldCorners(const MeshInputs& in, const ViewInpu
+         }
+     }
+     per_base = u32(mesh.boxes.size() * 8);
++    if (one) {
++        // 0265: kept with the matrix bits they came from.
++        std::memcpy(slot->row.data(), view.matrices + (u64(bases[0]) + mesh.boxes[0].matrix) * 12,
++                    sizeof(slot->row));
++        std::copy_n(out.begin(), 8, slot->corners.begin());
++        slot->corners_valid = true;
++    }
+     return CullResult::Ok;
+ }
+ 
++void CullBounds::Prefetch(const MeshInputs& in, const ViewInputs& view, std::span<const u32> bases, bool sample) {
++    // DS3 port (0265, DS3_CULL_MEMO=1): a hint only (vk_cull_bounds.h).
++    if (!memo) {
++        return;
++    }
++    std::scoped_lock lock{mutex};
++    const Key key{in.index_address,
++                  in.position_address,
++                  in.matrix_index_address,
++                  in.count,
++                  in.index_size,
++                  in.vertex_offset,
++                  in.position_stride,
++                  in.matrix_index_stride,
++                  u32(in.restart)};
++    ++CullMemo::counts.prefetches;
++    const MemoEntry& slot = MemoSlot(key);
++    if (!slot.mesh || !(slot.key == key) || slot.generation != memo_generation ||
++        slot.mesh->state != Mesh::State::Ready) {
++        ++CullMemo::counts.prefetch_misses;
++        return;
++    }
++    const Mesh& mesh = *slot.mesh;
++    // The slot's other lines (the kept corners) and the boxes, which WorldCorners reads too.
++    for (size_t at = 64; at < sizeof(MemoEntry); at += 64) {
++        __builtin_prefetch(reinterpret_cast<const char*>(&slot) + at);
++    }
++    __builtin_prefetch(mesh.boxes.data());
++    if (sample) {
++        std::array<SampleWindow, 26> windows{};
++        const u32 count = SampleWindows(key, mesh.vmin, mesh.vmax, windows);
++        for (u32 i = 0; i < count; ++i) {
++            for (u32 line = 0; line < windows[i].size; line += 64) {
++                __builtin_prefetch(reinterpret_cast<const void*>(windows[i].address + line));
++            }
++            __builtin_prefetch(reinterpret_cast<const void*>(windows[i].address + windows[i].size - 1));
++        }
++    }
++    if (bases.size() == 1 && mesh.boxes.size() == 1) {
++        const u64 index = u64(bases[0]) + mesh.boxes[0].matrix;
++        if (index < view.matrix_count) {
++            const auto* row = reinterpret_cast<const char*>(view.matrices + index * 12);
++            __builtin_prefetch(row);
++            __builtin_prefetch(row + 47);
++        }
++    }
++}
++
+ // ---- BB_CULL_ORACLE: proxy rectangle pipelines ----
+ 
+ struct CullProxy::Entry {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
+index f8c998f..23619c5 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
+@@ -147,6 +147,48 @@ enum CullView : u8 {
+     CullViewClipExt = 16,    ///< VK_EXT_depth_clip_enable on the device
+ };
+ 
++/// DS3 port (0265): the cull/LOD memo across frames, DS3_CULL_MEMO=1 (off by default; the DS3 project's
++/// out/analysis/fable_perdraw_design.md, item 1A, without its sampling shortcut). A culled map piece repeated two
++/// hash-map lookups every frame for the same meshes (the High Wall: 393 culled draws a frame of 339 meshes):
++/// CullBounds::WorldCorners' mesh by its 9-field key, and Ds3LodGen::Find's binding and levels. Two direct-mapped
++/// tables of 4,096 entries (recording thread) keep them across frames:
++///   - CullBounds: key -> its Mesh. A mesh lives in its key's slot only, so an erase clears that slot (MemoForget) and
++///     a clear of all meshes makes every entry stale (memo_generation). And for a draw with one matrix base and one box
++///     (the map pieces): the box's 8 world corners with the 12 floats of the matrix they came from, reused while the
++///     draw's matrix is the same bit for bit (the same arithmetic on the same bits; a ready mesh's box never changes,
++///     a changed mesh is erased). The matrix index is still checked against the palette;
++///   - Ds3LodGen: key -> its binding and mesh entry (levels). A binding's erase clears its slot; a mesh entry's erase
++///     (eviction for room, rare) makes every entry stale; a hit also needs the binding still bound to the same content.
++///     A binding whose source check is due (every CheckFrames) and every other state take the full path.
++/// Every check that decides still runs as before: a validated WorldCorners' write notes, GPU-written ranges and
++/// sample hash, the binding's state and source checks. So the results are the same with the memo on or off
++/// (DS3_CULL_SAMPLE_EVERY is the one exception, a measurement, off by default). With it on, CullBounds::Prefetch
++/// asks for the sample's and the matrix row's cache lines before Find runs. A "Cull memo:" line every 5 s.
++namespace CullMemo {
++/// DS3_CULL_MEMO=1 (read once; one line at the first call when on).
++bool On() noexcept;
++/// DS3_CULL_SAMPLE_EVERY=N (2-16; 1 by default and always without the memo). A measurement switch, NOT exact: a
++/// validated WorldCorners runs its sample hash only when the mesh's last one is N frames old or more, or after a
++/// GPU write over its ranges; a write that leaves no note (pages bound in place, hot pages) is then seen up to N-1
++/// frames late. Written-since notes and GPU-written checks still run every time.
++u32 SampleEvery() noexcept;
++/// The line's counts (the recording thread's).
++struct Counts {
++    u64 lookups = 0, hits = 0, miss_empty = 0, miss_other = 0, miss_stale = 0; ///< WorldCorners' mesh
++    u64 corners_tried = 0, corners_reused = 0, corners_changed = 0;            ///< one base, one box
++    u64 prefetches = 0, prefetch_misses = 0;
++    u64 samples = 0, samples_skipped = 0; ///< validated WorldCorners' sample hashes
++    u64 invalidations = 0, invalidations_all = 0; ///< CullBounds: a mesh erased (its slot), all cleared
++    u64 lod_lookups = 0, lod_hits = 0, lod_miss_empty = 0, lod_miss_other = 0, lod_miss_stale = 0;
++    u64 lod_miss_state = 0;    ///< not bound (queued, rejected) or bound to other content now
++    u64 lod_miss_check = 0;    ///< its source check was due (CheckFrames)
++    u64 lod_invalidations = 0, lod_invalidations_all = 0; ///< Ds3LodGen: a binding erased (its slot), a mesh entry
++};
++inline Counts counts{};
++/// The "Cull memo:" line every 5 s, from the recording thread (the clock once a frame).
++void Tick(u32 frame);
++} // namespace CullMemo
++
+ class CullBounds {
+ public:
+     /// Null unless a switch wants bounds.
+@@ -226,6 +268,10 @@ public:
+                                     const std::function<bool(VAddr, u64)>& gpu_written,
+                                     std::vector<std::array<double, 3>>& out, u32& per_base,
+                                     std::vector<std::array<float, 12>>* matrices = nullptr);
++    /// DS3 port (0265, DS3_CULL_MEMO=1): asks for the cache lines a WorldCorners of this mesh will read (the sample's
++    /// windows when `sample`, the matrix row of a single base and box), ahead of the caller's other work. A hint only:
++    /// nothing it does changes a result. A mesh the memo does not hold is left alone.
++    void Prefetch(const MeshInputs& mesh, const ViewInputs& view, std::span<const u32> bases, bool sample);
+ 
+     /// A write to guest memory the renderer heard of (any thread, never blocks).
+     void NoteWrite(VAddr address, u64 size) noexcept;
+@@ -278,7 +324,29 @@ private:
+         u32 vmin = ~0u, vmax = 0;  ///< vertices used
+         u64 hash = 0;              ///< the sample's
+         u32 checked_frame = 0;     ///< 0196: the frame of its last full check
++        u32 sampled_frame = 0;     ///< 0265: the frame of its last sample hash (DS3_CULL_SAMPLE_EVERY), 0 none
++    };
++    /// 0265: one of Sample's windows (address, bytes), in its order: Sample hashes them, Prefetch asks for them.
++    struct SampleWindow {
++        VAddr address;
++        u32 size;
++    };
++    static u32 SampleWindows(const Key& key, u32 vmin, u32 vmax, std::array<SampleWindow, 26>& windows) noexcept;
++    /// 0265 (DS3_CULL_MEMO=1): the memo (CullMemo above).
++    struct MemoEntry {
++        Key key{};
++        u64 generation = ~0ull; ///< memo_generation when it was made
++        Mesh* mesh = nullptr;
++        bool corners_valid = false;            ///< one base, one box: `corners` from `row`
++        std::array<float, 12> row{};           ///< the matrix rows the corners came from
++        std::array<std::array<double, 3>, 8> corners{};
+     };
++    static constexpr u32 MemoSize = 4096;
++    MemoEntry& MemoSlot(const Key& key) noexcept;
++    /// 0265: the mesh of `key` is erased: its slot (the only one that can hold it) is cleared.
++    void MemoForget(const Key& key) noexcept;
++    /// 0265: every mesh is erased: every entry made before is stale.
++    void MemoForgetAll() noexcept;
+     /// Analyses up to `budget` more indices; false: the mesh is unusable.
+     bool Analyse(const Key& key, const MeshInputs& in, Mesh& mesh, u64& budget);
+     /// 0207: a ready mesh's boxes through the matrices from `matrix_base` (as Evaluate's corners).
+@@ -310,6 +378,9 @@ private:
+ 
+     std::mutex mutex;
+     std::unordered_map<Key, std::unique_ptr<Mesh>, KeyHash> meshes;
++    std::unique_ptr<MemoEntry[]> memo; ///< 0265: only with DS3_CULL_MEMO=1
++    u64 memo_generation = 0;           ///< 0265: bumped when `meshes` is cleared
++    u32 sample_every = 1;              ///< 0265: DS3_CULL_SAMPLE_EVERY (1 without the memo)
+     u32 budget_frame = ~0u;
+     u64 budget_left = 0;
+     Stats stats{};
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
+index 8763502..df5b582 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
+@@ -22,6 +22,7 @@
+ #include <xxhash.h>
+ 
+ #include "meshoptimizer.h"
++#include "video_core/renderer_vulkan/vk_cull_bounds.h"
+ #include "video_core/renderer_vulkan/vk_ds3_cluster_math.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+@@ -143,6 +144,29 @@ size_t Ds3LodGen::KeyHash::operator()(const Key& k) const noexcept {
+     return size_t(XXH3_64bits(&k, sizeof(k)));
+ }
+ 
++Ds3LodGen::MemoEntry& Ds3LodGen::MemoSlot(const Key& key) noexcept {
++    // DS3 port (0265): a direct-mapped slot (a collision only misses: the whole key is compared).
++    u64 h = key.index_address * 0x9E3779B97F4A7C15ull ^ key.position_address * 0xC2B2AE3D27D4EB4Full ^
++            (u64(key.count) << 20 | key.vertex_offset) * 0x165667B19E3779F9ull;
++    h ^= h >> 29;
++    return memo[(h ^ (h >> 17)) & (MemoSize - 1)];
++}
++
++void Ds3LodGen::MemoForget(const Key& key) noexcept {
++    if (memo) {
++        MemoEntry& slot = MemoSlot(key);
++        if (slot.binding && slot.key == key) {
++            slot.binding = nullptr;
++        }
++        ++CullMemo::counts.lod_invalidations;
++    }
++}
++
++void Ds3LodGen::MemoForgetAll() noexcept {
++    ++memo_generation;
++    ++CullMemo::counts.lod_invalidations_all;
++}
++
+ Ds3LodGen::Ds3LodGen(const Instance& instance_, Scheduler& scheduler_, Mode mode_)
+     : instance{instance_}, scheduler{scheduler_}, mode{mode_} {
+     if (const char* env = std::getenv("DS3_LOD_GEN_MODE")) {
+@@ -175,6 +199,10 @@ Ds3LodGen::Ds3LodGen(const Instance& instance_, Scheduler& scheduler_, Mode mode
+         }
+     }
+     start_px = max_px;
++    // DS3 port (0265): Find's memo, only with DS3_CULL_MEMO=1 (CullMemo in vk_cull_bounds.h).
++    if (CullMemo::On()) {
++        memo = std::make_unique<MemoEntry[]>(MemoSize);
++    }
+     if (const char* live = std::getenv("DS3_CTRL_LIVE"); live && live[0]) {
+         live_path = live;
+         PollLive(); // the start's content: applied already (its stamp only)
+@@ -718,6 +746,7 @@ bool Ds3LodGen::MakeRoom(u64 bytes, u32 at) {
+             known.erase(victim->first);
+         }
+         Free(victim->second);
++        MemoForgetAll(); // 0265: every memo slot (the bindings of this content)
+         meshes.erase(victim);
+         ++totals.evicted;
+     }
+@@ -728,6 +757,7 @@ void Ds3LodGen::EvictIdle(u32 at) {
+     // 0222: bindings not drawn for IdleFrames go (small; their meshes stay until the budget needs room).
+     for (auto it = bindings.begin(); it != bindings.end();) {
+         if (it->second.state != Binding::State::Queued && at - it->second.last_used > IdleFrames) {
++            MemoForget(it->first); // 0265: its memo slot
+             it = bindings.erase(it);
+         } else {
+             ++it;
+@@ -771,6 +801,7 @@ void Ds3LodGen::Install(Result& r, u32 at) {
+     Binding& b = it->second;
+     if (r.rejected == Unmapped) {
+         ++totals.unmapped;
++        MemoForget(it->first); // 0265: its memo slot
+         bindings.erase(it);
+         return;
+     }
+@@ -788,6 +819,7 @@ void Ds3LodGen::Install(Result& r, u32 at) {
+     if (const auto m = meshes.find(r.content); m != meshes.end() || r.reuse) {
+         // 0222: a mesh whose levels exist (bound elsewhere, or before): they serve this binding too.
+         if (m == meshes.end()) {
++            MemoForget(it->first); // 0265: its memo slot
+             bindings.erase(it); // evicted since the worker looked: read again at its next sight
+             return;
+         }
+@@ -961,6 +993,7 @@ void Ds3LodGen::ProcessUnmaps() {
+         }
+         if (hit) {
+             ++totals.unmapped;
++            MemoForget(it->first); // 0265: its memo slot
+             it = bindings.erase(it);
+         } else {
+             ++it;
+@@ -992,6 +1025,32 @@ const Ds3LodGen::Mesh* Ds3LodGen::Find(const Source& s, u32 at, const std::funct
+         ProcessUnmaps();
+     }
+     const Key key{s.index_address, s.position_address, s.count, s.vertex_offset, s.position_stride, s.index_size};
++    // DS3 port (0265, DS3_CULL_MEMO=1; CullMemo in vk_cull_bounds.h): a bound binding from its key's slot (its erase
++    // clears it), while no mesh entry was erased since the slot was made and the binding is still bound to the slot's
++    // content (so meshes.find(content) is the slot's entry): the bound case below. Its source check due, or any
++    // other state, takes the full path.
++    MemoEntry* slot = nullptr;
++    if (memo) {
++        auto& counts = CullMemo::counts;
++        ++counts.lod_lookups;
++        slot = &MemoSlot(key);
++        if (!slot->binding) {
++            ++counts.lod_miss_empty;
++        } else if (!(slot->key == key)) {
++            ++counts.lod_miss_other;
++        } else if (slot->generation != memo_generation) {
++            ++counts.lod_miss_stale;
++        } else if (slot->binding->state != Binding::State::Bound || slot->binding->content != slot->content) {
++            ++counts.lod_miss_state;
++        } else if (at - slot->binding->checked >= CheckFrames) {
++            ++counts.lod_miss_check;
++        } else {
++            ++counts.lod_hits;
++            slot->binding->last_used = at;
++            slot->entry->last_used = at;
++            return &slot->entry->mesh;
++        }
++    }
+     if (const auto it = bindings.find(key); it != bindings.end()) {
+         Binding& b = it->second;
+         switch (b.state) {
+@@ -1002,12 +1061,14 @@ const Ds3LodGen::Mesh* Ds3LodGen::Find(const Source& s, u32 at, const std::funct
+                 b.last_used = at;
+                 return nullptr;
+             }
++            MemoForget(it->first); // 0265: its memo slot
+             bindings.erase(it); // queued again below
+             break;
+         case Binding::State::Bound: {
+             b.last_used = at;
+             const auto m = meshes.find(b.content);
+             if (m == meshes.end()) {
++                MemoForget(it->first); // 0265: its memo slot
+                 bindings.erase(it); // its levels made room: queued again below (the worker rebuilds them)
+                 break;
+             }
+@@ -1022,11 +1083,15 @@ const Ds3LodGen::Mesh* Ds3LodGen::Find(const Source& s, u32 at, const std::funct
+                 if (SampleHash(b.index_begin, b.index_end) != b.index_hash ||
+                     SampleHash(b.vertex_begin, b.vertex_end) != b.vertex_hash) {
+                     ++totals.invalidated;
++                    MemoForget(it->first); // 0265: its memo slot
+                     bindings.erase(it); // another mesh here now: its next sight queues it
+                     return nullptr;
+                 }
+             }
+             m->second.last_used = at;
++            if (slot) { // 0265: the memo's entry for this binding
++                *slot = MemoEntry{key, memo_generation, &b, &m->second, b.content};
++            }
+             return &m->second.mesh;
+         }
+         }
+@@ -1074,6 +1139,7 @@ void Ds3LodGen::Forget(const Source& s) {
+     const Key key{s.index_address, s.position_address, s.count, s.vertex_offset, s.position_stride, s.index_size};
+     if (const auto it = bindings.find(key); it != bindings.end() && it->second.state == Binding::State::Bound) {
+         ++totals.invalidated;
++        MemoForget(it->first); // 0265: its memo slot
+         bindings.erase(it);
+     }
+ }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
+index cf90e5f..cb19255 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
+@@ -84,6 +84,7 @@
+ #include <condition_variable>
+ #include <deque>
+ #include <functional>
++#include <memory>
+ #include <mutex>
+ #include <span>
+ #include <string>
+@@ -329,6 +330,23 @@ private:
+         u32 last_used = 0;
+         u64 gpu_cluster_bytes = 0; ///< 0226: of `bytes`
+     };
++    /// DS3 port (0265, DS3_CULL_MEMO=1; CullMemo in vk_cull_bounds.h): Find's memo of bound bindings. A binding lives
++    /// in its key's slot only: its erase clears that slot (MemoForget). A mesh entry may serve several bindings: its
++    /// erase (eviction for room) makes every slot stale (memo_generation). A hit also needs the binding still bound to
++    /// the slot's content. Both maps are node-based: an insertion moves nothing.
++    struct MemoEntry {
++        Key key{};
++        u64 generation = ~0ull;
++        Binding* binding = nullptr;
++        MeshEntry* entry = nullptr;
++        u64 content = 0;
++    };
++    static constexpr u32 MemoSize = 4096;
++    MemoEntry& MemoSlot(const Key& key) noexcept;
++    /// 0265: the binding of `key` is erased: its slot is cleared.
++    void MemoForget(const Key& key) noexcept;
++    /// 0265: a mesh entry is erased: every slot made before is stale.
++    void MemoForgetAll() noexcept;
+     /// 0222: a queued binding: pointers only, the worker reads the game's memory.
+     struct Job {
+         Key key;
+@@ -433,6 +451,8 @@ private:
+ 
+     std::unordered_map<Key, Binding, KeyHash> bindings;
+     std::unordered_map<u64, MeshEntry> meshes;
++    std::unique_ptr<MemoEntry[]> memo; ///< 0265: only with DS3_CULL_MEMO=1
++    u64 memo_generation = 0;           ///< 0265: bumped by every erase from `meshes`
+     u64 used_bytes = 0;
+     u32 frame = 0;
+     u64 last_frame_ns = 0;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 4d7cc13..57250ea 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -10757,6 +10757,14 @@ void Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+             return;
+         }
+     }
++    // DS3 port (0265, DS3_CULL_MEMO=1; CullMemo in vk_cull_bounds.h): the cache lines WorldCorners will read (the
++    // sample's for a cluster candidate, a map piece's matrix row) asked for now, before Find; the memo's 5-s line.
++    static const bool cull_memo = CullMemo::On();
++    if (cull_memo) {
++        CullMemo::Tick(BbStats::frame_number.load(std::memory_order_relaxed));
++        CullBounds::Get()->Prefetch(mesh, view, ds3_instance_bases,
++                                    ds3_cull && ds3_cull->Usable() && targets == 5 && !character);
++    }
+     // The mesh for the simplifier: the indices and positions as the bounds read them, the normal (attribute 1,
+     // 8_8_8_8) and the UVs (attribute 4, 16_16_16_16 sint) as bound.
+     Ds3LodGen::Source source{};
+diff --git a/tools/android/build_turnip_android.sh b/tools/android/build_turnip_android.sh
+index 37e7ad9..1a7ac11 100644
+--- a/tools/android/build_turnip_android.sh
++++ b/tools/android/build_turnip_android.sh
+@@ -16,6 +16,9 @@
+ #     30: the strict build exposes it, and nothing else new);
+ #   BB_TURNIP_ANDROID_STRICT=false: Mesa's -Dandroid-strict=false (every extension Turnip supports, also the KHR ones
+ #     the allow list puts above the build's API level: maintenance4-9, workgroup_memory_explicit_layout, ...).
++# DS3 port (0265): BB_TURNIP_DESC_FAST=1: main also takes android/0014, the storage-buffer descriptor fast path
++#   (TU_DS3_DESC_FAST, on in such a build unless =0; TU_DS3_DESC_CHECK=1 compares each descriptor with the old way;
++#   one "Turnip DS3 descriptor fast path" line names the build). Off by default: the default build is unchanged.
+ # Output: out/bionic/turnip-<variant>/{libvulkan_freedreno.so,BUILD-INFO.json}
+ # Packaging: release_turnip_android.py.
+ set -euo pipefail
+@@ -38,6 +41,10 @@ case $variant in
+         if [[ ${BB_TURNIP_MAINTENANCE8:-0} == 1 ]]; then
+             names+=(0013-vulkan-android-allow-maintenance8-at-api-30.patch)
+         fi
++        # DS3 port (0265): the storage-buffer descriptor fast path, only when asked for.
++        if [[ ${BB_TURNIP_DESC_FAST:-0} == 1 ]]; then
++            names+=(0014-tu-ds3-storage-descriptor-fast-path.patch)
++        fi
+         pre=() ;;
+     gen8)
+         repo=https://github.com/whitebelyash/mesa-unified.git
+diff --git a/tools/android/mesa-patches/android/0014-tu-ds3-storage-descriptor-fast-path.patch b/tools/android/mesa-patches/android/0014-tu-ds3-storage-descriptor-fast-path.patch
+new file mode 100644
+index 0000000..81e1d81
+--- /dev/null
++++ b/tools/android/mesa-patches/android/0014-tu-ds3-storage-descriptor-fast-path.patch
+@@ -0,0 +1,264 @@
++From: DS3 port
++Subject: [PATCH] tu: DS3 storage-buffer descriptor fast path (TU_DS3_DESC_FAST, TU_DS3_DESC_CHECK)
++
++DS3 port 0265. write_buffer_descriptor_addr built every storage-buffer descriptor through
++fdl6_buffer_view_init, once per texel view the device uses (two on A6XX and A7XX): format, swap
++and swizzle table lookups for each. The q103 Thor profile put 1,514 of the 2,885 samples of the
++recording thread's push-descriptor time there (bb:VkRecorder, ~1.1 us a draw).
++
++TU_DS3_DESC_FAST (on unless =0; A6XX and A7XX without SSBO emulation): the three buffer views
++(R16_UINT, R32_UINT, R8_UINT) are made once at device creation at iova 0 and size 0; a
++descriptor is that template with only the words that depend on the buffer set: [1] width and
++height (the element count), [2]'s start offset in texels, [4] and [5] the 64-byte aligned
++address, as the dynamic-offset path in tu_cmd_buffer.cc patches address and offset into a built
++descriptor. Exact by construction for an address that is a multiple of 4 (no alignment fix-up in
++fdl6_buffer_view_init then); any other address, A8XX and SSBO emulation take the old path.
++
++TU_DS3_DESC_CHECK=1 (off by default): every fast descriptor is also built the old way and
++compared word for word; a mismatch is logged on stderr and in logcat (the first 32 in full) and
++the old descriptor is used. A count line ("Turnip DS3 descriptor check: N storage descriptors
++compared, M mismatches") at the first compare and every 2^20.
++
++One line on stderr and in logcat at every device creation names this build and both values
++("Turnip DS3 descriptor fast path (0265 build, ...)"). build_turnip_android.sh applies it only
++with BB_TURNIP_DESC_FAST=1; the default build is unchanged.
++
++Local patch, not upstream.
++---
++diff --git a/src/freedreno/vulkan/tu_descriptor_set.cc b/src/freedreno/vulkan/tu_descriptor_set.cc
++index c892b4e..ab22cbf 100644
++--- a/src/freedreno/vulkan/tu_descriptor_set.cc
+++++ b/src/freedreno/vulkan/tu_descriptor_set.cc
++@@ -1123,6 +1123,109 @@ buffer_info_to_address(const VkDescriptorBufferInfo *buffer_info)
++    };
++ }
++ 
+++/* DS3 port (mesa-patches/android/0014, TU_DS3_DESC_FAST; tu_device.h): a storage buffer's
+++ * texel-buffer descriptors without fdl6_buffer_view_init. On A6XX and A7XX, for a buffer format of
+++ * power-of-two size (R16_UINT, R32_UINT, R8_UINT), swizzle XYZW, one texel per struct and no SSBO
+++ * emulation, fdl6_buffer_view_init writes:
+++ *    [0]     tile mode, swap, format, swizzle, sRGB: the format's alone;
+++ *    [1]     WIDTH(elements & 0x7fff) | HEIGHT(elements >> 15), elements = size / texel size;
+++ *    [2]     STRUCTSIZETEXELS(1) | STARTOFFSETTEXELS((iova & 0x3f) / texel size) | TYPE(BUFFER);
+++ *    [4], [5] iova & ~0x3f (low, high);
+++ *    the rest 0.
+++ * Its alignment fix-up (an iova that is not a multiple of the texel size) never runs for an iova
+++ * that is a multiple of 4. So a template made at iova 0 and size 0 (tu_ds3_desc_init: [1], [4],
+++ * [5] and [2]'s offset field are 0 there) plus these four words is the same descriptor, word for
+++ * word, as the dynamic-offset path in tu_cmd_buffer.cc patches only address and offset into a
+++ * built one. Any other iova takes fdl6_buffer_view_init. TU_DS3_DESC_CHECK=1 compares each.
+++ */
+++enum tu_ds3_ssbo_format {
+++   TU_DS3_SSBO_R16 = 0,
+++   TU_DS3_SSBO_R32 = 1,
+++   TU_DS3_SSBO_R8 = 2,
+++};
+++
+++static_assert(sizeof(((struct tu_device *) NULL)->ds3_ssbo_tmpl[0]) ==
+++                 FDL6_TEX_CONST_DWORDS * sizeof(uint32_t),
+++              "a template is one descriptor");
+++
+++template <chip CHIP>
+++void
+++tu_ds3_desc_init(struct tu_device *device)
+++{
+++   static const enum pipe_format formats[3] = {
+++      PIPE_FORMAT_R16_UINT, PIPE_FORMAT_R32_UINT, PIPE_FORMAT_R8_UINT,
+++   };
+++   for (unsigned i = 0; i < 3; i++) {
+++      fdl6_buffer_view_init<CHIP>(device->ds3_ssbo_tmpl[i], formats[i], tu_swiz(X, Y, Z, W), 0, 0, 1,
+++                                  FDL_SSBO_EMULATION_DISABLED);
+++   }
+++}
+++TU_GENX(tu_ds3_desc_init);
+++
+++/* TU_DS3_DESC_CHECK=1: descriptors compared and mismatches (any thread). */
+++static uint64_t tu_ds3_desc_checked;
+++static uint64_t tu_ds3_desc_mismatches;
+++
+++template <chip CHIP>
+++static void
+++tu_ds3_desc_compare(uint32_t *dst, enum pipe_format format, uint64_t va, uint32_t range)
+++{
+++   uint32_t slow[FDL6_TEX_CONST_DWORDS];
+++   fdl6_buffer_view_init<CHIP>(slow, format, tu_swiz(X, Y, Z, W), va, range, 1,
+++                               FDL_SSBO_EMULATION_DISABLED);
+++   const uint64_t checked = p_atomic_inc_return(&tu_ds3_desc_checked);
+++   uint64_t mismatches = p_atomic_read(&tu_ds3_desc_mismatches);
+++   if (memcmp(dst, slow, sizeof(slow)) != 0) {
+++      mismatches = p_atomic_inc_return(&tu_ds3_desc_mismatches);
+++      if (mismatches <= 32) {
+++         char words[16 * 2 * 9 + 8];
+++         int at = 0;
+++         for (unsigned i = 0; i < FDL6_TEX_CONST_DWORDS && at < (int) sizeof(words); i++) {
+++            if (dst[i] != slow[i]) {
+++               at += snprintf(words + at, sizeof(words) - at, " [%u] %08x/%08x", i, dst[i], slow[i]);
+++            }
+++         }
+++         fprintf(stderr,
+++                 "Turnip DS3 descriptor check: MISMATCH %llu: %s iova 0x%llx size %u, word fast/old:%s "
+++                 "(the old one is used)\n",
+++                 (unsigned long long) mismatches, util_format_name(format), (unsigned long long) va,
+++                 range, words);
+++         fflush(stderr);
+++         mesa_logw("Turnip DS3 descriptor check: MISMATCH %llu: %s iova 0x%llx size %u",
+++                   (unsigned long long) mismatches, util_format_name(format), (unsigned long long) va,
+++                   range);
+++      }
+++      memcpy(dst, slow, sizeof(slow));
+++   }
+++   if (checked == 1 || (checked & ((1u << 20) - 1)) == 0) {
+++      fprintf(stderr, "Turnip DS3 descriptor check: %llu storage descriptors compared, %llu mismatches\n",
+++              (unsigned long long) checked, (unsigned long long) mismatches);
+++      fflush(stderr);
+++   }
+++}
+++
+++template <chip CHIP>
+++static inline void
+++tu_ds3_buffer_view(const struct tu_device *device, uint32_t *dst, enum tu_ds3_ssbo_format which,
+++                   enum pipe_format format, unsigned texel_shift, uint64_t va, uint32_t range,
+++                   enum fdl_ssbo_emulation_mode ssbo_emulation_mode)
+++{
+++   if (CHIP <= A7XX && device->ds3_desc_fast && likely((va & 3) == 0)) {
+++      const uint32_t elements = range >> texel_shift;
+++      const uint64_t base_iova = va & ~0x3full;
+++      memcpy(dst, device->ds3_ssbo_tmpl[which], FDL6_TEX_CONST_DWORDS * sizeof(uint32_t));
+++      dst[1] = A6XX_TEX_MEMOBJ_1_WIDTH(elements & ((1 << 15) - 1)) |
+++               A6XX_TEX_MEMOBJ_1_HEIGHT(elements >> 15);
+++      dst[2] |= A6XX_TEX_MEMOBJ_2_STARTOFFSETTEXELS((uint32_t) (va & 0x3f) >> texel_shift);
+++      dst[4] = base_iova;
+++      dst[5] = base_iova >> 32;
+++      if (unlikely(device->ds3_desc_check))
+++         tu_ds3_desc_compare<CHIP>(dst, format, va, range);
+++      return;
+++   }
+++   fdl6_buffer_view_init<CHIP>(dst, format, tu_swiz(X, Y, Z, W), va, range, 1, ssbo_emulation_mode);
+++}
+++
++ template <chip CHIP>
++ static void
++ write_buffer_descriptor_addr(const struct tu_device *device,
++@@ -1145,7 +1248,11 @@ write_buffer_descriptor_addr(const struct tu_device *device,
++    unsigned num_descriptors = 1 +
++       COND(info->props.storage_16bit && !info->props.has_isam_v, 1) +
++       COND(info->props.storage_8bit, 1);
++-   memset(dst, 0, num_descriptors * FDL6_TEX_CONST_DWORDS * sizeof(uint32_t));
+++   /* DS3 port (0014): with the fast path only a null buffer needs this; every descriptor below
+++    * writes all its words (fdl6_buffer_view_init clears its own first).
+++    */
+++   if (!device->ds3_desc_fast || !buffer_info || buffer_info->address == 0)
+++      memset(dst, 0, num_descriptors * FDL6_TEX_CONST_DWORDS * sizeof(uint32_t));
++ 
++    if (!buffer_info || buffer_info->address == 0)
++       return;
++@@ -1158,7 +1265,8 @@ write_buffer_descriptor_addr(const struct tu_device *device,
++    uint32_t range = buffer_info->range;
++ 
++    if (info->props.storage_16bit) {
++-      fdl6_buffer_view_init<CHIP>(dst, PIPE_FORMAT_R16_UINT, tu_swiz(X, Y, Z, W), va, range, 1, ssbo_emulation_mode);
+++      tu_ds3_buffer_view<CHIP>(device, dst, TU_DS3_SSBO_R16, PIPE_FORMAT_R16_UINT, 1, va, range,
+++                               ssbo_emulation_mode);
++       dst += FDL6_TEX_CONST_DWORDS;
++    }
++ 
++@@ -1166,12 +1274,14 @@ write_buffer_descriptor_addr(const struct tu_device *device,
++     * 16-bit descriptor cannot be used for 32-bit loads through isam.v.
++     */
++    if (!info->props.storage_16bit || !info->props.has_isam_v) {
++-      fdl6_buffer_view_init<CHIP>(dst, PIPE_FORMAT_R32_UINT, tu_swiz(X, Y, Z, W), va, range, 1, ssbo_emulation_mode);
+++      tu_ds3_buffer_view<CHIP>(device, dst, TU_DS3_SSBO_R32, PIPE_FORMAT_R32_UINT, 2, va, range,
+++                               ssbo_emulation_mode);
++       dst += FDL6_TEX_CONST_DWORDS;
++    }
++ 
++    if (info->props.storage_8bit) {
++-      fdl6_buffer_view_init<CHIP>(dst, PIPE_FORMAT_R8_UINT, tu_swiz(X, Y, Z, W), va, range, 1, ssbo_emulation_mode);
+++      tu_ds3_buffer_view<CHIP>(device, dst, TU_DS3_SSBO_R8, PIPE_FORMAT_R8_UINT, 0, va, range,
+++                               ssbo_emulation_mode);
++       dst += FDL6_TEX_CONST_DWORDS;
++    }
++ }
++diff --git a/src/freedreno/vulkan/tu_descriptor_set.h b/src/freedreno/vulkan/tu_descriptor_set.h
++index 74b36ec..86255c9 100644
++--- a/src/freedreno/vulkan/tu_descriptor_set.h
+++++ b/src/freedreno/vulkan/tu_descriptor_set.h
++@@ -231,6 +231,13 @@ tu_update_descriptor_set_with_template(
++    VkDescriptorUpdateTemplate descriptorUpdateTemplate,
++    const void *pData);
++ 
+++/* DS3 port (mesa-patches/android/0014): device->ds3_ssbo_tmpl, the storage-buffer descriptors at
+++ * address 0 and size 0 (tu_CreateDevice, with TU_DS3_DESC_FAST on).
+++ */
+++template <chip CHIP>
+++void
+++tu_ds3_desc_init(struct tu_device *device);
+++
++ static inline const struct tu_sampler *
++ tu_immutable_samplers(const struct tu_descriptor_set_layout *set,
++                       const struct tu_descriptor_set_binding_layout *binding)
++diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
++index 475e0ae..687d701 100644
++--- a/src/freedreno/vulkan/tu_device.cc
+++++ b/src/freedreno/vulkan/tu_device.cc
++@@ -2926,6 +2926,37 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
++       mesa_logi("%s", line);
++    }
++ 
+++   /* DS3 port (mesa-patches/android/0014): the storage-buffer descriptor fast path (tu_device.h),
+++    * on by default where it is exact by construction (A6XX and A7XX, no SSBO emulation), and its
+++    * debug compare; one line on stderr and in logcat names this build and both values.
+++    */
+++   {
+++      const char *fast = getenv("TU_DS3_DESC_FAST");
+++      const char *check = getenv("TU_DS3_DESC_CHECK");
+++      const bool usable = physical_device->info->chip <= 7 &&
+++                          !physical_device->compiler_options.enable_ssbo_emulation;
+++      device->ds3_desc_fast = usable && !(fast && fast[0] == '0');
+++      device->ds3_desc_check = device->ds3_desc_fast && check && check[0] == '1';
+++      if (device->ds3_desc_fast)
+++         TU_CALLX(device, tu_ds3_desc_init)(device);
+++      char line[512];
+++      snprintf(line, sizeof(line),
+++               "Turnip DS3 descriptor fast path (0265 build, mesa-patches/android/0014, a%dxx): "
+++               "TU_DS3_DESC_FAST=%d (%s), TU_DS3_DESC_CHECK=%d (%s)",
+++               physical_device->info->chip, device->ds3_desc_fast ? 1 : 0,
+++               device->ds3_desc_fast ? "storage-buffer descriptors from per-format templates, "
+++                                       "only address, offset and size set"
+++               : usable              ? "off (=0): fdl6_buffer_view_init for each"
+++                                     : "off: not on this GPU (A8XX or SSBO emulation)",
+++               device->ds3_desc_check ? 1 : 0,
+++               device->ds3_desc_check ? "each fast descriptor also built the old way and compared; "
+++                                        "\"Turnip DS3 descriptor check\" lines"
+++                                      : "off");
+++      fprintf(stderr, "%s\n", line);
+++      fflush(stderr);
+++      mesa_logi("%s", line);
+++   }
+++
++    result = tu_drm_device_init(device);
++    if (result != VK_SUCCESS) {
++       vk_free(&device->vk.alloc, device);
++diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
++index 59f3eb7..a474a35 100644
++--- a/src/freedreno/vulkan/tu_device.h
+++++ b/src/freedreno/vulkan/tu_device.h
++@@ -329,6 +329,18 @@ struct tu_device
++    bool ds3_no_push_prefetch;
++    bool ds3_base_mask;
++ 
+++   /* DS3 port (mesa-patches/android/0014): the storage-buffer descriptor fast path, read once in
+++    * tu_CreateDevice. TU_DS3_DESC_FAST (on unless =0; A6XX and A7XX without SSBO emulation): a
+++    * storage buffer's texel-buffer descriptors (R16_UINT, R32_UINT, R8_UINT, as the device uses
+++    * them) are copied from ds3_ssbo_tmpl and only their address, offset and size words are set,
+++    * instead of running fdl6_buffer_view_init for each (tu_descriptor_set.cc,
+++    * write_buffer_descriptor_addr). TU_DS3_DESC_CHECK=1 (off by default): every fast descriptor is
+++    * also built the old way and compared; a mismatch is logged and the old one kept.
+++    */
+++   bool ds3_desc_fast;
+++   bool ds3_desc_check;
+++   uint32_t ds3_ssbo_tmpl[3][16]; /* FDL6_TEX_CONST_DWORDS each: R16_UINT, R32_UINT, R8_UINT */
+++
++    struct ir3_compiler *compiler;
++ 
++    /* Backup in-memory cache to be used if the app doesn't provide one */

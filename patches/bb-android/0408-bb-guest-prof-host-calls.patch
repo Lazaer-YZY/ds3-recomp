@@ -1,0 +1,66 @@
+bb-android 0408: the guest stack sampler (0406) records whether the thread is inside a host function, and which import
+entered it (issue #24).
+
+0406's stack scan gives a thread's callers from the guest rsp the units store at each call, so its innermost entry is the
+last call made, not the code running now: in q227s (S10) samples after the release function 0x2133070 had returned read
+as time "in" it (15.7% of the main thread's work), while the Thor's CPU profile has almost no samples in it. Now Slow()
+stores, when the sampler is on, the image offset of the guest call target that enters a host function (an import's PLT
+stub), and the sampler reads the thread's host_depth: a record has bit 16 of its count set when the thread was inside a
+host function, followed by that offset. tools/analysis/guest_prof.py names the import (tools/analysis/import_stubs.py)
+and marks the other samples as guest code under their innermost frame. Nothing changes with BB_GUEST_PROF off but one
+flag test on the slow dispatch path. Needs 0405 and 0406.
+
+--- a/cpu/guest_cpu_aot.cpp	2026-12-02 09:49:42.962743129 +0800
++++ b/cpu/guest_cpu_aot.cpp	2026-12-02 09:49:43.014163960 +0800
+@@ -86,6 +86,7 @@
+     uint64_t host_ticks = 0;        // time in host functions called from units (Ticks(): CNTVCT)
+     uint64_t prev_host = 0, prev_units = 0;  // the previous report's values
+     unsigned host_depth = 0;
++    uint32_t gp_call = ~0u;         // 0408 (BB_GUEST_PROF): image offset of the guest call target that entered the host function
+     unsigned unwound_depth = 0;     // bbr_unwound runs nested on this thread
+     pid_t tid = 0;
+     Thread* next_registered = nullptr;
+@@ -411,7 +412,9 @@
+ // through process_vm_readv (a bad address fails instead of faulting), and a value counts only if it points into the
+ // image right after a call instruction (E8 rel32, or FF /2 in any addressing form). tools/analysis/guest_prof.py checks
+ // the chain (a direct call must target the function of the frame inside it), names functions and folds stacks.
+-// Record: uint32 tid, uint32 frame count, then that many uint32 guest vaddrs (innermost first). Once a second a mark
++// Record: uint32 tid, uint32 frame count (low 16 bits; bit 16 set: the thread was inside a host function, and one more
++// uint32 follows the frames: the image offset of the guest call target that entered it, an import's PLT stub, ~0 if
++// unknown (0408)), then that many uint32 guest vaddrs (innermost first). Once a second a mark
+ // record: tid 0, count 0, then uint32 wall-clock seconds and uint32 milliseconds.
+ bool IsCallBefore(uint64_t off) {
+     if (off < 8 || off >= E.size) return false;
+@@ -474,15 +477,18 @@
+             iovec local = {buf, want}, remote = {reinterpret_cast<void*>(rsp & ~uint64_t(7)), want};
+             const ssize_t got = process_vm_readv(me, &local, 1, &remote, 1, 0);
+             if (got <= 0) continue;
+-            uint32_t rec[2 + 64];
++            uint32_t rec[2 + 64 + 1];
++            const bool in_host = __atomic_load_n(&t->host_depth, __ATOMIC_RELAXED) != 0;   // 0408
++            const uint32_t call = __atomic_load_n(&t->gp_call, __ATOMIC_RELAXED);
+             unsigned n = 0;
+             for (size_t i = 0; i < size_t(got) / 8 && n < 64; ++i) {
+                 const uint64_t off = buf[i] - E.base;
+                 if (off < E.size && IsCallBefore(off)) rec[2 + n++] = uint32_t(off);
+             }
+             rec[0] = uint32_t(t->tid);
+-            rec[1] = n;
+-            std::fwrite(rec, 4, 2 + n, f);
++            rec[1] = n | (in_host ? 1u << 16 : 0u);
++            if (in_host) rec[2 + n] = call;
++            std::fwrite(rec, 4, 2 + n + (in_host ? 1 : 0), f);
+             ++samples;
+             frames += n;
+         }
+@@ -715,6 +721,10 @@
+ 
+ [[gnu::noinline]] void Slow(GuestState* s, uint64_t target, bool tail) {
+     Thread* t = Current();
++    if (E.gprof) {   // 0408: which guest call target (an import's PLT stub) enters the host function, for the sampler
++        const uint64_t off = target - E.base;
++        __atomic_store_n(&t->gp_call, off < E.size ? uint32_t(off) : ~0u, __ATOMIC_RELAXED);
++    }
+     for (unsigned hops = 0;; ++hops) {
+         if (void* fn = StubFunction(target)) {
+             HostCall(s, fn, t);

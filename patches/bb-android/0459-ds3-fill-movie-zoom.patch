@@ -1,0 +1,115 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 78fa249..7f60f4c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -12569,6 +12569,7 @@ struct Ds3Fill {
+     bool tall = false; ///< 0439: an output narrower than 16:9: the UI narrowed in height (Vert+), not in width
+     float s = 1.0f;
+     boost::container::small_vector<u64, 8> keep;
++    bool movie = true; ///< 0459: movies zoomed to fill the width (DS3_FILL_MOVIE=0: narrowed as the UI, pillarboxed)
+ };
+ static const Ds3Fill& Ds3FillGet() {
+     static const Ds3Fill fill = [] {
+@@ -12602,9 +12603,16 @@ static const Ds3Fill& Ds3FillGet() {
+                 p = end;
+             }
+         }
++        // 0459 (the owner, 2026-12-07: "should fill the whole screen ... same as DS2"): a movie (Bink: a full-screen draw
++        // over the UI that reads 3 or more textures, its video planes) keeps the full width and is zoomed in height by
++        // 1/s about the centre, so it keeps its shape and fills the screen; the cut top and bottom are its letterbox.
++        if (const char* m = std::getenv("DS3_FILL_MOVIE")) {
++            f.movie = std::strcmp(m, "0") != 0;
++        }
+         std::printf("Fill screen: the UI narrowed to %.4f of the %s about the centre (DS3_ASPECT=%s), %zu pixel "
+-                    "shaders kept full size (DS3_FILL_KEEP_PS)\n",
+-                    double(f.s), f.tall ? "height" : "width", aspect, f.keep.size());
++                    "shaders kept full size (DS3_FILL_KEEP_PS); movies %s (DS3_FILL_MOVIE)\n",
++                    double(f.s), f.tall ? "height" : "width", aspect, f.keep.size(),
++                    f.movie && !f.tall ? "zoomed to fill the width" : "narrowed as the UI");
+         return f;
+     }();
+     return fill;
+@@ -12618,15 +12626,17 @@ bool Rasterizer::Ds3FillDraw(const GraphicsPipeline* pipeline, bool view_draw) {
+     const u64 frame = BbStats::frame_number.load(std::memory_order_relaxed);
+     if (frame >= ds3_fill_frame + 600) {
+         if (ds3_fill_frame != 0) {
+-            std::printf("Fill screen: last 600 frames: %llu UI draws narrowed, %llu kept full width, back buffer "
+-                        "%#llx\n",
++            std::printf("Fill screen: last 600 frames: %llu UI draws narrowed, %llu kept full width, %llu movie draws "
++                        "zoomed, back buffer %#llx\n",
+                         static_cast<unsigned long long>(ds3_fill_narrowed),
+                         static_cast<unsigned long long>(ds3_fill_kept),
++                        static_cast<unsigned long long>(ds3_fill_movies),
+                         static_cast<unsigned long long>(ds3_fill_target));
+         }
+         ds3_fill_frame = frame;
+-        ds3_fill_narrowed = ds3_fill_kept = 0;
++        ds3_fill_narrowed = ds3_fill_kept = ds3_fill_movies = 0;
+     }
++    ds3_fill_movie = false;
+     const auto& regs = Regs();
+     const auto* fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+     const u64 ps = fs ? fs->pgm_hash : 0;
+@@ -12651,6 +12661,20 @@ bool Rasterizer::Ds3FillDraw(const GraphicsPipeline* pipeline, bool view_draw) {
+             return false;
+         }
+     }
++    // 0459: a movie: 3+ textures and a screen scissor over the whole display (Bink's planes; Scaleform's UI reads 1-2).
++    if (fill.movie && !fill.tall && fs && fs->images.size() >= 3 && s32(s16(regs.screen_scissor.top_left_x)) <= 0 &&
++        s32(s16(regs.screen_scissor.top_left_y)) <= 0 && s32(s16(regs.screen_scissor.bottom_right_x)) >= s32(Ds3DisplayWidth) &&
++        s32(s16(regs.screen_scissor.bottom_right_y)) >= s32(Ds3DisplayHeight)) {
++        static boost::container::small_vector<u64, 8> seen;
++        if (seen.size() < 8 && std::find(seen.begin(), seen.end(), ps) == seen.end()) {
++            seen.push_back(ps);
++            std::printf("Fill screen: movie draw ps %016llx (%zu textures): zoomed to fill the width\n",
++                        static_cast<unsigned long long>(ps), fs->images.size());
++        }
++        ds3_fill_movie = true;
++        ++ds3_fill_movies;
++        return true;
++    }
+     ++ds3_fill_narrowed;
+     return true;
+ }
+@@ -12784,7 +12808,11 @@ void Rasterizer::UpdateViewportScissorState() const {
+         const bool fill_tall = fill_ui && Ds3FillGet().tall; // 0439: narrowed in height
+         constexpr float fill_cx = float(Ds3DisplayWidth) / 2.0f;
+         constexpr float fill_cy = float(Ds3DisplayHeight) / 2.0f;
+-        if (fill_ui && !fill_tall) {
++        const bool fill_movie = fill_ui && !fill_tall && ds3_fill_movie; // 0459: zoomed, not narrowed
++        if (fill_movie) { // the full width; the height zoomed by 1/s about the centre (its letterbox cut)
++            viewport.y = fill_cy + (viewport.y - fill_cy) / fill_s;
++            viewport.height /= fill_s;
++        } else if (fill_ui && !fill_tall) {
+             viewport.x = fill_cx + (viewport.x - fill_cx) * fill_s;
+             viewport.width *= fill_s;
+         } else if (fill_tall) { // about the centre: holds for a negative (flipped) height too
+@@ -12858,7 +12886,14 @@ void Rasterizer::UpdateViewportScissorState() const {
+             s.offset = vk::Offset2D{x0, y0};
+             s.extent = vk::Extent2D{u32(std::max(x1 - x0, 0)), u32(std::max(y1 - y0, 0))};
+         }
+-        if (fill_ui && !fill_tall) { // 0431: the scissor follows the narrowed viewport
++        if (fill_movie) { // 0459: the scissor follows the zoomed viewport, within the pass
++            auto& s = scissors.back();
++            const s32 y0 = s32(std::floor(fill_cy + (float(s.offset.y) - fill_cy) / fill_s));
++            const s32 y1 =
++                s32(std::ceil(fill_cy + (float(s.offset.y + s32(s.extent.height)) - fill_cy) / fill_s));
++            s.offset.y = std::max(y0, 0);
++            s.extent.height = u32(std::max(std::min(y1, s32(Ds3DisplayHeight)) - s.offset.y, 0));
++        } else if (fill_ui && !fill_tall) { // 0431: the scissor follows the narrowed viewport
+             auto& s = scissors.back();
+             const s32 x0 = s32(std::floor(fill_cx + (float(s.offset.x) - fill_cx) * fill_s));
+             const s32 x1 =
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 2844152..78a31b8 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -646,6 +646,8 @@ private:
+     /// DS3 port (0431, E "Fill screen"; Ds3FillDraw): this draw is the game's UI, narrowed to 16:9 about the
+     /// display's centre (UpdateViewportScissorState); the back buffer the display pass reads (0: not seen yet).
+     bool ds3_fill_draw = false;
++    bool ds3_fill_movie = false; ///< 0459: this fill draw is a movie: zoomed to the full width, not narrowed
++    u64 ds3_fill_movies = 0; ///< 0459: movie draws in the last 600 frames
+     VAddr ds3_fill_target = 0;
+     u64 ds3_fill_narrowed = 0, ds3_fill_kept = 0, ds3_fill_frame = 0;
+     bool Ds3FillDraw(const GraphicsPipeline* pipeline, bool view_draw);

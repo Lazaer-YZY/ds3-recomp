@@ -1,0 +1,188 @@
+diff --git a/gpu/shadps4/core/libraries/avplayer/avplayer.cpp b/gpu/shadps4/core/libraries/avplayer/avplayer.cpp
+index a16cd97..9ab8e79 100644
+--- a/gpu/shadps4/core/libraries/avplayer/avplayer.cpp
++++ b/gpu/shadps4/core/libraries/avplayer/avplayer.cpp
+@@ -10,6 +10,7 @@
+ #include <string_view>
+ #include <chrono>
+ #include <atomic>
++#include <array>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <algorithm>
+@@ -45,6 +46,41 @@ static void SetPlaying(AvPlayerHandle handle, bool on) {
+     }
+ }
+ 
++// DS3 port (0470): the last decoded frames' guest buffers (address, size), a ring, and the frame size.
++static std::array<std::atomic<u64>, 8> frame_address{};
++static std::array<std::atomic<u64>, 8> frame_size{};
++static std::atomic<u32> frame_next{0};
++static std::atomic<u32> frame_width{0}, frame_height{0};
++
++void NoteVideoFrame(u64 address, u64 size, u32 width, u32 height) {
++    frame_width.store(width, std::memory_order_relaxed);
++    frame_height.store(height, std::memory_order_relaxed);
++    for (u32 i = 0; i < frame_address.size(); ++i) {
++        if (frame_address[i].load(std::memory_order_relaxed) == address) {
++            frame_size[i].store(size, std::memory_order_relaxed);
++            return;
++        }
++    }
++    const u32 i = frame_next.fetch_add(1, std::memory_order_relaxed) % u32(frame_address.size());
++    frame_size[i].store(size, std::memory_order_relaxed);
++    frame_address[i].store(address, std::memory_order_relaxed);
++}
++
++bool IsVideoFrameMemory(u64 address) {
++    for (u32 i = 0; i < frame_address.size(); ++i) {
++        const u64 a = frame_address[i].load(std::memory_order_relaxed);
++        if (a != 0 && address >= a && address < a + frame_size[i].load(std::memory_order_relaxed)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++void VideoFrameSize(u32& width, u32& height) {
++    width = frame_width.load(std::memory_order_relaxed);
++    height = frame_height.load(std::memory_order_relaxed);
++}
++
+ u32 PlayingCount() {
+     std::scoped_lock lock{playing_mutex};
+     // A player at the end of its stream that the game keeps (no Stop) counts no more.
+diff --git a/gpu/shadps4/core/libraries/avplayer/avplayer.h b/gpu/shadps4/core/libraries/avplayer/avplayer.h
+index 01c1060..6757dd4 100644
+--- a/gpu/shadps4/core/libraries/avplayer/avplayer.h
++++ b/gpu/shadps4/core/libraries/avplayer/avplayer.h
+@@ -297,4 +297,11 @@ void RegisterLib(Core::Loader::SymbolsResolver* sym);
+ /// generation while it is non-zero (docs/CRASH_NEWGAME_CUTSCENE.md).
+ u32 PlayingCount();
+ 
++/// DS3 port (0470, Fill screen's movies): the guest buffers the last decoded video frames were written to (NV12,
++/// a ring of 8) and the frame's size (16-aligned, as handed to the game). NoteVideoFrame: the decoder thread;
++/// IsVideoFrameMemory / VideoFrameSize: any thread (the rasterizer, to tell the draw that shows the movie).
++void NoteVideoFrame(u64 address, u64 size, u32 width, u32 height);
++bool IsVideoFrameMemory(u64 address);
++void VideoFrameSize(u32& width, u32& height);
++
+ } // namespace Libraries::AvPlayer
+diff --git a/gpu/shadps4/core/libraries/avplayer/avplayer_source.cpp b/gpu/shadps4/core/libraries/avplayer/avplayer_source.cpp
+index e6835f1..a1cd9b7 100644
+--- a/gpu/shadps4/core/libraries/avplayer/avplayer_source.cpp
++++ b/gpu/shadps4/core/libraries/avplayer/avplayer_source.cpp
+@@ -681,6 +681,8 @@ Frame AvPlayerSource::PrepareVideoFrame(GuestBuffer buffer, const AVFrame& frame
+     const auto timestamp = FrameTimestampMillis(frame, stream->time_base);
+ 
+     Core::Memory::Instance()->InvalidateMemory(reinterpret_cast<VAddr>(p_buffer), written);
++    // DS3 port (0470): where the frame is, for Fill screen's movie draw (vk_rasterizer.cpp Ds3FillDraw).
++    NoteVideoFrame(reinterpret_cast<u64>(p_buffer), std::max<u64>(written, buffer.Size()), width, height);
+ 
+     return Frame{
+         .buffer = std::move(buffer),
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 7f60f4c..7f28ebb 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -32,6 +32,7 @@
+ #include "common/debug.h"
+ #include "core/debug_state.h"
+ #include "core/emulator_settings.h"
++#include "core/libraries/avplayer/avplayer.h" // DS3 port (0470): Fill screen's movie draw
+ #include "core/memory.h"
+ #include "shader_recompiler/runtime_info.h"
+ #include "video_core/amdgpu/liverpool.h"
+@@ -12661,19 +12662,66 @@ bool Rasterizer::Ds3FillDraw(const GraphicsPipeline* pipeline, bool view_draw) {
+             return false;
+         }
+     }
+-    // 0459: a movie: 3+ textures and a screen scissor over the whole display (Bink's planes; Scaleform's UI reads 1-2).
+-    if (fill.movie && !fill.tall && fs && fs->images.size() >= 3 && s32(s16(regs.screen_scissor.top_left_x)) <= 0 &&
+-        s32(s16(regs.screen_scissor.top_left_y)) <= 0 && s32(s16(regs.screen_scissor.bottom_right_x)) >= s32(Ds3DisplayWidth) &&
+-        s32(s16(regs.screen_scissor.bottom_right_y)) >= s32(Ds3DisplayHeight)) {
+-        static boost::container::small_vector<u64, 8> seen;
+-        if (seen.size() < 8 && std::find(seen.begin(), seen.end(), ps) == seen.end()) {
+-            seen.push_back(ps);
+-            std::printf("Fill screen: movie draw ps %016llx (%zu textures): zoomed to fill the width\n",
+-                        static_cast<unsigned long long>(ps), fs->images.size());
++    // 0470 (in place of 0459's "3+ textures", which never matched: DS3's movies are MP4s played by sceAvPlayer, not
++    // Bink): a movie draw is a UI draw while a player plays that samples the decoded frame, i.e. a texture in one of
++    // the AvPlayer's last frame buffers (its NV12 planes), or a texture of the frame's size (a copy of it, e.g. an RGB
++    // conversion). Whether a player plays is asked once a frame (PlayingCount takes a lock). On the S10 (q352s) the
++    // opening's draw is ps 0a99b622 (one texture, the frame) with clipping on, one draw a frame.
++    if (fill.movie && !fill.tall && fs) {
++        if (frame != ds3_fill_play_frame) {
++            ds3_fill_play_frame = frame;
++            ds3_fill_playing = Libraries::AvPlayer::PlayingCount() > 0;
++        }
++        if (ds3_fill_playing) {
++            u32 vw = 0, vh = 0;
++            Libraries::AvPlayer::VideoFrameSize(vw, vh);
++            bool movie = false;
++            const char* why = "no frame texture";
++            for (const auto& desc : fs->images) {
++                const auto sharp = desc.GetSharp(*fs);
++                const u32 w = u32(sharp.width) + 1, h = u32(sharp.height) + 1;
++                if (Libraries::AvPlayer::IsVideoFrameMemory(sharp.Address())) {
++                    movie = true;
++                    why = "reads the decoded frame";
++                    break;
++                }
++                // the frame's size (16-aligned) or its visible size, or the chroma plane's half size
++                const bool same = vw != 0 && w <= vw && w + 16 > vw && h <= vh && h + 16 > vh;
++                const bool half = vw != 0 && w * 2 <= vw && w * 2 + 16 > vw && h * 2 <= vh && h * 2 + 16 > vh;
++                if (same || half) {
++                    movie = true;
++                    why = "a texture of the frame's size";
++                    break;
++                }
++            }
++            // once per pixel shader and verdict: the movie's shader is first drawn with a 1x1 placeholder texture
++            // (q352s: ps 0a99b622, logged as UI), then with the frame
++            const u64 seen_key = ps ^ (movie ? 0x8000000000000000ull : 0ull);
++            if (ds3_fill_seen.size() < 24 && std::find(ds3_fill_seen.begin(), ds3_fill_seen.end(), seen_key) ==
++                                                 ds3_fill_seen.end()) {
++                ds3_fill_seen.push_back(seen_key);
++                char tex[192] = "-";
++                int n = 0;
++                for (size_t i = 0; i < fs->images.size() && i < 3 && n < int(sizeof(tex)) - 48; ++i) {
++                    const auto sharp = fs->images[i].GetSharp(*fs);
++                    n += std::snprintf(tex + n, sizeof(tex) - size_t(n), "%s%#llx %ux%u fmt %u/%u", i ? ", " : "",
++                                       static_cast<unsigned long long>(sharp.Address()), u32(sharp.width) + 1,
++                                       u32(sharp.height) + 1, u32(sharp.data_format), u32(sharp.num_format));
++                }
++                std::printf("Fill screen: during a movie (frame %ux%u) ps %016llx, %zu textures (%s), screen scissor "
++                            "%d,%d-%d,%d: %s (%s)\n",
++                            vw, vh, static_cast<unsigned long long>(ps), fs->images.size(), tex,
++                            s32(s16(regs.screen_scissor.top_left_x)), s32(s16(regs.screen_scissor.top_left_y)),
++                            s32(s16(regs.screen_scissor.bottom_right_x)),
++                            s32(s16(regs.screen_scissor.bottom_right_y)),
++                            movie ? "movie draw, zoomed to fill the width" : "UI, narrowed", why);
++            }
++            if (movie) {
++                ds3_fill_movie = true;
++                ++ds3_fill_movies;
++                return true;
++            }
+         }
+-        ds3_fill_movie = true;
+-        ++ds3_fill_movies;
+-        return true;
+     }
+     ++ds3_fill_narrowed;
+     return true;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 78a31b8..1ed9430 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -648,6 +648,9 @@ private:
+     bool ds3_fill_draw = false;
+     bool ds3_fill_movie = false; ///< 0459: this fill draw is a movie: zoomed to the full width, not narrowed
+     u64 ds3_fill_movies = 0; ///< 0459: movie draws in the last 600 frames
++    u64 ds3_fill_play_frame = ~0ull; ///< 0470: the frame ds3_fill_playing was asked at
++    bool ds3_fill_playing = false;   ///< 0470: an AvPlayer plays (Libraries::AvPlayer::PlayingCount)
++    boost::container::small_vector<u64, 24> ds3_fill_seen; ///< 0470: pixel shaders logged during a movie
+     VAddr ds3_fill_target = 0;
+     u64 ds3_fill_narrowed = 0, ds3_fill_kept = 0, ds3_fill_frame = 0;
+     bool Ds3FillDraw(const GraphicsPipeline* pipeline, bool view_draw);

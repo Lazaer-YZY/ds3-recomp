@@ -1,0 +1,558 @@
+diff --git a/gpu/shadps4/core/libraries/videoout/driver.cpp b/gpu/shadps4/core/libraries/videoout/driver.cpp
+index 9aaf3a5..b6a084e 100644
+--- a/gpu/shadps4/core/libraries/videoout/driver.cpp
++++ b/gpu/shadps4/core/libraries/videoout/driver.cpp
+@@ -37,6 +37,7 @@ extern "C" void runtime_sleep_stats(uint64_t* calls, uint64_t* ns);
+ extern "C" void runtime_wait_report(double frames);
+ extern "C" void runtime_stub_report(int final); // DS3 port: stub call counters (src/runtime_stubs.c)
+ #include "video_core/page_manager.h"
++#include "bbport_gaps.h"
+ #include "core/libraries/videoout/videoout_error.h"
+ #include "imgui/renderer/imgui_core.h"
+ #include "video_core/amdgpu/liverpool.h"
+@@ -981,6 +982,7 @@ void VideoOutDriver::Flip(const Request& req) {
+             }
+             runtime_wait_report(frames);
+             runtime_stub_report(0);
++            BbGaps::Report(false); // DS3 port: renderer gaps (bbport_gaps.h)
+             for (std::size_t i = 0; i < BbStats::range_allocators.size(); ++i) {
+                 if (const u64 a = BbStats::range_allocators[i].load()) {
+                     std::printf("%s %#llx: %llu live, %.1f MB", i ? ";" : "GPU range allocators:",
+diff --git a/gpu/shadps4/shader_recompiler/frontend/translate/translate.cpp b/gpu/shadps4/shader_recompiler/frontend/translate/translate.cpp
+index f09ad93..1e1b252 100644
+--- a/gpu/shadps4/shader_recompiler/frontend/translate/translate.cpp
++++ b/gpu/shadps4/shader_recompiler/frontend/translate/translate.cpp
+@@ -14,6 +14,7 @@
+ #include "shader_recompiler/profile.h"
+ #include "shader_recompiler/runtime_info.h"
+ #include "video_core/amdgpu/resource.h"
++#include "bbport_gaps.h"
+ 
+ #include <algorithm>
+ #include <numbers>
+@@ -1196,6 +1197,10 @@ void Translator::LogMissingOpcode(const GcnInst& inst) {
+     LOG_ERROR(Render_Recompiler, "Unknown opcode {} ({}, category = {})",
+               magic_enum::enum_name(inst.opcode), u32(inst.opcode),
+               magic_enum::enum_name(inst.category));
++    // DS3 port: the shader is dropped with this reason (BbCompileGuard, vk_pipeline_cache.cpp).
++    BbCompileGuard::NoteReason(fmt::format("unknown instruction {} (opcode {}, {}) at pc {:#x}",
++                                           magic_enum::enum_name(inst.opcode), u32(inst.opcode),
++                                           magic_enum::enum_name(inst.category), pc));
+     info.translation_failed = true;
+ }
+ 
+diff --git a/gpu/shadps4/video_core/amdgpu/liverpool.cpp b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+index 808d8ec..e35a1fe 100644
+--- a/gpu/shadps4/video_core/amdgpu/liverpool.cpp
++++ b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+@@ -42,9 +42,26 @@
+ #include "cp_decoder.h"
+ #include "video_core/renderdoc.h"
+ #include "video_core/renderer_vulkan/vk_rasterizer.h"
++#include "bbport_gaps.h"
+ 
+ extern "C" int runtime_memory_vma_info(uintptr_t address, int* prot, int* type, uintptr_t* end);
+ 
++namespace {
++// DS3 port: a type-3 packet the decoder does not implement (or not in this form): counted, its first
++// occurrence logged with its first body dwords (bbport_gaps.h); the caller skips it (its length is in its
++// header, so the stream stays in step). `what` says what is not implemented.
++void NoteSkippedPacket(const char* queue, const AmdGpu::PM4Header* header, const char* what) {
++    const u32 opcode = static_cast<u32>(header->type3.opcode.Value());
++    const u32 words = header->type3.NumWords();
++    const auto* body = reinterpret_cast<const u32*>(header) + 1;
++    char key[96];
++    std::snprintf(key, sizeof(key), "PM4 %s opcode %#04x %s", queue, opcode, what);
++    BbGaps::Note(key, "packet at %p, %u body dwords (%08x %08x %08x %08x): skipped",
++                 static_cast<const void*>(header), words, words > 0 ? body[0] : 0u,
++                 words > 1 ? body[1] : 0u, words > 2 ? body[2] : 0u, words > 3 ? body[3] : 0u);
++}
++} // namespace
++
+ namespace AmdGpu {
+ 
+ 
+@@ -528,7 +545,11 @@ void RunMemSemaphoreSignal(Vulkan::Rasterizer& rasterizer, const u8* data) {
+ 
+ void RunDmaData(Vulkan::Rasterizer& rasterizer, const u8* data) {
+     const auto* dma_data = reinterpret_cast<const PM4DmaData*>(data);
+-    ASSERT(dma_data->command.das == 0);
++    // DS3 port: a DMA into register space (DAS 1) is not implemented: skipped, counted (it was an assertion).
++    if (dma_data->command.das != 0) {
++        NoteSkippedPacket("graphics", reinterpret_cast<const PM4Header*>(data), "(DMA_DATA to registers)");
++        return;
++    }
+     // bbport: a DMA into guest memory is written by this thread (FillBuffer/CopyBuffer) when the
+     // GPU has not modified the range. Like WriteData, it must not overtake the copies and the
+     // fences deferred to the recording thread: the guest, seeing it, frees objects whose labels
+@@ -567,8 +588,11 @@ void RunDmaData(Vulkan::Rasterizer& rasterizer, const u8* data) {
+                                dma_data->SrcAddress<VAddr>(), dma_data->NumBytes(),
+                                false, false);
+     } else {
+-        UNREACHABLE_MSG("WriteData src_sel = {}, dst_sel = {}", u32(dma_data->src_sel),
+-                        u32(dma_data->dst_sel));
++        // DS3 port: another source and destination pair: skipped, counted (it stopped the process).
++        char what[64];
++        std::snprintf(what, sizeof(what), "(DMA_DATA src_sel %u dst_sel %u)", u32(dma_data->src_sel),
++                      u32(dma_data->dst_sel));
++        NoteSkippedPacket("graphics", reinterpret_cast<const PM4Header*>(data), what);
+     }
+ }
+ 
+@@ -696,7 +720,11 @@ void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data) {
+     rasterizer.ProcessDownloadImages();
+     event_eos.SignalFence(&WriteEosLabel);
+     if (event_eos.command == PM4CmdEventWriteEos::Command::GdsStore) {
+-        ASSERT(event_eos.size == 1);
++        // DS3 port: more than one dword: the first is stored, counted (it was an assertion).
++        if (event_eos.size != 1) {
++            NoteSkippedPacket("graphics", reinterpret_cast<const PM4Header*>(&event_eos),
++                              "(EVENT_WRITE_EOS GDS store of several dwords: the first stored)");
++        }
+         // bbport BB_GUEST_IN_PLACE: a GPU copy from GDS in stream order, as the command processor
+         // stores it, instead of waiting for the whole GPU and storing on the CPU.
+         if (VideoCore::GuestInPlace()) {
+@@ -850,9 +878,10 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
+             break;
+         }
+         default:
+-            const u32 count = header->type3.NumWords();
+-            UNREACHABLE_MSG("Unknown PM4 type 3 opcode {:#x} with count {}",
+-                            static_cast<u32>(opcode), count);
++            // DS3 port: skipped and counted (it stopped the process).
++            NoteSkippedPacket("constant engine", reinterpret_cast<const PM4Header*>(header),
++                              "(not implemented)");
++            break;
+         }
+         ccb = NextPacket(ccb, header->type3.NumWords() + 1);
+     }
+@@ -1641,9 +1670,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+                     ASSERT(col_buf_id < NUM_COLOR_BUFFERS);
+ 
+                     const auto nop_offset = header->type3.count;
+-                    if (nop_offset == 0x0e || nop_offset == 0x0d || nop_offset == 0x0b) {
+-                        ASSERT_MSG(payload[nop_offset] == 0xc0001000,
+-                                   "NOP hint is missing in CB setup sequence");
++                    // DS3 port: without the hint (it was an assertion) the extent is unknown (0), counted.
++                    if ((nop_offset == 0x0e || nop_offset == 0x0d || nop_offset == 0x0b) &&
++                        payload[nop_offset] != 0xc0001000) {
++                        NoteSkippedPacket("graphics", header, "(CB setup without its NOP size hint)");
++                        last_cb_extent[col_buf_id].raw = 0;
++                    } else if (nop_offset == 0x0e || nop_offset == 0x0d || nop_offset == 0x0b) {
+                         last_cb_extent[col_buf_id].raw = payload[nop_offset + 1];
+                     } else {
+                         last_cb_extent[col_buf_id].raw = 0;
+@@ -1664,17 +1696,21 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+                     ASSERT(col_buf_id < NUM_COLOR_BUFFERS);
+ 
+                     const auto nop_offset = header->type3.count;
+-                    if (nop_offset == 0x04) {
+-                        ASSERT_MSG(payload[nop_offset] == 0xc0001000,
+-                                   "NOP hint is missing in CB setup sequence");
++                    if (nop_offset == 0x04 && payload[nop_offset] != 0xc0001000) {
++                        // DS3 port: see above.
++                        NoteSkippedPacket("graphics", header, "(CMASK setup without its NOP size hint)");
++                        last_cb_extent[col_buf_id].raw = 0;
++                    } else if (nop_offset == 0x04) {
+                         last_cb_extent[col_buf_id].raw = payload[nop_offset + 1];
+                     }
+                     break;
+                 }
+                 case ContextRegs::DbZInfo: {
+-                    if (header->type3.count == 8) {
+-                        ASSERT_MSG(payload[20] == 0xc0001000,
+-                                   "NOP hint is missing in DB setup sequence");
++                    if (header->type3.count == 8 && payload[20] != 0xc0001000) {
++                        // DS3 port: see above.
++                        NoteSkippedPacket("graphics", header, "(DB setup without its NOP size hint)");
++                        last_db_extent.raw = 0;
++                    } else if (header->type3.count == 8) {
+                         last_db_extent.raw = payload[21];
+                     } else {
+                         last_db_extent.raw = 0;
+@@ -2018,7 +2054,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+             }
+             case PM4ItOpcode::SetBase: {
+                 const auto* set_base = reinterpret_cast<const PM4CmdSetBase*>(header);
+-                ASSERT(set_base->base_index == PM4CmdSetBase::BaseIndex::DrawIndexIndirPatchTable);
++                // DS3 port: other bases (GDS or CE partitions) are not used here: skipped, counted (it was an
++                // assertion).
++                if (set_base->base_index != PM4CmdSetBase::BaseIndex::DrawIndexIndirPatchTable) {
++                    NoteSkippedPacket("graphics", header, "(SET_BASE of another base)");
++                    break;
++                }
+                 indirect_args_addr = set_base->Address<u64>();
+                 break;
+             }
+@@ -2117,8 +2158,13 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+             }
+             case PM4ItOpcode::WriteData: {
+                 const auto* write_data = reinterpret_cast<const PM4CmdWriteData*>(header);
+-                ASSERT(write_data->dst_sel.Value() == 2 || write_data->dst_sel.Value() == 5);
+-                ASSERT(!write_data->wr_one_addr.Value());
++                // DS3 port: writes to registers, GDS or one address (they were assertions; written as memory
++                // they would land at a register offset taken for an address): skipped, counted.
++                if ((write_data->dst_sel.Value() != 2 && write_data->dst_sel.Value() != 5) ||
++                    write_data->wr_one_addr.Value()) {
++                    NoteSkippedPacket("graphics", header, "(WRITE_DATA not to memory)");
++                    break;
++                }
+                 if (rasterizer) {
+                     // In order with the draws (on the draw recording thread when in use).
+                     if (BbCeStats::Enabled()) {
+@@ -2409,8 +2455,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+                 break;
+             }
+             default:
+-                UNREACHABLE_MSG("Unknown PM4 type 3 opcode {:#x} with count {}",
+-                                static_cast<u32>(opcode), count);
++                // DS3 port: skipped and counted (it stopped the process).
++                NoteSkippedPacket("graphics", header, "(not implemented)");
++                break;
+             }
+             dcb = NextPacket(dcb, header->type3.NumWords() + 1);
+             break;
+@@ -2552,7 +2599,11 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
+             if (dma_data->dst_addr_lo == 0x3022C || !rasterizer) {
+                 break;
+             }
+-            ASSERT(dma_data->command.das == 0);
++            // DS3 port: DMA into register space: skipped, counted (it was an assertion).
++            if (dma_data->command.das != 0) {
++                NoteSkippedPacket("compute", header, "(DMA_DATA to registers)");
++                break;
++            }
+             if (dma_data->src_sel == DmaDataSrc::Data && dma_data->dst_sel == DmaDataDst::Gds) {
+                 rasterizer->FillBuffer(dma_data->dst_addr_lo, dma_data->NumBytes(), dma_data->data,
+                                        true);
+@@ -2588,8 +2639,11 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
+                     rasterizer->CopyBuffer(dst_addr, src_addr, num_bytes, false, false);
+                 }
+             } else {
+-                UNREACHABLE_MSG("WriteData src_sel = {}, dst_sel = {}", u32(dma_data->src_sel),
+-                                u32(dma_data->dst_sel));
++                // DS3 port: another source and destination pair: skipped, counted (it stopped the process).
++                char what[64];
++                std::snprintf(what, sizeof(what), "(DMA_DATA src_sel %u dst_sel %u)",
++                              u32(dma_data->src_sel), u32(dma_data->dst_sel));
++                NoteSkippedPacket("compute", header, what);
+             }
+             break;
+         }
+@@ -2686,7 +2740,11 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
+                 rasterizer->WaitDeferredSignals();
+             }
+             const auto* write_data = reinterpret_cast<const PM4CmdWriteData*>(header);
+-            ASSERT(write_data->dst_sel.Value() == 2 || write_data->dst_sel.Value() == 5);
++            // DS3 port: as in the graphics stream: skipped, counted.
++            if (write_data->dst_sel.Value() != 2 && write_data->dst_sel.Value() != 5) {
++                NoteSkippedPacket("compute", header, "(WRITE_DATA not to memory)");
++                break;
++            }
+             const u32 data_size = (header->type3.count.Value() - 2) * 4;
+             if (!write_data->wr_one_addr.Value()) {
+                 BbFreeCheck::Check(write_data->Address<u64>(), data_size, write_data->data,
+@@ -2697,7 +2755,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
+                                                  data_size, true);
+                 }
+             } else {
+-                UNREACHABLE();
++                NoteSkippedPacket("compute", header, "(WRITE_DATA to one address)");
+             }
+             break;
+         }
+@@ -2724,7 +2782,11 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
+         }
+         case PM4ItOpcode::WaitRegMem: {
+             const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
+-            ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
++            // DS3 port: which engine waits makes no difference here (as in the graphics stream); it was an
++            // assertion.
++            if (wait_reg_mem->engine.Value() != PM4CmdWaitRegMem::Engine::Me) {
++                NoteSkippedPacket("compute", header, "(WAIT_REG_MEM on the PFP: waited as on the ME)");
++            }
+             while (!wait_reg_mem->Test(regs.reg_array)) {
+                 // BB_HONEST_LABELS: the value may come from a fence waiting for work not
+                 // submitted yet; this thread would spin on it forever.
+@@ -2805,8 +2867,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
+             break;
+         }
+         default:
+-            UNREACHABLE_MSG("Unknown PM4 type 3 opcode {:#x} with count {}",
+-                            static_cast<u32>(opcode), header->type3.NumWords());
++            // DS3 port: skipped and counted (it stopped the process).
++            NoteSkippedPacket("compute", header, "(not implemented)");
++            break;
+         }
+ 
+         acb = NextPacket(acb, next_dw_off);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 297c630..d0ff432 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -12,6 +12,7 @@
+ #include <ranges>
+ #include <string>
+ #include <thread>
++#include <unordered_map>
+ #include <unordered_set>
+ 
+ #include "common/hash.h"
+@@ -41,6 +42,7 @@
+ #include "bbport_settings.h"
+ #include "game_profile.h"
+ #include "bbport_toggles.h"
++#include "bbport_gaps.h"
+ 
+ namespace Vulkan {
+ 
+@@ -1161,8 +1163,13 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
+     CompileTimer timer;
+ 
+-    const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
+-    auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
++    // DS3 port: a failed assertion or an instruction the recompiler lacks throws BbCompileGuard::Abort out of
++    // the translation and the SPIR-V emission (GetProgram drops the shader) instead of stopping the process.
++    auto spv = [&] {
++        BbCompileGuard::Scope guard;
++        const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
++        return Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
++    }();
+     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
+ 
+     vk::ShaderModule module;
+@@ -1243,12 +1250,39 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage
+                                HashCombine(params.hash, perm_idx));
+     }
+ 
++    // DS3 port: a program (or one permutation of it) whose translation failed is not compiled again: the draws
++    // and dispatches that use it are skipped and counted (bbport_gaps.h, key "shader <hash>").
++    struct FailedProgram {
++        bool all = false;
++        std::vector<Shader::StageSpecialization> specs;
++    };
++    static std::unordered_map<u64, FailedProgram> failed_programs; // this thread only
++    char failed_key[48];
++    std::snprintf(failed_key, sizeof(failed_key), "shader %#llx", static_cast<unsigned long long>(params.hash));
++    const auto note_failure = [&](const BbCompileGuard::Abort& abort) {
++        const auto details = fmt::format("{} shader translation failed: {}; the draws and dispatches using it "
++                                         "are skipped",
++                                         hw_stage, abort.what());
++        BbGaps::Note(failed_key, "%s", details.c_str());
++    };
++    if (const auto failed = failed_programs.find(params.hash);
++        failed != failed_programs.end() && failed->second.all) {
++        BbGaps::Note(failed_key, "skipped");
++        return {};
++    }
++
+     auto it_pgm = program_cache.find(params.hash); // this thread is the only writer
+     if (it_pgm == program_cache.end()) {
+         auto new_program = std::make_unique<Program>(hw_stage, sw_stage, params);
+         auto start = binding;
+-        const auto module =
+-            CompileModule(new_program->info, runtime_info, params.code, 0, binding);
++        vk::ShaderModule module;
++        try {
++            module = CompileModule(new_program->info, runtime_info, params.code, 0, binding);
++        } catch (const BbCompileGuard::Abort& abort) {
++            failed_programs[params.hash].all = true;
++            note_failure(abort);
++            return {};
++        }
+         auto spec = Shader::StageSpecialization(new_program->info, runtime_info, profile, start);
+         const auto perm_hash = HashCombine(params.hash, 0);
+ 
+@@ -1309,8 +1343,20 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage
+         program->last_used = std::distance(program->modules.begin(), it);
+     }
+     if (it == program->modules.end()) {
++        if (const auto failed = failed_programs.find(params.hash);
++            failed != failed_programs.end() && std::ranges::find(failed->second.specs, spec) !=
++                                                   failed->second.specs.end()) {
++            BbGaps::Note(failed_key, "skipped");
++            return {};
++        }
+         auto new_info = Shader::Info(hw_stage, sw_stage, params);
+-        module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
++        try {
++            module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
++        } catch (const BbCompileGuard::Abort& abort) {
++            failed_programs[params.hash].specs.push_back(spec);
++            note_failure(abort);
++            return {};
++        }
+ 
+         RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
+         std::unique_lock lk{programs_mutex};
+diff --git a/gpu/shim/bbgpu.cpp b/gpu/shim/bbgpu.cpp
+index 6c9ecd2..bcaa6a7 100644
+--- a/gpu/shim/bbgpu.cpp
++++ b/gpu/shim/bbgpu.cpp
+@@ -1,3 +1,4 @@
++#include "bbport_gaps.h"
+ #include "bbport_write_log.h"
+ #include "bbport_game_menu.h"
+ #include "bbport_display.h"
+@@ -374,6 +375,7 @@ extern "C" void bbgpu_patch_image(unsigned char* image, uint64_t size) {
+ 
+ extern "C" void bbgpu_exit_report(void) {
+     BbGuestGuards::Report();
++    BbGaps::Report(true); // DS3 port: renderer gaps (bbport_gaps.h)
+ }
+ 
+ extern "C" int bbgpu_frame_hooks_installed(void) {
+diff --git a/gpu/shim/bbport_gaps.h b/gpu/shim/bbport_gaps.h
+new file mode 100644
+index 0000000..1c44d38
+--- /dev/null
++++ b/gpu/shim/bbport_gaps.h
+@@ -0,0 +1,122 @@
++// DS3 port: renderer gaps. PM4 packets, operations and shader instructions the renderer does not implement,
++// where it now goes on instead of stopping: each kind is counted, its first occurrence logged with details
++// ("Renderer gap: ..."), and the counts are printed with the periodic frame statistics and at exit.
++// Also the shader-translation guard: inside a BbCompileGuard::Scope, a failed assertion or unreachable code
++// (common/assert.cpp) throws BbCompileGuard::Abort, so that the pipeline cache drops that shader (its draws are
++// skipped) instead of the process stopping.
++#pragma once
++
++#include <atomic>
++#include <cstdarg>
++#include <cstdint>
++#include <cstdio>
++#include <deque>
++#include <mutex>
++#include <stdexcept>
++#include <string>
++
++namespace BbGaps {
++
++struct Entry {
++    std::string key;
++    std::atomic<std::uint64_t> count{0};
++    std::uint64_t reported = 0;
++};
++inline std::mutex mutex;
++inline std::deque<Entry> entries; // stable addresses
++
++/// Counts one occurrence of `key` (a short name of the gap kind); the first prints
++/// "Renderer gap: <key>: <details>" with the printf-style details. Returns true for the first.
++inline bool Note(const char* key, const char* format, ...) __attribute__((format(printf, 2, 3)));
++inline bool Note(const char* key, const char* format, ...) {
++    Entry* entry = nullptr;
++    bool first = false;
++    {
++        std::scoped_lock lock{mutex};
++        for (auto& e : entries) {
++            if (e.key == key) {
++                entry = &e;
++                break;
++            }
++        }
++        if (!entry) {
++            entry = &entries.emplace_back();
++            entry->key = key;
++            first = true;
++        }
++        entry->count.fetch_add(1, std::memory_order_relaxed);
++    }
++    if (first) {
++        char details[512];
++        va_list args;
++        va_start(args, format);
++        std::vsnprintf(details, sizeof(details), format, args);
++        va_end(args);
++        std::printf("Renderer gap: %s: %s\n", key, details);
++        std::fflush(stdout);
++    }
++    return first;
++}
++
++/// One line with every gap seen so far (periodic: with the counts of this window, only when any was seen).
++inline void Report(bool final) {
++    std::scoped_lock lock{mutex};
++    if (entries.empty()) {
++        if (final) {
++            std::printf("Renderer gaps: none\n");
++        }
++        return;
++    }
++    std::string line = final ? "Renderer gaps (total):" : "Renderer gaps (total, +this window):";
++    char item[256];
++    bool first = true;
++    for (auto& e : entries) {
++        const std::uint64_t count = e.count.load(std::memory_order_relaxed);
++        if (final) {
++            std::snprintf(item, sizeof(item), "%s %s %llu", first ? "" : ";", e.key.c_str(),
++                          static_cast<unsigned long long>(count));
++        } else {
++            std::snprintf(item, sizeof(item), "%s %s %llu (+%llu)", first ? "" : ";", e.key.c_str(),
++                          static_cast<unsigned long long>(count),
++                          static_cast<unsigned long long>(count - e.reported));
++        }
++        e.reported = count;
++        line += item;
++        first = false;
++    }
++    std::printf("%s\n", line.c_str());
++}
++
++} // namespace BbGaps
++
++namespace BbCompileGuard {
++
++/// Thrown instead of stopping the process by a failed assertion inside a Scope.
++struct Abort : std::runtime_error {
++    using std::runtime_error::runtime_error;
++};
++inline thread_local int depth = 0;
++/// The first reason recorded in the current scope (Translator::LogMissingOpcode, an assertion).
++inline thread_local std::string reason;
++struct Scope {
++    Scope() {
++        if (depth++ == 0) {
++            reason.clear();
++        }
++    }
++    ~Scope() {
++        --depth;
++    }
++    Scope(const Scope&) = delete;
++    Scope& operator=(const Scope&) = delete;
++};
++inline bool Active() {
++    return depth > 0;
++}
++inline void NoteReason(const std::string& text) {
++    if (Active() && reason.empty()) {
++        reason = text;
++    }
++}
++
++} // namespace BbCompileGuard
+diff --git a/gpu/shim/common/assert.cpp b/gpu/shim/common/assert.cpp
+index 133c23a..21f0552 100644
+--- a/gpu/shim/common/assert.cpp
++++ b/gpu/shim/common/assert.cpp
+@@ -4,6 +4,7 @@
+ #include <stdexcept>
+ #include "common/assert.h"
+ #include "common/logging/log.h"
++#include "bbport_gaps.h"
+ #include <unistd.h>
+ 
+ // bb-probe (probe.c): set while the port restarts itself through run.sh. The device fd is closed
+@@ -11,6 +12,12 @@
+ extern "C" __attribute__((weak)) volatile int runtime_restarting; // absent in the tests
+ 
+ void assert_fail_impl() {
++    // DS3 port: inside a shader's translation (BbCompileGuard::Scope, vk_pipeline_cache.cpp) the
++    // shader is dropped (its draws are skipped) instead of the process stopping.
++    if (BbCompileGuard::Active()) {
++        BbCompileGuard::NoteReason("an assertion failed or unreachable code was reached (see the GPU log above)");
++        throw BbCompileGuard::Abort(BbCompileGuard::reason);
++    }
+     if (&runtime_restarting && runtime_restarting) {
+         for (;;) {
+             pause();

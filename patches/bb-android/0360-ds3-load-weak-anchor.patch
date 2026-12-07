@@ -1,0 +1,154 @@
+From 1e6dcc1da2d3f8bb25ff8b9dab2b5fcd123ca2aa Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Mon, 30 Nov 2026 11:12:18 +0800
+Subject: [PATCH] DS3 port (0360): DS3_LOAD_WEAK_ANCHOR=1 (off until its A/B):
+ no false loads in play. File reads hold a load only within
+ BB_LOAD_FILE_WITHIN_S of new GPU memory, and a frame staging
+ BB_LOAD_STAGED_MB extends a load but starts none (that frame alone gets the
+ upload budget). S10 Firelink route: a 155 MiB play frame started a load and
+ file streaming held it 34 s with budget waits
+
+---
+ .../vk_staging_buffer_pool.cpp                | 45 ++++++++++++++++---
+ .../renderer_vulkan/vk_staging_buffer_pool.h  | 13 +++++-
+ 2 files changed, 52 insertions(+), 6 deletions(-)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+index a435814..2b3fc19 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+@@ -140,6 +140,12 @@ StagingBufferPool::StagingBufferPool(const Instance& instance_, Scheduler& sched
+     load_staged_bytes = env_number("BB_LOAD_STAGED_MB", bloodborne ? 0 : 96) * 1_MB;
+     load_file_rate = env_number("BB_LOAD_FILE_MB_S", bloodborne ? 0 : 8) * 1_MB;
+     load_file_within = std::chrono::seconds(env_number("BB_LOAD_FILE_WITHIN_S", 30));
++    // DS3 port (0360): file reads hold a load only within BB_LOAD_FILE_WITHIN_S of new GPU memory,
++    // and a frame's staging extends a load but starts none (it gets the budget for that frame
++    // alone); off by default until its A/B on each phone (0 = 0136's rule: either starts or holds a load).
++    // Needs the new-memory signal (BB_LOAD_NEW_MB=0 leaves it without an anchor: the old rule).
++    weak_anchor =
++        load_by_new_memory && load_new_bytes != 0 && env_number("DS3_LOAD_WEAK_ANCHOR", 0) != 0;
+     pace_rate = env_number("BB_LOAD_PACE_MB_S", bloodborne ? 0 : 96) * 1_MB;
+     pace_burst = static_cast<s64>(std::max<u64>(env_number("BB_LOAD_PACE_BURST_MB", 128), 16) * 1_MB);
+     pace_tokens = pace_burst;
+@@ -159,6 +165,12 @@ StagingBufferPool::StagingBufferPool(const Instance& instance_, Scheduler& sched
+                     (unsigned long long)(load_staged_bytes >> 20),
+                     (unsigned long long)(load_file_rate >> 20), seconds_of(load_file_within),
+                     seconds_of(load_hold));
++        if (weak_anchor) {
++            std::printf("Load pacer: file reads hold a load only within %llu s of new GPU memory; "
++                        "a frame's staging extends a load but starts none (that frame alone gets "
++                        "the budget; DS3_LOAD_WEAK_ANCHOR=1)\n",
++                        seconds_of(load_file_within));
++        }
+     } else {
+         std::printf("a large or chunked upload in the last %llu frames; also %llu MiB staged in a "
+                     "frame, held by file reads of %llu MiB/s within %llu s (0: never)\n",
+@@ -427,6 +439,14 @@ void StagingBufferPool::LogDedicated() {
+                     std::chrono::duration<double>(file_hold).count(), on, *on_why ? " (" : "",
+                     on_why, *on_why ? ")" : "", off,
+                     *off_why ? " (its last signal: " : "", off_why, *off_why ? ")" : "");
++        if (weak_anchor) {
++            std::printf("; %llu frames staged a load's worth in play (no new GPU memory within "
++                        "%llu s: not a load, DS3_LOAD_WEAK_ANCHOR)",
++                        n(staging_not_load_frames),
++                        (unsigned long long)std::chrono::duration_cast<std::chrono::seconds>(
++                            load_file_within)
++                            .count());
++        }
+     }
+     std::printf("\n");
+     window_waits_logged = waits;
+@@ -598,7 +618,11 @@ void StagingBufferPool::TickFrame() {
+         const auto now = Clock::now();
+         NoteNewMemory(now);
+         if (load_staged_bytes != 0 && frame_staged >= load_staged_bytes) {
+-            MarkLoad(LoadReason::Staging, now, frame_staged);
++            if (!weak_anchor || LoadingAt(now)) {
++                MarkLoad(LoadReason::Staging, now, frame_staged);
++            } else {
++                ++staging_not_load_frames; // 0360: not loading: a play frame, not a load
++            }
+         }
+         UpdateLoadState(now);
+         LogLoadMemory(now);
+@@ -705,8 +729,12 @@ void StagingBufferPool::NoteNewMemory(Clock::time_point now) {
+         file_last_total = files;
+         if (read != 0) {
+             file_window.Add(now, read);
+-            if (last_signal_time != Clock::time_point{} &&
+-                now - last_signal_time < load_file_within) {
++            // 0360: anchored on new GPU memory, not on any other signal: a frame's staging
++            // anchored them, and file streaming in play then held a false load.
++            const Clock::time_point anchor = weak_anchor ? last_new_memory_time : last_signal_time;
++            const bool counts =
++                anchor != Clock::time_point{} && now - anchor < load_file_within;
++            if (counts) {
+                 const u64 rate = file_window.PerSecond(now);
+                 if (rate >= load_file_rate) {
+                     MarkLoad(LoadReason::FileReads, now, rate);
+@@ -757,6 +785,9 @@ u64 StagingBufferPool::RateWindow::PerSecond(Clock::time_point now) noexcept {
+ 
+ void StagingBufferPool::MarkLoad(LoadReason reason, Clock::time_point now, u64 amount) {
+     UpdateLoadState(now);
++    if (reason == LoadReason::NewMemory) {
++        last_new_memory_time = now; // DS3 port (0360): the anchor of the weak signals
++    }
+     if (reason != LoadReason::FileReads) {
+         last_signal_time = now;
+     } else if (load_state_on && now > last_load_time) {
+@@ -1129,7 +1160,10 @@ void StagingBufferPool::Throttle(u64 upcoming) {
+     const auto now = PaceAt(timed ? Clock::now() : Clock::time_point{});
+     // DS3 port (0136): a frame that staged BB_LOAD_STAGED_MB is a load's, whatever else says so
+     // (what it staged, not what comes: an estimate ahead would take gameplay frames for loads).
+-    if (load_staged_bytes != 0 && frame_staged >= load_staged_bytes) {
++    // 0360: it extends a load that is on and starts none; outside a load the frame gets the upload
++    // budget for itself below (TickFrame counts those frames).
++    const bool staged_frame = load_staged_bytes != 0 && frame_staged >= load_staged_bytes;
++    if (staged_frame && (!weak_anchor || LoadingAt(now))) {
+         MarkLoad(LoadReason::Staging, now, frame_staged);
+     }
+     const bool loading = LoadingAt(now);
+@@ -1148,7 +1182,8 @@ void StagingBufferPool::Throttle(u64 upcoming) {
+     const bool over = throttle_staged >= load_upload_budget;
+     const bool ahead =
+         !over && throttle_staged != 0 && throttle_staged + upcoming > load_upload_budget;
+-    const bool budget = load_upload_budget != 0 && loading && (over || ahead);
++    const bool budget = load_upload_budget != 0 && (loading || (weak_anchor && staged_frame)) &&
++                        (over || ahead);
+     throttle_ahead_waits += budget && ahead;
+     // DS3 port (0133): the ring cap only while a load streams. In DS3's gameplay the rings sat at
+     // the cap (the 26 MB image a frame detiles through the device-local ring) and frames waited
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+index 2359e83..b42dc3c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+@@ -274,7 +274,7 @@ private:
+     static void FormatWallClock(char* out, size_t size, Clock::time_point when);
+     u64 load_staged_bytes = 0;            ///< staged in one frame that makes a load (0: never)
+     u64 load_file_rate = 0;               ///< file reads a second that hold a load (0: never)
+-    Clock::duration load_file_within{};   ///< ... within this of the last other signal
++    Clock::duration load_file_within{};   ///< ... within this of the last other signal (0360: of new GPU memory)
+     RateWindow memory_window, file_window;
+     u64 file_last_total = ~0ULL;          ///< the game's file bytes read at the last look
+     Clock::time_point last_signal_time{}; ///< the last signal other than file reads
+@@ -289,6 +289,17 @@ private:
+     Clock::duration file_hold{};          ///< how much file reads pushed the end of loads, in all
+     u64 throttle_ahead_waits = 0;         ///< budget waits only for the upcoming staging
+     u64 pace_image_sleeps = 0, pace_image_sleep_ns = 0; ///< PaceSleep's (before images)
++    /// DS3 port (0360, DS3_LOAD_WEAK_ANCHOR=1; off by default until measured). Before, a frame staging
++    /// BB_LOAD_STAGED_MB in play (hot-page and image-refresh re-uploads) started a load, and its
++    /// signal anchored the file-read hold, so gameplay's file streaming (10-40 MiB/s) held it: the
++    /// S10's Firelink route sat "loading" for 34 s with budget waits (0272 benchmark, 2026-11-29).
++    /// Now (a Fable review's design): file reads hold a load only within load_file_within of new
++    /// GPU memory; a frame's staging extends a load that is on but never starts one: outside a
++    /// load such a frame gets the upload budget for itself (0136's protection against one big
++    /// burst) with no hold and no file chain. 0 (the default for now): 0136's rule.
++    bool weak_anchor = false;
++    Clock::time_point last_new_memory_time{}; ///< the last new-GPU-memory signal
++    u64 staging_not_load_frames = 0;      ///< frames whose staging was not taken for a load
+ 
+     // DS3 port (0253, DS3_PERDRAW_THROTTLE): Throttle without the clock when nothing it would do
+     // with the time can happen (ThrottleQuiet). The two lapses are monotonic: a hold or an
+-- 
+2.43.0
+

@@ -1,0 +1,1824 @@
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index 31be7e6..13f77a0 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -2101,7 +2101,15 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
+     // DS3 port (0255): see above. A Direct verdict over this range has every block of it armed
+     // (UmaArm; only MarkRegion and Forget clear the marks, and they bump the same regions), so
+     // AnyArmed finds every range a remembered Direct verdict overlaps.
+-    if (uma_note_written && BbUma::Memo2() && BbUma::Dynamic::AnyArmed(device_addr, size)) {
++    // DS3 port (0256): but not one being taken right now. The 0255 review's race: thread B
++    // evaluates a first verdict here (no GPU data yet), this thread notes the GPU data and sees
++    // nothing armed, then B arms (UmaArm) and stores Direct under a stamp read before the bump that
++    // never came. So memo2 bumps every written arena range, armed or not: B's stamp then predates
++    // this bump, or B's evaluation sees the GPU data. An unarmed range has no Direct entry to lose
++    // (UmaArm arms a region's blocks across the binding's whole mapping and granule); the only cost
++    // is Direct entries of another mapping sharing a 2 MiB region (the memo line's `region epoch`
++    // misses and `written arena` bumps show it). MEMO2=0 keeps the filter above.
++    if (uma_note_written && BbUma::Memo2()) {
+         BbUma::NoteVerdictChangeRange(BbUma::EpochSource::WrittenArena, device_addr, size);
+     }
+     TraceBinding(device_addr, size, is_written, is_written ? 1 : 4);
+@@ -4053,14 +4061,20 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::UmaDirect(VAddr device
+         u64 generation = 1, epoch = 0;
+         std::pair<const Buffer*, u64> source{};
+         const BbGuestMemory::Chunk* chunk = nullptr; ///< Direct: the granule (UmaUse)
+-        u64 regions = 0; ///< DS3 port (0255): BbUma::RegionEpochSum of the range (memo2 only)
+     };
++    // DS3 port (0256): the 0255 review: memo2's `regions` stamp inside Memo made it 64 bytes and
++    // this array 8 KiB more initial-exec TLS on every thread of the process (MEMO2=0's array is
++    // still reserved when memo2 is on). The stamp now lives beside the ways, on the heap.
++    static_assert(sizeof(Memo) <= 56, "the 1,024-entry TLS memo: keep it at its pre-0255 size");
+     thread_local std::array<Memo, 1024> memos{};
+     // DS3 port (0255): 512 KiB a binding thread, on the heap (the library's TLS is initial-exec:
+     // every thread of the process carries every thread_local of it).
+     constexpr std::size_t Memo2Sets = 4096;
+     struct Memo2Table {
+         std::array<std::array<Memo, 2>, Memo2Sets> sets{};
++        /// DS3 port (0255/0256): per way, BbUma::RegionEpochSum of its range, read before its
++        /// evaluation (kept out of Memo: see above).
++        std::array<std::array<u64, 2>, Memo2Sets> regions{};
+         std::array<u8, Memo2Sets> mru{}; ///< the way used last
+     };
+     thread_local std::unique_ptr<Memo2Table> memo2_table;
+@@ -4078,6 +4092,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::UmaDirect(VAddr device
+     Memo* victim = nullptr; ///< where this key's verdict goes
+     Memo* ways = nullptr;   ///< memo2: the set
+     u8* mru = nullptr;      ///< memo2: the set's last way used
++    u64* way_regions = nullptr; ///< memo2: the set's region stamps (DS3 port (0256))
+     bool set_has_empty = false;
+     if (memo2) {
+         if (!memo2_table) {
+@@ -4088,6 +4103,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::UmaDirect(VAddr device
+         const std::size_t set = static_cast<std::size_t>(hash >> 52); // 12 bits: 4,096 sets
+         ways = memo2_table->sets[set].data();
+         mru = &memo2_table->mru[set];
++        way_regions = memo2_table->regions[set].data();
+         for (u8 way = 0; way < 2; ++way) {
+             if (same_key(ways[way])) {
+                 found = &ways[way];
+@@ -4159,7 +4175,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::UmaDirect(VAddr device
+             // Chunk by now, shared again).
+             if (found->epoch != epoch) {
+                 miss = &counters.memo_miss_epoch;
+-            } else if (memo2 && found->regions != region_sum()) {
++            } else if (memo2 && way_regions[found - ways] != region_sum()) {
+                 miss = &counters.memo_miss_region;
+             } else if (!UmaUse(found->chunk, 0)) {
+                 miss = &counters.memo_miss_demoting;
+@@ -4191,10 +4207,13 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::UmaDirect(VAddr device
+                               const BbGuestMemory::Chunk* chunk = nullptr) {
+         if (memo_usable && !(verdict == Verdict::Direct && is_texel_buffer)) {
+             *victim = {device_addr, size, is_texel_buffer, verdict, generation, epoch,
+-                       source,      chunk, memo2 ? regions : 0};
++                       source,      chunk};
+             if (mru) {
+                 *mru = static_cast<u8>(victim - ways);
+             }
++            if (way_regions) {
++                way_regions[victim - ways] = regions;
++            }
+             unstored.stored = true;
+         }
+     };
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_pass_audit.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_pass_audit.cpp
+new file mode 100644
+index 0000000..bf82ca9
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_pass_audit.cpp
+@@ -0,0 +1,1154 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0256): DS3_PASS_AUDIT (see vk_ds3_pass_audit.h). Measurement only.
++
++#include "video_core/renderer_vulkan/vk_ds3_pass_audit.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++#include <fmt/format.h>
++#include <vulkan/vulkan_format_traits.hpp>
++
++#include "bbport_toggles.h"
++
++namespace Ds3PassAudit {
++namespace {
++
++using u8 = std::uint8_t;
++using u16 = std::uint16_t;
++using u32 = std::uint32_t;
++using u64 = std::uint64_t;
++
++u32 WindowSeconds() {
++    static const u32 seconds = [] {
++        const char* env = std::getenv("DS3_PASS_AUDIT_SECONDS");
++        const int value = env ? std::atoi(env) : 0;
++        return value > 0 ? u32(value) : 20u;
++    }();
++    return seconds;
++}
++
++// ---- Codes for the log ----------------------------------------------------------------------------------------
++
++/// Stage letters: p top/bottom of pipe or none, I draw indirect, V vertex input and pre-rasterisation shaders,
++/// F fragment shader, D depth/stencil tests, A colour attachment output, C compute, T transfer (copy, blit, clear,
++/// resolve), H host, G all graphics, X all commands, o other.
++constexpr char StageLetters[] = "pIVFDACTHGXo";
++u32 StageSet(u64 s) {
++    u32 set = 0;
++    const auto any = [&](u64 mask, u32 bit) {
++        if (s & mask) {
++            set |= 1u << bit;
++        }
++        s &= ~mask;
++    };
++    if (s == 0) {
++        return 1u; // none: as top of pipe
++    }
++    any(VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0);
++    any(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, 1);
++    any(VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
++            VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
++            VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT | VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
++            VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT | VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
++            VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT,
++        2);
++    any(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 3);
++    any(VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, 4);
++    any(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 5);
++    any(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 6);
++    any(VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT |
++            VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT,
++        7);
++    any(VK_PIPELINE_STAGE_2_HOST_BIT, 8);
++    any(VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, 9);
++    any(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 10);
++    if (s) {
++        set |= 1u << 11;
++    }
++    return set;
++}
++
++/// Access letters: i indirect/index/vertex reads, s shader reads (uniform, sampled, storage, input attachment),
++/// S shader writes, a/A colour attachment read/write, d/D depth-stencil read/write, t/T transfer read/write,
++/// h/H host, m/M memory read/write, o other; "-" none.
++constexpr char AccessLetters[] = "isSaAdDtThHmMo";
++u32 AccessSet(u64 a) {
++    u32 set = 0;
++    const auto any = [&](u64 mask, u32 bit) {
++        if (a & mask) {
++            set |= 1u << bit;
++        }
++        a &= ~mask;
++    };
++    any(VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT,
++        0);
++    any(VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT |
++            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
++        1);
++    any(VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 2);
++    any(VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT, 3);
++    any(VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, 4);
++    any(VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT, 5);
++    any(VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, 6);
++    any(VK_ACCESS_2_TRANSFER_READ_BIT, 7);
++    any(VK_ACCESS_2_TRANSFER_WRITE_BIT, 8);
++    any(VK_ACCESS_2_HOST_READ_BIT, 9);
++    any(VK_ACCESS_2_HOST_WRITE_BIT, 10);
++    any(VK_ACCESS_2_MEMORY_READ_BIT, 11);
++    any(VK_ACCESS_2_MEMORY_WRITE_BIT, 12);
++    if (a) {
++        set |= 1u << 13;
++    }
++    return set;
++}
++
++std::string Letters(u32 set, const char* letters) {
++    std::string out;
++    for (u32 bit = 0; letters[bit]; ++bit) {
++        if (set & (1u << bit)) {
++            out += letters[bit];
++        }
++    }
++    return out.empty() ? std::string{"-"} : out;
++}
++
++constexpr const char* LayoutNames[] = {"-",  "U",  "G",   "CA", "DSA", "DSR", "SR", "TS", "TD", "PI", "DRSA",
++                                       "DASR", "DA", "DR", "SA", "STR", "RO",  "AO", "PS", "FB", "?"};
++u8 LayoutCode(VkImageLayout layout) {
++    switch (layout) {
++    case VK_IMAGE_LAYOUT_UNDEFINED:
++        return 1;
++    case VK_IMAGE_LAYOUT_GENERAL:
++        return 2;
++    case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
++        return 3;
++    case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
++        return 4;
++    case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
++        return 5;
++    case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
++        return 6;
++    case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
++        return 7;
++    case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
++        return 8;
++    case VK_IMAGE_LAYOUT_PREINITIALIZED:
++        return 9;
++    case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
++        return 10;
++    case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
++        return 11;
++    case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
++        return 12;
++    case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
++        return 13;
++    case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
++        return 14;
++    case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
++        return 15;
++    case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
++        return 16;
++    case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
++        return 17;
++    case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:
++        return 18;
++    case VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT:
++        return 19;
++    default:
++        return 20;
++    }
++}
++constexpr u8 LayoutGeneral = 2, LayoutFeedback = 19;
++
++char LoadLetter(VkAttachmentLoadOp op) {
++    switch (op) {
++    case VK_ATTACHMENT_LOAD_OP_LOAD:
++        return 'L';
++    case VK_ATTACHMENT_LOAD_OP_CLEAR:
++        return 'C';
++    case VK_ATTACHMENT_LOAD_OP_DONT_CARE:
++        return 'D';
++    default:
++        return 'N';
++    }
++}
++char StoreLetter(VkAttachmentStoreOp op) {
++    switch (op) {
++    case VK_ATTACHMENT_STORE_OP_STORE:
++        return 'S';
++    case VK_ATTACHMENT_STORE_OP_DONT_CARE:
++        return 'D';
++    default:
++        return 'N';
++    }
++}
++
++/// Bytes a texel of the colour format, or of the depth or stencil aspect (Turnip keeps D32S8's stencil apart; D24S8
++/// is one 4-byte texel, counted with depth).
++u64 ColourBytes(u32 format) {
++    return format ? vk::blockSize(static_cast<vk::Format>(format)) : 0;
++}
++u64 DepthBytes(u32 format) {
++    switch (static_cast<VkFormat>(format)) {
++    case VK_FORMAT_D16_UNORM:
++    case VK_FORMAT_D16_UNORM_S8_UINT:
++        return 2;
++    case VK_FORMAT_X8_D24_UNORM_PACK32:
++    case VK_FORMAT_D24_UNORM_S8_UINT:
++    case VK_FORMAT_D32_SFLOAT:
++    case VK_FORMAT_D32_SFLOAT_S8_UINT:
++        return 4;
++    default:
++        return 0;
++    }
++}
++u64 StencilBytes(u32 format) {
++    switch (static_cast<VkFormat>(format)) {
++    case VK_FORMAT_S8_UINT:
++    case VK_FORMAT_D16_UNORM_S8_UINT:
++    case VK_FORMAT_D32_SFLOAT_S8_UINT:
++        return 1;
++    default:
++        return 0;
++    }
++}
++
++// ---- What a stretch of commands holds ---------------------------------------------------------------------------
++
++struct Work {
++    u64 cmds = 0;
++    u64 barriers = 0, image_barriers = 0, buffer_barriers = 0, memory_barriers = 0, transitions = 0;
++    u32 src_stages = 0, dst_stages = 0, src_access = 0, dst_access = 0;
++    std::array<u16, 4> pairs{}; ///< layout transitions seen (old << 8 | new), the first four distinct
++    bool more_pairs = false;
++    u64 buffer_copies = 0, buffer_copy_bytes = 0, fills = 0, fill_bytes = 0;
++    u64 uploads = 0, upload_texels = 0, downloads = 0, download_texels = 0;
++    u64 image_copies = 0, image_copy_texels = 0, blits = 0, image_clears = 0;
++    u64 dispatches = 0, draws = 0, clear_attachments = 0, clear_pixels = 0;
++    u64 marks = 0, timestamps = 0, feedback_on = 0;
++
++    void NotePair(u16 pair) {
++        for (auto& slot : pairs) {
++            if (slot == pair) {
++                return;
++            }
++            if (slot == 0) {
++                slot = pair;
++                return;
++            }
++        }
++        more_pairs = true;
++    }
++    void Add(const Work& o) {
++        cmds += o.cmds;
++        barriers += o.barriers;
++        image_barriers += o.image_barriers;
++        buffer_barriers += o.buffer_barriers;
++        memory_barriers += o.memory_barriers;
++        transitions += o.transitions;
++        src_stages |= o.src_stages;
++        dst_stages |= o.dst_stages;
++        src_access |= o.src_access;
++        dst_access |= o.dst_access;
++        for (const u16 pair : o.pairs) {
++            if (pair) {
++                NotePair(pair);
++            }
++        }
++        more_pairs |= o.more_pairs;
++        buffer_copies += o.buffer_copies;
++        buffer_copy_bytes += o.buffer_copy_bytes;
++        fills += o.fills;
++        fill_bytes += o.fill_bytes;
++        uploads += o.uploads;
++        upload_texels += o.upload_texels;
++        downloads += o.downloads;
++        download_texels += o.download_texels;
++        image_copies += o.image_copies;
++        image_copy_texels += o.image_copy_texels;
++        blits += o.blits;
++        image_clears += o.image_clears;
++        dispatches += o.dispatches;
++        draws += o.draws;
++        clear_attachments += o.clear_attachments;
++        clear_pixels += o.clear_pixels;
++        marks += o.marks;
++        timestamps += o.timestamps;
++        feedback_on += o.feedback_on;
++    }
++};
++
++struct PassRecord {
++    BeginMeta meta{};
++    bool has_meta = false;
++    u32 width = 0, height = 0, layers = 0;
++    u8 colours = 0;
++    std::array<char, 8> load{}, store{};
++    char depth_load = 0, depth_store = 0, stencil_load = 0, stencil_store = 0; ///< 0: no such aspect
++    std::array<u8, 8> layout{};
++    u8 depth_layout = 0;
++    u64 clear_bytes = 0;  ///< written by the load-op clears (0 when the formats are unknown)
++    bool clears = false;  ///< any load-op clear
++    u8 end_flags = 0;     ///< DrawFlags of its draws
++    bool seg_start = false; ///< first pass of its command buffer: part of `pre` is in the one before
++    u64 pre_after_mark = 0; ///< commands of `pre` after the last profiler mark (charged to this pass's label)
++    Work pre, in, post;
++};
++
++/// Per command buffer (one thread records it at a time; the scheduler hands it over with synchronisation).
++struct CmdState {
++    bool in_pass = false;
++    bool ended_any = false; ///< a pass ended earlier in this command buffer
++    bool has_ended = false; ///< `ended` waits for the end of its `post`
++    bool has_meta = false;
++    bool skip_boundary = false; ///< =2: the next profiler mark is an "(after pass)" label
++    u8 end_flags = 0;
++    BeginMeta meta{};
++    Work gap{};             ///< since the last pass's end (or the command buffer's start)
++    u64 gap_after_mark = 0; ///< commands of `gap` after the last profiler mark
++    PassRecord open{}, ended{};
++};
++
++// ---- Global state -----------------------------------------------------------------------------------------------
++
++std::atomic<VkQueryPool> profiler_pool{VK_NULL_HANDLE};
++std::atomic<u32> next_ordinal{0};
++
++std::mutex states_mutex;
++std::unordered_map<VkCommandBuffer, std::unique_ptr<CmdState>> states; ///< never erased: stable pointers
++
++std::mutex labels_mutex;
++std::unordered_map<u64, std::string> labels;
++
++struct Row {
++    PassRecord first{}; ///< the fields the key covers, from the first instance
++    u64 count = 0, clear_bytes = 0, seg_start = 0, post_cut = 0, pre_after_mark = 0;
++    u32 min_ordinal = ~0u;
++    Work pre, in, post;
++};
++std::mutex rows_mutex;
++std::unordered_map<u64, Row> rows;
++
++CmdState& State(VkCommandBuffer cmdbuf) {
++    // Initial-exec TLS of the library: a few bytes on every thread (the 0255 review's TLS finding).
++    thread_local VkCommandBuffer last_cmdbuf = VK_NULL_HANDLE;
++    thread_local CmdState* last_state = nullptr;
++    if (cmdbuf == last_cmdbuf && last_state) {
++        return *last_state;
++    }
++    CmdState* state;
++    {
++        std::scoped_lock lk{states_mutex};
++        auto& slot = states[cmdbuf];
++        if (!slot) {
++            slot = std::make_unique<CmdState>();
++        }
++        state = slot.get();
++    }
++    last_cmdbuf = cmdbuf;
++    last_state = state;
++    return *state;
++}
++
++u64 Mix(u64 h, u64 v) {
++    h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
++    return h * 0xFF51AFD7ED558CCDull;
++}
++
++u64 RowKey(const PassRecord& r) {
++    u64 h = Mix(0, r.meta.label);
++    h = Mix(h, u64(r.meta.kind) | u64(r.meta.prepass_segment) << 8 | u64(r.meta.from_draw) << 9 |
++                   u64(r.has_meta) << 10 | u64(r.colours) << 16 | u64(r.end_flags) << 24);
++    for (u32 i = 0; i < 8; ++i) {
++        h = Mix(h, u64(u8(r.load[i])) | u64(u8(r.store[i])) << 8 | u64(r.layout[i]) << 16);
++    }
++    h = Mix(h, u64(u8(r.depth_load)) | u64(u8(r.depth_store)) << 8 | u64(u8(r.stencil_load)) << 16 |
++                   u64(u8(r.stencil_store)) << 24 | u64(r.depth_layout) << 32);
++    if (r.meta.label == 0) {
++        h = Mix(h, u64(r.width) | u64(r.height) << 32);
++    }
++    return h;
++}
++
++void Finish(PassRecord& r, bool cut) {
++    const u64 key = RowKey(r);
++    std::scoped_lock lk{rows_mutex};
++    Row& row = rows[key];
++    if (row.count == 0) {
++        row.first = r;
++    }
++    ++row.count;
++    row.clear_bytes += r.clear_bytes;
++    row.seg_start += r.seg_start ? 1 : 0;
++    row.post_cut += cut ? 1 : 0;
++    row.pre_after_mark += r.pre_after_mark;
++    if (r.has_meta) {
++        row.min_ordinal = std::min(row.min_ordinal, r.meta.ordinal);
++    }
++    row.pre.Add(r.pre);
++    row.in.Add(r.in);
++    row.post.Add(r.post);
++}
++
++void FinishEnded(CmdState& s, bool cut) {
++    if (s.has_ended) {
++        s.has_ended = false;
++        Finish(s.ended, cut);
++    }
++}
++
++/// A command recorded: into the open pass, or into the gap (and the ended pass's post).
++template <typename F>
++void Note(VkCommandBuffer cmdbuf, F&& f) {
++    CmdState& s = State(cmdbuf);
++    if (s.in_pass) {
++        f(s.open.in);
++        ++s.open.in.cmds;
++        return;
++    }
++    f(s.gap);
++    ++s.gap.cmds;
++    ++s.gap_after_mark;
++    if (s.has_ended) {
++        f(s.ended.post);
++        ++s.ended.post.cmds;
++    }
++}
++
++void NoteDependency(Work& w, const VkDependencyInfo* info) {
++    ++w.barriers;
++    if (!info) {
++        return;
++    }
++    w.memory_barriers += info->memoryBarrierCount;
++    w.buffer_barriers += info->bufferMemoryBarrierCount;
++    w.image_barriers += info->imageMemoryBarrierCount;
++    for (u32 i = 0; i < info->memoryBarrierCount; ++i) {
++        const auto& b = info->pMemoryBarriers[i];
++        w.src_stages |= StageSet(b.srcStageMask);
++        w.dst_stages |= StageSet(b.dstStageMask);
++        w.src_access |= AccessSet(b.srcAccessMask);
++        w.dst_access |= AccessSet(b.dstAccessMask);
++    }
++    for (u32 i = 0; i < info->bufferMemoryBarrierCount; ++i) {
++        const auto& b = info->pBufferMemoryBarriers[i];
++        w.src_stages |= StageSet(b.srcStageMask);
++        w.dst_stages |= StageSet(b.dstStageMask);
++        w.src_access |= AccessSet(b.srcAccessMask);
++        w.dst_access |= AccessSet(b.dstAccessMask);
++    }
++    for (u32 i = 0; i < info->imageMemoryBarrierCount; ++i) {
++        const auto& b = info->pImageMemoryBarriers[i];
++        w.src_stages |= StageSet(b.srcStageMask);
++        w.dst_stages |= StageSet(b.dstStageMask);
++        w.src_access |= AccessSet(b.srcAccessMask);
++        w.dst_access |= AccessSet(b.dstAccessMask);
++        if (b.oldLayout != b.newLayout) {
++            ++w.transitions;
++            w.NotePair(u16(u16(LayoutCode(b.oldLayout)) << 8 | LayoutCode(b.newLayout)));
++        }
++    }
++}
++
++u64 Texels(const VkExtent3D& e, u32 layers) {
++    return u64(e.width) * e.height * std::max(e.depth, 1u) * std::max(layers, 1u);
++}
++
++// ---- Hooks ------------------------------------------------------------------------------------------------------
++
++PFN_vkBeginCommandBuffer real_begin_cb = nullptr;
++PFN_vkEndCommandBuffer real_end_cb = nullptr;
++PFN_vkCmdBeginRendering real_begin_rendering = nullptr, real_begin_rendering_khr = nullptr;
++PFN_vkCmdEndRendering real_end_rendering = nullptr, real_end_rendering_khr = nullptr;
++PFN_vkCmdPipelineBarrier real_barrier = nullptr;
++PFN_vkCmdPipelineBarrier2 real_barrier2 = nullptr, real_barrier2_khr = nullptr;
++PFN_vkCmdCopyBuffer real_copy_buffer = nullptr;
++PFN_vkCmdCopyBufferToImage real_buffer_to_image = nullptr;
++PFN_vkCmdCopyImageToBuffer real_image_to_buffer = nullptr;
++PFN_vkCmdCopyImage real_copy_image = nullptr;
++PFN_vkCmdBlitImage real_blit = nullptr;
++PFN_vkCmdResolveImage real_resolve = nullptr;
++PFN_vkCmdFillBuffer real_fill = nullptr;
++PFN_vkCmdUpdateBuffer real_update = nullptr;
++PFN_vkCmdClearColorImage real_clear_colour = nullptr;
++PFN_vkCmdClearDepthStencilImage real_clear_depth = nullptr;
++PFN_vkCmdClearAttachments real_clear_attachments = nullptr;
++PFN_vkCmdDispatch real_dispatch = nullptr;
++PFN_vkCmdDispatchIndirect real_dispatch_indirect = nullptr;
++PFN_vkCmdDraw real_draw = nullptr;
++PFN_vkCmdDrawIndexed real_draw_indexed = nullptr;
++PFN_vkCmdDrawIndirect real_draw_indirect = nullptr;
++PFN_vkCmdDrawIndexedIndirect real_draw_indexed_indirect = nullptr;
++PFN_vkCmdDrawIndirectCount real_draw_indirect_count = nullptr;
++PFN_vkCmdDrawIndexedIndirectCount real_draw_indexed_indirect_count = nullptr;
++PFN_vkCmdWriteTimestamp real_timestamp = nullptr;
++PFN_vkCmdWriteTimestamp2 real_timestamp2 = nullptr, real_timestamp2_khr = nullptr;
++PFN_vkCmdSetAttachmentFeedbackLoopEnableEXT real_feedback = nullptr;
++
++VKAPI_ATTR VkResult VKAPI_CALL BeginCb(VkCommandBuffer cmdbuf, const VkCommandBufferBeginInfo* info) {
++    CmdState& s = State(cmdbuf);
++    s = CmdState{};
++    return real_begin_cb(cmdbuf, info);
++}
++VKAPI_ATTR VkResult VKAPI_CALL EndCb(VkCommandBuffer cmdbuf) {
++    CmdState& s = State(cmdbuf);
++    FinishEnded(s, true); // its post continues in the next command buffer: cut here
++    s = CmdState{};
++    return real_end_cb(cmdbuf);
++}
++
++void OnBeginRendering(VkCommandBuffer cmdbuf, const VkRenderingInfo* info) {
++    CmdState& s = State(cmdbuf);
++    FinishEnded(s, false);
++    PassRecord& r = s.open;
++    r = PassRecord{};
++    r.has_meta = std::exchange(s.has_meta, false);
++    if (r.has_meta) {
++        r.meta = s.meta;
++    }
++    r.width = info->renderArea.extent.width;
++    r.height = info->renderArea.extent.height;
++    r.layers = std::max(info->layerCount, 1u);
++    const u64 area = u64(r.width) * r.height * r.layers;
++    r.colours = u8(std::min(info->colorAttachmentCount, 8u));
++    for (u32 i = 0; i < r.colours; ++i) {
++        const auto& a = info->pColorAttachments[i];
++        if (a.imageView == VK_NULL_HANDLE) {
++            r.load[i] = r.store[i] = '-';
++            continue;
++        }
++        r.load[i] = LoadLetter(a.loadOp);
++        r.store[i] = StoreLetter(a.storeOp);
++        r.layout[i] = LayoutCode(a.imageLayout);
++        if (a.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
++            r.clears = true;
++            r.clear_bytes += ColourBytes(r.meta.formats[i]) * area;
++        }
++    }
++    if (const auto* d = info->pDepthAttachment; d && d->imageView != VK_NULL_HANDLE) {
++        r.depth_load = LoadLetter(d->loadOp);
++        r.depth_store = StoreLetter(d->storeOp);
++        r.depth_layout = LayoutCode(d->imageLayout);
++        if (d->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
++            r.clears = true;
++            r.clear_bytes += DepthBytes(r.meta.depth_format) * area;
++        }
++    }
++    if (const auto* st = info->pStencilAttachment; st && st->imageView != VK_NULL_HANDLE) {
++        r.stencil_load = LoadLetter(st->loadOp);
++        r.stencil_store = StoreLetter(st->storeOp);
++        if (!r.depth_layout) {
++            r.depth_layout = LayoutCode(st->imageLayout);
++        }
++        if (st->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
++            r.clears = true;
++            r.clear_bytes += StencilBytes(r.meta.depth_format) * area;
++        }
++    }
++    r.seg_start = !s.ended_any;
++    r.pre = s.gap;
++    r.pre_after_mark = s.gap_after_mark;
++    s.gap = Work{};
++    s.gap_after_mark = 0;
++    s.in_pass = true;
++}
++VKAPI_ATTR void VKAPI_CALL BeginRendering(VkCommandBuffer cmdbuf, const VkRenderingInfo* info) {
++    OnBeginRendering(cmdbuf, info);
++    real_begin_rendering(cmdbuf, info);
++}
++VKAPI_ATTR void VKAPI_CALL BeginRenderingKhr(VkCommandBuffer cmdbuf, const VkRenderingInfo* info) {
++    OnBeginRendering(cmdbuf, info);
++    real_begin_rendering_khr(cmdbuf, info);
++}
++
++void OnEndRendering(VkCommandBuffer cmdbuf) {
++    CmdState& s = State(cmdbuf);
++    if (!s.in_pass) {
++        return;
++    }
++    s.in_pass = false;
++    s.open.end_flags = std::exchange(s.end_flags, u8{0});
++    s.ended = s.open;
++    s.has_ended = true;
++    s.ended_any = true;
++    s.gap = Work{};
++    s.gap_after_mark = 0;
++}
++VKAPI_ATTR void VKAPI_CALL EndRendering(VkCommandBuffer cmdbuf) {
++    OnEndRendering(cmdbuf);
++    real_end_rendering(cmdbuf);
++}
++VKAPI_ATTR void VKAPI_CALL EndRenderingKhr(VkCommandBuffer cmdbuf) {
++    OnEndRendering(cmdbuf);
++    real_end_rendering_khr(cmdbuf);
++}
++
++VKAPI_ATTR void VKAPI_CALL Barrier(VkCommandBuffer cmdbuf, VkPipelineStageFlags src, VkPipelineStageFlags dst,
++                                   VkDependencyFlags flags, u32 memory_count, const VkMemoryBarrier* memory,
++                                   u32 buffer_count, const VkBufferMemoryBarrier* buffers, u32 image_count,
++                                   const VkImageMemoryBarrier* images) {
++    Note(cmdbuf, [&](Work& w) {
++        ++w.barriers;
++        w.memory_barriers += memory_count;
++        w.buffer_barriers += buffer_count;
++        w.image_barriers += image_count;
++        w.src_stages |= StageSet(src);
++        w.dst_stages |= StageSet(dst);
++        for (u32 i = 0; i < memory_count; ++i) {
++            w.src_access |= AccessSet(memory[i].srcAccessMask);
++            w.dst_access |= AccessSet(memory[i].dstAccessMask);
++        }
++        for (u32 i = 0; i < buffer_count; ++i) {
++            w.src_access |= AccessSet(buffers[i].srcAccessMask);
++            w.dst_access |= AccessSet(buffers[i].dstAccessMask);
++        }
++        for (u32 i = 0; i < image_count; ++i) {
++            w.src_access |= AccessSet(images[i].srcAccessMask);
++            w.dst_access |= AccessSet(images[i].dstAccessMask);
++            if (images[i].oldLayout != images[i].newLayout) {
++                ++w.transitions;
++                w.NotePair(u16(u16(LayoutCode(images[i].oldLayout)) << 8 | LayoutCode(images[i].newLayout)));
++            }
++        }
++    });
++    real_barrier(cmdbuf, src, dst, flags, memory_count, memory, buffer_count, buffers, image_count, images);
++}
++VKAPI_ATTR void VKAPI_CALL Barrier2(VkCommandBuffer cmdbuf, const VkDependencyInfo* info) {
++    Note(cmdbuf, [&](Work& w) { NoteDependency(w, info); });
++    real_barrier2(cmdbuf, info);
++}
++VKAPI_ATTR void VKAPI_CALL Barrier2Khr(VkCommandBuffer cmdbuf, const VkDependencyInfo* info) {
++    Note(cmdbuf, [&](Work& w) { NoteDependency(w, info); });
++    real_barrier2_khr(cmdbuf, info);
++}
++
++VKAPI_ATTR void VKAPI_CALL CopyBuffer(VkCommandBuffer cmdbuf, VkBuffer src, VkBuffer dst, u32 count,
++                                      const VkBufferCopy* regions) {
++    Note(cmdbuf, [&](Work& w) {
++        ++w.buffer_copies;
++        for (u32 i = 0; i < count; ++i) {
++            w.buffer_copy_bytes += regions[i].size;
++        }
++    });
++    real_copy_buffer(cmdbuf, src, dst, count, regions);
++}
++VKAPI_ATTR void VKAPI_CALL BufferToImage(VkCommandBuffer cmdbuf, VkBuffer src, VkImage dst, VkImageLayout layout,
++                                         u32 count, const VkBufferImageCopy* regions) {
++    Note(cmdbuf, [&](Work& w) {
++        ++w.uploads;
++        for (u32 i = 0; i < count; ++i) {
++            w.upload_texels += Texels(regions[i].imageExtent, regions[i].imageSubresource.layerCount);
++        }
++    });
++    real_buffer_to_image(cmdbuf, src, dst, layout, count, regions);
++}
++VKAPI_ATTR void VKAPI_CALL ImageToBuffer(VkCommandBuffer cmdbuf, VkImage src, VkImageLayout layout, VkBuffer dst,
++                                         u32 count, const VkBufferImageCopy* regions) {
++    Note(cmdbuf, [&](Work& w) {
++        ++w.downloads;
++        for (u32 i = 0; i < count; ++i) {
++            w.download_texels += Texels(regions[i].imageExtent, regions[i].imageSubresource.layerCount);
++        }
++    });
++    real_image_to_buffer(cmdbuf, src, layout, dst, count, regions);
++}
++VKAPI_ATTR void VKAPI_CALL CopyImage(VkCommandBuffer cmdbuf, VkImage src, VkImageLayout src_layout, VkImage dst,
++                                     VkImageLayout dst_layout, u32 count, const VkImageCopy* regions) {
++    Note(cmdbuf, [&](Work& w) {
++        ++w.image_copies;
++        for (u32 i = 0; i < count; ++i) {
++            w.image_copy_texels += Texels(regions[i].extent, regions[i].dstSubresource.layerCount);
++        }
++    });
++    real_copy_image(cmdbuf, src, src_layout, dst, dst_layout, count, regions);
++}
++VKAPI_ATTR void VKAPI_CALL Blit(VkCommandBuffer cmdbuf, VkImage src, VkImageLayout src_layout, VkImage dst,
++                                VkImageLayout dst_layout, u32 count, const VkImageBlit* regions, VkFilter filter) {
++    Note(cmdbuf, [&](Work& w) { ++w.blits; });
++    real_blit(cmdbuf, src, src_layout, dst, dst_layout, count, regions, filter);
++}
++VKAPI_ATTR void VKAPI_CALL Resolve(VkCommandBuffer cmdbuf, VkImage src, VkImageLayout src_layout, VkImage dst,
++                                   VkImageLayout dst_layout, u32 count, const VkImageResolve* regions) {
++    Note(cmdbuf, [&](Work& w) {
++        ++w.image_copies;
++        for (u32 i = 0; i < count; ++i) {
++            w.image_copy_texels += Texels(regions[i].extent, regions[i].dstSubresource.layerCount);
++        }
++    });
++    real_resolve(cmdbuf, src, src_layout, dst, dst_layout, count, regions);
++}
++VKAPI_ATTR void VKAPI_CALL Fill(VkCommandBuffer cmdbuf, VkBuffer dst, VkDeviceSize offset, VkDeviceSize size,
++                                u32 data) {
++    Note(cmdbuf, [&](Work& w) {
++        ++w.fills;
++        w.fill_bytes += size == VK_WHOLE_SIZE ? 0 : size;
++    });
++    real_fill(cmdbuf, dst, offset, size, data);
++}
++VKAPI_ATTR void VKAPI_CALL Update(VkCommandBuffer cmdbuf, VkBuffer dst, VkDeviceSize offset, VkDeviceSize size,
++                                  const void* data) {
++    Note(cmdbuf, [&](Work& w) {
++        ++w.fills;
++        w.fill_bytes += size;
++    });
++    real_update(cmdbuf, dst, offset, size, data);
++}
++VKAPI_ATTR void VKAPI_CALL ClearColour(VkCommandBuffer cmdbuf, VkImage image, VkImageLayout layout,
++                                       const VkClearColorValue* value, u32 count,
++                                       const VkImageSubresourceRange* ranges) {
++    Note(cmdbuf, [&](Work& w) { ++w.image_clears; });
++    real_clear_colour(cmdbuf, image, layout, value, count, ranges);
++}
++VKAPI_ATTR void VKAPI_CALL ClearDepth(VkCommandBuffer cmdbuf, VkImage image, VkImageLayout layout,
++                                      const VkClearDepthStencilValue* value, u32 count,
++                                      const VkImageSubresourceRange* ranges) {
++    Note(cmdbuf, [&](Work& w) { ++w.image_clears; });
++    real_clear_depth(cmdbuf, image, layout, value, count, ranges);
++}
++VKAPI_ATTR void VKAPI_CALL ClearAttachments(VkCommandBuffer cmdbuf, u32 attachment_count,
++                                            const VkClearAttachment* attachments, u32 rect_count,
++                                            const VkClearRect* rects) {
++    Note(cmdbuf, [&](Work& w) {
++        ++w.clear_attachments;
++        for (u32 i = 0; i < rect_count; ++i) {
++            w.clear_pixels += u64(rects[i].rect.extent.width) * rects[i].rect.extent.height *
++                              std::max(rects[i].layerCount, 1u) * std::max(attachment_count, 1u);
++        }
++    });
++    real_clear_attachments(cmdbuf, attachment_count, attachments, rect_count, rects);
++}
++VKAPI_ATTR void VKAPI_CALL Dispatch(VkCommandBuffer cmdbuf, u32 x, u32 y, u32 z) {
++    Note(cmdbuf, [&](Work& w) { ++w.dispatches; });
++    real_dispatch(cmdbuf, x, y, z);
++}
++VKAPI_ATTR void VKAPI_CALL DispatchIndirect(VkCommandBuffer cmdbuf, VkBuffer buffer, VkDeviceSize offset) {
++    Note(cmdbuf, [&](Work& w) { ++w.dispatches; });
++    real_dispatch_indirect(cmdbuf, buffer, offset);
++}
++VKAPI_ATTR void VKAPI_CALL Draw(VkCommandBuffer cmdbuf, u32 vertices, u32 instances, u32 first_vertex,
++                                u32 first_instance) {
++    Note(cmdbuf, [&](Work& w) { ++w.draws; });
++    real_draw(cmdbuf, vertices, instances, first_vertex, first_instance);
++}
++VKAPI_ATTR void VKAPI_CALL DrawIndexed(VkCommandBuffer cmdbuf, u32 indices, u32 instances, u32 first_index,
++                                       int32_t vertex_offset, u32 first_instance) {
++    Note(cmdbuf, [&](Work& w) { ++w.draws; });
++    real_draw_indexed(cmdbuf, indices, instances, first_index, vertex_offset, first_instance);
++}
++VKAPI_ATTR void VKAPI_CALL DrawIndirect(VkCommandBuffer cmdbuf, VkBuffer buffer, VkDeviceSize offset, u32 count,
++                                        u32 stride) {
++    Note(cmdbuf, [&](Work& w) { ++w.draws; });
++    real_draw_indirect(cmdbuf, buffer, offset, count, stride);
++}
++VKAPI_ATTR void VKAPI_CALL DrawIndexedIndirect(VkCommandBuffer cmdbuf, VkBuffer buffer, VkDeviceSize offset,
++                                               u32 count, u32 stride) {
++    Note(cmdbuf, [&](Work& w) { ++w.draws; });
++    real_draw_indexed_indirect(cmdbuf, buffer, offset, count, stride);
++}
++VKAPI_ATTR void VKAPI_CALL DrawIndirectCount(VkCommandBuffer cmdbuf, VkBuffer buffer, VkDeviceSize offset,
++                                             VkBuffer count_buffer, VkDeviceSize count_offset, u32 max_count,
++                                             u32 stride) {
++    Note(cmdbuf, [&](Work& w) { ++w.draws; });
++    real_draw_indirect_count(cmdbuf, buffer, offset, count_buffer, count_offset, max_count, stride);
++}
++VKAPI_ATTR void VKAPI_CALL DrawIndexedIndirectCount(VkCommandBuffer cmdbuf, VkBuffer buffer, VkDeviceSize offset,
++                                                    VkBuffer count_buffer, VkDeviceSize count_offset,
++                                                    u32 max_count, u32 stride) {
++    Note(cmdbuf, [&](Work& w) { ++w.draws; });
++    real_draw_indexed_indirect_count(cmdbuf, buffer, offset, count_buffer, count_offset, max_count, stride);
++}
++
++/// A timestamp: the GPU profiler's are label boundaries. The pass that ended before it has its `post` complete
++/// (unless =2's "(after pass)" label: the pass's post goes on under it).
++void OnTimestamp(VkCommandBuffer cmdbuf, VkQueryPool pool) {
++    CmdState& s = State(cmdbuf);
++    const bool mark = pool != VK_NULL_HANDLE && pool == profiler_pool.load(std::memory_order_relaxed);
++    if (!mark || s.in_pass) {
++        Note(cmdbuf, [&](Work& w) { ++(mark ? w.marks : w.timestamps); });
++        return;
++    }
++    if (!std::exchange(s.skip_boundary, false)) {
++        FinishEnded(s, false);
++    }
++    Note(cmdbuf, [&](Work& w) { ++w.marks; }); // charged to the next label: in the gap, not in a post
++    s.gap_after_mark = 0;
++}
++VKAPI_ATTR void VKAPI_CALL Timestamp(VkCommandBuffer cmdbuf, VkPipelineStageFlagBits stage, VkQueryPool pool,
++                                     u32 query) {
++    OnTimestamp(cmdbuf, pool);
++    real_timestamp(cmdbuf, stage, pool, query);
++}
++VKAPI_ATTR void VKAPI_CALL Timestamp2(VkCommandBuffer cmdbuf, VkPipelineStageFlags2 stage, VkQueryPool pool,
++                                      u32 query) {
++    OnTimestamp(cmdbuf, pool);
++    real_timestamp2(cmdbuf, stage, pool, query);
++}
++VKAPI_ATTR void VKAPI_CALL Timestamp2Khr(VkCommandBuffer cmdbuf, VkPipelineStageFlags2 stage, VkQueryPool pool,
++                                         u32 query) {
++    OnTimestamp(cmdbuf, pool);
++    real_timestamp2_khr(cmdbuf, stage, pool, query);
++}
++VKAPI_ATTR void VKAPI_CALL Feedback(VkCommandBuffer cmdbuf, VkImageAspectFlags aspects) {
++    if (aspects != 0) {
++        Note(cmdbuf, [&](Work& w) { ++w.feedback_on; });
++    }
++    real_feedback(cmdbuf, aspects);
++}
++
++// ---- The report -------------------------------------------------------------------------------------------------
++
++std::string Num(double v) {
++    if (v >= 100.0 || v == std::floor(v)) {
++        return fmt::format("{:.0f}", v);
++    }
++    return fmt::format("{:.3g}", v);
++}
++
++std::string FormatWork(const Work& w, double n) {
++    std::string s;
++    const auto avg = [&](u64 v) { return Num(double(v) / n); };
++    const auto mb = [&](u64 v) { return fmt::format("{:.2f}", double(v) / n / 1e6); };
++    if (w.draws) {
++        s += " dr " + avg(w.draws);
++    }
++    if (w.clear_attachments) {
++        s += fmt::format(" clratt {} {}Mpx", avg(w.clear_attachments), mb(w.clear_pixels));
++    }
++    if (w.barriers) {
++        s += " bar " + avg(w.barriers) + " (";
++        std::string parts;
++        const auto part = [&](const char* name, u64 v) {
++            if (v) {
++                parts += (parts.empty() ? "" : " ") + std::string{name} + avg(v);
++            }
++        };
++        part("i", w.image_barriers);
++        part("t", w.transitions);
++        part("b", w.buffer_barriers);
++        part("m", w.memory_barriers);
++        s += parts + ") " + Letters(w.src_stages, StageLetters) + ">" + Letters(w.dst_stages, StageLetters) + " " +
++             Letters(w.src_access, AccessLetters) + ">" + Letters(w.dst_access, AccessLetters);
++        if (w.pairs[0]) {
++            s += " [";
++            for (u32 i = 0; i < w.pairs.size() && w.pairs[i]; ++i) {
++                s += fmt::format("{}{}>{}", i ? "," : "", LayoutNames[std::min<u32>(w.pairs[i] >> 8, 20)],
++                                 LayoutNames[std::min<u32>(w.pairs[i] & 0xFF, 20)]);
++            }
++            s += w.more_pairs ? ",..]" : "]";
++        }
++    }
++    if (w.buffer_copies) {
++        s += fmt::format(" b2b {} {}MB", avg(w.buffer_copies), mb(w.buffer_copy_bytes));
++    }
++    if (w.fills) {
++        s += fmt::format(" fill {} {}MB", avg(w.fills), mb(w.fill_bytes));
++    }
++    if (w.uploads) {
++        s += fmt::format(" up {} {}Mtx", avg(w.uploads), mb(w.upload_texels));
++    }
++    if (w.downloads) {
++        s += fmt::format(" down {} {}Mtx", avg(w.downloads), mb(w.download_texels));
++    }
++    if (w.image_copies) {
++        s += fmt::format(" i2i {} {}Mtx", avg(w.image_copies), mb(w.image_copy_texels));
++    }
++    if (w.blits) {
++        s += " blit " + avg(w.blits);
++    }
++    if (w.image_clears) {
++        s += " clrimg " + avg(w.image_clears);
++    }
++    if (w.dispatches) {
++        s += " disp " + avg(w.dispatches);
++    }
++    if (w.feedback_on) {
++        s += " fbon " + avg(w.feedback_on);
++    }
++    if (w.timestamps) {
++        s += " ts " + avg(w.timestamps);
++    }
++    if (w.marks) {
++        s += " mark " + avg(w.marks);
++    }
++    return s.empty() ? std::string{" -"} : s;
++}
++
++const char* KindName(const PassRecord& r) {
++    if (!r.has_meta) {
++        return "other";
++    }
++    switch (r.meta.kind) {
++    case KindNew:
++        return "new";
++    case KindRebegin:
++        return "rebegin";
++    case KindResume:
++        return "resume";
++    default:
++        return "other";
++    }
++}
++
++std::string Ops(const PassRecord& r, bool load) {
++    std::string s;
++    for (u32 i = 0; i < r.colours; ++i) {
++        s += load ? r.load[i] : r.store[i];
++    }
++    if (s.empty()) {
++        s = "-";
++    }
++    const char d = load ? r.depth_load : r.depth_store;
++    const char st = load ? r.stencil_load : r.stencil_store;
++    if (d || st) {
++        s += '|';
++        s += d ? d : '-';
++        s += st ? st : '-';
++    }
++    return s;
++}
++
++std::string Layouts(const PassRecord& r) {
++    std::string s;
++    for (u32 i = 0; i < r.colours; ++i) {
++        s += (i ? "," : "") + std::string{LayoutNames[std::min<u32>(r.layout[i], 20)]};
++    }
++    if (r.depth_layout) {
++        s += "|" + std::string{LayoutNames[std::min<u32>(r.depth_layout, 20)]};
++    }
++    return s.empty() ? std::string{"-"} : s;
++}
++
++std::string Label(const PassRecord& r) {
++    if (r.has_meta && r.meta.from_draw) {
++        std::scoped_lock lk{labels_mutex};
++        const auto it = labels.find(r.meta.label);
++        if (it != labels.end()) {
++            return it->second;
++        }
++    }
++    return fmt::format("({} {}x{} c{})", r.has_meta ? "no draw label: blit helper or presenter" : "not the scheduler's",
++                       r.width, r.height, u32(r.colours));
++}
++
++void Report(std::unordered_map<u64, Row>& window_rows, double seconds, u64 frames) {
++    const double f = double(std::max<u64>(frames, 1));
++    std::vector<const Row*> list;
++    list.reserve(window_rows.size());
++    double begins = 0, kinds[4] = {}, clears = 0, clear_mb = 0, clear_att = 0, feedback = 0;
++    double bar_pre = 0, bar_in = 0, bar_post = 0, copies_pre = 0, copies_post = 0, uploads = 0;
++    const auto copies = [](const Work& w) {
++        return double(w.buffer_copies + w.fills + w.uploads + w.downloads + w.image_copies + w.blits +
++                      w.image_clears);
++    };
++    for (const auto& [key, row] : window_rows) {
++        list.push_back(&row);
++        begins += double(row.count);
++        kinds[row.first.has_meta ? std::min<u32>(row.first.meta.kind, 3) : 0] += double(row.count);
++        clears += row.first.clears ? double(row.count) : 0.0;
++        clear_mb += double(row.clear_bytes) / 1e6;
++        clear_att += double(row.in.clear_attachments);
++        const bool fb = (row.first.end_flags & DrawFbColour) || row.in.feedback_on ||
++                        std::any_of(row.first.layout.begin(), row.first.layout.end(),
++                                    [](u8 l) { return l == LayoutFeedback || l == LayoutGeneral; });
++        feedback += fb ? double(row.count) : 0.0;
++        bar_pre += double(row.pre.barriers);
++        bar_in += double(row.in.barriers);
++        bar_post += double(row.post.barriers);
++        copies_pre += copies(row.pre);
++        copies_post += copies(row.post);
++        uploads += double(row.pre.uploads);
++    }
++    std::sort(list.begin(), list.end(), [](const Row* a, const Row* b) {
++        return a->min_ordinal != b->min_ordinal ? a->min_ordinal < b->min_ordinal : a->count > b->count;
++    });
++    std::printf("Pass audit: window %.1f s, %llu frames, %zu rows; per frame: %.1f begins (new %.1f, rebegin %.1f, "
++                "resume %.1f, other %.1f), %.1f with load-op clears writing %.2f MB, vkCmdClearAttachments %.1f, "
++                "feedback-loop passes %.1f, barriers pre %.1f in %.1f post %.1f, copies/fills/clears pre %.1f post "
++                "%.1f, uploads pre %.1f\n",
++                seconds, (unsigned long long)frames, list.size(), begins / f, kinds[KindNew] / f,
++                kinds[KindRebegin] / f, kinds[KindResume] / f, kinds[KindOther] / f, clears / f, clear_mb / f,
++                clear_att / f, feedback / f, bar_pre / f, bar_in / f, bar_post / f, copies_pre / f, copies_post / f,
++                uploads / f);
++    std::printf("Pass audit: legend: #frame order, n instances/frame, ld/st colour ops then |depth stencil (L load "
++                "C clear D dont-care N none S store), lay attachment layouts, clr MB written by load-op clears, fb "
++                "c colour target sampled d depth sampled L feedback/general layout, pre = since the previous pass "
++                "end, in = inside, post = after the end until the next profiler mark or begin (charged to this "
++                "label; without a mark between them it is the next pass's pre too), chg = commands of pre after "
++                "this pass's own mark; per instance; bar (i image t transitions b buffer m memory) src>dst stages "
++                "pIVFDACTHGXo, access isSaAdDtThHmMo\n");
++    const bool profiled = profiler_pool.load(std::memory_order_relaxed) != VK_NULL_HANDLE;
++    for (const Row* row : list) {
++        const PassRecord& r = row->first;
++        const double n = double(std::max<u64>(row->count, 1));
++        std::string fb;
++        if (r.end_flags & DrawFbColour) {
++            fb += " c";
++        }
++        if (r.end_flags & DrawDepthSampled) {
++            fb += " d";
++        }
++        if (std::any_of(r.layout.begin(), r.layout.end(),
++                        [](u8 l) { return l == LayoutFeedback || l == LayoutGeneral; }) ||
++            r.depth_layout == LayoutFeedback || r.depth_layout == LayoutGeneral) {
++            fb += " L";
++        }
++        std::string extra;
++        if (row->clear_bytes) {
++            extra += fmt::format(" clr {:.2f}MB", double(row->clear_bytes) / n / 1e6);
++        } else if (r.clears) {
++            extra += " clr ?MB";
++        }
++        if (!fb.empty()) {
++            extra += " fb" + fb;
++        }
++        if (row->seg_start) {
++            extra += fmt::format(" seg-start {:.0f}%", 100.0 * double(row->seg_start) / n);
++        }
++        std::string pre = FormatWork(row->pre, n);
++        if (profiled && row->pre_after_mark) {
++            pre += " chg " + Num(double(row->pre_after_mark) / n);
++        }
++        std::string post = FormatWork(row->post, n);
++        if (row->post_cut) {
++            post += fmt::format(" cut {:.0f}%", 100.0 * double(row->post_cut) / n);
++        }
++        std::printf("Pass audit: #%s n %s/f %s | %s%s | ld %s st %s lay %s%s | in%s | pre%s | post%s\n",
++                    r.has_meta && row->min_ordinal != ~0u ? fmt::format("{:03}", row->min_ordinal).c_str() : "---",
++                    Num(double(row->count) / f).c_str(), Label(r).c_str(), KindName(r),
++                    r.has_meta && r.meta.prepass_segment ? "+prepass" : "", Ops(r, true).c_str(),
++                    Ops(r, false).c_str(), Layouts(r).c_str(), extra.c_str(), FormatWork(row->in, n).c_str(),
++                    pre.c_str(), post.c_str());
++    }
++    std::fflush(stdout);
++}
++
++} // namespace
++
++int Mode() {
++    static const int mode = [] {
++        const char* env = std::getenv("DS3_PASS_AUDIT");
++        const int value = env && (env[0] == '1' || env[0] == '2') ? env[0] - '0' : 0;
++        std::printf("Pass audit (DS3_PASS_AUDIT=%d): %s\n", value,
++                    value == 0 ? "off"
++                    : value == 1
++                        ? fmt::format("\"Pass audit:\" lines every {} s (DS3_PASS_AUDIT_SECONDS)", WindowSeconds())
++                              .c_str()
++                        : fmt::format("\"Pass audit:\" lines every {} s (DS3_PASS_AUDIT_SECONDS), and \"(after "
++                                      "pass)\" GPU profiler labels",
++                                      WindowSeconds())
++                              .c_str());
++        std::fflush(stdout);
++        return value;
++    }();
++    return mode;
++}
++
++void Install() {
++    if (!On()) {
++        return;
++    }
++    auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
++#define DS3_AUDIT_HOOK(member, hook, real)                                                                         \
++    if (d.member) {                                                                                                \
++        real = d.member;                                                                                           \
++        d.member = hook;                                                                                           \
++    }
++    DS3_AUDIT_HOOK(vkBeginCommandBuffer, BeginCb, real_begin_cb)
++    DS3_AUDIT_HOOK(vkEndCommandBuffer, EndCb, real_end_cb)
++    DS3_AUDIT_HOOK(vkCmdBeginRendering, BeginRendering, real_begin_rendering)
++    DS3_AUDIT_HOOK(vkCmdBeginRenderingKHR, BeginRenderingKhr, real_begin_rendering_khr)
++    DS3_AUDIT_HOOK(vkCmdEndRendering, EndRendering, real_end_rendering)
++    DS3_AUDIT_HOOK(vkCmdEndRenderingKHR, EndRenderingKhr, real_end_rendering_khr)
++    DS3_AUDIT_HOOK(vkCmdPipelineBarrier, Barrier, real_barrier)
++    DS3_AUDIT_HOOK(vkCmdPipelineBarrier2, Barrier2, real_barrier2)
++    DS3_AUDIT_HOOK(vkCmdPipelineBarrier2KHR, Barrier2Khr, real_barrier2_khr)
++    DS3_AUDIT_HOOK(vkCmdCopyBuffer, CopyBuffer, real_copy_buffer)
++    DS3_AUDIT_HOOK(vkCmdCopyBufferToImage, BufferToImage, real_buffer_to_image)
++    DS3_AUDIT_HOOK(vkCmdCopyImageToBuffer, ImageToBuffer, real_image_to_buffer)
++    DS3_AUDIT_HOOK(vkCmdCopyImage, CopyImage, real_copy_image)
++    DS3_AUDIT_HOOK(vkCmdBlitImage, Blit, real_blit)
++    DS3_AUDIT_HOOK(vkCmdResolveImage, Resolve, real_resolve)
++    DS3_AUDIT_HOOK(vkCmdFillBuffer, Fill, real_fill)
++    DS3_AUDIT_HOOK(vkCmdUpdateBuffer, Update, real_update)
++    DS3_AUDIT_HOOK(vkCmdClearColorImage, ClearColour, real_clear_colour)
++    DS3_AUDIT_HOOK(vkCmdClearDepthStencilImage, ClearDepth, real_clear_depth)
++    DS3_AUDIT_HOOK(vkCmdClearAttachments, ClearAttachments, real_clear_attachments)
++    DS3_AUDIT_HOOK(vkCmdDispatch, Dispatch, real_dispatch)
++    DS3_AUDIT_HOOK(vkCmdDispatchIndirect, DispatchIndirect, real_dispatch_indirect)
++    DS3_AUDIT_HOOK(vkCmdDraw, Draw, real_draw)
++    DS3_AUDIT_HOOK(vkCmdDrawIndexed, DrawIndexed, real_draw_indexed)
++    DS3_AUDIT_HOOK(vkCmdDrawIndirect, DrawIndirect, real_draw_indirect)
++    DS3_AUDIT_HOOK(vkCmdDrawIndexedIndirect, DrawIndexedIndirect, real_draw_indexed_indirect)
++    DS3_AUDIT_HOOK(vkCmdDrawIndirectCount, DrawIndirectCount, real_draw_indirect_count)
++    DS3_AUDIT_HOOK(vkCmdDrawIndexedIndirectCount, DrawIndexedIndirectCount, real_draw_indexed_indirect_count)
++    DS3_AUDIT_HOOK(vkCmdWriteTimestamp, Timestamp, real_timestamp)
++    DS3_AUDIT_HOOK(vkCmdWriteTimestamp2, Timestamp2, real_timestamp2)
++    DS3_AUDIT_HOOK(vkCmdWriteTimestamp2KHR, Timestamp2Khr, real_timestamp2_khr)
++    DS3_AUDIT_HOOK(vkCmdSetAttachmentFeedbackLoopEnableEXT, Feedback, real_feedback)
++#undef DS3_AUDIT_HOOK
++}
++
++void NoteProfilerPool(VkQueryPool pool) {
++    profiler_pool.store(pool, std::memory_order_relaxed);
++}
++
++bool Described(u64 label) {
++    std::scoped_lock lk{labels_mutex};
++    return labels.contains(label);
++}
++
++void Describe(u64 label, std::string text) {
++    std::scoped_lock lk{labels_mutex};
++    labels.emplace(label, std::move(text));
++}
++
++u32 NextOrdinal() {
++    return next_ordinal.fetch_add(1, std::memory_order_relaxed);
++}
++
++void FrameStart() {
++    next_ordinal.store(0, std::memory_order_relaxed);
++    // Printed on the GPU command thread once a window (~100-300 lines, a few ms there): a measurement switch.
++    static auto window = std::chrono::steady_clock::now();
++    static u64 window_frames = BbStats::gpu_frames.load(std::memory_order_relaxed);
++    const auto now = std::chrono::steady_clock::now();
++    if (now - window < std::chrono::seconds(WindowSeconds())) {
++        return;
++    }
++    const u64 frames_now = BbStats::gpu_frames.load(std::memory_order_relaxed);
++    std::unordered_map<u64, Row> taken;
++    {
++        std::scoped_lock lk{rows_mutex};
++        taken.swap(rows);
++    }
++    Report(taken, std::chrono::duration<double>(now - window).count(), frames_now - window_frames);
++    window = now;
++    window_frames = frames_now;
++}
++
++void SetBeginMeta(VkCommandBuffer cmdbuf, const BeginMeta& meta) {
++    CmdState& s = State(cmdbuf);
++    s.meta = meta;
++    s.has_meta = true;
++}
++
++void SetEndFlags(VkCommandBuffer cmdbuf, u8 flags) {
++    State(cmdbuf).end_flags |= flags;
++}
++
++void NoteAfterPassMark(VkCommandBuffer cmdbuf) {
++    State(cmdbuf).skip_boundary = true;
++}
++
++} // namespace Ds3PassAudit
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_pass_audit.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_pass_audit.h
+new file mode 100644
+index 0000000..68bcbb9
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_pass_audit.h
+@@ -0,0 +1,91 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0256): DS3_PASS_AUDIT, a measurement switch (default off; nothing changes unless it is set).
++//
++// Why: at the native-720p vista (~31 ms of GPU a frame, q108_b, build 0254) about 1.9 ms goes to passes that
++// rasterise almost nothing (out/analysis/fable_gpu_levers_720p.md section 3 and its plan's item 3): the G-buffer's
++// first segment (0.47 ms, 0 primitives out), the two 6-target character passes (1.12 ms for 21 draws), two scene
++// draws with 0 pixel invocations (de11aff8 0.26, bd57141f 0.12) and a 320x180 depth pass (0.29 for 2 quads). The
++// cause is unknown: clears on sysmem (a full write of each cleared attachment), a feedback loop, or barriers, copies
++// and uploads that the GPU profiler charges to the pass. The profiler's label runs from the pass's mark (just before
++// its begin) to the next mark, so it also holds the pass's end and whatever is recorded after it until the next label.
++//
++//   DS3_PASS_AUDIT=1: what every render pass instance really holds, from the commands as the recording threads write
++//     them (hooks on the Vulkan dispatcher, after Ds3BindElide's): the load and store op and layout of each
++//     attachment, the bytes its load-op clears write, vkCmdClearAttachments inside, draws, barriers (count, image
++//     barriers, layout transitions, stages and access), copies, uploads, downloads, fills, dispatches and timestamps
++//     in three places: `pre` (between the previous pass's end, or the command buffer's start, and this begin),
++//     `in` (inside the pass) and `post` (after its end until the next GPU profiler mark, the next begin or the command
++//     buffer's end: what the profiler charges to this pass's label beyond the pass). With the rasterizer's view:
++//     the profiler's label of the pass (the same key and text as BB_GPU_PROFILE), how the scheduler began it (new,
++//     rebegin: the same state begun again after an end, resume: continued after a command-stream cut, +prepass: in a
++//     segment behind a reserved prepass one), and per draw whether a colour target is also sampled (the feedback-loop
++//     layout) or the depth target is. Records are summed per (label, how it began, ops and layouts, feedback) and
++//     printed every DS3_PASS_AUDIT_SECONDS (20) as "Pass audit:" lines in frame order: one header line, then one
++//     line per row (per-instance averages; n = instances per frame).
++//   DS3_PASS_AUDIT=2: the same, and with BB_GPU_PROFILE(_ALL)=1 the work after a pass's end gets a profiler label of
++//     its own, "(after pass) <the pass's label>", from the first command recorded after the end that is not the
++//     next label's mark: the pass's own label then holds only the pass. Each such label is one more timestamp
++//     (Turnip waits for idle at an ALL_COMMANDS timestamp): compare its numbers with a =1 run, not with 0254's.
++
++#pragma once
++
++#include <array>
++#include <cstdint>
++#include <string>
++
++#include "video_core/renderer_vulkan/vk_common.h"
++
++namespace Ds3PassAudit {
++
++/// DS3_PASS_AUDIT: 0 off (default), 1 audit lines, 2 also the "(after pass)" profiler labels. Read once, with its
++/// start-up line (Install, at device creation).
++int Mode();
++inline bool On() {
++    static const bool on = Mode() != 0;
++    return on;
++}
++
++/// After the device's dispatcher is initialised (and after Ds3BindElide::Install, whose hooks these wrap).
++void Install();
++
++/// The GPU profiler's timestamp pool: its timestamps are label boundaries (other timestamps, breadcrumbs, are not).
++void NoteProfilerPool(VkQueryPool pool);
++
++enum Kind : std::uint8_t {
++    KindOther = 0, ///< a begin the scheduler did not note (presenter, upscaler, others recording directly)
++    KindNew,       ///< a state other than the last pass's
++    KindRebegin,   ///< the same state begun again after an end (a break)
++    KindResume,    ///< continued after a command-stream cut (MaybeSplit)
++};
++enum DrawFlags : std::uint8_t {
++    DrawFbColour = 1,     ///< a colour target also sampled by the draw (attachment_feedback_loop)
++    DrawDepthSampled = 2, ///< the depth target also bound as a texture by the draw
++};
++
++/// What the scheduler and the rasterizer know of a pass at its begin; recorded in front of the begin.
++struct BeginMeta {
++    std::uint64_t label = 0; ///< the GPU profiler's key of the pass (Rasterizer::PassLabelKey); 0: no draw's label
++    std::uint32_t ordinal = 0;                     ///< the begin's place in its frame (recording order)
++    std::array<std::uint32_t, 8> formats{};        ///< VkFormat of each colour target (0: none)
++    std::uint32_t depth_format = 0;                ///< VkFormat of the depth target (0: none)
++    std::uint8_t kind = KindOther;
++    std::uint8_t overwrite = 0;   ///< DS3_LOAD_DONT_CARE's hint (colour attachments overwritten whole)
++    bool prepass_segment = false; ///< began in a new segment behind a reserved prepass segment
++    bool from_draw = false;       ///< a game draw's pass (label set)
++};
++
++/// The profiler's label text of `label` (the first time it is seen); GPU thread.
++bool Described(std::uint64_t label);
++void Describe(std::uint64_t label, std::string text);
++
++/// The next begin's place in the frame (the scheduler's BeginRendering).
++std::uint32_t NextOrdinal();
++/// The display pass (Rasterizer::NoteFrameStart): ordinals restart; every DS3_PASS_AUDIT_SECONDS, the report.
++void FrameStart();
++
++/// Recorded in the command stream (they run on the recording thread, in order with the commands).
++void SetBeginMeta(VkCommandBuffer cmdbuf, const BeginMeta& meta); ///< right before the begin
++void SetEndFlags(VkCommandBuffer cmdbuf, std::uint8_t flags);     ///< right before the end (DrawFlags, ORed)
++void NoteAfterPassMark(VkCommandBuffer cmdbuf); ///< =2: the next profiler timestamp is an "(after pass)" label
++
++} // namespace Ds3PassAudit
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
+index 8a3ce01..c57f3e4 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
+@@ -8,6 +8,7 @@
+ #include <fmt/format.h>
+ 
+ #include "video_core/renderer_vulkan/vk_cull_bounds.h"
++#include "video_core/renderer_vulkan/vk_ds3_pass_audit.h"
+ #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+@@ -32,6 +33,8 @@ GpuProfiler::GpuProfiler(const Instance& instance, Scheduler& scheduler_)
+     };
+     pool = Check<"create timestamp query pool">(device.createQueryPoolUnique(info));
+     device.resetQueryPool(*pool, 0, NumSlices * SliceQueries);
++    // DS3 port (0256, DS3_PASS_AUDIT): this pool's timestamps are the label boundaries.
++    Ds3PassAudit::NoteProfilerPool(static_cast<VkQueryPool>(*pool));
+     period_ns = instance.GetPhysicalDevice().getProperties().limits.timestampPeriod;
+     for (auto& k : keys) {
+         k.reserve(SliceQueries);
+@@ -146,11 +149,12 @@ GpuProfiler::GpuProfiler(const Instance& instance, Scheduler& scheduler_)
+                 window_frames ? fmt::format("{} frames", window_frames).c_str() : "5 s");
+ }
+ 
+-void GpuProfiler::WriteTimestamp(u64 key) {
++void GpuProfiler::WriteTimestamp(u64 key, bool after_pass) {
+     if (used[slice] + 1 >= SliceQueries) {
+         if (stat_open) { // no further marks this frame: the open query ends here
+             stat_open = false;
+             scheduler.EndRendering();
++            scheduler.ClearAfterPassMark(); // DS3 port (0256)
+             scheduler.Record([spool = *stat_pool, last = stat_query](vk::CommandBuffer cmdbuf) {
+                 cmdbuf.endQuery(spool, last);
+             });
+@@ -160,9 +164,12 @@ void GpuProfiler::WriteTimestamp(u64 key) {
+     // Outside render passes: radv_CmdWriteTimestamp2 crashed inside some. Marks sit where a
+     // pass, dispatch or submission ends anyway.
+     scheduler.EndRendering();
++    // DS3 port (0256, DS3_PASS_AUDIT=2): this mark follows the end itself: no "(after pass)" one.
++    scheduler.ClearAfterPassMark();
+     const u32 query = slice * SliceQueries + used[slice]++;
+     keys[slice].push_back(key);
+     current = key;
++    current_after_pass = after_pass;
+     // BB_GEOMETRY_STATS=2: the segment's statistics query; none over a submission (IdleKey).
+     const bool end = stat_open;
+     const bool begin = gpu_stats && key != IdleKey;
+@@ -170,10 +177,13 @@ void GpuProfiler::WriteTimestamp(u64 key) {
+     stat_open = begin;
+     stat_query = query;
+     scheduler.Record([pool = *pool, spool = gpu_stats ? *stat_pool : vk::QueryPool{}, query, begin,
+-                      end, last](vk::CommandBuffer cmdbuf) {
++                      end, last, after_pass](vk::CommandBuffer cmdbuf) {
+         if (end) {
+             cmdbuf.endQuery(spool, last);
+         }
++        if (after_pass) { // DS3 port (0256): the ended pass's audit `post` goes on under this label
++            Ds3PassAudit::NoteAfterPassMark(static_cast<VkCommandBuffer>(cmdbuf));
++        }
+         cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool, query);
+         if (begin) {
+             cmdbuf.beginQuery(spool, query, {});
+@@ -181,17 +191,35 @@ void GpuProfiler::WriteTimestamp(u64 key) {
+     });
+ }
+ 
++void GpuProfiler::MarkAfterPass() {
++    // DS3 port (0256, DS3_PASS_AUDIT=2): the work after a pass's end (barriers, copies, uploads,
++    // fills recorded before the next label) under a label of its own. Not after another
++    // "(after pass)" label (a pass begun without a mark inside one: it stays there), and not
++    // before the frame's first mark.
++    if (used[slice] == 0 || current_after_pass) {
++        return;
++    }
++    const u64 key = (current ^ 0xAF7E'0000'0000'0000ull) * 0x9E3779B97F4A7C15ull + 0xAF7Eull;
++    if (!described.contains(key)) {
++        const auto it = described.find(current);
++        described.emplace(key, "(after pass) " + (it != described.end() ? it->second : std::string{"?"}));
++    }
++    WriteTimestamp(key, true);
++}
++
+ void GpuProfiler::BeginFrame() {
+     // Close the frame: one more timestamp without a label.
+     if (stat_open) {
+         stat_open = false;
+         scheduler.EndRendering();
++        scheduler.ClearAfterPassMark(); // DS3 port (0256)
+         scheduler.Record([spool = *stat_pool, last = stat_query](vk::CommandBuffer cmdbuf) {
+             cmdbuf.endQuery(spool, last);
+         });
+     }
+     if (used[slice] > 0 && used[slice] < SliceQueries) {
+         scheduler.EndRendering();
++        scheduler.ClearAfterPassMark(); // DS3 port (0256)
+         const u32 query = slice * SliceQueries + used[slice]++;
+         scheduler.Record([pool = *pool, query](vk::CommandBuffer cmdbuf) {
+             cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool, query);
+@@ -1398,6 +1426,7 @@ void GpuProfiler::PrintAll(double sum) {
+                      row.at_ms < 1e8 ? row.at_ms : -1.0, row.in, total.ms / n,
+                      double(total.segments) / n, draws / n, label.c_str(), list.c_str());
+         const std::string kind = row.key == IdleKey                 ? "idle between submissions"
++                                 : label.starts_with("(after pass)") ? "after passes (DS3_PASS_AUDIT=2)"
+                                  : label.starts_with("pass ")       ? "render passes"
+                                  : label.starts_with("dispatch ")   ? "dispatches"
+                                  : label.starts_with("copy shader") ? "copy shader (HLE)"
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
+index d3f34d9..d9ffdde 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
+@@ -61,6 +61,10 @@ public:
+         WriteTimestamp(key);
+     }
+ 
++    /// DS3 port (0256, DS3_PASS_AUDIT=2; vk_ds3_pass_audit.h): a segment "(after pass) <the open
++    /// label>" from here (the scheduler: the first command after a pass's end that is not a mark).
++    void MarkAfterPass();
++
+     /// DS3 port (0226, DS3_CLUSTER_CULL; vk_ds3_cluster_cull.h): a segment labelled `key` inside a hoist window's
+     /// prepass, which runs after the open pass's mark and before its draws: the caller writes timestamp `start`
+     /// before its commands there and `resume` (the open segment's label again) after them, both outside any render
+@@ -259,7 +263,7 @@ public:
+ 
+ private:
+     GpuProfiler(const Instance& instance, Scheduler& scheduler);
+-    void WriteTimestamp(u64 key);
++    void WriteTimestamp(u64 key, bool after_pass = false);
+     void Collect(u32 slice);
+     void Print();
+     void PrintAll(double sum);
+@@ -288,6 +292,7 @@ private:
+     u64 unready_frames = 0; ///< DS3 port (0194): left out: timestamps not all available (no wait)
+     bool unready_told = false;
+     u64 current = 0;
++    bool current_after_pass = false; ///< DS3 port (0256): `current` is an "(after pass)" label
+     std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
+ 
+     // DS3 port: BB_GPU_PROFILE_ALL.
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+index e83a408..5818c86 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+@@ -15,6 +15,7 @@
+ #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+ #include "bbport_toggles.h"
+ #include "video_core/renderer_vulkan/vk_dlss.h"
++#include "video_core/renderer_vulkan/vk_ds3_pass_audit.h" // DS3 port (0256)
+ #include "video_core/renderer_vulkan/vk_ds3_shader_tests.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_platform.h"
+@@ -1297,6 +1298,10 @@ bool Instance::CreateDevice() {
+     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
+     // DS3 port (0247): DS3_BIND_ELIDE (redundant graphics pipeline binds counted or skipped).
+     Ds3BindElide::Install(VULKAN_HPP_DEFAULT_DISPATCHER);
++    // DS3 port (0256): DS3_PASS_AUDIT (measurement; its hooks wrap the ones above). Always read
++    // here, for its start-up line.
++    (void)Ds3PassAudit::Mode();
++    Ds3PassAudit::Install();
+     if (Dlss* dlss = Dlss::Get()) {
+         dlss->Initialize(*instance, physical_device, *device);
+     }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 1a4d893..594c72c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -3646,6 +3646,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     } else {
+         NotePassBegin(state);
+         MarkPass(pipeline, state);
++        if (Ds3PassAudit::On()) [[unlikely]] {
++            AuditPass(pipeline, state); // DS3 port (0256)
++        }
+         // DS3 port (stage 2, DS3_LOAD_DONT_CARE): attachments this draw overwrites whole.
+         scheduler.SetPassOverwriteHint(OverwriteMask(pipeline, state, no_effect));
+         if (scheduler.BeginRendering(state, true)) {
+@@ -3658,6 +3661,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+             }
+             UpdateDynamicState(pipeline, is_indexed);
+         }
++        if (Ds3PassAudit::On()) [[unlikely]] {
++            AuditDraw(); // DS3 port (0256)
++        }
+         NotePassAttachments(state);
+         // DS3 port (BB_CULL_ORACLE): the proxies, before the draw's push constants (theirs share
+         // the driver's one set).
+@@ -4072,6 +4078,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
+     } else {
+         NotePassBegin(state);
+         MarkPass(pipeline, state);
++        if (Ds3PassAudit::On()) [[unlikely]] {
++            AuditPass(pipeline, state); // DS3 port (0256)
++        }
+         if (scheduler.BeginRendering(state, true)) {
+             // DS3 port (DS3_HOIST_SEGMENT): as in DrawRecord.
+             EmitVertexBuffers();
+@@ -4080,6 +4089,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
+             }
+             UpdateDynamicState(pipeline, is_indexed);
+         }
++        if (Ds3PassAudit::On()) [[unlikely]] {
++            AuditDraw(); // DS3 port (0256)
++        }
+         NotePassAttachments(state);
+         // bbport: after the pass has begun (as in Draw).
+         pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
+@@ -10926,11 +10938,7 @@ u32 Rasterizer::GetGpuCommandProcessorThreadId() {
+ 
+ namespace Vulkan {
+ 
+-void Rasterizer::MarkPass(const GraphicsPipeline* pipeline, const RenderState& state) {
+-    auto* profiler = GpuProfiler::Get();
+-    if (!profiler || !scheduler.WillBeginRendering(state)) {
+-        return;
+-    }
++u64 Rasterizer::PassLabelKey(const GraphicsPipeline* pipeline, const RenderState& state) {
+     const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
+     const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+     std::array<u64, AmdGpu::NUM_COLOR_BUFFERS + 6> parts{};
+@@ -10943,28 +10951,75 @@ void Rasterizer::MarkPass(const GraphicsPipeline* pipeline, const RenderState& s
+                             ? u64(texture_cache.GetImage(cb_descs[cb].first).info.pixel_format) + 1
+                             : 0;
+     }
+-    const u64 key = XXH3_64bits(parts.data(), sizeof(parts));
+-    profiler->Mark(key, [&] {
+-        std::string targets;
+-        for (u32 cb = 0; cb < state.num_color_attachments; ++cb) {
+-            targets += cb_descs[cb].first
+-                           ? vk::to_string(texture_cache.GetImage(cb_descs[cb].first).info.pixel_format)
+-                           : std::string{"-"};
+-            targets += ' ';
+-        }
+-        return fmt::format("pass {}x{} [{}] depth {} vs {:016x} ps {:016x}", state.width,
+-                           state.height, targets,
+-                           db_desc.first ? vk::to_string(
+-                                               texture_cache.GetImage(db_desc.first).info.pixel_format)
+-                                         : std::string{"-"},
+-                           vs.pgm_hash, ps ? ps->pgm_hash : 0);
+-    });
++    return XXH3_64bits(parts.data(), sizeof(parts));
++}
++
++std::string Rasterizer::PassLabelText(const GraphicsPipeline* pipeline, const RenderState& state) {
++    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
++    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++    std::string targets;
++    for (u32 cb = 0; cb < state.num_color_attachments; ++cb) {
++        targets += cb_descs[cb].first
++                       ? vk::to_string(texture_cache.GetImage(cb_descs[cb].first).info.pixel_format)
++                       : std::string{"-"};
++        targets += ' ';
++    }
++    return fmt::format("pass {}x{} [{}] depth {} vs {:016x} ps {:016x}", state.width, state.height,
++                       targets,
++                       db_desc.first
++                           ? vk::to_string(texture_cache.GetImage(db_desc.first).info.pixel_format)
++                           : std::string{"-"},
++                       vs.pgm_hash, ps ? ps->pgm_hash : 0);
++}
++
++void Rasterizer::MarkPass(const GraphicsPipeline* pipeline, const RenderState& state) {
++    auto* profiler = GpuProfiler::Get();
++    if (!profiler || !scheduler.WillBeginRendering(state)) {
++        return;
++    }
++    // DS3 port (0256): key and text shared with DS3_PASS_AUDIT (AuditPass), unchanged.
++    profiler->Mark(PassLabelKey(pipeline, state), [&] { return PassLabelText(pipeline, state); });
++}
++
++void Rasterizer::AuditPass(const GraphicsPipeline* pipeline, const RenderState& state) {
++    // DS3 port (0256, DS3_PASS_AUDIT; vk_ds3_pass_audit.h): the pass about to begin, under the GPU
++    // profiler's label, with its targets' formats (the bytes its load-op clears write).
++    if (!scheduler.WillBeginRendering(state)) {
++        return;
++    }
++    Ds3PassAudit::BeginMeta meta{};
++    meta.label = PassLabelKey(pipeline, state);
++    meta.from_draw = true;
++    if (!Ds3PassAudit::Described(meta.label)) {
++        Ds3PassAudit::Describe(meta.label, PassLabelText(pipeline, state));
++    }
++    for (u32 cb = 0; cb < state.num_color_attachments && cb < meta.formats.size(); ++cb) {
++        if (cb_descs[cb].first && state.color_attachments[cb].image_view) {
++            meta.formats[cb] = u32(texture_cache.GetImage(cb_descs[cb].first).info.pixel_format);
++        }
++    }
++    if (db_desc.first && state.depth_stencil_attachment.image_view) {
++        meta.depth_format = u32(texture_cache.GetImage(db_desc.first).info.pixel_format);
++    }
++    scheduler.SetPassAuditMeta(meta);
++}
++
++void Rasterizer::AuditDraw() {
++    // DS3 port (0256, DS3_PASS_AUDIT): a draw of the open pass that samples one of its targets.
++    u8 flags = attachment_feedback_loop ? Ds3PassAudit::DrawFbColour : 0;
++    if (db_desc.first && texture_cache.GetImage(db_desc.first).binding.is_bound) {
++        flags |= Ds3PassAudit::DrawDepthSampled;
++    }
++    scheduler.NotePassAuditDraw(flags);
+ }
+ 
+ void Rasterizer::NoteFrameStart() {
+     if (auto* profiler = GpuProfiler::Get()) {
+         profiler->BeginFrame();
+     }
++    if (Ds3PassAudit::On()) {
++        Ds3PassAudit::FrameStart(); // DS3 port (0256): frame order restarts; the window's report
++    }
+     if (MeasureSkip::On()) {
+         MeasureSkip::Report(); // DS3 port (measurement only): every 300 frames
+     }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index bf7a61c..44af303 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -474,6 +474,12 @@ private:
+     void NoteFrameStart();
+     /// BB_GPU_PROFILE: a timestamp where a render pass starts (vk_gpu_profiler.h).
+     void MarkPass(const GraphicsPipeline* pipeline, const RenderState& state);
++    /// DS3 port (0256): the GPU profiler's label of the pass `state` begins (key and text), shared
++    /// with DS3_PASS_AUDIT (vk_ds3_pass_audit.h): AuditPass before the begin, AuditDraw after it.
++    u64 PassLabelKey(const GraphicsPipeline* pipeline, const RenderState& state);
++    std::string PassLabelText(const GraphicsPipeline* pipeline, const RenderState& state);
++    void AuditPass(const GraphicsPipeline* pipeline, const RenderState& state);
++    void AuditDraw();
+     void BindVertexBuffers(const GraphicsPipeline* pipeline,
+                            const PreparedDraw* prepared = nullptr);
+     void BindIndexBuffer(u32 index_offset = 0);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+index 86b72b3..624429e 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -222,6 +222,8 @@ bool StoreNoneOn() {
+ bool Scheduler::BeginRendering(const RenderState& new_state, bool allow_prepass_segment) {
+     // DS3 port (stage 2): the overwrite hint is for this call only.
+     const u32 overwrite = std::exchange(pass_overwrite_hint, 0u);
++    // DS3 port (0256, DS3_PASS_AUDIT): so is the draw's audit label (never set when it is off).
++    const bool audit_meta = std::exchange(pass_audit_pending, false);
+     if (is_rendering && render_state == new_state) {
+         return false;
+     }
+@@ -273,6 +275,7 @@ bool Scheduler::BeginRendering(const RenderState& new_state, bool allow_prepass_
+     resume_rendering = false;
+     EndRendering();
+     CarrySuspend(false);
++    after_pass_mark = false; // DS3 port (0256): this begin follows the end directly
+     const bool new_segment = reserve && ReservePrepassSegment();
+     is_rendering = true;
+     render_state = new_state;
+@@ -365,6 +368,10 @@ bool Scheduler::BeginRendering(const RenderState& new_state, bool allow_prepass_
+         .pStencilAttachment = db.has_stencil ? &stencil_attachment : nullptr,
+     };
+ 
++    if (Ds3PassAudit::On()) [[unlikely]] {
++        RecordPassAuditBegin(audit_meta ? pass_audit_meta : Ds3PassAudit::BeginMeta{}, resume, rebegin,
++                             new_segment, overwrite);
++    }
+     if (workers.empty()) {
+         current_cmdbuf.beginRendering(rendering_info);
+         CarryResume(true);
+@@ -412,9 +419,45 @@ void Scheduler::EndRendering() {
+     }
+     CarrySuspend(true);
+     is_rendering = false;
++    if (Ds3PassAudit::On()) [[unlikely]] {
++        // DS3 port (0256, DS3_PASS_AUDIT): what the pass's draws noted, with its end.
++        Record([flags = std::exchange(pass_audit_flags, u8{0})](vk::CommandBuffer cmdbuf) {
++            Ds3PassAudit::SetEndFlags(static_cast<VkCommandBuffer>(cmdbuf), flags);
++        });
++    }
+     Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });
+     CarryResume(false);
+     CloseHoistWindow();
++    if (Ds3PassAudit::Mode() == 2) [[unlikely]] {
++        // DS3 port (0256): the next command that is not a mark or a begin opens "(after pass)".
++        auto* profiler = GpuProfiler::Get();
++        after_pass_mark = profiler && profiler->Records(this);
++    }
++}
++
++void Scheduler::RecordPassAuditBegin(Ds3PassAudit::BeginMeta meta, bool resume, bool rebegin,
++                                     bool new_segment, u32 overwrite) {
++    // DS3 port (0256, DS3_PASS_AUDIT; vk_ds3_pass_audit.h): how this begin came about, in front of it
++    // in the command stream. A begin without a draw's label (the blit helper) keeps label 0.
++    meta.kind = resume    ? Ds3PassAudit::KindResume
++                : rebegin ? Ds3PassAudit::KindRebegin
++                          : Ds3PassAudit::KindNew;
++    meta.prepass_segment = new_segment;
++    meta.overwrite = static_cast<u8>(overwrite);
++    meta.ordinal = Ds3PassAudit::NextOrdinal();
++    Record([meta](vk::CommandBuffer cmdbuf) {
++        Ds3PassAudit::SetBeginMeta(static_cast<VkCommandBuffer>(cmdbuf), meta);
++    });
++}
++
++void Scheduler::MarkAfterPass() {
++    after_pass_mark = false;
++    if (is_rendering) {
++        return;
++    }
++    if (auto* profiler = GpuProfiler::Get(); profiler && profiler->Records(this)) {
++        profiler->MarkAfterPass();
++    }
+ }
+ 
+ void Scheduler::TracePassBreak(void* caller) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+index e6b10e0..19f35b1 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+@@ -27,6 +27,7 @@
+ #include "video_core/amdgpu/regs_color.h"
+ #include "video_core/amdgpu/regs_primitive.h"
+ #include "video_core/renderer_vulkan/vk_breadcrumbs.h"
++#include "video_core/renderer_vulkan/vk_ds3_pass_audit.h"
+ #include "video_core/renderer_vulkan/vk_resource_pool.h"
+ #include "video_core/renderer_vulkan/vk_semaphore.h"
+ 
+@@ -815,6 +816,11 @@ public:
+     /// everything it uses (capture by value): it may run later on the recording thread.
+     template <typename Func>
+     void Record(Func&& func) {
++        // DS3 port (0256, DS3_PASS_AUDIT=2): the first command after a pass's end that is not the
++        // next label's mark opens an "(after pass)" profiler label (never set otherwise).
++        if (after_pass_mark) [[unlikely]] {
++            MarkAfterPass();
++        }
+         ProducerScope producer{*this, "Record"};
+         if (workers.empty() || direct_mode) {
+             func(current_cmdbuf);
+@@ -1072,6 +1078,22 @@ public:
+     void SetPassOverwriteHint(u32 color_mask) noexcept {
+         pass_overwrite_hint = color_mask;
+     }
++    /// DS3 port (0256, DS3_PASS_AUDIT; vk_ds3_pass_audit.h): the draw's label and targets for the
++    /// BeginRendering call that follows (taken by it, as the overwrite hint, used or not).
++    void SetPassAuditMeta(const Ds3PassAudit::BeginMeta& meta) noexcept {
++        pass_audit_meta = meta;
++        pass_audit_pending = true;
++    }
++    /// DS3 port (0256, DS3_PASS_AUDIT): Ds3PassAudit::DrawFlags of a draw in the open pass
++    /// (recorded with the pass's end).
++    void NotePassAuditDraw(u8 flags) noexcept {
++        pass_audit_flags |= flags;
++    }
++    /// DS3 port (0256, DS3_PASS_AUDIT=2): the GPU profiler writes a mark itself (no "(after pass)"
++    /// label in front of it).
++    void ClearAfterPassMark() noexcept {
++        after_pass_mark = false;
++    }
+     /// DS3 port (stage 2, BB_FRAME_STATS): attachment ops of the passes begun (resumed ones too):
+     /// depth and stencil aspects attached, of them stored with eNone (DS3_STORE_NONE: a read-only
+     /// layout, no clear: the pass cannot write them); colour attachments that loaded (eLoad),
+@@ -1541,6 +1563,16 @@ private:
+     u64 hoist_window_id = 0;   ///< DS3 port: HoistWindowId()
+     bool count_passes = false; ///< DS3 port: CountPasses()
+     u32 pass_overwrite_hint = 0; ///< DS3 port: SetPassOverwriteHint()
++    /// DS3 port (0256, DS3_PASS_AUDIT): SetPassAuditMeta, NotePassAuditDraw, the "(after pass)"
++    /// label pending (=2; set by EndRendering, taken by Record, cleared by BeginRendering and the
++    /// profiler's own marks).
++    Ds3PassAudit::BeginMeta pass_audit_meta{};
++    bool pass_audit_pending = false;
++    u8 pass_audit_flags = 0;
++    bool after_pass_mark = false;
++    void RecordPassAuditBegin(Ds3PassAudit::BeginMeta meta, bool resume, bool rebegin,
++                              bool new_segment, u32 overwrite);
++    [[gnu::noinline]] void MarkAfterPass();
+     /// DS3 port (DS3_HOIST_SEGMENT): the segment reserved for the open window's prepass.
+     static constexpr u32 NoPrepassSegment = ~0u;
+     u32 prepass_segment = NoPrepassSegment;
+diff --git a/gpu/shim/bbport_uma.h b/gpu/shim/bbport_uma.h
+index 5526a6d..c48a00d 100644
+--- a/gpu/shim/bbport_uma.h
++++ b/gpu/shim/bbport_uma.h
+@@ -140,7 +140,8 @@ enum class EpochSource : std::uint8_t {
+     DynamicWrite, ///< a CPU write in an armed 2 MiB region (trap fault, announced write): MarkRegion
+     Verify,       ///< BB_UMA_VERIFY saw bytes change under the GPU: MarkRange
+     Unmap,        ///< the mapping changed (map or unmap): the marks forgotten, Forget
+-    WrittenArena, ///< a written binding over armed blocks took the arena path (GPU data noted)
++    WrittenArena, ///< a written binding over armed blocks took the arena path (GPU data noted);
++                  ///< DS3 port (0256): with DS3_UMA_MEMO2=1 every written arena binding
+     Demotion,     ///< a granule began demotion, or its demotion was given up
+     ImageWritten, ///< an image became GPU-written (TextureCache::OverlapsGpuImage changes)
+ };

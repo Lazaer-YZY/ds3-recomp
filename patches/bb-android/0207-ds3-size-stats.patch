@@ -1,0 +1,928 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
+index 784a581..b02e456 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
+@@ -12,6 +12,7 @@
+ 
+ #include "video_core/host_shaders/cull_proxy_vert.h"
+ #include "video_core/renderer_vulkan/vk_cull_bounds.h"
++#include "video_core/renderer_vulkan/vk_ds3_geometry_stats.h"
+ #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_platform.h"
+@@ -42,7 +43,8 @@ void CullBounds::Init() {
+     const char* skip_env = std::getenv("DS3_FRUSTUM_SKIP");
+     const u32 skip = skip_env && (skip_env[0] == '1' || skip_env[0] == '2') ? u32(skip_env[0] - '0')
+                                                                              : 0;
+-    if (!oracle && !skip) {
++    // 0207: the geometry statistics (vk_ds3_geometry_stats.h, made first) need EvaluateCull too.
++    if (!oracle && !skip && !Ds3GeometryStats::Get()) {
+         return;
+     }
+     auto* bounds = new CullBounds();
+@@ -642,6 +644,158 @@ CullBounds::Stats CullBounds::TakeStats() {
+     return window;
+ }
+ 
++void CullBounds::Project(const Mesh& mesh, const ViewInputs& view, u32 matrix_base,
++                         CullResult& result) {
++    // As Evaluate's corners (double; out-codes of the part in front of the eye, 0196), without its logging.
++    result = {};
++    const auto& p = view.projection;
++    const u32 tested = view.clips_depth ? 0x3fu : 0xfu;
++    const auto out_code = [&](double cx, double cy, double cz, double cw) {
++        const double tx = 1e-5 * (std::abs(cx) + std::abs(cw)) + 1e-7;
++        const double ty = 1e-5 * (std::abs(cy) + std::abs(cw)) + 1e-7;
++        const double tz = 1e-5 * (std::abs(cz) + std::abs(cw)) + 1e-7;
++        const double near_plane = view.minus_w_to_w ? -cw : 0.0;
++        return (u32(cx < -cw - tx) | u32(cx > cw + tx) << 1 | u32(cy < -cw - ty) << 2 |
++                u32(cy > cw + ty) << 3 | u32(cz < near_plane - tz) << 4 | u32(cz > cw + tz) << 5) &
++               tested;
++    };
++    u32 planes = tested;
++    bool any_front = false, any_behind = false, near = false;
++    double x0 = 1e30, y0 = 1e30, x1 = -1e30, y1 = -1e30, d0 = 1e30, d1 = -1e30;
++    for (const Box& box : mesh.boxes) {
++        const u64 index = u64(matrix_base) + box.matrix;
++        if (index >= view.matrix_count) {
++            result.status = CullResult::Unusable;
++            return;
++        }
++        const float* m = view.matrices + index * 12;
++        std::array<std::array<double, 4>, 8> c;
++        for (u32 corner = 0; corner < 8; ++corner) {
++            const double x = (corner & 1) ? box.high[0] : box.low[0];
++            const double y = (corner & 2) ? box.high[1] : box.low[1];
++            const double z = (corner & 4) ? box.high[2] : box.low[2];
++            const double wx = m[0] * x + m[1] * y + m[2] * z + m[3] - view.camera[0];
++            const double wy = m[4] * x + m[5] * y + m[6] * z + m[7] - view.camera[1];
++            const double wz = m[8] * x + m[9] * y + m[10] * z + m[11] - view.camera[2];
++            c[corner] = {p[0] * wx + p[1] * wy + p[2] * wz + p[3],
++                         p[4] * wx + p[5] * wy + p[6] * wz + p[7],
++                         p[8] * wx + p[9] * wy + p[10] * wz + p[11],
++                         p[12] * wx + p[13] * wy + p[14] * wz + p[15]};
++            const auto& [cx, cy, cz, cw] = c[corner];
++            if (cw >= 0.0) {
++                any_front = true;
++                planes &= out_code(cx, cy, cz, cw);
++            } else {
++                any_behind = true;
++            }
++            if (!(cw > 1e-3)) {
++                near = true;
++                continue;
++            }
++            const double nx = cx / cw, ny = cy / cw;
++            const double depth = view.minus_w_to_w ? (cz / cw + 1.0) * 0.5 : cz / cw;
++            x0 = std::min(x0, nx);
++            x1 = std::max(x1, nx);
++            y0 = std::min(y0, ny);
++            y1 = std::max(y1, ny);
++            d0 = std::min(d0, depth);
++            d1 = std::max(d1, depth);
++        }
++        for (u32 corner = 0; corner < 8; ++corner) {
++            for (u32 bit = 1; bit < 8; bit <<= 1) {
++                if (corner & bit) {
++                    continue;
++                }
++                const auto& a = c[corner];
++                const auto& e = c[corner | bit];
++                if ((a[3] >= 0.0) == (e[3] >= 0.0)) {
++                    continue;
++                }
++                const double t = a[3] / (a[3] - e[3]);
++                planes &= out_code(a[0] + t * (e[0] - a[0]), a[1] + t * (e[1] - a[1]),
++                                   a[2] + t * (e[2] - a[2]), 0.0);
++            }
++        }
++    }
++    result.w_class = !any_behind ? 0 : (any_front ? 1 : 2);
++    result.planes = any_front ? u8(planes) : u8(0);
++    result.outside = !any_front || planes != 0;
++    result.near = near;
++    if (!near) {
++        const auto clamp = [](double v) { return float(std::clamp(v, -4.0, 4.0)); };
++        result.ndc = {clamp(x0), clamp(y0), clamp(x1), clamp(y1)};
++        result.depth_min = float(std::clamp(d0, -1.0, 2.0));
++        result.depth_max = float(std::clamp(d1, -1.0, 2.0));
++    }
++    result.status = CullResult::Ok;
++}
++
++CullResult::Status CullBounds::EvaluateInstances(const MeshInputs& in, const ViewInputs& view,
++                                                 std::span<const u32> bases, u32 frame,
++                                                 const std::function<bool(VAddr, u64)>& gpu_written,
++                                                 std::vector<CullResult>& out) {
++    out.clear();
++    std::scoped_lock lock{mutex};
++    if (frame != budget_frame) {
++        budget_frame = frame;
++        budget_left = analysis_budget;
++    }
++    if (ring_head.load(std::memory_order_relaxed) - drained > RingSize / 2) {
++        DrainNotes(frame);
++    }
++    const Key key{in.index_address,
++                  in.position_address,
++                  in.matrix_index_address,
++                  in.count,
++                  in.index_size,
++                  in.vertex_offset,
++                  in.position_stride,
++                  in.matrix_index_stride,
++                  u32(in.restart)};
++    auto it = meshes.find(key);
++    if (it == meshes.end()) {
++        if (meshes.size() >= 16384) {
++            meshes.clear();
++        }
++        DrainNotes(frame);
++        auto mesh = std::make_unique<Mesh>();
++        mesh->checked = drained;
++        mesh->checked_frame = frame;
++        it = meshes.emplace(key, std::move(mesh)).first;
++    }
++    Mesh& mesh = *it->second;
++    if (mesh.state == Mesh::State::Analysing) {
++        if (budget_left == 0) {
++            return CullResult::Pending;
++        }
++        const u64 index_bytes = u64(in.count) * in.index_size;
++        if (gpu_written(in.index_address, index_bytes) ||
++            gpu_written(in.position_address, u64(in.vertex_limit) * in.position_stride) ||
++            gpu_written(in.matrix_index_address, u64(in.vertex_limit) * in.matrix_index_stride)) {
++            return CullResult::GpuWritten;
++        }
++        const u64 begin = NowNs();
++        const bool usable = Analyse(key, in, mesh, budget_left);
++        stats.analysis_ns += NowNs() - begin;
++        if (!usable) {
++            mesh.state = Mesh::State::Unusable;
++            mesh.seen = {};
++            mesh.boxes = {};
++            ++stats.meshes_unusable;
++        } else if (mesh.state == Mesh::State::Analysing) {
++            return CullResult::Pending;
++        }
++    }
++    if (mesh.state == Mesh::State::Unusable) {
++        return CullResult::Unusable;
++    }
++    out.resize(bases.size());
++    for (size_t i = 0; i < bases.size(); ++i) {
++        Project(mesh, view, bases[i], out[i]);
++    }
++    return CullResult::Ok;
++}
++
+ // ---- BB_CULL_ORACLE: proxy rectangle pipelines ----
+ 
+ struct CullProxy::Entry {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
+index 295f58e..ae81680 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
+@@ -44,6 +44,8 @@
+ //
+ // Switches, read once: BB_CULL_ORACLE=1 (measurement only, vk_gpu_profiler.h: with
+ // BB_GPU_PROFILE_ALL=1 and BB_OCCLUSION_STATS=1|2, two proxy rectangles before each G-buffer draw).
++// 0207: also made for the geometry statistics (vk_ds3_geometry_stats.h), which want bounds on their
++// measured frames only (Rasterizer::EvaluateCull).
+ // DS3_FRUSTUM_SKIP=1 (bb-android 0188, off by default): a draw whose bounds lie wholly outside a plane
+ // its pipeline clips at, and that writes no memory, is not recorded (Rasterizer::DrawRecord):
+ // the clipper would drop all of it, so the frame is the same. On the CPU only (no indirect draws,
+@@ -202,6 +204,15 @@ public:
+     /// (CullResult::validated false: nothing may act on it but drawing).
+     CullResult Evaluate(const MeshInputs& mesh, const ViewInputs& view, u32 frame, bool validate,
+                         const std::function<bool(VAddr, u64)>& gpu_written);
++    /// DS3 port (0207, DS3_SIZE_STATS; measurement only): an instanced draw's bounds per instance, its mesh's
++    /// cached boxes through the matrices from each instance's base (`bases`, added to the vertices' matrix
++    /// indices; `view.matrix_base` unused). Ok: `out` holds one result per instance (an instance whose matrix
++    /// index runs past the palette is Unusable); otherwise the mesh's status (pending, GPU-written, unusable)
++    /// and `out` is empty. Never validated (statistics: a stale box only mis-counts).
++    CullResult::Status EvaluateInstances(const MeshInputs& mesh, const ViewInputs& view,
++                                         std::span<const u32> bases, u32 frame,
++                                         const std::function<bool(VAddr, u64)>& gpu_written,
++                                         std::vector<CullResult>& out);
+ 
+     /// A write to guest memory the renderer heard of (any thread, never blocks).
+     void NoteWrite(VAddr address, u64 size) noexcept;
+@@ -257,6 +268,8 @@ private:
+     };
+     /// Analyses up to `budget` more indices; false: the mesh is unusable.
+     bool Analyse(const Key& key, const MeshInputs& in, Mesh& mesh, u64& budget);
++    /// 0207: a ready mesh's boxes through the matrices from `matrix_base` (as Evaluate's corners).
++    static void Project(const Mesh& mesh, const ViewInputs& view, u32 matrix_base, CullResult& result);
+     static u64 Sample(const Key& key, u32 vmin, u32 vmax);
+     /// 0189: moves the notes written since the last call from the ring into the frame's merged
+     /// ranges (a new frame starts a new list; the oldest go after KeptWriteFrames).
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_geometry_stats.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_geometry_stats.cpp
+new file mode 100644
+index 0000000..175caea
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_geometry_stats.cpp
+@@ -0,0 +1,223 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0207): measurements of the G-buffer's geometry (vk_ds3_geometry_stats.h).
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <vector>
++
++#include "video_core/renderer_vulkan/vk_cull_bounds.h"
++#include "video_core/renderer_vulkan/vk_ds3_geometry_stats.h"
++
++namespace Vulkan {
++
++namespace {
++bool Flag(const char* name) {
++    const char* value = std::getenv(name);
++    return value && value[0] && value[0] != '0';
++}
++} // namespace
++
++void Ds3GeometryStats::Init() {
++    if (instance_ptr) {
++        return;
++    }
++    const bool size = Flag("DS3_SIZE_STATS");
++    if (!size) {
++        return;
++    }
++    auto* stats = new Ds3GeometryStats();
++    stats->size = size;
++    if (const char* every = std::getenv("DS3_SIZE_STATS_EVERY")) {
++        stats->size_every = u32(std::clamp(std::atol(every), 1l, 600l));
++    }
++    if (const char* file = std::getenv("DS3_GEOMETRY_STATS_FILE"); file && file[0]) {
++        stats->file = file;
++    }
++    if (size) {
++        std::printf("Size stats: DS3_SIZE_STATS=1 (measurement only): every %u%s frame each G-buffer draw "
++                    "by the projected size of its bounds (map pieces per draw, instanced objects vs "
++                    "fd44ce67 per instance); a \"Size stats:\" line every 5 s, the tables to %s\n",
++                    stats->size_every, stats->size_every == 1 ? "" : "th",
++                    stats->file.empty() ? "the log" : stats->file.c_str());
++    }
++    std::fflush(stdout);
++    instance_ptr = stats;
++}
++
++void Ds3GeometryStats::NoteSize(u64 vs, u64 ps, u64 vertices, const CullResult* b,
++                                const Viewport& vp, u32 frame) {
++    std::scoped_lock lock{mutex};
++    auto& w = size_window;
++    if (frame != w.last_frame) {
++        w.last_frame = frame;
++        ++w.frames;
++    }
++    u32 bucket = NotDecoded;
++    if (b && b->status != CullResult::NotDecoded) {
++        if (b->status != CullResult::Ok) {
++            bucket = NotReady;
++        } else if (b->outside) {
++            bucket = Outside;
++        } else if (b->near) {
++            bucket = Eye;
++        } else {
++            const double sx = std::abs(double(vp.xscale)), sy = std::abs(double(vp.yscale));
++            const double width = double(b->ndc[2] - b->ndc[0]) * sx;
++            const double height = double(b->ndc[3] - b->ndc[1]) * sy;
++            const double px = std::max(width, height);
++            bucket = px < 1.0    ? Lt1
++                     : px < 4.0  ? B1
++                     : px < 16.0 ? B4
++                     : px < 64.0 ? B16
++                     : px < 256.0 ? B64
++                                  : B256;
++            // The part on screen, for the density.
++            const double cw =
++                std::max(0.0, std::min(double(b->ndc[2]), 1.0) - std::max(double(b->ndc[0]), -1.0)) * sx;
++            const double ch =
++                std::max(0.0, std::min(double(b->ndc[3]), 1.0) - std::max(double(b->ndc[1]), -1.0)) * sy;
++            const double covered = cw * ch;
++            w.covered[bucket] += covered;
++            const double density = double(vertices) / std::max(covered, 1.0);
++            const u32 d = density < 0.25 ? 0 : density < 1.0 ? 1 : density < 4.0 ? 2 : density < 16.0 ? 3 : 4;
++            w.density[d] += vertices;
++            // A pixel centre (k + 0.5 in window coordinates) inside the rectangle, its edges included.
++            const auto centre = [](double a, double c) {
++                const double lo = std::min(a, c) - 1.0 / 64.0, hi = std::max(a, c) + 1.0 / 64.0;
++                return std::ceil(lo - 0.5) <= std::floor(hi - 0.5);
++            };
++            const bool has_centre =
++                centre(vp.xoffset + vp.xscale * double(b->ndc[0]), vp.xoffset + vp.xscale * double(b->ndc[2])) &&
++                centre(vp.yoffset + vp.yscale * double(b->ndc[1]), vp.yoffset + vp.yscale * double(b->ndc[3]));
++            if (!has_centre) {
++                w.no_centre.Add(vertices);
++            }
++        }
++    }
++    w.all.Add(vertices);
++    w.buckets[bucket].Add(vertices);
++    w.pairs[{vs, ps}][bucket] += vertices;
++}
++
++void Ds3GeometryStats::Tick(u32 frame) {
++    if (first_frame == ~0u) {
++        first_frame = frame;
++    }
++    const auto now = std::chrono::steady_clock::now();
++    if (now - since < std::chrono::seconds(5)) {
++        return;
++    }
++    since = now;
++    Print(frame);
++    first_frame = frame;
++}
++
++FILE* Ds3GeometryStats::OpenTables() {
++    if (file.empty()) {
++        return stdout;
++    }
++    FILE* out = std::fopen(file.c_str(), "a");
++    return out ? out : stdout;
++}
++
++void Ds3GeometryStats::CloseTables(FILE* out) {
++    if (out != stdout) {
++        std::fclose(out);
++    } else {
++        std::fflush(stdout);
++    }
++}
++
++void Ds3GeometryStats::Print(u32 frame) {
++    std::scoped_lock lock{mutex};
++    ++window;
++    static constexpr std::array<const char*, NumBuckets> names{
++        "<1",  "1-4",     "4-16",           "16-64",       "64-256",
++        ">256", "outside", "reaches the eye", "not decoded", "bounds not ready"};
++    static constexpr std::array<const char*, NumDensity> density_names{"<0.25", "0.25-1", "1-4",
++                                                                        "4-16", ">=16"};
++    FILE* out = nullptr;
++    const auto tables = [&] {
++        if (!out) {
++            out = OpenTables();
++            std::fprintf(out, "== geometry stats window %llu: frames %u-%u\n",
++                         static_cast<unsigned long long>(window), first_frame, frame);
++        }
++        return out;
++    };
++    auto& w = size_window;
++    if (size && w.frames != 0) {
++        const double n = double(w.frames);
++        std::string buckets, density;
++        for (u32 b = 0; b < NumBuckets; ++b) {
++            char text[96];
++            std::snprintf(text, sizeof(text), "%s%s %.1f / %.0f", b ? ", " : "", names[b],
++                          double(w.buckets[b].items) / n, double(w.buckets[b].vertices) / n);
++            buckets += text;
++        }
++        for (u32 d = 0; d < NumDensity; ++d) {
++            char text[64];
++            std::snprintf(text, sizeof(text), "%s%s %.0f", d ? ", " : "", density_names[d],
++                          double(w.density[d]) / n);
++            density += text;
++        }
++        std::printf("Size stats: per measured frame (1 in %u, %llu frames) G-buffer %.1f draws or instances, "
++                    "%.0f vertices; by projected size (render px, the longest side of the bounds), draws or "
++                    "instances / vertices: %s; no pixel centre inside (an exact skip) %.1f / %.0f; vertices "
++                    "by vertices per covered px: %s; CPU %.3f ms a measured frame\n",
++                    size_every, static_cast<unsigned long long>(w.frames), double(w.all.items) / n,
++                    double(w.all.vertices) / n, buckets.c_str(), double(w.no_centre.items) / n,
++                    double(w.no_centre.vertices) / n, density.c_str(), double(size_ns) / 1e6 / n);
++        std::fflush(stdout);
++        FILE* t = tables();
++        std::fprintf(t,
++                     "# size histogram (DS3_SIZE_STATS; per measured frame, %llu frames, 1 in %u): bucket "
++                     "(render px, the longest side of the bounds' rectangle), draws or instances, vertices "
++                     "(indices x instances), %% of the G-buffer vertices, vertices per covered px\n",
++                     static_cast<unsigned long long>(w.frames), size_every);
++        for (u32 b = 0; b < NumBuckets; ++b) {
++            const auto& c = w.buckets[b];
++            std::fprintf(t, "  %-16s\t%8.1f\t%10.0f\t%5.1f\t%s\n", names[b], double(c.items) / n,
++                         double(c.vertices) / n,
++                         w.all.vertices ? 100.0 * double(c.vertices) / double(w.all.vertices) : 0.0,
++                         b < Outside && w.covered[b] > 0.0
++                             ? std::to_string(double(c.vertices) / w.covered[b]).c_str()
++                             : "-");
++        }
++        std::fprintf(t, "  no pixel centre inside the rectangle: %.1f draws or instances, %.0f vertices\n",
++                     double(w.no_centre.items) / n, double(w.no_centre.vertices) / n);
++        std::fprintf(t, "  vertices by vertices per covered px:");
++        for (u32 d = 0; d < NumDensity; ++d) {
++            std::fprintf(t, " %s %.0f;", density_names[d], double(w.density[d]) / n);
++        }
++        std::fprintf(t, "\n# size histogram by shader pair (vertices per measured frame): <1, 1-4, 4-16, "
++                        "16-64, 64-256, >256, outside, reaches the eye, not decoded, bounds not ready; "
++                        "vs/ps\n");
++        std::vector<std::pair<u64, std::pair<u64, u64>>> order;
++        for (const auto& [pair, v] : w.pairs) {
++            u64 sum = 0;
++            for (const u64 x : v) {
++                sum += x;
++            }
++            order.push_back({sum, pair});
++        }
++        std::ranges::sort(order, [](const auto& a, const auto& b) { return a.first > b.first; });
++        for (size_t i = 0; i < order.size() && i < 16; ++i) {
++            const auto& v = w.pairs[order[i].second];
++            std::fprintf(t, " ");
++            for (u32 b = 0; b < NumBuckets; ++b) {
++                std::fprintf(t, " %9.0f", double(v[b]) / n);
++            }
++            std::fprintf(t, "\t%llx/%llx\n", static_cast<unsigned long long>(order[i].second.first),
++                         static_cast<unsigned long long>(order[i].second.second));
++        }
++    }
++    size_window = {};
++    size_ns = 0;
++    if (out) {
++        CloseTables(out);
++    }
++}
++
++} // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_geometry_stats.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_geometry_stats.h
+new file mode 100644
+index 0000000..c11e766
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_geometry_stats.h
+@@ -0,0 +1,121 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0207, measurement only: nothing about a draw changes): what the G-buffer's vertex work is spent on
++// (the DS3 repo's docs/design/ds3_geometry_reduction.md, item 1).
++//
++// DS3_SIZE_STATS=1: on every DS3_SIZE_STATS_EVERY-th frame (default 8), each G-buffer draw (5 or more colour
++// targets and depth, as BB_OCCLUSION_STATS) is put in a bucket by the projected size of its bounds
++// (vk_cull_bounds.h: its own vertices through its own matrices, on the CPU): the longest side of the bounds'
++// rectangle in render pixels (the draw's own viewport registers, unclipped), <1, 1-4, 4-16, 16-64, 64-256 or
++// >256; or outside the view volume; or reaching the eye plane (a corner with w <= 1e-3: no rectangle); or not
++// decoded (a vertex shader whose position path is not known); or bounds not ready (its mesh being analysed, an
++// input GPU-written, changed, unusable). The map pieces (vs 612549bc) per draw; the instanced objects
++// (vs fd44ce67) per instance (CullBounds::EvaluateInstances: instance i's 272-byte record cb0[0] + firstInstance
++// + i in buffer 3, its matrix base at word 20, the 3x4 matrices in buffer 4, the camera and projection in buffer
++// 2 as for the map pieces). Vertices are indices x instances (submitted). Per bucket also the vertices per
++// covered pixel (the rectangle clipped to the viewport) and the draws or instances whose rectangle holds no
++// pixel centre (k + 0.5, the rectangle grown by 1/64 px, without the 0205 jitter): what a skip by sample
++// positions could leave out exactly. Every 5 s a "Size stats:" line in the log; the tables (also by shader
++// pair) go to DS3_GEOMETRY_STATS_FILE (run-bionic.sh: logs/geometry_stats.txt, started empty), else to the log.
++// The bounds are worked out only on the measured frames (unless BB_CULL_ORACLE or DS3_FRUSTUM_SKIP wants them
++// on every frame); the CPU time of the measured draws is in the line.
++#pragma once
++
++#include <array>
++#include <chrono>
++#include <cstdio>
++#include <map>
++#include <mutex>
++#include <string>
++#include <utility>
++
++#include "common/types.h"
++
++namespace Vulkan {
++
++struct CullResult;
++
++class Ds3GeometryStats {
++public:
++    /// Null unless a switch is set.
++    static Ds3GeometryStats* Get() noexcept {
++        return instance_ptr;
++    }
++    /// Reads the switches (once).
++    static void Init();
++
++    /// DS3_SIZE_STATS=1.
++    [[nodiscard]] bool Size() const noexcept {
++        return size;
++    }
++    /// Whether this frame's G-buffer draws are measured by size (every DS3_SIZE_STATS_EVERY-th frame).
++    [[nodiscard]] bool SizeFrame(u32 frame) const noexcept {
++        return size && frame % size_every == 0;
++    }
++
++    /// The draw's viewport registers: window = offset + scale * ndc.
++    struct Viewport {
++        float xscale = 1.0f, xoffset = 0.0f, yscale = 1.0f, yoffset = 0.0f;
++    };
++    /// One G-buffer draw, or one instance of it, on a measured frame. `bounds` null: its vertex shader's
++    /// position path is not decoded. `vertices`: indices (x instances for a whole draw).
++    void NoteSize(u64 vs, u64 ps, u64 vertices, const CullResult* bounds, const Viewport& viewport,
++                  u32 frame);
++    /// The recording thread's time for one measured draw.
++    void NoteSizeTime(u64 ns) noexcept {
++        size_ns += ns;
++    }
++    /// Every G-buffer draw: prints the 5-second window when it is over.
++    void Tick(u32 frame);
++
++private:
++    Ds3GeometryStats() = default;
++    void Print(u32 frame);
++    /// The tables' file (DS3_GEOMETRY_STATS_FILE), opened for appending; stdout without it.
++    FILE* OpenTables();
++    void CloseTables(FILE* out);
++
++    static inline Ds3GeometryStats* instance_ptr = nullptr;
++    std::mutex mutex;
++    std::string file;
++    u64 window = 0;
++    u32 first_frame = ~0u;
++    std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
++
++    // DS3_SIZE_STATS.
++    bool size = false;
++    u32 size_every = 8;
++    enum Bucket : u32 {
++        Lt1,
++        B1,
++        B4,
++        B16,
++        B64,
++        B256,
++        Outside,
++        Eye,
++        NotDecoded,
++        NotReady,
++        NumBuckets,
++    };
++    static constexpr u32 NumDensity = 5; ///< vertices per covered pixel: <0.25, <1, <4, <16, more
++    struct Count {
++        u64 items = 0, vertices = 0;
++        void Add(u64 v) noexcept {
++            ++items;
++            vertices += v;
++        }
++    };
++    struct SizeWindow {
++        u64 frames = 0;     ///< measured frames
++        u32 last_frame = ~0u;
++        Count all;
++        std::array<Count, NumBuckets> buckets{};
++        std::array<double, NumBuckets> covered{}; ///< covered pixels (rectangles clipped to the view)
++        std::array<u64, NumDensity> density{};    ///< vertices by vertices per covered pixel
++        Count no_centre;                          ///< rectangles that hold no pixel centre
++        std::map<std::pair<u64, u64>, std::array<u64, NumBuckets>> pairs; ///< (vs, ps): vertices
++    } size_window;
++    u64 size_ns = 0;
++};
++
++} // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+index bd8994c..cc53303 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+@@ -2,6 +2,8 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <array>
++#include <cstdio>
++#include <span>
+ #include <unordered_set>
+ #include "common/serdes.h"
+ #include "core/emulator_settings.h"
+@@ -272,6 +274,37 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
+     return true;
+ }
+ 
++namespace {
++// DS3 port (0207): Info keeps has_discard and the stage's outputs (stores) outside InfoPersistent, so a stage
++// loaded from the cache had them false (the culling census showed no discard for pixel shaders that discard;
++// OverwriteMask, DS3_LOAD_DONT_CARE, relies on the flag too). Its SPIR-V says it: a discard is OpKill,
++// OpTerminateInvocation or OpDemoteToHelperInvocation; a depth export declares DepthReplacing. No cache layout
++// or version change.
++struct Ds3SpirvFacts {
++    bool discards = false;
++    bool depth_replacing = false;
++};
++Ds3SpirvFacts Ds3ScanSpirv(std::span<const u32> spv) {
++    constexpr u32 OpExecutionMode = 16, OpKill = 252, OpTerminateInvocation = 4416,
++                  OpDemoteToHelperInvocation = 5380, DepthReplacing = 12;
++    Ds3SpirvFacts facts;
++    for (size_t i = 5; i < spv.size();) {
++        const u32 count = spv[i] >> 16, op = spv[i] & 0xffffu;
++        if (count == 0 || i + count > spv.size()) {
++            break;
++        }
++        if (op == OpKill || op == OpTerminateInvocation || op == OpDemoteToHelperInvocation) {
++            facts.discards = true;
++        } else if (op == OpExecutionMode && count >= 3 && spv[i + 2] == DepthReplacing) {
++            facts.depth_replacing = true;
++        }
++        i += count;
++    }
++    return facts;
++}
++u32 ds3_restored_discards = 0, ds3_restored_depth = 0;
++} // namespace
++
+ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) {
+     auto program = std::make_unique<Program>();
+     Shader::StageSpecialization spec{};
+@@ -343,6 +376,19 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage)
+     }
+     it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
+ 
++    // DS3 port (0207): what the cache does not keep, from the SPIR-V (Ds3ScanSpirv).
++    if (auto& info = it_pgm.value()->info; info.hw_stage == Shader::HwStage::Fragment) {
++        const Ds3SpirvFacts facts = Ds3ScanSpirv(spv);
++        if (facts.discards && !info.has_discard) {
++            info.has_discard = true;
++            ++ds3_restored_discards;
++        }
++        if (facts.depth_replacing && !info.stores.Get(Shader::IR::Attribute::Depth)) {
++            info.stores.Set(Shader::IR::Attribute::Depth);
++            ++ds3_restored_depth;
++        }
++    }
++
+     sel.infos[stage] = &it_pgm.value()->info;
+     sel.modules[stage] = module;
+ 
+@@ -469,6 +515,10 @@ void PipelineCache::WarmUp() {
+     }
+ 
+     LOG_INFO(Render, "Preloaded {} pipelines", num_pipelines);
++    std::printf("Pipeline cache: %u cached pixel shaders discard and %u write depth, from their SPIR-V "
++                "(DS3 port 0207: Info::has_discard and the depth export restored; the cache does not keep "
++                "them)\n",
++                ds3_restored_discards, ds3_restored_depth);
+     if (num_total_pipelines > num_pipelines) {
+         LOG_WARNING(Render, "{} stale pipelines were found. Consider re-generating the cache",
+                     num_total_pipelines - num_pipelines);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 170c786..7c31965 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -47,6 +47,7 @@
+ #include "video_core/renderer_vulkan/vk_copy_filter.h"
+ #include "video_core/renderer_vulkan/vk_ds3_upscale.h"
+ #include "video_core/renderer_vulkan/vk_ds3_temporal.h"
++#include "video_core/renderer_vulkan/vk_ds3_geometry_stats.h"
+ #include "bbport_settings.h"
+ #include "bbport_overlay.h" // 0202: the FPS counter's upscaler label (Ds3UpscaleFollow)
+ #include <sys/stat.h>
+@@ -99,6 +100,8 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
+ 
+     GpuProfiler::Init(instance, scheduler);
+     // DS3 port: draw bounds (BB_CULL_ORACLE; vk_cull_bounds.h); its proxies need the profiler's.
++    // 0207: the geometry statistics first (they need the bounds too; vk_ds3_geometry_stats.h).
++    Ds3GeometryStats::Init();
+     CullBounds::Init();
+     if (CullBounds::Get() && GpuProfiler::Get() && GpuProfiler::Get()->CullOracle()) {
+         cull_proxy = std::make_unique<CullProxy>(instance);
+@@ -2435,6 +2438,16 @@ CullDraw Rasterizer::EvaluateCull(const GraphicsPipeline* pipeline, const Render
+                      u64(regs.stencil_ref_front.stencil_write_mask) << 21 |
+                      u64(regs.depth_control.backface_enable) << 29 | u64(blend_mask & 0xff) << 30;
+ 
++    // DS3 port (0207): wanted only by the geometry statistics, the bounds are worked out on their measured
++    // frames (vk_ds3_geometry_stats.h), as BB_CULL_ORACLE and DS3_FRUSTUM_SKIP want them on every frame.
++    if (!bounds->Oracle() && !bounds->FrustumSkip()) {
++        const auto* geometry = Ds3GeometryStats::Get();
++        if (!geometry ||
++            !geometry->SizeFrame(BbStats::frame_number.load(std::memory_order_relaxed))) {
++            return cull;
++        }
++    }
++
+     // The decoded position path: vs 612549bc (vk_cull_bounds.h), indexed, its streams as bound.
+     const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
+     const auto& fetch = pipeline->GetFetchShader();
+@@ -2634,6 +2647,180 @@ void Rasterizer::RecordCullProxy(const GraphicsPipeline* pipeline, CullDraw& cul
+     }
+ }
+ 
++CullResult::Status Rasterizer::Ds3InstanceBounds(const GraphicsPipeline* pipeline,
++                                                 const PreparedDraw* prepared, u32 index_offset,
++                                                 u32 first_instance, u32 instances) {
++    // DS3 port (0207): vs fd44ce67, the instanced objects (the DS3 repo's docs/design/ds3_occlusion_culling.md
++    // section 4, checked against its dump): position = attribute 0 xyz, matrix index = byte 3 of attribute 1
++    // (as vs 612549bc); instance i's record cb0[0] + InstanceId (gl_InstanceIndex: firstInstance + i) in buffer
++    // 3, 272 bytes apart, its matrix base at word 20; the 3x4 matrices in buffer 4, 48 bytes apart; the
++    // camera at words 12..14 and the projection rows at words 96..111 of buffer 2.
++    ds3_instance_bounds.clear();
++    auto* bounds = CullBounds::Get();
++    const auto& regs = Regs();
++    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
++    const auto& fetch = pipeline->GetFetchShader();
++    if (!bounds || !fetch || vs.buffers.size() < 5 || cull_vsharps.size() != fetch->attributes.size()) {
++        return CullResult::NotDecoded;
++    }
++    const auto readable = [&](VAddr address, u64 bytes) {
++        return address != 0 && bytes != 0 && memory->IsValidGpuMapping(address, 0) &&
++               memory->ClampRangeSize(address, bytes) == bytes;
++    };
++    const auto gpu_written = [this](VAddr address, u64 bytes) {
++        return buffer_cache.IsRegionGpuModified(address, bytes);
++    };
++    CullBounds::MeshInputs mesh{};
++    mesh.vertex_limit = ~0u;
++    for (u32 i = 0; i < fetch->attributes.size(); ++i) {
++        const auto& attrib = fetch->attributes[i];
++        const auto& sharp = cull_vsharps[i];
++        const u32 stride = sharp.GetStride();
++        if (attrib.GetStepRate() != Shader::Gcn::VertexAttribute::None || stride == 0 ||
++            !readable(sharp.base_address, sharp.GetSize())) {
++            return CullResult::NotDecoded;
++        }
++        mesh.vertex_limit = std::min<u32>(mesh.vertex_limit, sharp.GetSize() / stride);
++        if (attrib.semantic == 0) {
++            const auto format = sharp.GetDataFmt();
++            if (sharp.GetNumberFmt() != AmdGpu::NumberFormat::Float ||
++                (format != AmdGpu::DataFormat::Format32_32_32 &&
++                 format != AmdGpu::DataFormat::Format32_32_32_32) ||
++                sharp.dst_sel_x != 4 || sharp.dst_sel_y != 5 || sharp.dst_sel_z != 6 || stride < 12) {
++                return CullResult::NotDecoded;
++            }
++            mesh.position_address = sharp.base_address;
++            mesh.position_stride = stride;
++        } else if (attrib.semantic == 1) {
++            if (sharp.GetDataFmt() != AmdGpu::DataFormat::Format8_8_8_8 ||
++                sharp.GetNumberFmt() != AmdGpu::NumberFormat::Uint || sharp.dst_sel_w != 7) {
++                return CullResult::NotDecoded;
++            }
++            mesh.matrix_index_address = sharp.base_address + 3;
++            mesh.matrix_index_stride = stride;
++        }
++    }
++    if (mesh.position_address == 0 || mesh.matrix_index_address == 0) {
++        return CullResult::NotDecoded;
++    }
++    // Buffers 0, 2, 3 and 4 as the draw binds them (the prepared sharps if any), as EvaluateCull.
++    const PreparedStage* prepared_vs = nullptr;
++    if (prepared && !BbToggle::Disabled(BbToggle::PreparedResources)) {
++        for (u32 i = 0; i < prepared->num_stages; ++i) {
++            const auto& candidate = prepared->stages[i];
++            if (&candidate.program->info == &vs && candidate.num_images == vs.images.size() &&
++                candidate.num_samplers == vs.samplers.size() &&
++                candidate.num_buffers == vs.buffers.size()) {
++                prepared_vs = &candidate;
++            }
++        }
++    }
++    std::array<AmdGpu::Buffer, 5> constants{};
++    for (const u32 i : {0u, 2u, 3u, 4u}) {
++        if (vs.buffers[i].IsSpecial()) {
++            return CullResult::NotDecoded;
++        }
++        constants[i] = prepared_vs ? prepared_vs->buffer_sharps[i] : vs.buffers[i].GetSharp(vs);
++        if (!readable(constants[i].base_address, constants[i].GetSize())) {
++            return CullResult::NotDecoded;
++        }
++        if (gpu_written(constants[i].base_address, constants[i].GetSize())) {
++            return CullResult::GpuWritten;
++        }
++    }
++    if (constants[0].GetSize() < 4 || constants[2].GetSize() < 112 * 4 || constants[3].GetSize() < 272 ||
++        constants[4].GetSize() < 48) {
++        return CullResult::NotDecoded;
++    }
++    const u32 index_size =
++        regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16 ? 2u : 4u;
++    mesh.index_address = regs.index_base_address.Address<VAddr>() + u64(index_offset) * index_size;
++    mesh.count = regs.num_indices;
++    mesh.index_size = index_size;
++    mesh.restart = (regs.enable_primitive_restart & 1) != 0;
++    if (mesh.count < 3 || !readable(mesh.index_address, u64(mesh.count) * index_size)) {
++        return CullResult::NotDecoded;
++    }
++    mesh.vertex_offset = GetDrawOffsets(regs, vs, fetch).first;
++    CullBounds::ViewInputs view{};
++    view.matrix_base = 0;
++    view.matrices = reinterpret_cast<const float*>(constants[4].base_address);
++    view.matrix_count = constants[4].GetSize() / 48;
++    const auto* view_words = reinterpret_cast<const float*>(constants[2].base_address);
++    view.camera = {view_words[12], view_words[13], view_words[14]};
++    std::memcpy(view.projection.data(), view_words + 96, sizeof(view.projection));
++    const auto& graphics_key = pipeline->GetGraphicsKey();
++    view.minus_w_to_w = graphics_key.clip_space == AmdGpu::ClipSpace::MinusWToW;
++    view.clips_depth = bounds->DepthPlanes() &&
++                       (graphics_key.depth_clip_enable ||
++                        (!instance.IsDepthClipEnableSupported() && !graphics_key.depth_clamp_enable));
++    u32 record_base = 0;
++    std::memcpy(&record_base, reinterpret_cast<const void*>(constants[0].base_address), 4);
++    const u64 records = constants[3].GetSize() / 272;
++    ds3_instance_bases.clear();
++    for (u32 i = 0; i < instances; ++i) {
++        const u64 record = u64(record_base) + first_instance + i;
++        if (record >= records) {
++            return CullResult::Unusable;
++        }
++        u32 base = 0;
++        std::memcpy(&base, reinterpret_cast<const u8*>(constants[3].base_address) + record * 272 + 80, 4);
++        ds3_instance_bases.push_back(base);
++    }
++    return bounds->EvaluateInstances(mesh, view, ds3_instance_bases,
++                                     BbStats::frame_number.load(std::memory_order_relaxed), gpu_written,
++                                     ds3_instance_bounds);
++}
++
++void Rasterizer::Ds3GeometryNote(const GraphicsPipeline* pipeline, const PreparedDraw* prepared,
++                                 bool is_indexed, u32 index_offset, u32 instance_base,
++                                 const CullDraw& cull) {
++    auto* stats = Ds3GeometryStats::Get();
++    if (!stats || !cull.evaluated || !cull.gbuffer) {
++        return;
++    }
++    const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
++    stats->Tick(frame);
++    if (!stats->SizeFrame(frame)) {
++        return;
++    }
++    const auto begin = std::chrono::steady_clock::now();
++    const auto& regs = Regs();
++    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
++    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++    const u64 vs_hash = vs.pgm_hash, ps_hash = ps ? ps->pgm_hash : 0;
++    const u32 instances = std::max<u32>(regs.num_instances.NumInstances(), 1);
++    const u64 vertices = u64(regs.num_indices) * instances;
++    const auto& vp = regs.viewports[0];
++    const auto& ctl = regs.viewport_control;
++    const Ds3GeometryStats::Viewport viewport{ctl.xscale_enable ? vp.xscale : 1.0f,
++                                              ctl.xoffset_enable ? vp.xoffset : 0.0f,
++                                              ctl.yscale_enable ? vp.yscale : 1.0f,
++                                              ctl.yoffset_enable ? vp.yoffset : 0.0f};
++    if (vs_hash == 0x612549bcull) {
++        // Its bounds from EvaluateCull (all instances of it alike: the shader reads no instance data).
++        stats->NoteSize(vs_hash, ps_hash, vertices, &cull.bounds, viewport, frame);
++    } else if (vs_hash == 0xfd44ce67ull && is_indexed) {
++        const auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs, pipeline->GetFetchShader());
++        const CullResult::Status status =
++            Ds3InstanceBounds(pipeline, prepared, index_offset, instance_offset + instance_base, instances);
++        if (status == CullResult::Ok && ds3_instance_bounds.size() == instances) {
++            for (const auto& b : ds3_instance_bounds) {
++                stats->NoteSize(vs_hash, ps_hash, regs.num_indices, &b, viewport, frame);
++            }
++        } else {
++            CullResult whole{};
++            whole.status = status;
++            stats->NoteSize(vs_hash, ps_hash, vertices, &whole, viewport, frame);
++        }
++    } else {
++        stats->NoteSize(vs_hash, ps_hash, vertices, nullptr, viewport, frame);
++    }
++    stats->NoteSizeTime(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                std::chrono::steady_clock::now() - begin)
++                                .count()));
++}
++
+ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
+                             bool is_indexed, u32 index_offset, u32 instance_base) {
+     BB_SECTION(DrawRecord);
+@@ -2756,6 +2943,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+                 no_pass = !StateClears(state);
+             }
+         }
++        // DS3 port (0207-0209, measurement only; vk_ds3_geometry_stats.h): the G-buffer draw's size, fade and
++        // mesh, here, before the merge check below (they read the game's memory too).
++        if (!cull.skip) {
++            Ds3GeometryNote(pipeline, draw_prepared, is_indexed, index_offset, instance_base, cull);
++        }
+     }
+     // DS3 port (0204): the frame's camera from a G-buffer draw's constants; before the merge check below
+     // (it reads the game's memory, as the bounds above).
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index f365697..8d61082 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -356,6 +356,16 @@ private:
+     void RecordCullProxy(const GraphicsPipeline* pipeline, CullDraw& cull, bool is_indexed);
+     std::unique_ptr<CullProxy> cull_proxy;
+     VertexInputs<AmdGpu::Buffer> cull_vsharps; ///< the V#s ResolveVertexBuffers bound last
++    /// DS3 port (0207-0209, measurement only; vk_ds3_geometry_stats.h): a G-buffer draw EvaluateCull saw, where
++    /// reading the game's memory is still safe (DrawRecord, before its merge check).
++    void Ds3GeometryNote(const GraphicsPipeline* pipeline, const PreparedDraw* prepared, bool is_indexed,
++                         u32 index_offset, u32 instance_base, const CullDraw& cull);
++    /// 0207: the instanced objects' bounds per instance (vs fd44ce67; CullBounds::EvaluateInstances), into
++    /// ds3_instance_bounds; the status of the draw (NotDecoded: its inputs are not as decoded).
++    CullResult::Status Ds3InstanceBounds(const GraphicsPipeline* pipeline, const PreparedDraw* prepared,
++                                         u32 index_offset, u32 first_instance, u32 instances);
++    std::vector<CullResult> ds3_instance_bounds;
++    std::vector<u32> ds3_instance_bases;
+ 
+     void UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed) const;
+     void UpdateViewportScissorState() const;
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 1bc54f7..2645112 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -784,6 +784,14 @@ fi
+ if [ -n "${DS3_SKIP_SHADERS:-}${DS3_SKIP_PASS:-}" ]; then
+     echo "Measurement skips: DS3_SKIP_SHADERS=${DS3_SKIP_SHADERS:-} DS3_SKIP_PASS=${DS3_SKIP_PASS:-}"
+ fi
++# DS3 port (0207, measurement only; vk_ds3_geometry_stats.h): the geometry statistics' tables go to
++# logs/geometry_stats.txt, started empty, unless DS3_GEOMETRY_STATS_FILE names another file.
++ds3_geometry_switches="${DS3_SIZE_STATS:-}"
++if [ -n "$ds3_geometry_switches" ] && [ "$ds3_geometry_switches" != 0 ]; then
++    export DS3_GEOMETRY_STATS_FILE="${DS3_GEOMETRY_STATS_FILE:-$base/logs/geometry_stats.txt}"
++    rm -f "$DS3_GEOMETRY_STATS_FILE"
++    echo "Geometry stats: DS3_SIZE_STATS=${DS3_SIZE_STATS:-} to $DS3_GEOMETRY_STATS_FILE"
++fi
+ 
+ # The Bionic libraries only: the app's own environment has no library path.
+ LD_LIBRARY_PATH="$bionic/lib"; export LD_LIBRARY_PATH

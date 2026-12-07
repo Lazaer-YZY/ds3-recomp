@@ -1,0 +1,318 @@
+bb-android 0440: the dispatchers' hit path in one cache line without a frame, and BB_DISPATCH_CENSUS (q317t, issue #24;
+docs/analysis/fable_review_dispatch_sites.md steps "d1" and the census).
+
+q317t (Thor, owner_1204b): ~215,000 dispatches a frame on the five GX workers and ~144,000 on the main thread go through
+bbr_dispatch / bbr_dispatch_tail, ~8.6 ns each, all cache hits (0405/0409). The hit path pushed a frame (kept for the
+BB_AOT_STATS counter's Current() call), read seven Engine fields spread over the struct, called the unit with blr and
+returned through the frame.
+- The hit path (DispatchHit, inlined into both dispatchers): base, size, the cache pointer, dbase and dshift from one 64-byte
+  DispatchHot, the cache probe, then the unit as a tail call (br): no frame, and the unit returns straight to the call site.
+  The cache-off state of the BB_DISPATCH_CACHE_FLIP test is a null cache pointer (one load and test instead of two).
+- Out of line, in tail position: DispatchMiss (FillCached or the table, then Slow: as before), DispatchOutside (0411's fast lane
+  for a host-function stub, else Slow: as before), DispatchCounted (BB_AOT_STATS's unit-entry counter and the census, then the
+  same unit). The same unit runs for the same target as before; nothing is cached that was not.
+- BB_DISPATCH_CENSUS=1 (measurement, off by default): every dispatch counted per thread by (kind, site, target): kind 0/1 a
+  call / tail jump into the image, 2/3 into a host-function stub, 4 anything Slow handles otherwise; site = the guest return
+  address a call pushed (image offset; kind 3 the call that entered the PLT stub; tail jumps into the image have none). Every BB_DISPATCH_CENSUS_S seconds (default 30) all tables,
+  cumulative, go to logs/dispatch_census_<unix seconds>.tsv (lines T: per thread totals; P: pairs).
+  tools/analysis/dispatch_census.py diffs two dumps. With the census or BB_AOT_STATS on, hits take the counted path.
+- Fable code review 2026-12-06: no defects; safe to measure, safe as a default after the A/B and a soak. Applied from it:
+  the census table is 2^16 slots a thread, kind 3 keeps its site, an unused field went.
+- A start line: "AOT: dispatch hit path 0440 (one line, no frame); census on|off".
+- Runtime only (libbbcpu.so), no AOT rebuild. Applies after 0405, 0406, 0408, 0409, 0411.
+
+--- a/cpu/guest_cpu_aot.cpp
++++ b/cpu/guest_cpu_aot.cpp
+@@ -151,6 +151,25 @@
+     uint64_t sentinel = 0;
+ } E;
+ 
++// 0440 (q317t, docs/analysis/fable_review_dispatch_sites.md "d1"): what bbr_dispatch and bbr_dispatch_tail read on a hit, in
++// one cache line, so a hit is a few loads, the cache probe and a tail call of the unit, without a frame. Copies of the
++// Engine's values, written where those are written (OpenImage, SetupDispatchCache, FlipDispatchCache, guest_cpu_init), before
++// any guest code runs, except the cache pointer, which the BB_DISPATCH_CACHE_FLIP test switches between the cache and null.
++// `slow` (BB_AOT_STATS or BB_DISPATCH_CENSUS) sends every dispatch through out-of-line paths that count them.
++struct alignas(64) DispatchHot {
++    uintptr_t base = 0;                                  // E.base
++    uint64_t size = 0;                                   // E.size (0 until the image is open: every target goes to Slow)
++    std::atomic<std::atomic<uint64_t>*> dcache {nullptr};  // E.dcache while the cache is on, else null
++    uintptr_t dbase = 0;                                 // E.dbase
++    uintptr_t stub_base = 0;                             // E.stub_base (0411's fast lane)
++    uint64_t stub_bytes = 0;                             // E.stub_bytes
++    uint32_t dshift = 0;                                 // E.dshift (read only while dcache is set; 0 keeps H all in .bss:
++                                                         // a non-zero initial value made the compiler move this field to .data)
++    uint8_t slow = 0;                                    // BB_AOT_STATS or BB_DISPATCH_CENSUS
++    uint8_t hle_fast = 0;                                // E.hle_fast
++};
++DispatchHot H;
++
+ uint64_t ReadGuest(uintptr_t address) {
+     uint64_t value = 0;
+     iovec local {&value, sizeof(value)}, remote {reinterpret_cast<void*>(address), sizeof(value)};
+@@ -273,16 +292,7 @@
+         h = (h + 1) & E.mask;
+     }
+ }
+-// Lookup through the dispatch cache: a hit is one load of a 64 KiB array.
+-[[gnu::always_inline]] inline UnitFn LookupCached(uint64_t offset) {
+-    const uint32_t key = uint32_t(offset) + 1;
+-    const uint64_t v = E.dcache[(key * 0x9E3779B1u) >> E.dshift].load(std::memory_order_relaxed);
+-    if (__builtin_expect(uint32_t(v >> 32) == key, 1)) return reinterpret_cast<UnitFn>(E.dbase + uint32_t(v));
+-    return FillCached(offset);
+-}
+-[[gnu::always_inline]] inline UnitFn DispatchLookup(uint64_t offset) {
+-    return E.dcache && E.dcache_on.load(std::memory_order_relaxed) ? LookupCached(offset) : Lookup(offset);
+-}
++// (0440: the probe through the dispatch cache, a load of a 64 KiB array, is in DispatchHit; FillCached is its miss.)
+ 
+ // BB_DISPATCH_CACHE: 0 = off; unset, empty or 1 = 8192 entries (64 KiB; on by default since 0409: S10 +4% fps q225s,
+ // Thor -1.4% main-thread cycles at the cap q226t, soak q230t); 8..16 = 2^n entries.
+@@ -293,6 +303,7 @@
+         std::this_thread::sleep_for(std::chrono::seconds(every));
+         const bool on = !E.dcache_on.load(std::memory_order_relaxed);
+         E.dcache_on.store(on, std::memory_order_relaxed);
++        H.dcache.store(on ? E.dcache : nullptr, std::memory_order_relaxed);   // 0440: the dispatchers read this one
+         timespec ts;
+         clock_gettime(CLOCK_REALTIME, &ts);
+         std::fprintf(stderr, "AOT: dispatch cache %s at %lld.%03ld\n", on ? "on" : "off", (long long)ts.tv_sec, ts.tv_nsec / 1000000);
+@@ -319,6 +330,9 @@
+     E.dshift = 32 - uint32_t(bits);
+     E.dcache = c;
+     E.dcache_on.store(true, std::memory_order_relaxed);
++    H.dbase = E.dbase;
++    H.dshift = E.dshift;
++    H.dcache.store(c, std::memory_order_relaxed);
+     const char* flip = std::getenv("BB_DISPATCH_CACHE_FLIP");
+     const int every = flip ? std::atoi(flip) : 0;
+     std::printf("AOT: dispatch cache on: %u entries (BB_DISPATCH_CACHE=%s)%s\n", 1u << bits, v, every > 0 ? ", switched every BB_DISPATCH_CACHE_FLIP s" : "");
+@@ -981,23 +995,169 @@
+ void OpenImage(uintptr_t base, size_t size) {
+     E.base = base;
+     E.size = std::min<size_t>(size, 0xFFFFFFF0u);
++    H.base = E.base;   // 0440 (before the size: a dispatch on another thread sees size 0, or both)
++    __atomic_thread_fence(__ATOMIC_RELEASE);
++    H.size = E.size;
+     *static_cast<uint64_t*>(dlsym(E.so, "bbr_image_base")) = base;
+ }
+-}  // namespace
+ 
+-// ============================================================================================ bbr_* helpers ====
+-BBR_EXPORT void bbr_dispatch(GuestState* s, uint64_t target) {
+-    const uint64_t offset = target - E.base;
+-    if (__builtin_expect(offset < E.size, 1)) {
+-        if (UnitFn fn = DispatchLookup(offset)) {
+-            if (E.stats) ++Current()->unit_dispatch;
+-            fn(s);
++// ---------------------------------------------------------------------------------- 0440: dispatch census ----
++// BB_DISPATCH_CENSUS=1 (measurement, off by default; docs/analysis/fable_review_dispatch_sites.md): every dispatch is counted per
++// thread by (kind, site, target): kind 0 a call into the image, 1 a tail jump into the image, 2 a call of a host function, 3 a
++// tail jump to one (an import's PLT stub), 4 a target the dispatcher sends to Slow otherwise. site: for calls the guest return
++// address the call pushed ([s->gregs[RSP]]), as an image offset (1fffffff: outside the image); for kind 3 the return address of
++// the call that entered the PLT stub; tail jumps into the image have none (1fffffff).
++// target: an image offset, a host-function stub's offset in the stub region, or ffffffff. Each thread's table is written only
++// by that thread (relaxed atomics, so the writer thread's reads are defined); a key that finds no slot within 64 probes is
++// counted as dropped. Every BB_DISPATCH_CENSUS_S seconds (default 30) a thread writes all tables, cumulative, to
++// logs/dispatch_census_<unix seconds>.tsv (tools/analysis/dispatch_census.py diffs two of them).
++struct CensusTable {
++    static constexpr uint32_t Bits = 16, Size = 1u << Bits, Probes = 64;
++    std::atomic<uint64_t> key[Size];     // key + 1 (0: empty)
++    std::atomic<uint64_t> count[Size];
++    std::atomic<uint64_t> kinds[5];
++    std::atomic<uint64_t> dropped;
++    pid_t tid = 0;
++    CensusTable* next = nullptr;
++};
++bool census_on = false;
++std::atomic<CensusTable*> census_all {nullptr};
++thread_local CensusTable* census_self;
++[[gnu::noinline]] CensusTable* CensusMine() {
++    auto* t = static_cast<CensusTable*>(std::calloc(1, sizeof(CensusTable)));
++    if (!t) return nullptr;
++    t->tid = pid_t(syscall(SYS_gettid));
++    CensusTable* head = census_all.load();
++    do { t->next = head; } while (!census_all.compare_exchange_weak(head, t));
++    census_self = t;
++    return t;
++}
++void CensusNote(GuestState* s, unsigned kind, uint64_t target) {
++    CensusTable* t = census_self ? census_self : CensusMine();
++    if (!t) return;
++    uint64_t site = 0x1FFFFFFFull;   // 29 bits (the image is ~80 MB); all ones: none
++    if (kind == 0 || kind == 2 || kind == 3) {   // 3: an import's PLT stub jumped to the host function; [RSP] is its caller's
++        const uint64_t ret = *reinterpret_cast<const uint64_t*>(s->gregs[RSP]) - H.base;
++        if (ret < H.size && ret < 0x1FFFFFFFull) site = ret;
++    }
++    uint64_t tgt = target - H.base;
++    if (tgt >= H.size) {
++        const uint64_t st = target - H.stub_base;
++        tgt = st < H.stub_bytes ? st : 0xFFFFFFFFull;
++    }
++    t->kinds[kind].store(t->kinds[kind].load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
++    const uint64_t k = (uint64_t(kind) << 61 | site << 32 | tgt) + 1;
++    uint32_t h = uint32_t((k * 0x9E3779B97F4A7C15ull) >> (64 - CensusTable::Bits));
++    for (uint32_t i = 0; i < CensusTable::Probes; ++i, h = (h + 1) & (CensusTable::Size - 1)) {
++        const uint64_t have = t->key[h].load(std::memory_order_relaxed);
++        if (have == k) {
++            t->count[h].store(t->count[h].load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+             return;
+         }
+-    } else if (E.hle_fast) {   // 0411: a host function's stub (an import called through a pointer)
+-        if (void* host = FastStub(target)) return HostCallFast(s, host);
++        if (have == 0) {
++            t->count[h].store(1, std::memory_order_relaxed);
++            t->key[h].store(k, std::memory_order_release);
++            return;
++        }
++    }
++    t->dropped.store(t->dropped.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
++}
++void CensusDump() {
++    timespec ts;
++    clock_gettime(CLOCK_REALTIME, &ts);
++    char path[96], tmp[104];
++    std::snprintf(path, sizeof(path), "logs/dispatch_census_%lld.tsv", (long long)ts.tv_sec);
++    std::snprintf(tmp, sizeof(tmp), "%s.part", path);
++    FILE* f = std::fopen(tmp, "w");
++    if (!f) return;
++    std::fprintf(f, "# dispatch census (bb-android 0440) unix %lld.%03ld image_base %#llx image_size %#llx stub_base %#llx\n"
++                    "# T tid comm calls_in tails_in calls_host tails_host other dropped\n"
++                    "# P tid kind site target count (image offsets in hex; kind 2/3: target = host stub offset; site 1fffffff, target ffffffff: none)\n",
++                 (long long)ts.tv_sec, ts.tv_nsec / 1000000, (unsigned long long)H.base, (unsigned long long)H.size,
++                 (unsigned long long)H.stub_base);
++    for (CensusTable* t = census_all.load(); t; t = t->next) {
++        char name[32] = "?", cp[64];
++        std::snprintf(cp, sizeof(cp), "/proc/self/task/%d/comm", int(t->tid));
++        if (FILE* c = std::fopen(cp, "r")) {
++            if (std::fgets(name, sizeof(name), c)) name[std::strcspn(name, "\n")] = 0;
++            std::fclose(c);
++        }
++        for (char* q = name; *q; ++q) if (*q == ' ' || *q == '\t') *q = '_';
++        std::fprintf(f, "T\t%d\t%s", int(t->tid), name);
++        for (auto& k : t->kinds) std::fprintf(f, "\t%llu", (unsigned long long)k.load(std::memory_order_relaxed));
++        std::fprintf(f, "\t%llu\n", (unsigned long long)t->dropped.load(std::memory_order_relaxed));
++        for (uint32_t i = 0; i < CensusTable::Size; ++i) {
++            const uint64_t k = t->key[i].load(std::memory_order_acquire);
++            if (!k) continue;
++            const uint64_t v = k - 1;
++            std::fprintf(f, "P\t%d\t%u\t%llx\t%llx\t%llu\n", int(t->tid), unsigned(v >> 61), (unsigned long long)((v >> 32) & 0x1FFFFFFFull),
++                         (unsigned long long)(v & 0xFFFFFFFFull), (unsigned long long)t->count[i].load(std::memory_order_relaxed));
++        }
++    }
++    std::fclose(f);
++    std::rename(tmp, path);
++}
++void CensusThread(unsigned every) {
++    pthread_setname_np(pthread_self(), "bb:dcensus");
++    for (;;) {
++        std::this_thread::sleep_for(std::chrono::seconds(every));
++        CensusDump();
+     }
+-    Slow(s, target, false);
++}
++
++// 0440: the dispatchers' cold paths, out of line and called in tail position, so the hit path keeps no frame.
++// A hit with statistics or the census on: count, then run the unit (the same unit as without them).
++[[gnu::noinline]] void DispatchCounted(GuestState* s, UnitFn fn, uint64_t target, unsigned kind) {
++    if (E.stats) ++Current()->unit_dispatch;
++    if (census_on) CensusNote(s, kind, target);
++    fn(s);
++}
++// A target in the image the cache does not hold (or the cache off): the table, as before 0440; no unit there: Slow.
++[[gnu::noinline]] void DispatchMiss(GuestState* s, uint64_t target, uint64_t offset, bool tail) {
++    const UnitFn fn = E.dcache && H.dcache.load(std::memory_order_relaxed) ? FillCached(offset) : Lookup(offset);
++    if (fn) {
++        if (H.slow) return DispatchCounted(s, fn, target, tail ? 1 : 0);
++        fn(s);
++        return;
++    }
++    if (census_on) CensusNote(s, 4, target);
++    Slow(s, target, tail);
++}
++// A target outside the image: 0411's fast lane for a host-function stub, else Slow (as before 0440).
++[[gnu::noinline]] void DispatchOutside(GuestState* s, uint64_t target, bool tail) {
++    if (H.hle_fast) {
++        if (void* host = FastStub(target)) {
++            if (census_on) CensusNote(s, tail ? 3 : 2, target);
++            return HostCallFast(s, host);
++        }
++    }
++    if (census_on) CensusNote(s, target - H.stub_base < H.stub_bytes ? (tail ? 3 : 2) : 4, target);
++    Slow(s, target, tail);
++}
++// The hit path, shared by both dispatchers: the cache probe of LookupCached, then the unit in tail position.
++[[gnu::always_inline]] inline void DispatchHit(GuestState* s, uint64_t target, bool tail) {
++    const uint64_t offset = target - H.base;
++    if (__builtin_expect(offset < H.size, 1)) {
++        if (std::atomic<uint64_t>* c = H.dcache.load(std::memory_order_relaxed); __builtin_expect(c != nullptr, 1)) {
++            const uint32_t key = uint32_t(offset) + 1;
++            const uint64_t v = c[(key * 0x9E3779B1u) >> H.dshift].load(std::memory_order_relaxed);
++            if (__builtin_expect(uint32_t(v >> 32) == key, 1)) {
++                const UnitFn fn = reinterpret_cast<UnitFn>(H.dbase + uint32_t(v));
++                if (__builtin_expect(H.slow, 0)) return DispatchCounted(s, fn, target, tail ? 1 : 0);
++                return fn(s);
++            }
++        }
++        return DispatchMiss(s, target, offset, tail);
++    }
++    return DispatchOutside(s, target, tail);
++}
++}  // namespace
++
++// ============================================================================================ bbr_* helpers ====
++// 0440: the hit path in DispatchHit (no frame); misses, host functions, statistics and the census out of line. The same units
++// run for the same targets as before 0440.
++BBR_EXPORT void bbr_dispatch(GuestState* s, uint64_t target) {
++    DispatchHit(s, target, false);
+ }
+ // A unit's callee came back with rip other than its return address (longjmp, an exception's landing pad, a context switch).
+ // The unit's state is all stored. When rip starts a unit, it runs from this host frame: the code stays on units, and when it
+@@ -1023,18 +1183,7 @@
+     --t->unwound_depth;
+ }
+ BBR_EXPORT void bbr_dispatch_tail(GuestState* s) {
+-    const uint64_t target = s->rip;
+-    const uint64_t offset = target - E.base;
+-    if (__builtin_expect(offset < E.size, 1)) {
+-        if (UnitFn fn = DispatchLookup(offset)) {
+-            if (E.stats) ++Current()->unit_dispatch;
+-            fn(s);
+-            return;
+-        }
+-    } else if (E.hle_fast) {   // 0411: a host function's stub (an import's PLT stub jumped through its GOT slot)
+-        if (void* host = FastStub(target)) return HostCallFast(s, host);
+-    }
+-    Slow(s, target, true);
++    DispatchHit(s, s->rip, true);
+ }
+ // A dirty unit's entry check (bbr_dirty[i] set): the patch variant of the function when the library has one, else the game stops.
+ BBR_EXPORT void bbr_dirty_entry(GuestState* s, uint64_t vaddr) {
+@@ -1169,6 +1318,9 @@
+         const bool want = hf && std::strcmp(hf, "1") == 0;
+         const bool can = E.stub_fns && E.stub_bytes && !E.trace && !E.gprof;
+         E.hle_fast = want && can;
++        H.stub_base = E.stub_base;   // 0440
++        H.stub_bytes = E.stub_fns ? E.stub_bytes : 0;
++        H.hle_fast = E.hle_fast;
+         std::printf("AOT: HLE fast lane %s\n", E.hle_fast ? "on (BB_HLE_FAST=1)"
+                     : want ? "off: BB_AOT_TRACE or BB_GUEST_PROF is set (or no host-function stubs)" : "off (BB_HLE_FAST=1 turns it on)");
+     }
+@@ -1176,6 +1328,19 @@
+         std::atexit([] { Report("exit"); });
+         std::thread(StatsThread).detach();
+     }
++    {   // 0440: BB_DISPATCH_CENSUS=1 (measurement): every dispatch counted by (kind, site, target); dumps every BB_DISPATCH_CENSUS_S s
++        const char* dc = std::getenv("BB_DISPATCH_CENSUS");
++        census_on = dc && std::strcmp(dc, "1") == 0;
++        const char* ds = std::getenv("BB_DISPATCH_CENSUS_S");
++        const unsigned every = ds && std::atoi(ds) > 0 ? unsigned(std::atoi(ds)) : 30;
++        H.slow = E.stats || census_on;
++        std::printf("AOT: dispatch hit path 0440 (one line, no frame); census %s\n",
++                    census_on ? "on (BB_DISPATCH_CENSUS=1): logs/dispatch_census_<unix>.tsv" : "off (BB_DISPATCH_CENSUS=1 turns it on)");
++        if (census_on) {
++            std::printf("AOT: dispatch census every %u s\n", every);
++            std::thread(CensusThread, every).detach();
++        }
++    }
+ }
+ 
+ void guest_cpu_set_panic_text(size_t (*get)(char* out, size_t size)) { E.panic_text = get; }

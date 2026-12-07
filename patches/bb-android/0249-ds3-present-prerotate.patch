@@ -1,0 +1,1464 @@
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index 898818d..7a1bb3d 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -162,6 +162,9 @@ add_host_shader(ds3_hidden_pyramid.comp ds3_hidden_pyramid_comp)
+ add_host_shader(ds3_cluster_cull.comp ds3_cluster_cull_comp)
+ # DS3 port (0231): the cull's pass 2 (the commands, one workgroup per job).
+ add_host_shader(ds3_cluster_cull.comp ds3_cluster_cull_emit_comp DS3_EMIT=1)
++# DS3 port (0249): the present pre-rotation draw (vk_ds3_prerotate.cpp, BB_PRESENT_PREROTATE).
++add_host_shader(ds3_prerotate.vert ds3_prerotate_vert)
++add_host_shader(ds3_prerotate.frag ds3_prerotate_frag)
+ add_host_shader(post_process.frag post_process_frag)
+ add_host_shader(camera_motion.comp camera_motion_comp)
+ add_host_shader(upscale_merge.comp upscale_merge_comp)
+diff --git a/gpu/shadps4/video_core/host_shaders/ds3_prerotate.frag b/gpu/shadps4/video_core/host_shaders/ds3_prerotate.frag
+new file mode 100644
+index 0000000..0533c1e
+--- /dev/null
++++ b/gpu/shadps4/video_core/host_shaders/ds3_prerotate.frag
+@@ -0,0 +1,14 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0249, BB_PRESENT_PREROTATE; vk_ds3_prerotate.h): the picture sampled at the turned-back point
++// (ds3_prerotate.vert). Linear, as the presenter's blit: at the same size every fragment lands on a texel's
++// centre and copies it.
++#version 450
++
++layout(binding = 0) uniform sampler2D picture;
++
++layout(location = 0) in vec2 uv;
++layout(location = 0) out vec4 color;
++
++void main() {
++    color = texture(picture, uv);
++}
+diff --git a/gpu/shadps4/video_core/host_shaders/ds3_prerotate.vert b/gpu/shadps4/video_core/host_shaders/ds3_prerotate.vert
+new file mode 100644
+index 0000000..e376912
+--- /dev/null
++++ b/gpu/shadps4/video_core/host_shaders/ds3_prerotate.vert
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0249, BB_PRESENT_PREROTATE; vk_ds3_prerotate.h): the pre-rotation draw's full-screen triangle over
++// the viewport (the picture's rectangle in the panel-oriented present buffer). uv is where in the picture the
++// fragment falls: the buffer holds the picture turned `quarter_turns` x 90 degrees clockwise, so a point t of the
++// viewport (0..1, y down) comes from the picture's point turned back. Affine, so per vertex is exact.
++#version 450
++
++layout(push_constant) uniform Turn {
++    uint quarter_turns; // 0..3
++} turn;
++
++layout(location = 0) out vec2 uv;
++
++void main() {
++    const vec2 pos = vec2(float((gl_VertexIndex & 1) << 2), float((gl_VertexIndex & 2) << 1));
++    gl_Position = vec4(pos - 1.0, 0.0, 1.0);
++    const vec2 t = pos * 0.5;
++    switch (turn.quarter_turns & 3u) {
++    case 1u: // 90 clockwise: the picture's (x, y) is at (H - y, x) in the buffer
++        uv = vec2(t.y, 1.0 - t.x);
++        break;
++    case 2u:
++        uv = vec2(1.0) - t;
++        break;
++    case 3u: // 270 clockwise: the picture's (x, y) is at (y, W - x)
++        uv = vec2(1.0 - t.y, t.x);
++        break;
++    default:
++        uv = t;
++        break;
++    }
++}
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_prerotate.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_prerotate.cpp
+new file mode 100644
+index 0000000..fa11569
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_prerotate.cpp
+@@ -0,0 +1,228 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0249): see vk_ds3_prerotate.h.
++#ifdef __ANDROID__
++#include <array>
++#include <cstdio>
++#include <span>
++
++#include "common/assert.h"
++#include "video_core/host_shaders/ds3_prerotate_frag.h"
++#include "video_core/host_shaders/ds3_prerotate_vert.h"
++#include "video_core/renderer_vulkan/vk_ds3_prerotate.h"
++#include "video_core/renderer_vulkan/vk_instance.h"
++#include "video_core/renderer_vulkan/vk_platform.h"
++#include "video_core/renderer_vulkan/vk_scheduler.h"
++#include "video_core/renderer_vulkan/vk_shader_util.h"
++
++namespace Vulkan {
++
++Ds3Prerotate::Ds3Prerotate(const Instance& instance_, Scheduler& scheduler_, vk::Format format_)
++    : instance{instance_}, scheduler{scheduler_}, format{format_} {
++    const vk::Device device = instance.GetDevice();
++    const vk::DescriptorSetLayoutBinding binding{
++        .binding = 0,
++        .descriptorType = vk::DescriptorType::eCombinedImageSampler,
++        .descriptorCount = 1,
++        .stageFlags = vk::ShaderStageFlagBits::eFragment,
++    };
++    set_layout = Check<"create the pre-rotation descriptor set layout">(device.createDescriptorSetLayoutUnique({
++        .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
++        .bindingCount = 1,
++        .pBindings = &binding,
++    }));
++    const vk::PushConstantRange push_range{
++        .stageFlags = vk::ShaderStageFlagBits::eVertex,
++        .offset = 0,
++        .size = sizeof(u32),
++    };
++    pipeline_layout = Check<"create the pre-rotation pipeline layout">(device.createPipelineLayoutUnique({
++        .setLayoutCount = 1,
++        .pSetLayouts = &*set_layout,
++        .pushConstantRangeCount = 1,
++        .pPushConstantRanges = &push_range,
++    }));
++
++    const vk::ShaderModule vs = CompileSPV(DS3_PREROTATE_VERT, device);
++    const vk::ShaderModule fs = CompileSPV(DS3_PREROTATE_FRAG, device);
++    ASSERT(vs && fs);
++    SetObjectName(device, vs, "ds3_prerotate.vert");
++    SetObjectName(device, fs, "ds3_prerotate.frag");
++    const std::array stages{
++        vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eVertex, .module = vs, .pName = "main"},
++        vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eFragment, .module = fs, .pName = "main"},
++    };
++    const vk::PipelineRenderingCreateInfo rendering{
++        .colorAttachmentCount = 1,
++        .pColorAttachmentFormats = &format,
++    };
++    const vk::PipelineVertexInputStateCreateInfo vertex_input{};
++    const vk::PipelineInputAssemblyStateCreateInfo input_assembly{
++        .topology = vk::PrimitiveTopology::eTriangleList,
++    };
++    const vk::PipelineViewportStateCreateInfo viewport_state{
++        .viewportCount = 1,
++        .scissorCount = 1,
++    };
++    const vk::PipelineRasterizationStateCreateInfo raster{
++        .polygonMode = vk::PolygonMode::eFill,
++        .cullMode = vk::CullModeFlagBits::eNone,
++        .frontFace = vk::FrontFace::eClockwise,
++        .lineWidth = 1.0f,
++    };
++    const vk::PipelineMultisampleStateCreateInfo multisample{
++        .rasterizationSamples = vk::SampleCountFlagBits::e1,
++    };
++    const vk::PipelineColorBlendAttachmentState blend_attachment{
++        .blendEnable = false,
++        .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
++                          vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
++    };
++    const vk::PipelineColorBlendStateCreateInfo blend{
++        .attachmentCount = 1,
++        .pAttachments = &blend_attachment,
++    };
++    const std::array dynamic_states{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
++    const vk::PipelineDynamicStateCreateInfo dynamic{
++        .dynamicStateCount = static_cast<u32>(dynamic_states.size()),
++        .pDynamicStates = dynamic_states.data(),
++    };
++    auto pipeline_result = device.createGraphicsPipelineUnique({}, vk::GraphicsPipelineCreateInfo{
++                                                                       .pNext = &rendering,
++                                                                       .stageCount = static_cast<u32>(stages.size()),
++                                                                       .pStages = stages.data(),
++                                                                       .pVertexInputState = &vertex_input,
++                                                                       .pInputAssemblyState = &input_assembly,
++                                                                       .pViewportState = &viewport_state,
++                                                                       .pRasterizationState = &raster,
++                                                                       .pMultisampleState = &multisample,
++                                                                       .pColorBlendState = &blend,
++                                                                       .pDynamicState = &dynamic,
++                                                                       .layout = *pipeline_layout,
++                                                                   });
++    ReportPipelineFailure("ds3_prerotate", pipeline_result.result,
++                          std::span<const vk::PipelineShaderStageCreateInfo>{stages});
++    pipeline = Check<"create the pre-rotation pipeline">(std::move(pipeline_result));
++    device.destroyShaderModule(vs);
++    device.destroyShaderModule(fs);
++
++    sampler = Check<"create the pre-rotation sampler">(device.createSamplerUnique({
++        .magFilter = vk::Filter::eLinear,
++        .minFilter = vk::Filter::eLinear,
++        .mipmapMode = vk::SamplerMipmapMode::eNearest,
++        .addressModeU = vk::SamplerAddressMode::eClampToEdge,
++        .addressModeV = vk::SamplerAddressMode::eClampToEdge,
++        .addressModeW = vk::SamplerAddressMode::eClampToEdge,
++        .maxLod = 0.0f,
++    }));
++}
++
++Ds3Prerotate::~Ds3Prerotate() = default;
++
++vk::Image Ds3Prerotate::Intermediate(vk::Extent2D extent) {
++    if (intermediate && extent == intermediate_extent) {
++        return intermediate;
++    }
++    if (intermediate) {
++        // Only the presenter's earlier submissions used it (the frame being recorded has not yet).
++        scheduler.WaitSubmittedWork();
++    }
++    const vk::Device device = instance.GetDevice();
++    intermediate_view.reset();
++    intermediate = VideoCore::UniqueImage(device, instance.GetAllocator());
++    intermediate.Create(vk::ImageCreateInfo{
++        .imageType = vk::ImageType::e2D,
++        .format = format,
++        .extent = {extent.width, extent.height, 1},
++        .mipLevels = 1,
++        .arrayLayers = 1,
++        .samples = vk::SampleCountFlagBits::e1,
++        .tiling = vk::ImageTiling::eOptimal,
++        .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferDst |
++                 vk::ImageUsageFlagBits::eSampled,
++        .initialLayout = vk::ImageLayout::eUndefined,
++    });
++    SetObjectName(device, static_cast<vk::Image>(intermediate), "DS3 pre-rotation intermediate {}x{}", extent.width,
++                  extent.height);
++    intermediate_view = Check<"create the pre-rotation intermediate's view">(device.createImageViewUnique({
++        .image = intermediate,
++        .viewType = vk::ImageViewType::e2D,
++        .format = format,
++        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
++    }));
++    intermediate_extent = extent;
++    std::printf("Present: pre-rotation: a %ux%u intermediate for frames with the overlay or generated frames "
++                "(they are drawn there as before, then turned into the buffer)\n",
++                extent.width, extent.height);
++    std::fflush(stdout);
++    return intermediate;
++}
++
++void Ds3Prerotate::Draw(vk::CommandBuffer cmdbuf, vk::ImageView source, vk::ImageLayout source_layout,
++                        vk::ImageView target, vk::Extent2D target_extent, vk::Rect2D rect, u32 rotation) {
++    // The whole buffer is written: the picture where it goes, black around it (the letterbox, as the blit's
++    // clear). The clear is free in a tiler's render pass; with nothing around the picture, none at all.
++    const bool covers = rect.offset.x == 0 && rect.offset.y == 0 && rect.extent == target_extent;
++    const vk::RenderingAttachmentInfo attachment{
++        .imageView = target,
++        .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
++        .loadOp = covers ? vk::AttachmentLoadOp::eDontCare : vk::AttachmentLoadOp::eClear,
++        .storeOp = vk::AttachmentStoreOp::eStore,
++        .clearValue = vk::ClearValue{vk::ClearColorValue{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}}},
++    };
++    cmdbuf.beginRendering(vk::RenderingInfo{
++        .renderArea = {{0, 0}, target_extent},
++        .layerCount = 1,
++        .colorAttachmentCount = 1,
++        .pColorAttachments = &attachment,
++    });
++    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
++    const vk::Viewport viewport{
++        .x = static_cast<float>(rect.offset.x),
++        .y = static_cast<float>(rect.offset.y),
++        .width = static_cast<float>(rect.extent.width),
++        .height = static_cast<float>(rect.extent.height),
++        .minDepth = 0.0f,
++        .maxDepth = 1.0f,
++    };
++    cmdbuf.setViewport(0, viewport);
++    cmdbuf.setScissor(0, rect);
++    const vk::DescriptorImageInfo image_info{
++        .sampler = *sampler,
++        .imageView = source,
++        .imageLayout = source_layout,
++    };
++    const vk::WriteDescriptorSet write{
++        .dstBinding = 0,
++        .descriptorCount = 1,
++        .descriptorType = vk::DescriptorType::eCombinedImageSampler,
++        .pImageInfo = &image_info,
++    };
++    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *pipeline_layout, 0, write);
++    const u32 quarter_turns = (rotation / 90) & 3;
++    cmdbuf.pushConstants(*pipeline_layout, vk::ShaderStageFlagBits::eVertex, 0, sizeof(quarter_turns),
++                         &quarter_turns);
++    cmdbuf.draw(3, 1, 0, 0);
++    cmdbuf.endRendering();
++}
++
++vk::Rect2D Ds3Prerotate::RotateRect(vk::Rect2D rect, vk::Extent2D extent, u32 rotation) {
++    const s32 x = rect.offset.x;
++    const s32 y = rect.offset.y;
++    const s32 w = static_cast<s32>(rect.extent.width);
++    const s32 h = static_cast<s32>(rect.extent.height);
++    const s32 W = static_cast<s32>(extent.width);
++    const s32 H = static_cast<s32>(extent.height);
++    switch (rotation) {
++    case 90: // (x, y) -> (H - y, x)
++        return {{H - y - h, x}, {rect.extent.height, rect.extent.width}};
++    case 180: // (x, y) -> (W - x, H - y)
++        return {{W - x - w, H - y - h}, rect.extent};
++    case 270: // (x, y) -> (y, W - x)
++        return {{y, W - x - w}, {rect.extent.height, rect.extent.width}};
++    default:
++        return rect;
++    }
++}
++
++} // namespace Vulkan
++#endif // __ANDROID__
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_prerotate.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_prerotate.h
+new file mode 100644
+index 0000000..d34a50d
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_prerotate.h
+@@ -0,0 +1,79 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0249): pre-rotation of the presented frames (BB_PRESENT_PREROTATE=1, off by default; Bionic only).
++// On the Galaxy S10 (Snapdragon 855, Android 12, a portrait 1080x2280 panel, the game in landscape) SurfaceFlinger
++// composited the present layer with the GPU on every frame: q93 bbpresent#0 CLIENT, transform ROT_90, source
++// 1920x1080 into [0 180 1080 2100], 780 of 780 frames client-composited, RenderEngine 38 ms from start to fence,
++// ~1.3 ms of GPU a game frame, with linear and UBWC buffers alike (0245): the display hardware refuses the
++// rotated layer. The activity's own layer, pre-rotated by Android, went to the hardware (DEVICE, transform 0).
++// Android's Vulkan pre-rotation practice does the same for ours: the buffers are in the panel's orientation
++// (1080x1920), the picture is drawn into them turned by the display's rotation, and the app (bbpresent.c) sets the
++// inverse buffer transform, so the layer's final transform is the identity (bb_present_proto.h, "Pre-rotation").
++//
++// What writes the present buffer is one place (Presenter::SubmitToSwapchain): the letterboxed blit of the frame,
++// then the overlay (Dear ImGui: menu, FPS counter, text prompt) at the picture's size. The upscalers (FSR 1, GSR 2,
++// the view stretch) write the game's frame before it; Lossless Scaling frame generation hands frames of its own
++// (transfer-only AHardwareBuffer images, not sampleable). The turn is one draw into the buffer, the frame sampled
++// with the turn folded into its coordinates:
++//   - straight from the game's frame when nothing is drawn over it (no overlay, not a generated frame): it replaces
++//     the clear and the blit (the letterbox bars are the render pass's clear, free on a tiler), so it costs what
++//     the blit did, one read and one write of the picture;
++//   - else as today into a landscape intermediate of the picture's size (clear, blit, overlay unchanged, so ImGui,
++//     its input and the frame generation's frames need nothing new), then the draw from it: one more read and
++//     write of the picture (1920x1080 RGBA8: 8.3 MB each way).
++// The intermediate is made the first time it is needed, for the picture's size; nothing of this exists while the
++// switch is off.
++
++#pragma once
++
++#ifdef __ANDROID__
++#include "common/types.h"
++#include "video_core/renderer_vulkan/vk_common.h"
++#include "video_core/texture_cache/image.h"
++
++namespace Vulkan {
++
++class Instance;
++class Scheduler;
++
++class Ds3Prerotate {
++public:
++    /// `format`: the present buffers' (and the intermediate's) format. `scheduler`: the one the draws are
++    /// recorded for (the presenter's); the intermediate is made again only after its earlier submissions.
++    Ds3Prerotate(const Instance& instance, Scheduler& scheduler, vk::Format format);
++    ~Ds3Prerotate();
++    Ds3Prerotate(const Ds3Prerotate&) = delete;
++    Ds3Prerotate& operator=(const Ds3Prerotate&) = delete;
++
++    /// The landscape intermediate for a picture of `extent` (colour attachment, transfer destination, sampled),
++    /// made (again) when the size differs. Its contents are undefined between uses.
++    vk::Image Intermediate(vk::Extent2D extent);
++    vk::ImageView IntermediateView() const {
++        return *intermediate_view;
++    }
++
++    /// Records the turned draw: `source` (sampled in `source_layout`, after the caller's barrier for fragment
++    /// shader reads) fills `rect` (in the buffer's own coordinates: RotateRect) of `target`, a view of the present
++    /// buffer of `target_extent` in ColorAttachmentOptimal (the caller's barriers before and after). Outside
++    /// `rect` the buffer is cleared to black. `rotation`: degrees clockwise, 0..270.
++    void Draw(vk::CommandBuffer cmdbuf, vk::ImageView source, vk::ImageLayout source_layout, vk::ImageView target,
++              vk::Extent2D target_extent, vk::Rect2D rect, u32 rotation);
++
++    /// Where `rect` of a picture of `extent` lands in the buffer that holds the picture turned `rotation`
++    /// degrees clockwise (90: the picture's (x, y) at (height - y, x)).
++    static vk::Rect2D RotateRect(vk::Rect2D rect, vk::Extent2D extent, u32 rotation);
++
++private:
++    const Instance& instance;
++    Scheduler& scheduler;
++    vk::Format format;
++    vk::UniqueDescriptorSetLayout set_layout;
++    vk::UniquePipelineLayout pipeline_layout;
++    vk::UniquePipeline pipeline;
++    vk::UniqueSampler sampler;
++    VideoCore::UniqueImage intermediate;
++    vk::UniqueImageView intermediate_view;
++    vk::Extent2D intermediate_extent{};
++};
++
++} // namespace Vulkan
++#endif // __ANDROID__
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+index d6e52f2..59640b3 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+@@ -792,6 +792,13 @@ bool Presenter::SubmitToSwapchain(const PresentSource& source) {
+         });
+     }
+ 
++#ifdef __ANDROID__
++    // DS3 port (0249): a pre-rotated buffer (BB_PRESENT_PREROTATE=1 and the app took it) gets the picture
++    // turned; rotation 0, the default, is the blit below, unchanged.
++    if (const u32 rotation = swapchain.Rotation(); rotation != 0) {
++        RecordPrerotated(cmdbuf, source, rotation);
++    } else
++#endif
+     {
+         const vk::Extent2D extent = swapchain.GetExtent();
+         SetExpectedGameSize(s32(extent.width), s32(extent.height));
+@@ -956,6 +963,189 @@ bool Presenter::SendToApp() {
+ }
+ 
+ #ifdef __ANDROID__
++void Presenter::RecordPrerotated(vk::CommandBuffer cmdbuf, const PresentSource& source, u32 rotation) {
++    // DS3 port (0249): see vk_ds3_prerotate.h. The picture keeps the swapchain's extent (landscape: the frames,
++    // the upscalers and the overlay are made for it, and the overlay's input with it); only the buffer holds it
++    // turned, BufferExtent() (1080x1920 for the S10's 1920x1080 picture). The buffer leaves here as the blit
++    // path leaves it: PresentLayout(), released to the app's queue family.
++    const vk::Extent2D extent = swapchain.GetExtent();
++    SetExpectedGameSize(s32(extent.width), s32(extent.height));
++    if (!prerotate) {
++        prerotate = std::make_unique<Ds3Prerotate>(instance, present_scheduler, swapchain.GetSurfaceFormat().format);
++    }
++    const vk::Image buffer_image = swapchain.Image();
++    const auto acquire_queues = swapchain.AcquireQueues();
++    const auto release_queues = swapchain.ReleaseQueues();
++    const vk::ImageSubresourceRange color_range{
++        .aspectMask = vk::ImageAspectFlagBits::eColor,
++        .baseMipLevel = 0,
++        .levelCount = 1,
++        .baseArrayLayer = 0,
++        .layerCount = VK_REMAINING_ARRAY_LAYERS,
++    };
++    BbGameMenu::Poll(); // the port's pages in the game's System menu (as the blit path, before the overlay)
++    const bool overlay = BbOverlay::Visible();
++    // Straight from the game's frame (General, sampled; it replaces the clear and the blit) when nothing is drawn
++    // over the picture. A generated frame (Lossless Scaling: a transfer-only image) or the overlay goes the usual
++    // way into the landscape intermediate first.
++    const bool direct = source.frame != nullptr && !source.external && !overlay;
++    vk::ImageView picture;
++    vk::ImageLayout picture_layout;
++    vk::Rect2D rect;
++    if (direct) {
++        const vk::ImageMemoryBarrier to_sample{
++            .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eTransferWrite,
++            .dstAccessMask = vk::AccessFlagBits::eShaderRead,
++            .oldLayout = vk::ImageLayout::eGeneral,
++            .newLayout = vk::ImageLayout::eGeneral,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .image = source.image,
++            .subresourceRange = color_range,
++        };
++        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eFragmentShader,
++                               vk::DependencyFlagBits::eByRegion, {}, {}, to_sample);
++        picture = source.frame->image_view;
++        picture_layout = vk::ImageLayout::eGeneral;
++        rect = FitImage(s32(source.width), s32(source.height), s32(extent.width), s32(extent.height));
++    } else {
++        // The blit path's clear, letterboxed blit and overlay, into the intermediate instead of the buffer.
++        const vk::Image target = prerotate->Intermediate(extent);
++        const u32 graphics_family = instance.GetGraphicsQueueFamilyIndex();
++        const u32 source_acquire_from = source.external ? VK_QUEUE_FAMILY_EXTERNAL : VK_QUEUE_FAMILY_IGNORED;
++        const u32 source_acquire_to = source.external ? graphics_family : VK_QUEUE_FAMILY_IGNORED;
++        const std::array pre_barriers{
++            vk::ImageMemoryBarrier{
++                // Its earlier reads (the turned draws of earlier frames): the stage dependency below.
++                .srcAccessMask = vk::AccessFlagBits::eNone,
++                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
++                .oldLayout = vk::ImageLayout::eUndefined,
++                .newLayout = vk::ImageLayout::eTransferDstOptimal,
++                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                .image = target,
++                .subresourceRange = color_range,
++            },
++            vk::ImageMemoryBarrier{
++                .srcAccessMask = source.external ? vk::AccessFlagBits::eNone
++                                                 : vk::AccessFlagBits::eColorAttachmentWrite,
++                .dstAccessMask = vk::AccessFlagBits::eTransferRead,
++                .oldLayout = vk::ImageLayout::eGeneral,
++                .newLayout = vk::ImageLayout::eTransferSrcOptimal,
++                .srcQueueFamilyIndex = source_acquire_from,
++                .dstQueueFamilyIndex = source_acquire_to,
++                .image = source.image,
++                .subresourceRange = color_range,
++            },
++        };
++        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer,
++                               vk::DependencyFlagBits::eByRegion, {}, {}, pre_barriers);
++        const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
++        cmdbuf.clearColorImage(target, vk::ImageLayout::eTransferDstOptimal, black, color_range);
++        const vk::MemoryBarrier clear_done{
++            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
++            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
++        };
++        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
++                               vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
++        cmdbuf.blitImage(source.image, vk::ImageLayout::eTransferSrcOptimal, target,
++                         vk::ImageLayout::eTransferDstOptimal,
++                         MakeImageBlitFit(s32(source.width), s32(source.height), s32(extent.width),
++                                          s32(extent.height)),
++                         vk::Filter::eLinear);
++        const std::array post_barriers{
++            vk::ImageMemoryBarrier{
++                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
++                .dstAccessMask = overlay ? vk::AccessFlagBits::eColorAttachmentRead |
++                                               vk::AccessFlagBits::eColorAttachmentWrite
++                                         : vk::AccessFlagBits::eShaderRead,
++                .oldLayout = vk::ImageLayout::eTransferDstOptimal,
++                .newLayout = overlay ? vk::ImageLayout::eColorAttachmentOptimal
++                                     : vk::ImageLayout::eShaderReadOnlyOptimal,
++                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                .image = target,
++                .subresourceRange = color_range,
++            },
++            vk::ImageMemoryBarrier{
++                .srcAccessMask = vk::AccessFlagBits::eTransferRead,
++                .dstAccessMask = source.external ? vk::AccessFlagBits::eNone
++                                                 : vk::AccessFlagBits::eColorAttachmentWrite,
++                .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
++                .newLayout = vk::ImageLayout::eGeneral,
++                .srcQueueFamilyIndex = source.external ? graphics_family : VK_QUEUE_FAMILY_IGNORED,
++                .dstQueueFamilyIndex = source.external ? VK_QUEUE_FAMILY_EXTERNAL : VK_QUEUE_FAMILY_IGNORED,
++                .image = source.image,
++                .subresourceRange = color_range,
++            },
++        };
++        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eAllCommands,
++                               vk::DependencyFlagBits::eByRegion, {}, {}, post_barriers);
++        if (overlay) {
++            BbOverlay::Render(cmdbuf, prerotate->IntermediateView(), extent);
++            const vk::ImageMemoryBarrier to_sample{
++                .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
++                .dstAccessMask = vk::AccessFlagBits::eShaderRead,
++                .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
++                .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
++                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                .image = target,
++                .subresourceRange = color_range,
++            };
++            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
++                                   vk::PipelineStageFlagBits::eFragmentShader, vk::DependencyFlagBits::eByRegion,
++                                   {}, {}, to_sample);
++        }
++        picture = prerotate->IntermediateView();
++        picture_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
++        rect = vk::Rect2D{{0, 0}, extent};
++    }
++    // The buffer, taken back from the app: the turned draw writes all of it.
++    const vk::ImageMemoryBarrier to_draw{
++        .srcAccessMask = vk::AccessFlagBits::eNone,
++        .dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
++        .oldLayout = vk::ImageLayout::eUndefined,
++        .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
++        .srcQueueFamilyIndex = acquire_queues.first,
++        .dstQueueFamilyIndex = acquire_queues.second,
++        .image = buffer_image,
++        .subresourceRange = color_range,
++    };
++    cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eColorAttachmentOutput,
++                           vk::DependencyFlagBits::eByRegion, {}, {}, to_draw);
++    prerotate->Draw(cmdbuf, picture, picture_layout, swapchain.ImageView(), swapchain.BufferExtent(),
++                    Ds3Prerotate::RotateRect(rect, extent, rotation), rotation);
++    const vk::ImageMemoryBarrier to_present{
++        .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
++        .dstAccessMask = vk::AccessFlagBits::eNone,
++        .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
++        .newLayout = swapchain.PresentLayout(),
++        .srcQueueFamilyIndex = release_queues.first,
++        .dstQueueFamilyIndex = release_queues.second,
++        .image = buffer_image,
++        .subresourceRange = color_range,
++    };
++    cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
++                           vk::PipelineStageFlagBits::eBottomOfPipe, vk::DependencyFlagBits::eByRegion, {}, {},
++                           to_present);
++    if (direct) {
++        // The game's frame back to its next writer (the blit path's TransferRead -> ColorAttachmentWrite).
++        const vk::ImageMemoryBarrier sampled{
++            .srcAccessMask = vk::AccessFlagBits::eShaderRead,
++            .dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
++            .oldLayout = vk::ImageLayout::eGeneral,
++            .newLayout = vk::ImageLayout::eGeneral,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .image = source.image,
++            .subresourceRange = color_range,
++        };
++        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eFragmentShader, vk::PipelineStageFlagBits::eAllCommands,
++                               vk::DependencyFlagBits::eByRegion, {}, {}, sampled);
++    }
++}
++
+ void Presenter::PollLsfgState() {
+     // bbport: frame generation pauses while a movie plays (an AvPlayer started and active). With it the GPU
+     // command thread is held at each flip until the paced hand-over has freed a frame (frames_cap): the GPU
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h
+index 83aeaeb..134e8c0 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h
+@@ -15,6 +15,7 @@
+ #include "video_core/renderer_vulkan/host_passes/pp_pass.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #ifdef __ANDROID__
++#include "video_core/renderer_vulkan/vk_ds3_prerotate.h"
+ #include "video_core/renderer_vulkan/vk_lsfg.h"
+ #endif
+ #include "video_core/renderer_vulkan/vk_runtime.h"
+@@ -152,6 +153,10 @@ private:
+     void ApplyLsfgOutputMode();
+     /// The game-frame bound (frames_cap) for what runs now.
+     void ApplyFramesCap();
++    /// DS3 port (0249): SubmitToSwapchain's recording for a pre-rotated buffer (BB_PRESENT_PREROTATE=1,
++    /// vk_ds3_prerotate.h): the frame (and the overlay) turned `rotation` degrees clockwise into it, in the
++    /// buffer's layout and ownership for the app afterwards, as the usual blit leaves it.
++    void RecordPrerotated(vk::CommandBuffer cmdbuf, const PresentSource& source, u32 rotation);
+ #endif
+     /// `capped`: a game frame (PrepareFrame, the GPU command thread): with frame generation on it also
+     /// waits while frames_cap frames are out (taken, not yet presented).
+@@ -204,6 +209,11 @@ private:
+     /// bbport: with Lossless Scaling frame generation, the most game frames out at once (taken by
+     /// PrepareFrame, not yet presented); 0: no bound but the pool (BB_LSFG_FRAMES, Lsfg::FramesCap).
+     std::atomic<u32> frames_cap{0};
++#ifdef __ANDROID__
++    /// DS3 port (0249): the pre-rotation draw, made with the first pre-rotated frame (none while
++    /// BB_PRESENT_PREROTATE is off). Last: destroyed first, after the destructor's Finish().
++    std::unique_ptr<Ds3Prerotate> prerotate;
++#endif
+ };
+ 
+ } // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain_ahb.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain_ahb.cpp
+index be946d7..655e632 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain_ahb.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain_ahb.cpp
+@@ -128,9 +128,15 @@ void Swapchain::Create(u32 width_, u32 height_) {
+     zero_extent = false;
+     Destroy();
+     extent = vk::Extent2D{width, height};
++    // DS3 port (0249): pre-rotated (the app accepted BB_PRESENT_FLAG_PREROTATE), the buffers are in the
++    // panel's orientation: turned a quarter, height x width (the S10's 1920x1080 picture in 1080x1920
++    // buffers). Otherwise rotation is 0 and the buffers are the picture's size, as before.
++    rotation = client.ContentRotation();
++    buffer_extent = rotation == 90 || rotation == 270 ? vk::Extent2D{height, width} : extent;
+     ++generation;
+     if (client.Connected()) {
+-        if (!client.BeginGeneration(generation, width, height, AhbFormat, image_count)) {
++        if (!client.BeginGeneration(generation, buffer_extent.width, buffer_extent.height, AhbFormat,
++                                    image_count)) {
+             PeerGone();
+         }
+     }
+@@ -156,13 +162,22 @@ void Swapchain::Create(u32 width_, u32 height_) {
+         SetObjectName(device, present_ready[i], "AHB swapchain present_ready {}", i);
+         free_queue.push_back(i);
+         if (client.Connected() &&
+-            !client.SendBuffer(generation, i, width, height, AhbFormat, buffers[i].ahb)) {
++            !client.SendBuffer(generation, i, buffer_extent.width, buffer_extent.height, AhbFormat,
++                               buffers[i].ahb)) {
+             PeerGone();
+         }
+     }
+     image_index = 0;
+     LOG_INFO(Render_Vulkan, "AHB swapchain: {} buffers {}x{} (generation {}, {})", image_count, width,
+              height, generation, client.Connected() ? "app connected" : "no app");
++    if (client.Prerotating()) {
++        // DS3 port (0249): the buffers' own size and turn, for each set (a new one after a change between
++        // a landscape and a portrait display rotation).
++        std::printf("Present: pre-rotation: buffers %ux%u for the %ux%u picture, turned %u degrees "
++                    "clockwise (generation %u)\n",
++                    buffer_extent.width, buffer_extent.height, width, height, rotation, generation);
++        std::fflush(stdout);
++    }
+ }
+ 
+ void Swapchain::CreateBuffer(u32 index) {
+@@ -170,8 +185,8 @@ void Swapchain::CreateBuffer(u32 index) {
+     Buffer& buffer = buffers[index];
+ 
+     const AHardwareBuffer_Desc desc{
+-        .width = width,
+-        .height = height,
++        .width = buffer_extent.width, // DS3 port (0249): GetExtent() unless pre-rotated
++        .height = buffer_extent.height,
+         .layers = 1,
+         .format = AhbFormat,
+         .usage = AhbUsage(),
+@@ -184,8 +199,8 @@ void Swapchain::CreateBuffer(u32 index) {
+         base.usage = AhbBaseUsage;
+         allocated = AHardwareBuffer_allocate(&base, &buffer.ahb);
+     }
+-    ASSERT_MSG(allocated == 0 && buffer.ahb, "AHardwareBuffer_allocate {}x{} failed: {}", width,
+-               height, allocated);
++    ASSERT_MSG(allocated == 0 && buffer.ahb, "AHardwareBuffer_allocate {}x{} failed: {}",
++               buffer_extent.width, buffer_extent.height, allocated);
+ 
+     auto [props_result, props_chain] = device.getAndroidHardwareBufferPropertiesANDROID<
+         vk::AndroidHardwareBufferPropertiesANDROID, vk::AndroidHardwareBufferFormatPropertiesANDROID>(
+@@ -218,7 +233,7 @@ void Swapchain::CreateBuffer(u32 index) {
+         .pNext = &external_info,
+         .imageType = vk::ImageType::e2D,
+         .format = format_props.format,
+-        .extent = {width, height, 1},
++        .extent = {buffer_extent.width, buffer_extent.height, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = vk::SampleCountFlagBits::e1,
+@@ -383,8 +398,21 @@ bool Swapchain::AcquireNextImage() {
+             LOG_WARNING(Render_Vulkan, "AHB swapchain: no buffer released by the app for 5 s");
+         }
+     }
++    // DS3 port (0249): a new display rotation (the app's ROTATION, read with the releases above) turns
++    // the frames from this one on. Landscape to reverse landscape (90 <-> 270, the S10 and the Thor
++    // turned over) keeps the buffers: each frame says its own turn and the app shows it with the
++    // matching transform, so no frame is black or garbled. Between a landscape and a portrait rotation
++    // the buffers' size changes: false, and the caller makes them again (Recreate, as for a resize).
++    if (const u32 wanted = client.ContentRotation(); wanted != rotation) {
++        if ((wanted / 90 + rotation / 90) % 2 != 0) {
++            needs_recreation = true;
++            return false;
++        }
++        rotation = wanted;
++    }
+     image_index = free_queue.front();
+     free_queue.pop_front();
++    buffers[image_index].rotation = rotation; // DS3 port (0249): 0 unless pre-rotating
+     ImportAcquire(image_index);
+     return !needs_recreation;
+ }
+@@ -447,7 +475,10 @@ bool Swapchain::Present() {
+     const int fence_fd = ExportPresentReady();
+     ++frame_counter;
+     if (client.Connected()) {
+-        if (!client.SendFrame(generation, image_index, frame_counter, width, height, fence_fd)) {
++        // DS3 port (0249): the buffer's own size and the turn its content was rendered with (the
++        // picture's size and 0, as before, unless pre-rotating).
++        if (!client.SendFrame(generation, image_index, frame_counter, buffer_extent.width,
++                              buffer_extent.height, fence_fd, buffers[image_index].rotation)) {
+             PeerGone();
+         }
+         // The buffer is the app's until its release.
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain_ahb.h b/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain_ahb.h
+index 76e0ed7..cbda6a2 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain_ahb.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain_ahb.h
+@@ -80,6 +80,15 @@ public:
+     u32 GetFrameIndex() const { return image_index; }
+     vk::Extent2D GetExtent() const { return extent; }
+ 
++    /// DS3 port (0249): pre-rotation (BB_PRESENT_PREROTATE=1, bb_present_client.h): how far clockwise
++    /// (0, 90, 180, 270) the current buffer's content is to be turned. GetExtent() stays the picture's
++    /// own (landscape) size, which the frames and the overlay are made for; with 90 or 270 the buffers
++    /// are BufferExtent() = height x width, the panel's orientation, and the presenter draws the
++    /// picture turned into them (vk_ds3_prerotate.h). 0 (the default, and whenever the app does not
++    /// pre-rotate): the buffers are GetExtent() and nothing is turned, as before.
++    u32 Rotation() const { return buffers.empty() ? 0 : buffers[image_index].rotation; }
++    vk::Extent2D BufferExtent() const { return buffer_extent; }
++
+     /// The semaphore the frame's submission waits on; null when the buffer needs no wait.
+     [[nodiscard]] vk::Semaphore GetImageAcquiredSemaphore() const {
+         return !buffers.empty() && buffers[image_index].acquire_imported ? image_acquired[image_index]
+@@ -111,6 +120,7 @@ private:
+         vk::ImageView view{};
+         int release_fd{-1}; ///< the app's release fence of the last frame, until it is waited on
+         bool acquire_imported{false}; ///< release_fd was imported into image_acquired[index]
++        u32 rotation{0}; ///< DS3 port (0249): the turn its frame is rendered with (set when acquired)
+     };
+ 
+     void Destroy();
+@@ -139,6 +149,10 @@ private:
+     bool zero_extent = false;
+     bool needs_recreation = true;
+     bool sync_import_ok = true; ///< importing sync files as semaphores works (else poll them)
++    /// DS3 port (0249): the turn of the frames rendered from now on and the buffers' own size (the
++    /// picture's, turned with it; GetExtent() when not pre-rotating).
++    u32 rotation = 0;
++    vk::Extent2D buffer_extent{};
+ };
+ 
+ } // namespace Vulkan
+diff --git a/gpu/shim/bb_present_client.cpp b/gpu/shim/bb_present_client.cpp
+index 691563c..56f5f3e 100644
+--- a/gpu/shim/bb_present_client.cpp
++++ b/gpu/shim/bb_present_client.cpp
+@@ -23,6 +23,11 @@ const char* SocketPath() {
+     const char* path = std::getenv("BB_PRESENT_SOCKET");
+     return path && *path ? path : nullptr;
+ }
++
++/// DS3 port (0249): a display rotation of the wire, 0 for anything that is not a quarter turn.
++u32 QuarterTurn(u32 degrees) {
++    return degrees == 90 || degrees == 180 || degrees == 270 ? degrees : 0;
++}
+ } // namespace
+ 
+ Client::~Client() {
+@@ -38,6 +43,37 @@ bool Client::VsyncRequested() {
+     return value && std::strtol(value, nullptr, 10) != 0;
+ }
+ 
++int Client::PrerotateRequested() {
++    // DS3 port (0249): see the header. Only "1" and "-1": anything else (unset included) is today's path.
++    const char* value = std::getenv("BB_PRESENT_PREROTATE");
++    if (!value) {
++        return 0;
++    }
++    return std::strcmp(value, "1") == 0 ? 1 : std::strcmp(value, "-1") == 0 ? -1 : 0;
++}
++
++u32 Client::ContentRotation() const {
++    if (!prerotate || fd < 0) {
++        return 0;
++    }
++    return prerotate_reverse ? (360 - display_rotation) % 360 : display_rotation;
++}
++
++void Client::TakeRotation(u32 degrees) {
++    // DS3 port (0249): one line per change of the display's rotation (the swapchain turns the next
++    // frame; a change between landscape and portrait makes new buffers, said there).
++    degrees = QuarterTurn(degrees);
++    if (degrees == display_rotation) {
++        return;
++    }
++    const u32 before = ContentRotation();
++    display_rotation = degrees;
++    std::printf("Present: pre-rotation: the display's rotation is now %u degrees: frames turned %u -> %u "
++                "degrees clockwise from the next one\n",
++                degrees, before, ContentRotation());
++    std::fflush(stdout);
++}
++
+ bool Client::Connect(u32 width, u32 height, u32 format, u32 count, bool fifo) {
+     const char* path = SocketPath();
+     if (!path) {
+@@ -85,6 +121,11 @@ bool Client::Connect(u32 width, u32 height, u32 format, u32 count, bool fifo) {
+     hello.format = format;
+     hello.count = count;
+     hello.flags = fifo ? BB_PRESENT_FLAG_FIFO : 0;
++    // DS3 port (0249): pre-rotation only when asked for (BB_PRESENT_PREROTATE); else HELLO is today's.
++    const int prerotate_request = PrerotateRequested();
++    if (prerotate_request != 0) {
++        hello.flags |= BB_PRESENT_FLAG_PREROTATE;
++    }
+     if (!SendRaw(&hello, -1)) {
+         Disconnect();
+         return false;
+@@ -118,6 +159,46 @@ bool Client::Connect(u32 width, u32 height, u32 format, u32 count, bool fifo) {
+                 count, width, height,
+                 (answer.flags & BB_PRESENT_FLAG_FIFO) ? "VSync on (every frame shown for a refresh)"
+                                                       : "VSync off (newest frame shown)");
++    if (prerotate_request != 0) {
++        // DS3 port (0249): accepted, the app says the display's rotation right after its answer (no frame
++        // has gone out yet, so nothing else can come first). The first buffers are made for it.
++        prerotate = (answer.flags & BB_PRESENT_FLAG_PREROTATE) != 0;
++        prerotate_reverse = prerotate_request < 0;
++        display_rotation = 0;
++        bool told = false;
++        while (prerotate && !told) {
++            pollfd turn_pfd{fd, POLLIN, 0};
++            if (poll(&turn_pfd, 1, 2000) <= 0) {
++                break;
++            }
++            bb_present_msg turn;
++            int turn_fd = -1;
++            const int turn_result = bb_present_recv(fd, &turn, &turn_fd, 0);
++            if (turn_fd >= 0) {
++                close(turn_fd);
++            }
++            if (turn_result != 0) {
++                break;
++            }
++            if (turn.type == BB_PRESENT_ROTATION) {
++                display_rotation = QuarterTurn(turn.rotation);
++                told = true;
++            }
++        }
++        if (prerotate) {
++            std::printf("Present: pre-rotation on (BB_PRESENT_PREROTATE=%d): display rotation %u%s, frames "
++                        "rendered turned %u degrees clockwise into buffers in the panel's orientation; the "
++                        "app undoes the turn with its buffer transform\n",
++                        prerotate_request, display_rotation,
++                        told ? "" : " (the app did not say within 2 s: 0 until it does)",
++                        ContentRotation());
++        } else {
++            std::printf("Present: pre-rotation asked (BB_PRESENT_PREROTATE=%d) but the app does not do it "
++                        "(it needs ASurfaceTransaction_setBufferTransform, Android 12+): frames as usual\n",
++                        prerotate_request);
++        }
++        std::fflush(stdout);
++    }
+     return true;
+ }
+ 
+@@ -191,7 +272,7 @@ bool Client::SendBuffer(u32 generation, u32 index, u32 width, u32 height, u32 fo
+ }
+ 
+ bool Client::SendFrame(u32 generation, u32 index, u64 frame, u32 width, u32 height,
+-                       int acquire_fd) {
++                       int acquire_fd, u32 rotation) {
+     if (fd < 0) {
+         return false;
+     }
+@@ -201,6 +282,7 @@ bool Client::SendFrame(u32 generation, u32 index, u64 frame, u32 width, u32 heig
+     msg.frame = frame;
+     msg.width = width;
+     msg.height = height;
++    msg.rotation = rotation; // DS3 port (0249): 0 (the field's value until now) unless pre-rotating
+     std::scoped_lock lock{send_mutex};
+     return SendRaw(&msg, acquire_fd);
+ }
+@@ -244,7 +326,12 @@ int Client::WaitRelease(Release& out, int timeout_ms) {
+             if (received_fd >= 0) {
+                 close(received_fd);
+             }
+-            continue; // not for us; the protocol has no other app -> game messages
++            // DS3 port (0249): the display's rotation (only after a HELLO answer with
++            // BB_PRESENT_FLAG_PREROTATE): kept for the next frame, then the wait goes on.
++            if (msg.type == BB_PRESENT_ROTATION && prerotate) {
++                TakeRotation(msg.rotation);
++            }
++            continue; // not for us; RELEASE is the only other app -> game message
+         }
+         out.generation = msg.generation;
+         out.index = msg.index;
+diff --git a/gpu/shim/bb_present_client.h b/gpu/shim/bb_present_client.h
+index d8ce4d7..acf2752 100644
+--- a/gpu/shim/bb_present_client.h
++++ b/gpu/shim/bb_present_client.h
+@@ -33,9 +33,21 @@ public:
+     /// SetFifo.
+     static bool VsyncRequested();
+ 
++    /// DS3 port (0249): BB_PRESENT_PREROTATE (off by default): 1 asks the app for pre-rotation
++    /// (BB_PRESENT_FLAG_PREROTATE, bb_present_proto.h): the frames are rendered turned clockwise by the
++    /// display's rotation, into buffers in the panel's orientation, and the app undoes the turn with its
++    /// buffer transform, so SurfaceFlinger can hand the layer to the display hardware. On the Galaxy S10
++    /// (portrait panel, the app in landscape) the unrotated layer was GPU-composited on every frame (q93:
++    /// CLIENT, ROT_90, 780 of 780 frames, ~1.3 ms of GPU a frame, RenderEngine 38 ms to its fence).
++    /// -1 turns the other way (a test aid: if a device's display transform runs the other way the layer
++    /// shows ROT_180 and stays CLIENT, yet the picture is upright either way, since the app undoes
++    /// exactly the turn each frame says). 0: off (any other value).
++    static int PrerotateRequested();
++
+     /// Connects to BB_PRESENT_SOCKET (retries for a while: the app may be a moment late), says HELLO
+     /// (with the presentation mode: `fifo`) and checks the app's version. Returns false (logged)
+-    /// when there is no app to talk to.
++    /// when there is no app to talk to. DS3 port (0249): asks for pre-rotation when
++    /// PrerotateRequested(); when the app accepts, reads its first ROTATION before returning.
+     bool Connect(u32 width, u32 height, u32 format, u32 count, bool fifo);
+     /// Changes the presentation mode of the connection (BB_PRESENT_MODE) when it differs from the
+     /// current one; the app follows at once. False: the message could not be sent.
+@@ -50,20 +62,36 @@ public:
+                     AHardwareBuffer* buffer);
+ 
+     /// Hands buffer `index` to the app. The acquire fence is borrowed (the caller closes it).
+-    bool SendFrame(u32 generation, u32 index, u64 frame, u32 width, u32 height, int acquire_fd);
++    /// DS3 port (0249): `rotation`: how far clockwise the buffer's content is turned (degrees; 0 unless
++    /// pre-rotating); width/height are the buffer's own size.
++    bool SendFrame(u32 generation, u32 index, u64 frame, u32 width, u32 height, int acquire_fd,
++                   u32 rotation = 0);
+ 
+     /// Reads one release: waits up to timeout_ms (0: look only, -1: forever). 1 = got one,
+     /// 0 = nothing, -1 = the app closed the connection or the socket failed (logged).
++    /// DS3 port (0249): a ROTATION read meanwhile is kept (ContentRotation) and logged.
+     int WaitRelease(Release& out, int timeout_ms);
+ 
++    /// DS3 port (0249): the app accepted pre-rotation for this connection.
++    bool Prerotating() const { return prerotate; }
++    /// DS3 port (0249): how far clockwise (0, 90, 180, 270) the frames rendered from now on are to be
++    /// turned: the display's rotation from the app's last ROTATION (its opposite with
++    /// BB_PRESENT_PREROTATE=-1); 0 unless pre-rotating. Read on the thread that calls WaitRelease.
++    u32 ContentRotation() const;
++
+     void Disconnect();
+ 
+ private:
+     bool SendRaw(const void* msg, int fd);
++    /// DS3 port (0249): takes the display rotation of a ROTATION message (logged when it changes).
++    void TakeRotation(u32 degrees);
+     int fd{-1};
+     std::mutex send_mutex; ///< a BUFFER message and its buffer go out as one pair
+     u32 hello_count{};
+     bool fifo_mode{false}; ///< the mode the app was last told (HELLO or MODE)
++    bool prerotate{false};       ///< DS3 port (0249): the app accepted BB_PRESENT_FLAG_PREROTATE
++    bool prerotate_reverse{false}; ///< DS3 port (0249): BB_PRESENT_PREROTATE=-1
++    u32 display_rotation{0};     ///< DS3 port (0249): the app's last ROTATION (degrees)
+ };
+ 
+ } // namespace BbPresent
+diff --git a/tools/android/frontend/jni/bbpresent/bbpresent.c b/tools/android/frontend/jni/bbpresent/bbpresent.c
+index c4285ed..78775a4 100644
+--- a/tools/android/frontend/jni/bbpresent/bbpresent.c
++++ b/tools/android/frontend/jni/bbpresent/bbpresent.c
+@@ -45,6 +45,18 @@
+  * applied transaction, so each context has one owner and nothing is shared or counted. Both carry the
+  * session and the transaction id; a callback of an older session or transaction does not touch
+  * S.inflight.
++ *
++ * DS3 port (0249): pre-rotation (BB_PRESENT_FLAG_PREROTATE, asked by the game with BB_PRESENT_PREROTATE=1;
++ * bb_present_proto.h). On the Galaxy S10 (portrait 1080x2280 panel, the app in landscape) SurfaceFlinger
++ * composited our layer with the GPU on every frame (q93: bbpresent#0 CLIENT, transform ROT_90, 780 of 780
++ * frames, RenderEngine 38 ms from start to fence, ~1.3 ms of GPU a game frame), the display hardware refusing
++ * the turn, while the activity's pre-rotated layer went to the hardware (DEVICE, transform 0). Accepted (only
++ * with ASurfaceTransaction_setBufferTransform, API 31, resolved with dlsym; else the answer leaves the flag out
++ * and nothing changes), the app tells the game the display's rotation (ROTATION: after the HELLO answer and on
++ * every change Java reports, nativeSetRotation), the game renders each frame turned by it into buffers in the
++ * panel's orientation, and show_frame sets the inverse buffer transform of the turn the FRAME says (each
++ * frame its own, so frames rendered before a rotation change still show upright). The window rectangle is
++ * fitted to the turned-back size, as before.
+  */
+ #include <android/hardware_buffer.h>
+ #include <android/log.h>
+@@ -86,6 +98,8 @@ static struct {
+     void (*set_transparency)(ASurfaceTransaction*, ASurfaceControl*, int8_t);
+     void (*set_on_complete)(ASurfaceTransaction*, void*, void (*)(void*, ASurfaceTransactionStats*));
+     void (*set_on_commit)(ASurfaceTransaction*, void*, void (*)(void*, ASurfaceTransactionStats*)); /* API 31, optional */
++    /* DS3 port (0249): API 31, optional: pre-rotation is accepted only with it. */
++    void (*set_buffer_transform)(ASurfaceTransaction*, ASurfaceControl*, int32_t);
+     int (*prev_release_fence)(ASurfaceTransactionStats*, ASurfaceControl*);
+     void (*get_controls)(ASurfaceTransactionStats*, ASurfaceControl***, size_t*);
+     void (*release_controls)(ASurfaceControl**);
+@@ -96,6 +110,7 @@ static void load_api(void) {
+     void* lib = dlopen("libandroid.so", RTLD_NOW);
+     if (!lib) return;
+     *(void**)&api.set_on_commit = dlsym(lib, "ASurfaceTransaction_setOnCommit"); /* optional */
++    *(void**)&api.set_buffer_transform = dlsym(lib, "ASurfaceTransaction_setBufferTransform"); /* optional, 0249 */
+ #define SYM(field, name) if (!(*(void**)&api.field = dlsym(lib, name))) return
+     SYM(create_from_window, "ASurfaceControl_createFromWindow");
+     SYM(release, "ASurfaceControl_release");
+@@ -116,6 +131,7 @@ static void load_api(void) {
+ 
+ typedef struct {
+     uint32_t generation, index, width, height;
++    uint32_t rotation; /* DS3 port (0249): the FRAME's turn (degrees clockwise), 0 unless pre-rotated */
+     uint64_t frame;
+     int fence; /* acquire fence, owned here; -1 none */
+ } Queued;
+@@ -148,10 +164,43 @@ static struct {
+     uint32_t count;
+     AHardwareBuffer* bufs[BB_PRESENT_MAX_BUFFERS];
+     atomic_ullong frames;
++    /* DS3 port (0249): the display's rotation (degrees, from Java: nativeSetRotation; 0 until it says) and
++     * whether this connection pre-rotates (its HELLO asked and the answer accepted). */
++    int rotation;
++    int prerotate;
+ } S = {.lock = PTHREAD_MUTEX_INITIALIZER, .server_fd = -1, .conn_fd = -1, .last_set = -1, .wake_fd = -1};
+ 
+ /* ---- lock held for everything below unless noted ---- */
+ 
++/* DS3 port (0249): tells a pre-rotating game the display's rotation. 0 on success, -errno on failure. */
++static int send_rotation(void) {
++    bb_present_msg m = bb_present_make(BB_PRESENT_ROTATION);
++    m.rotation = (uint32_t)S.rotation;
++    int r = S.conn_fd >= 0 ? bb_present_send(S.conn_fd, &m, -1) : -ENOTCONN;
++    if (r != 0) LOGE("rotation send failed: %d", r);
++    return r;
++}
++
++/* DS3 port (0249): the buffer transform that turns a frame rendered `rotation` degrees clockwise back
++ * upright (its inverse), and whether it swaps the frame's width and height. */
++static int32_t unturn_transform(uint32_t rotation) {
++    switch (rotation) {
++    case 90: return ANATIVEWINDOW_TRANSFORM_ROTATE_270;
++    case 180: return ANATIVEWINDOW_TRANSFORM_ROTATE_180;
++    case 270: return ANATIVEWINDOW_TRANSFORM_ROTATE_90;
++    default: return ANATIVEWINDOW_TRANSFORM_IDENTITY;
++    }
++}
++
++static const char* transform_name(int32_t transform) {
++    switch (transform) {
++    case ANATIVEWINDOW_TRANSFORM_ROTATE_90: return "ROT_90";
++    case ANATIVEWINDOW_TRANSFORM_ROTATE_180: return "ROT_180";
++    case ANATIVEWINDOW_TRANSFORM_ROTATE_270: return "ROT_270";
++    default: return "none";
++    }
++}
++
+ static void send_release(uint32_t generation, uint32_t index, uint64_t frame, int fence) {
+     bb_present_msg m = bb_present_make(BB_PRESENT_RELEASE);
+     m.generation = generation;
+@@ -266,15 +315,26 @@ static void on_commit(void* ctx_, ASurfaceTransactionStats* stats) {
+ }
+ 
+ /* Hands one frame to SurfaceFlinger: a transaction with the buffer, the fit-to-window geometry and
+- * the acquire fence (taken). Needs S.sc and the API; the frame's buffer is checked by the callers. */
++ * the acquire fence (taken). Needs S.sc and the API; the frame's buffer is checked by the callers.
++ * DS3 port (0249): `rotation`, pre-rotating: how far clockwise the buffer's content is turned; the inverse
++ * buffer transform turns it back, and the window rectangle is fitted to the turned-back size. */
+ static void show_frame(uint32_t generation, uint32_t index, uint64_t frame, uint32_t width, uint32_t height,
+-                       int acquire_fd) {
++                       uint32_t rotation, int acquire_fd) {
++    const ARect src = {0, 0, (int32_t)width, (int32_t)height}; /* the whole buffer, before its transform */
++    int32_t transform = ANATIVEWINDOW_TRANSFORM_IDENTITY;
++    if (S.prerotate) {
++        transform = unturn_transform(rotation);
++        if (transform == ANATIVEWINDOW_TRANSFORM_ROTATE_90 || transform == ANATIVEWINDOW_TRANSFORM_ROTATE_270) {
++            uint32_t turned = width; /* the picture as shown: e.g. a 1080x1920 buffer is a 1920x1080 picture */
++            width = height;
++            height = turned;
++        }
++    }
+     int w = ANativeWindow_getWidth(S.window), h = ANativeWindow_getHeight(S.window);
+     if (w <= 0 || h <= 0) { w = (int)width; h = (int)height; }
+     /* Fit the buffer into the window keeping its aspect. */
+     int dw = w, dh = (int)((int64_t)w * height / (width ? width : 1));
+     if (dh > h) { dh = h; dw = (int)((int64_t)h * width / (height ? height : 1)); }
+-    ARect src = {0, 0, (int32_t)width, (int32_t)height};
+     ARect dst = {(w - dw) / 2, (h - dh) / 2, (w - dw) / 2 + dw, (h - dh) / 2 + dh};
+     DoneCtx* ctx = malloc(sizeof *ctx);
+     if (!ctx) { send_release(generation, index, frame, acquire_fd); return; }
+@@ -296,6 +356,9 @@ static void show_frame(uint32_t generation, uint32_t index, uint64_t frame, uint
+     ASurfaceTransaction* t = api.txn_create();
+     api.set_buffer(t, S.sc, S.bufs[index], acquire_fd); /* takes the fd */
+     api.set_geometry(t, S.sc, &src, &dst, 0);
++    /* DS3 port (0249): after the geometry (which resets the transform to 0, so a later connection that does
++     * not pre-rotate starts clean). SurfaceFlinger scales the transformed buffer into dst. */
++    if (S.prerotate) api.set_buffer_transform(t, S.sc, transform);
+     api.set_transparency(t, S.sc, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+     api.set_visibility(t, S.sc, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+     api.set_on_complete(t, ctx, on_complete);
+@@ -317,7 +380,7 @@ static void pump_queue(void) {
+             send_release(q.generation, q.index, q.frame, q.fence); /* cannot be shown: give it back */
+             continue;
+         }
+-        show_frame(q.generation, q.index, q.frame, q.width, q.height, q.fence); /* sets S.inflight: the loop ends */
++        show_frame(q.generation, q.index, q.frame, q.width, q.height, q.rotation, q.fence); /* sets S.inflight: the loop ends */
+     }
+ }
+ 
+@@ -360,7 +423,8 @@ static void set_fifo(int fifo) {
+                 !S.bufs[newest.index])
+                 send_release(newest.generation, newest.index, newest.frame, newest.fence);
+             else
+-                show_frame(newest.generation, newest.index, newest.frame, newest.width, newest.height, newest.fence);
++                show_frame(newest.generation, newest.index, newest.frame, newest.width, newest.height,
++                           newest.rotation, newest.fence);
+         }
+     } else {
+         warn_fifo_without_commit();
+@@ -381,7 +445,7 @@ static void present_frame(const bb_present_msg* m, int acquire_fd) {
+         return;
+     }
+     if (!S.fifo) {
+-        show_frame(m->generation, m->index, m->frame, m->width, m->height, acquire_fd);
++        show_frame(m->generation, m->index, m->frame, m->width, m->height, m->rotation, acquire_fd);
+         return;
+     }
+     if (S.queue_len == BB_PRESENT_MAX_BUFFERS) {
+@@ -398,6 +462,7 @@ static void present_frame(const bb_present_msg* m, int acquire_fd) {
+     S.queue[tail].index = m->index;
+     S.queue[tail].width = m->width;
+     S.queue[tail].height = m->height;
++    S.queue[tail].rotation = m->rotation; /* DS3 port (0249) */
+     S.queue[tail].frame = m->frame;
+     S.queue[tail].fence = acquire_fd;
+     S.queue_len++;
+@@ -426,6 +491,7 @@ static void close_connection(void) {
+     drop_buffers(); /* also the FIFO queue (no connection to release to) and the outstanding id */
+     S.count = 0;
+     S.fifo = 0;
++    S.prerotate = 0; /* DS3 port (0249) */
+     /* The control stays: the next game connection shows on the same surface. */
+ }
+ 
+@@ -438,6 +504,7 @@ static void serve(int fd) {
+     S.count = 0;
+     S.fifo = 0;
+     S.inflight = 0;
++    S.prerotate = 0; /* DS3 port (0249): until its HELLO asks */
+     pthread_mutex_unlock(&S.lock);
+     LOGI("game connected");
+     for (;;) {
+@@ -481,8 +548,21 @@ static void serve(int fd) {
+             if (S.fifo) warn_fifo_without_commit();
+             bb_present_msg a = bb_present_make(BB_PRESENT_HELLO);
+             a.generation = m.generation;
+-            a.flags = m.flags & BB_PRESENT_FLAGS_KNOWN; /* what the app will do */
++            /* What the app will do. DS3 port (0249): pre-rotation only with setBufferTransform (API 31). */
++            const int ask_prerotate = (m.flags & BB_PRESENT_FLAG_PREROTATE) != 0;
++            S.prerotate = ask_prerotate && api.ok && api.set_buffer_transform;
++            a.flags = (m.flags & BB_PRESENT_FLAG_FIFO) | (S.prerotate ? BB_PRESENT_FLAG_PREROTATE : 0u);
+             stop = bb_present_send(fd, &a, -1) != 0;
++            if (!stop && S.prerotate) stop = send_rotation() != 0; /* the display's rotation, right after */
++            if (ask_prerotate) {
++                if (S.prerotate)
++                    LOGI("pre-rotation on: display rotation %d told to the game; each frame is shown with the "
++                         "inverse of the turn it says (buffer transform %s for a %d-degree one)", S.rotation,
++                         transform_name(unturn_transform((uint32_t)S.rotation)), S.rotation);
++                else
++                    LOGI("pre-rotation asked by the game, refused: %s", api.ok
++                         ? "no ASurfaceTransaction_setBufferTransform (Android 12+)" : "no ASurfaceControl");
++            }
+             break;
+         }
+         case BB_PRESENT_RESET:
+@@ -615,6 +695,24 @@ JNIEXPORT void JNICALL Java_com_ducvd89_bloodborne_BbPresent_nativeSetHold(JNIEn
+     pthread_mutex_unlock(&S.lock);
+ }
+ 
++/* DS3 port (0249): the rotation of the display the app shows on (degrees: Display.getRotation() x 90), from Java at
++ * start and on every change (BbPresent.watchRotation). A pre-rotating game is told at once (ROTATION); its frames
++ * rendered before it changes still say their own turn, so they show upright meanwhile. */
++JNIEXPORT void JNICALL Java_com_ducvd89_bloodborne_BbPresent_nativeSetRotation(JNIEnv* env, jclass cls, jint degrees) {
++    (void)env; (void)cls;
++    int rotation = degrees == 90 || degrees == 180 || degrees == 270 ? (int)degrees : 0;
++    pthread_mutex_lock(&S.lock);
++    if (rotation != S.rotation) {
++        int before = S.rotation;
++        S.rotation = rotation;
++        if (S.prerotate && S.conn_fd >= 0) {
++            LOGI("pre-rotation: display rotation %d -> %d, told to the game", before, rotation);
++            send_rotation(); /* a failure is logged; the receive thread sees a dead connection itself */
++        }
++    }
++    pthread_mutex_unlock(&S.lock);
++}
++
+ JNIEXPORT jlong JNICALL Java_com_ducvd89_bloodborne_BbPresent_nativeFrames(JNIEnv* env, jclass cls) {
+     (void)env; (void)cls;
+     return (jlong)atomic_load(&S.frames);
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/BbPresent.java b/tools/android/frontend/src/com/ducvd89/bloodborne/BbPresent.java
+index ff09bdb..ac9d981 100644
+--- a/tools/android/frontend/src/com/ducvd89/bloodborne/BbPresent.java
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/BbPresent.java
+@@ -1,5 +1,6 @@
+ package com.ducvd89.bloodborne;
+ 
++import android.os.Build;
+ import android.view.Surface;
+ import android.view.SurfaceHolder;
+ 
+@@ -15,6 +16,7 @@ public final class BbPresent {
+     private static native void nativeSetSurface(Surface surface);
+     private static native long nativeFrames();
+     private static native void nativeSetHold(boolean hold);
++    private static native void nativeSetRotation(int degrees);
+     private static native void nativeShutdown();
+ 
+     private static SurfaceHolder.Callback callback;
+@@ -44,6 +46,59 @@ public final class BbPresent {
+      *  are released unseen (a few per refresh at most) so it never waits for a display that is not there. */
+     public static synchronized void setHold(boolean hold) { if (used) nativeSetHold(hold); }
+ 
++    // DS3 port (0249): pre-rotation (BB_PRESENT_PREROTATE=1, read by the game; bb_present_proto.h). On the Galaxy S10
++    // (portrait panel, the app in landscape) SurfaceFlinger composited the game's layer with the GPU on every frame
++    // (q93: CLIENT, ROT_90, 780 of 780 frames, ~1.3 ms of GPU a frame); pre-rotated frames need the display's
++    // rotation, which only the app knows. libbbpresent keeps it and tells a game that asked for pre-rotation.
++    private static android.hardware.display.DisplayManager displays;
++    private static android.hardware.display.DisplayManager.DisplayListener rotationListener;
++    private static java.lang.ref.WeakReference<android.app.Activity> rotationHost;
++    private static int lastRotation = -1;
++
++    /** DS3 port (0249): passes the rotation of the display `activity` shows on to libbbpresent, now and on every change.
++     *  A display listener, because turning the device over (landscape to reverse landscape, sensorLandscape) changes no
++     *  configuration: onConfigurationChanged would miss it. Main thread, after start(). */
++    public static synchronized void watchRotation(android.app.Activity activity) {
++        if (!used) return;
++        rotationHost = new java.lang.ref.WeakReference<>(activity);
++        if (rotationListener == null) {
++            displays = (android.hardware.display.DisplayManager)
++                activity.getApplicationContext().getSystemService(android.content.Context.DISPLAY_SERVICE);
++            if (displays != null) {
++                rotationListener = new android.hardware.display.DisplayManager.DisplayListener() {
++                    @Override public void onDisplayAdded(int id) { updateRotation(); }
++                    @Override public void onDisplayRemoved(int id) { updateRotation(); }
++                    @Override public void onDisplayChanged(int id) { updateRotation(); }
++                };
++                displays.registerDisplayListener(rotationListener,
++                    new android.os.Handler(android.os.Looper.getMainLooper()));
++            }
++        }
++        updateRotation();
++    }
++
++    /** DS3 port (0249): reads the rotation of the activity's display again (also on the activity's configuration
++     *  changes and when it moves to another display) and passes a change on. Any thread. */
++    public static synchronized void updateRotation() {
++        android.app.Activity activity = rotationHost == null ? null : rotationHost.get();
++        if (activity == null || !used) return;
++        android.view.Display display;
++        try {
++            display = Build.VERSION.SDK_INT >= 30 ? activity.getDisplay() : activity.getWindowManager().getDefaultDisplay();
++        } catch (RuntimeException e) { return; }
++        if (display == null) return;
++        int degrees;
++        switch (display.getRotation()) {
++            case Surface.ROTATION_90: degrees = 90; break;
++            case Surface.ROTATION_180: degrees = 180; break;
++            case Surface.ROTATION_270: degrees = 270; break;
++            default: degrees = 0; break;
++        }
++        if (degrees == lastRotation) return;
++        lastRotation = degrees;
++        nativeSetRotation(degrees);
++    }
++
+     /** Frames the game has presented to the app so far. */
+     public static long frames() { return nativeFrames(); }
+ 
+@@ -52,5 +107,12 @@ public final class BbPresent {
+     public static long framesIfLoaded() { return used ? nativeFrames() : 0; }
+ 
+     /** Ends the listener and the display (the app is closing). */
+-    public static synchronized void stop() { nativeShutdown(); }
++    public static synchronized void stop() {
++        // DS3 port (0249): the display listener goes with it.
++        if (displays != null && rotationListener != null) displays.unregisterDisplayListener(rotationListener);
++        rotationListener = null;
++        rotationHost = null;
++        lastRotation = -1;
++        nativeShutdown();
++    }
+ }
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/MainActivity.java b/tools/android/frontend/src/com/ducvd89/bloodborne/MainActivity.java
+index aeb341e..a6940d9 100644
+--- a/tools/android/frontend/src/com/ducvd89/bloodborne/MainActivity.java
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/MainActivity.java
+@@ -804,6 +804,8 @@ public final class MainActivity extends Activity {
+     @Override public void onConfigurationChanged(android.content.res.Configuration config) {
+         super.onConfigurationChanged(config);
+         if (atlas!=null) main.post(() -> { if (!destroyed) atlas.displaysChanged(); });
++        // DS3 port (0249): the display's rotation for a pre-rotating game (BbPresent.watchRotation has the listener).
++        BbPresent.updateRotation();
+     }
+     @Override protected void onStop() {
+         if (atlas!=null) atlas.stop();
+@@ -1203,6 +1205,8 @@ public final class MainActivity extends Activity {
+         String result=BbPresent.start(holder,getFilesDir()+"/bbpresent.sock");
+         android.util.Log.i("Bloodborne",result);
+         if (!result.startsWith("bridge running:")) { error(result); return; }
++        // DS3 port (0249): the display's rotation before the game starts (a pre-rotating game asks for it at connect).
++        BbPresent.watchRotation(this);
+         if (game==null) worker.execute(() -> startGame());
+         pollFrames();
+         if (!imePolling) { imePolling=true; pollIme(); }
+diff --git a/tools/android/present/bb_present_proto.h b/tools/android/present/bb_present_proto.h
+index 8b7aad3..1b3cf59 100644
+--- a/tools/android/present/bb_present_proto.h
++++ b/tools/android/present/bb_present_proto.h
+@@ -22,7 +22,9 @@
+  *                          the sender holds a lock over the pair).
+  *   game -> app  FRAME     generation, index, frame (counter), width, height; fd = acquire fence (a
+  *                          sync file that signals when the game's GPU writes are done), or no fd.
+- *                          The buffer is the app's until it sends RELEASE for it.
++ *                          The buffer is the app's until it sends RELEASE for it. With
++ *                          BB_PRESENT_FLAG_PREROTATE also rotation (in the field `count` shares; 0
++ *                          otherwise), see "Pre-rotation" below.
+  *   app  -> game RELEASE   generation, index, frame; fd = release fence (signals when the display is
+  *                          done reading), or no fd: the buffer is free at once. Sent for every
+  *                          FRAME, also when the app drops the frame (no surface): then the fence is
+@@ -32,6 +34,10 @@
+  *                          to come for them carry the old generation and are ignored by the game).
+  *                          BUFFER messages of the new generation follow.
+  *   either       BYE       the sender closes the socket after it.
++ *   app  -> game ROTATION  rotation (in the field `count` shares): the rotation of the display the app
++ *                          shows on, in degrees (0, 90, 180, 270: Display.getRotation()). Only on a
++ *                          connection whose HELLO answer carries BB_PRESENT_FLAG_PREROTATE: right after
++ *                          that answer, then whenever it changes. No answer.
+  *
+  * Presentation is throttled by RELEASE: the game reuses a buffer only after its RELEASE, so at most
+  * count - 1 frames are in the app's hands while the game renders the next one (count = 3: one on the
+@@ -59,6 +65,26 @@
+  *
+  * Version 3 added MODE. The app and the game must be the same version: HELLO with another one is
+  * refused and logged on both sides.
++ *
++ * DS3 port (0249): pre-rotation (HELLO flag BB_PRESENT_FLAG_PREROTATE; the game asks with
++ * BB_PRESENT_PREROTATE=1, the app accepts when it has ASurfaceTransaction_setBufferTransform, Android 12+).
++ * Why: on the Galaxy S10 (portrait 1080x2280 panel, the app in landscape) SurfaceFlinger composited the
++ * present layer with the GPU on every frame (q93: bbpresent#0 CLIENT, transform ROT_90, 780 of 780 frames
++ * client-composited, RenderEngine 38 ms from start to fence, ~1.3 ms of GPU a game frame; linear and UBWC
++ * buffers alike, 0245), while the activity's own pre-rotated layer went to the display hardware (DEVICE,
++ * transform 0). Pre-rotated, the frames are already in the panel's orientation and the layer's final
++ * transform is the identity. With the flag accepted:
++ *   - the app sends ROTATION (the display's rotation R) after its answer and on every change;
++ *   - the game renders each frame turned R degrees clockwise (its own convention may differ, see
++ *     gpu/shim/bb_present_client.h) into buffers of the turned size (R 90 or 270: height x width; a
++ *     change between 0/180 and 90/270 makes a new generation, RESET as for a resize) and says in FRAME
++ *     how far its content is turned (`rotation`; width/height are the buffer's own size);
++ *   - the app shows each frame with the inverse buffer transform of ITS rotation, so a frame rendered
++ *     before a rotation change is still shown upright (then composited by the GPU once), and fits the
++ *     turned-back size into the window as before.
++ * Without the flag nothing changes: no ROTATION, `rotation` 0, buffers of the HELLO's size. A game and
++ * an app where only one side knows the flag talk as before (the app answers only flags it knows), so
++ * the version stays 3.
+  */
+ #ifndef BB_PRESENT_PROTO_H
+ #define BB_PRESENT_PROTO_H
+@@ -76,7 +102,9 @@
+ 
+ /* HELLO flags. */
+ #define BB_PRESENT_FLAG_FIFO 0x1u /* show every frame for at least one refresh, in order (VSync) */
+-#define BB_PRESENT_FLAGS_KNOWN BB_PRESENT_FLAG_FIFO
++/* DS3 port (0249): frames come pre-rotated for the display (HELLO only, not MODE; see above). */
++#define BB_PRESENT_FLAG_PREROTATE 0x2u
++#define BB_PRESENT_FLAGS_KNOWN (BB_PRESENT_FLAG_FIFO | BB_PRESENT_FLAG_PREROTATE)
+ 
+ enum bb_present_type {
+     BB_PRESENT_HELLO = 1,
+@@ -86,6 +114,7 @@ enum bb_present_type {
+     BB_PRESENT_RESET = 5,
+     BB_PRESENT_BYE = 6,
+     BB_PRESENT_MODE = 7,
++    BB_PRESENT_ROTATION = 8, /* DS3 port (0249) */
+ };
+ 
+ typedef struct bb_present_msg {
+@@ -100,7 +129,12 @@ typedef struct bb_present_msg {
+     uint32_t width;      /* pixels */
+     uint32_t height;
+     uint32_t format;     /* AHARDWAREBUFFER_FORMAT_* */
+-    uint32_t count;      /* buffers in the set (HELLO, RESET) */
++    union {
++        uint32_t count;    /* buffers in the set (HELLO, RESET) */
++        /* DS3 port (0249): degrees, 0/90/180/270: the display's rotation (ROTATION) or how far clockwise
++         * the frame's content is turned (FRAME, with BB_PRESENT_FLAG_PREROTATE) */
++        uint32_t rotation;
++    };
+     uint64_t frame;      /* frame counter, from 1 */
+ } bb_present_msg;
+ 
+diff --git a/tools/android/present/test_proto.c b/tools/android/present/test_proto.c
+index 8c10e01..2c4515a 100644
+--- a/tools/android/present/test_proto.c
++++ b/tools/android/present/test_proto.c
+@@ -32,6 +32,13 @@ int main(void) {
+     assert(bb_present_send(sv[0], &mode, -1) == 0);
+     assert(bb_present_recv(sv[1], &r, &fd, 0) == 0 && fd == -1);
+     assert(r.type == BB_PRESENT_MODE && r.version == 3 && (r.flags & BB_PRESENT_FLAGS_KNOWN) == BB_PRESENT_FLAG_FIFO);
++    /* DS3 port (0249): ROTATION carries the degrees in the field COUNT shares (FRAME too, pre-rotated). */
++    bb_present_msg turn = bb_present_make(BB_PRESENT_ROTATION);
++    turn.rotation = 270;
++    assert(bb_present_send(sv[0], &turn, -1) == 0);
++    assert(bb_present_recv(sv[1], &r, &fd, 0) == 0 && fd == -1);
++    assert(r.type == BB_PRESENT_ROTATION && r.rotation == 270 && r.count == 270);
++    assert((BB_PRESENT_FLAGS_KNOWN & BB_PRESENT_FLAG_PREROTATE) && BB_PRESENT_FLAG_PREROTATE != BB_PRESENT_FLAG_FIFO);
+     close(sv[0]);
+     assert(bb_present_recv(sv[1], &r, &fd, 0) == -ECONNRESET);
+     puts("bb_present_proto: ok");
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 76ebed6..2a22e7c 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -979,6 +979,16 @@ if [ -n "${DS3_CLUSTER_CULL:-}" ] && [ "${DS3_CLUSTER_CULL}" != 0 ]; then
+     esac
+     echo "Cluster cull: DS3_CLUSTER_CULL=$DS3_CLUSTER_CULL ($ds3_cluster_what), occlusion ${DS3_CLUSTER_CULL_OCCLUSION:-1}, back-face ${DS3_CLUSTER_CULL_BACKFACE:-1}, instanced objects ${DS3_CLUSTER_CULL_PROPS:-1}, whole instances merged ${DS3_CLUSTER_CULL_MERGE:-1}, prepass segments ${DS3_CLUSTER_CULL_SEGMENT:-1}, split ${DS3_CLUSTER_CULL_SPLIT:-256}, arena ${DS3_CLUSTER_CULL_ARENA_MB:-8} MB, gap ${DS3_CLUSTER_CULL_GAP:-0}, instanced objects whole ${DS3_CLUSTER_CULL_PROPS_WHOLE:-0}"
+ fi
++# DS3 port (0249): BB_PRESENT_PREROTATE=1 (bionic-local.sh or the environment; off by default; bb_present_client.h,
++# vk_ds3_prerotate.h): the frames are rendered turned by the display's rotation into buffers in the panel's
++# orientation and the app sets the inverse buffer transform, so SurfaceFlinger can give the layer to the display
++# hardware (the Galaxy S10 composited it with the GPU on every frame: q93 CLIENT, ROT_90, ~1.3 ms of GPU a frame).
++# -1 turns the other way (a test aid). Needs Android 12 in the app (ASurfaceTransaction_setBufferTransform). Exported
++# only when set, so that a value bionic-local.sh sets reaches the game; unset, nothing changes.
++if [ -n "${BB_PRESENT_PREROTATE:-}" ]; then
++    export BB_PRESENT_PREROTATE
++    echo "Present: BB_PRESENT_PREROTATE=$BB_PRESENT_PREROTATE (pre-rotated frames when the app takes it)"
++fi
+ 
+ # The Bionic libraries only: the app's own environment has no library path.
+ LD_LIBRARY_PATH="$bionic/lib"; export LD_LIBRARY_PATH

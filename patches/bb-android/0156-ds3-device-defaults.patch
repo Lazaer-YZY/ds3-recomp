@@ -1,0 +1,186 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
+index 8028771..623940a 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
+@@ -3,6 +3,9 @@
+ 
+ #pragma once
+ 
++#include <cstdlib>
++#include <string_view>
++
+ #include <span>
+ #include <unordered_map>
+ 
+@@ -397,6 +400,41 @@ public:
+         return properties.deviceName;
+     }
+ 
++    /// DS3 port (0156): 6 for an Adreno 6xx, 7 for a 7xx... from the device name ("Turnip Adreno
++    /// (TM) 740", "Adreno (TM) 640"); 0: not an Adreno, or not named like one.
++    u32 AdrenoSeries() const {
++        const std::string_view name = GetModelName();
++        constexpr std::string_view tag = "Adreno (TM) ";
++        const auto at = name.find(tag);
++        if (at == std::string_view::npos || at + tag.size() >= name.size()) {
++            return 0;
++        }
++        const char digit = name[at + tag.size()];
++        return digit >= '1' && digit <= '9' ? u32(digit - '0') : 0;
++    }
++    /// DS3 port (0156): the launch script asks for the per-device defaults below (Dark Souls
++    /// III only; BB_DS3_DEVICE_DEFAULTS=1).
++    static bool Ds3DeviceDefaults() {
++        const char* env = std::getenv("BB_DS3_DEVICE_DEFAULTS");
++        return env && env[0] == '1';
++    }
++    /// BB_IMAGE_FORMAT_LIST (texture_cache/image.cpp); not set: 2 on an Adreno 7xx with the
++    /// device defaults (measured on the 740: 9 ms of 47 ms GPU time), else 0.
++    int ImageFormatListMode() const {
++        if (const char* env = std::getenv("BB_IMAGE_FORMAT_LIST")) {
++            return std::atoi(env);
++        }
++        return Ds3DeviceDefaults() && AdrenoSeries() == 7 ? 2 : 0;
++    }
++    /// BB_CBUF_UBO (Profile::max_ubo_size); not set: on for an Adreno 6xx with the device
++    /// defaults (measured on the 640: +9%; the 7xx hoists these loads itself: no gain there).
++    bool CbufUniformBlocks() const {
++        if (const char* env = std::getenv("BB_CBUF_UBO")) {
++            return env[0] == '1';
++        }
++        return Ds3DeviceDefaults() && AdrenoSeries() == 6;
++    }
++
+     /// Returns if the device is an integrated GPU.
+     bool IsIntegrated() const {
+         return properties.deviceType == vk::PhysicalDeviceType::eIntegratedGpu;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 6cc3b45..ff187df 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -455,13 +455,21 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+         // DS3 port (BB_CBUF_UBO=1): constant buffers as uniform blocks, up to the device's
+         // uniform buffer range (part of the profile: the shader cache is rebuilt on a change).
+         .max_ubo_size = [&] {
+-            const char* env = std::getenv("BB_CBUF_UBO");
+-            if (!env || env[0] != '1') {
++            // (0156) one line with what the renderer chose for this GPU.
++            std::printf("Defaults: renderer: %s: BB_IMAGE_FORMAT_LIST=%d%s, BB_CBUF_UBO=%d%s "
++                        "(device defaults %s)\n",
++                        std::string(instance_.GetModelName()).c_str(),
++                        instance_.ImageFormatListMode(),
++                        std::getenv("BB_IMAGE_FORMAT_LIST") ? " (set by hand)" : "",
++                        int(instance_.CbufUniformBlocks()),
++                        std::getenv("BB_CBUF_UBO") ? " (set by hand)" : "",
++                        Vulkan::Instance::Ds3DeviceDefaults() ? "on" : "off");
++            if (!instance_.CbufUniformBlocks()) {
+                 return 0u;
+             }
+             const auto limits = instance_.GetPhysicalDevice().getProperties().limits;
+             const u32 size = std::min<u32>(limits.maxUniformBufferRange, 65536u) & ~3u;
+-            std::printf("Uniform blocks: on (BB_CBUF_UBO=1): guest buffers read at constant "
++            std::printf("Uniform blocks: on (BB_CBUF_UBO): guest buffers read at constant "
+                         "offsets below %u bytes; uniform buffer alignment %llu\n",
+                         size, (unsigned long long)limits.minUniformBufferOffsetAlignment);
+             return size;
+diff --git a/gpu/shadps4/video_core/texture_cache/image.cpp b/gpu/shadps4/video_core/texture_cache/image.cpp
+index 7c51cfd..ec47d2e 100644
+--- a/gpu/shadps4/video_core/texture_cache/image.cpp
++++ b/gpu/shadps4/video_core/texture_cache/image.cpp
+@@ -164,10 +164,9 @@ void UniqueImage::Create(const vk::ImageCreateInfo& create_ci, std::span<const v
+ // also the tiled layout: every colour render target and texture becomes a linear image. With a
+ // list of the formats views really take, the driver keeps the tiled layout, and UBWC where the
+ // listed formats share an encoding. Depth images are left alone (drivers do not reinterpret them).
+-int ImageFormatListMode() {
+-    static const int mode = [] {
+-        const char* env = std::getenv("BB_IMAGE_FORMAT_LIST");
+-        const int value = env ? std::atoi(env) : 0;
++int ImageFormatListMode(const Vulkan::Instance& instance) {
++    static const int mode = [&] {
++        const int value = instance.ImageFormatListMode();
+         if (value != 0) {
+             std::printf("Image format list: mode %d\n", value);
+         }
+@@ -392,7 +391,7 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
+     backing->num_samples = info.num_samples;
+     backing->image = UniqueImage{instance.GetDevice(), instance.GetAllocator()};
+     ViewFormatList view_formats;
+-    if (const int mode = ImageFormatListMode(); mode != 0 && !info.props.is_depth) {
++    if (const int mode = ImageFormatListMode(instance); mode != 0 && !info.props.is_depth) {
+         view_formats = MakeViewFormatList(instance, supported_format, format_features, mode);
+     }
+     backing->image.Create(image_ci, view_formats);
+diff --git a/gpu/shadps4/video_core/texture_cache/image.h b/gpu/shadps4/video_core/texture_cache/image.h
+index 46f0a5d..aefb1bb 100644
+--- a/gpu/shadps4/video_core/texture_cache/image.h
++++ b/gpu/shadps4/video_core/texture_cache/image.h
+@@ -95,7 +95,8 @@ public:
+ /// bbport BB_IMAGE_FORMAT_LIST: 0 (default) no format lists; 1 each colour image lists every
+ /// number format of its data format; 2 only its own format and the UNORM/sRGB sibling (the
+ /// 8-bit data formats still list every number format).
+-int ImageFormatListMode();
++/// (not set: the device default, Vulkan::Instance::ImageFormatListMode.)
++int ImageFormatListMode(const Vulkan::Instance& instance);
+ 
+ /// bbport: says once per format pair when a view takes a format outside the image's list.
+ void NoteViewFormat(const UniqueImage& image, vk::Format view_format);
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index cdb5cb2..7d44b53 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -641,6 +641,55 @@ if [ "$game_kind" = ds3 ]; then
+     export BB_HOT_PAGES_MB="${BB_HOT_PAGES_MB:-32}"
+     echo "Hot pages: cap $BB_HOT_PAGES_MB MiB (BB_HOT_PAGES_MB)"
+ fi
++# DS3 port (0156): the settings the device tests chose, for Dark Souls III, where the variable is not set
++# (bionic-local.sh and the environment win): its buffer copy shader replaced by the renderer's own copies
++# (DS3_COPY_SHADER_HLE), hole lookups of guest copies in 128 KiB data runs (DS3_HOLE_DATA_RUN_KB), and on an
++# Adreno 7xx the frame rate unlock (DS3_FPS_UNLOCK; the runtime applies it before any Vulkan device exists, so
++# the GPU is named here: the kernel's kgsl node, else the SoC model; not identified: no unlock). The renderer
++# picks its own two by its Vulkan device when BB_DS3_DEVICE_DEFAULTS=1 (vk_instance.h): view format lists on
++# an Adreno 7xx (BB_IMAGE_FORMAT_LIST=2), constant buffers as uniform blocks on an Adreno 6xx (BB_CBUF_UBO=1).
++if [ "$game_kind" = ds3 ]; then
++    ds3_defaults=
++    ds3_default() {
++        eval "ds3_now=\${$1:-}"
++        if [ -n "$ds3_now" ]; then
++            ds3_defaults="$ds3_defaults $1=$ds3_now (set by hand);"
++        else
++            export "$1=$2"
++            ds3_defaults="$ds3_defaults $1=$2;"
++        fi
++    }
++    ds3_default DS3_COPY_SHADER_HLE 1
++    ds3_default DS3_HOLE_DATA_RUN_KB 128
++    ds3_gpu=$(cat /sys/class/kgsl/kgsl-3d0/gpu_model 2>/dev/null || true)
++    ds3_soc=$(getprop ro.soc.model 2>/dev/null || true)
++    ds3_family=
++    ds3_how=
++    case $ds3_gpu in
++        Adreno7*) ds3_family=7; ds3_how="kgsl gpu_model $ds3_gpu" ;;
++        Adreno[0-9]*) ds3_family=other; ds3_how="kgsl gpu_model $ds3_gpu" ;;
++    esac
++    if [ -z "$ds3_family" ]; then
++        case $ds3_soc in
++            SM8450*|SM8475*|SM8550*|SM8650*|SM7475*|SM7550*|SM7675*) ds3_family=7; ds3_how="ro.soc.model $ds3_soc" ;;
++            SM[0-9]*|SDM[0-9]*) ds3_family=other; ds3_how="ro.soc.model $ds3_soc" ;;
++        esac
++    fi
++    if [ -n "${DS3_FPS_UNLOCK:-}" ]; then
++        ds3_defaults="$ds3_defaults DS3_FPS_UNLOCK=$DS3_FPS_UNLOCK (set by hand);"
++    elif [ "$ds3_family" = 7 ]; then
++        export DS3_FPS_UNLOCK=1
++        ds3_defaults="$ds3_defaults DS3_FPS_UNLOCK=1 (Adreno 7xx: $ds3_how);"
++    elif [ -n "$ds3_family" ]; then
++        ds3_defaults="$ds3_defaults DS3_FPS_UNLOCK off (not an Adreno 7xx: $ds3_how);"
++    else
++        ds3_defaults="$ds3_defaults DS3_FPS_UNLOCK off (the GPU was not identified: no kgsl gpu_model, ro.soc.model '$ds3_soc');"
++    fi
++    export BB_DS3_DEVICE_DEFAULTS="${BB_DS3_DEVICE_DEFAULTS:-1}"
++    echo "Defaults:$ds3_defaults the renderer picks BB_IMAGE_FORMAT_LIST and BB_CBUF_UBO by its GPU (BB_DS3_DEVICE_DEFAULTS=$BB_DS3_DEVICE_DEFAULTS)"
++else
++    unset BB_DS3_DEVICE_DEFAULTS
++fi
+ # DS3 port, measurement only (bionic-local.sh or the environment; no setting of the app sets these;
+ # tools/device/ds3_cost_table.sh): BB_GPU_PROFILE_ALL=1 profiles every pass and dispatch (vk_gpu_profiler.h)
+ # into logs/gpu_profile.txt, started empty, unless BB_GPU_PROFILE_FILE names another file. DS3_SKIP_SHADERS and

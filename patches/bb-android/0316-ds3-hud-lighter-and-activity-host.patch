@@ -1,0 +1,445 @@
+diff --git a/tools/android/frontend/AndroidManifest.xml b/tools/android/frontend/AndroidManifest.xml
+index 8e8dadb..f626040 100644
+--- a/tools/android/frontend/AndroidManifest.xml
++++ b/tools/android/frontend/AndroidManifest.xml
+@@ -12,6 +12,8 @@
+          created; a refusal only hides the progress notification (the dialog still shows it). -->
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+     <uses-permission android:name="android.permission.WAKE_LOCK" />
++    <!-- DS3 port (0317): the second screen's HUD activity (HudActivity) gives the system's top back to the game's task. -->
++    <uses-permission android:name="android.permission.REORDER_TASKS" />
+     <!-- allowAudioPlaybackCapture: screen recorders may record the game's sound (targetSdk 28 apps
+          are not capturable by default on Android 10+). -->
+     <!-- DS3 port: the app presents itself as Dark Souls III. The launcher icon is res/mipmap/ic_launcher.xml, which a build
+@@ -37,6 +39,13 @@
+                 <category android:name="android.intent.category.LAUNCHER" />
+             </intent-filter>
+         </activity>
++        <!-- DS3 port (0317): the second screen's HUD as an activity on the lower display (bbport.ini ctrl_hud_host=activity):
++             its own task there, never in recents, not focusable (HudActivity). -->
++        <activity android:name="com.lazaer.ds3.HudActivity" android:exported="false"
++            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" android:taskAffinity="com.lazaer.ds3.hud"
++            android:launchMode="singleInstance" android:excludeFromRecents="true" android:resizeableActivity="true"
++            android:label="DS3 HUD"
++            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|uiMode" />
+         <!-- The native code build (AotBuildService): runs libbbrecomp.so, the Rebuild Tool, on the game image. -->
+         <service android:name="com.lazaer.ds3.AotBuildService" android:exported="false" />
+         <!-- DS3 port: a foreground service while the game process runs (GameService): the app's priority stays above other visible apps
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/HudActivity.java b/tools/android/frontend/src/com/lazaer/ds3/HudActivity.java
+new file mode 100644
+index 0000000..41e1c7f
+--- /dev/null
++++ b/tools/android/frontend/src/com/lazaer/ds3/HudActivity.java
+@@ -0,0 +1,106 @@
++package com.lazaer.ds3;
++
++import android.app.Activity;
++import android.graphics.Color;
++import android.graphics.drawable.ColorDrawable;
++import android.os.Build;
++import android.os.Bundle;
++import android.view.Display;
++import android.view.View;
++import android.view.Window;
++import android.view.WindowInsets;
++import android.view.WindowInsetsController;
++import android.view.WindowManager;
++
++/**
++ * DS3 port (dual screen, 0317): the second screen's HUD hosted in an activity of our own on the lower display, instead
++ * of a Presentation (bbport.ini ctrl_hud_host=activity). Why (docs/design/ds3_dual_screen.md 8.3; the Thor run
++ * thor_hud_0315): under a Presentation the lower screen's launcher stays a visible, resumed activity; at a memory
++ * pressure peak lmkd kills it, it is restarted at once on its display and takes the system's top, our app falls to
++ * oom_score_adj 50 and is killed a second later (with the game). With this activity covering the lower display the
++ * launcher is stopped (killed earlier, not restarted while hidden) and both resumed activities are ours.
++ * Its window is not focusable and not touch-modal, so the pad and keys stay with the game; Android makes it the
++ * top-resumed activity when it starts, so it hands the top back to the game's task at once (HudScreen.hostGotTop),
++ * as Bloodborne's Atlas activity did. HudScreen opens and closes it; it finishes itself only when it is not wanted.
++ */
++public final class HudActivity extends Activity {
++    /** The screen that launched it (same process; null after a process restart: the activity closes). */
++    static volatile HudScreen owner;
++    /** This activity is the system's top-resumed one right now. */
++    static volatile boolean topResumed;
++
++    private HudScreen screen;
++    private HudSurface surface;
++
++    @Override protected void onCreate(Bundle saved) {
++        super.onCreate(saved);
++        Window w = getWindow();
++        w.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
++            | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
++        w.setBackgroundDrawable(new ColorDrawable(Color.BLACK));
++        WindowManager.LayoutParams lp = w.getAttributes();
++        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
++        w.setAttributes(lp);
++        immersive();
++        screen = owner;
++        surface = screen == null ? null : screen.attach(this);
++        if (surface == null) { screen = null; finishAndRemoveTask(); return; }
++        setContentView(surface);
++        w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT);
++        sixtyHz();
++        surface.start();
++    }
++
++    private void immersive() {
++        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
++            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
++            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
++            | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
++        if (Build.VERSION.SDK_INT >= 30) {
++            getWindow().setDecorFitsSystemWindows(false);
++            WindowInsetsController c = getWindow().getInsetsController();
++            if (c != null) {
++                c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
++                c.hide(WindowInsets.Type.systemBars());
++            }
++        }
++    }
++
++    /** The panel's 60 Hz mode (the HUD never changes faster than its bars ease). */
++    @SuppressWarnings("deprecation")
++    private void sixtyHz() {
++        Display d;
++        try { d = getWindowManager().getDefaultDisplay(); } catch (RuntimeException e) { return; }
++        if (d == null) return;
++        Display.Mode cur = d.getMode();
++        for (Display.Mode m : d.getSupportedModes()) {
++            if (m.getPhysicalWidth() == cur.getPhysicalWidth() && m.getPhysicalHeight() == cur.getPhysicalHeight()
++                    && Math.abs(m.getRefreshRate() - 60f) < 1f) {
++                WindowManager.LayoutParams lp = getWindow().getAttributes();
++                lp.preferredDisplayModeId = m.getModeId();
++                getWindow().setAttributes(lp);
++                break;
++            }
++        }
++    }
++
++    @Override public void onTopResumedActivityChanged(boolean top) {
++        super.onTopResumedActivityChanged(top);
++        topResumed = top;
++        HudScreen s = screen;
++        if (s != null && top) s.hostGotTop();
++    }
++
++    /** Closed only by HudScreen (back on the lower screen does nothing). */
++    @Override public void onBackPressed() { }
++
++    @Override protected void onDestroy() {
++        topResumed = false;
++        HudScreen s = screen;
++        screen = null;
++        if (surface != null) surface.stop();
++        surface = null;
++        if (s != null) s.detached(this);
++        super.onDestroy();
++    }
++}
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/HudArt.java b/tools/android/frontend/src/com/lazaer/ds3/HudArt.java
+index 7525295..a3bc144 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/HudArt.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/HudArt.java
+@@ -65,6 +65,24 @@ final class HudArt {
+ 
+     Bitmap piece(String name) { return loaded.get(name); }
+ 
++    /** 0316: one covenant / ember cell (row 0 plain .. 3 hollow and embered, col the covenant), loaded when first drawn. */
++    Bitmap pledge(int row, int col) {
++        String key = "pledge_" + row + "_" + col;
++        Bitmap b = loaded.get(key);
++        if (b == null && !loaded.containsKey(key)) {
++            b = BitmapFactory.decodeFile(new File(dir, key + ".png").getPath());
++            loaded.put(key, b);
++        }
++        return b;
++    }
++
++    /** 0316: true when the icon or area is already in memory (the view draws only what is ready; the HUD's thread makes
++     *  the rest before the next draw, never while the canvas is locked: the Thor's first run spent 0.5-1 s a draw). */
++    boolean hasIcon(int id) { return id <= 0 || icons.containsKey(id); }
++    boolean hasArea(long map) { return map < 0 || areas.containsKey(map); }
++    Bitmap iconIfReady(int id) { return icons.get(id); }
++    Bitmap areaIfReady(long map) { return areas.get(map); }
++
+     /** The game folder's menu directory (the dump's layout or the PKG's). */
+     private File menu() {
+         if (gameDir == null) return null;
+@@ -117,12 +135,7 @@ final class HudArt {
+             }
+             Bitmap g = BitmapFactory.decodeFile(new File(dir, "ground.png").getPath());
+             if (g != null) loaded.put("ground", g);
+-            for (int row = 0; row < 4; ++row)
+-                for (int col = 0; col < 10; ++col) {
+-                    Bitmap b = BitmapFactory.decodeFile(new File(dir, "pledge_" + row + "_" + col + ".png").getPath());
+-                    if (b != null) loaded.put("pledge_" + row + "_" + col, b);
+-                }
+-            ready = true;
++            ready = true; // 0316: the covenant cells load one at a time (pledge()), not all 40 (~10 MB)
+         } catch (Exception e) {
+             Log.w(TAG, "hud art: " + e);
+             loaded.clear();
+@@ -187,10 +200,14 @@ final class HudArt {
+             if (f != null && f.isFile()) {
+                 try {
+                     Ds3Tex.Tex t = Ds3Tex.tpf(Ds3Tex.dcx(Ds3Tex.readAll(f))).get(0);
+-                    Ds3Tex.Image img = Ds3Tex.resize(Ds3Tex.decode(t), 192, 192);
++                    Ds3Tex.Image img = Ds3Tex.decode(t);
++                    // 0316: a downscale (512 -> 192) needs no Lanczos: Android's filtered scaler, native, no float
++                    // buffers (the Thor's first run decoded icons in play with ~12 MB of temporary arrays each).
++                    Bitmap full = Bitmap.createBitmap(img.argb, img.w, img.h, Bitmap.Config.ARGB_8888);
++                    b = Bitmap.createScaledBitmap(full, 192, 192, true);
++                    full.recycle();
+                     cache.getParentFile().mkdirs();
+-                    save(img, cache);
+-                    b = BitmapFactory.decodeFile(cache.getPath());
++                    try (FileOutputStream out = new FileOutputStream(cache)) { b.compress(Bitmap.CompressFormat.PNG, 100, out); }
+                 } catch (Exception e) {
+                     Log.w(TAG, "hud art: icon " + id + ": " + e);
+                 }
+@@ -236,11 +253,24 @@ final class HudArt {
+                 // The screen's aspect from the middle, upscaled, blurred well past its pixels (512x256 only),
+                 // desaturated and darkened, then over the ground (the owner's round-2 recipe, section 3a).
+                 int cw = Math.round(pic.h * 1240f / 1080f), x0 = (pic.w - cw) / 2;
+-                Ds3Tex.Image big = Ds3Tex.resize(Ds3Tex.crop(pic, x0, 0, x0 + cw, pic.h, 0), 1240, 1080);
+-                blur(big, 14);
++                // 0316: blurred at a quarter of the screen (310x270; the blur hides any filter), graded, then scaled up
++                // by Android's filter: ~1/16 of 0310's memory and time, no visible difference once blurred.
++                Ds3Tex.Image crop = Ds3Tex.crop(pic, x0, 0, x0 + cw, pic.h, 0);
++                Bitmap cb = Bitmap.createBitmap(crop.argb, crop.w, crop.h, Bitmap.Config.ARGB_8888);
++                Bitmap small = Bitmap.createScaledBitmap(cb, 310, 270, true);
++                cb.recycle();
++                Ds3Tex.Image big = new Ds3Tex.Image(310, 270);
++                small.getPixels(big.argb, 0, 310, 0, 0, 310, 270);
++                small.recycle();
++                blur(big, 4);
+                 Bitmap ground = loaded.get("ground");
+                 int[] gp = null;
+-                if (ground != null) { gp = new int[1240 * 1080]; ground.getPixels(gp, 0, 1240, 0, 0, 1240, 1080); }
++                if (ground != null) {
++                    Bitmap gs = Bitmap.createScaledBitmap(ground, 310, 270, true);
++                    gp = new int[310 * 270];
++                    gs.getPixels(gp, 0, 310, 0, 0, 310, 270);
++                    gs.recycle();
++                }
+                 for (int i = 0; i < big.argb.length; ++i) {
+                     int v = big.argb[i];
+                     float r = (v >> 16) & 255, g = (v >> 8) & 255, bl = v & 255;
+@@ -254,9 +284,11 @@ final class HudArt {
+                     }
+                     big.argb[i] = 0xff000000 | (int) r << 16 | (int) g << 8 | (int) bl;
+                 }
++                Bitmap q = Bitmap.createBitmap(big.argb, 310, 270, Bitmap.Config.ARGB_8888);
++                b = Bitmap.createScaledBitmap(q, 1240, 1080, true);
++                q.recycle();
+                 cache.getParentFile().mkdirs();
+-                save(big, cache);
+-                b = BitmapFactory.decodeFile(cache.getPath());
++                try (FileOutputStream out = new FileOutputStream(cache)) { b.compress(Bitmap.CompressFormat.PNG, 100, out); }
+             } catch (Exception e) {
+                 Log.w(TAG, "hud art: area " + Long.toHexString(map) + ": " + e);
+             }
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/HudScreen.java b/tools/android/frontend/src/com/lazaer/ds3/HudScreen.java
+index 050f087..8b41455 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/HudScreen.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/HudScreen.java
+@@ -19,8 +19,7 @@ import java.io.File;
+  * screen): the game's HUD, moved, as an Android Presentation on the first presentation display other than the
+  * game's, and only while the game is on the device's own screen (DS2's issue #35: in DeX the game itself is on a
+  * presentation display). Shown in onResume, dismissed in onPause (the lower screen goes back to the launcher or a
+- * front end). The owner wants it on by default on dual-screen devices; until it has been checked on the Thor it is
+- * opt-in (0311): bbport.ini ctrl_hud=1 (CTRL row: step 9).
++ * front end). On by default (the owner); the setting is bbport.ini ctrl_hud (0 turns it off; CTRL row: step 9).
+  *
+  * The window never takes focus (FLAG_NOT_FOCUSABLE): a touch there would otherwise move key focus to the lower screen
+  * and the pad would stop reaching the game (MainActivity.dispatchKeyEvent follows key focus). Ported from the DS2
+@@ -42,10 +41,16 @@ final class HudScreen implements DisplayManager.DisplayListener {
+     private Presentation presentation;
+     private HudSurface surface;
+     private boolean resumed, paused;
++    // 0317: the activity host (bbport.ini ctrl_hud_host=activity; HudActivity's comment says why).
++    private final java.util.function.Supplier<String> host;
++    private HudActivity hostActivity;
++    private int hostDisplay = -1;
++    private boolean topNoted;
+ 
+     HudScreen(Activity activity, File stateFile, java.util.function.Supplier<String> gameDir, java.util.function.Supplier<Boolean> enabled,
+-              java.util.function.Consumer<String> note) {
++              java.util.function.Supplier<String> host, java.util.function.Consumer<String> note) {
+         this.activity = activity;
++        this.host = host;
+         this.displays = (DisplayManager) activity.getSystemService(Activity.DISPLAY_SERVICE);
+         this.stateFile = stateFile;
+         this.gameDir = gameDir;
+@@ -86,9 +91,60 @@ final class HudScreen implements DisplayManager.DisplayListener {
+         boolean want = resumed && (forced != null ? forced : enabled.get());
+         Display display = want && displays != null ? target(activity, displays) : null;
+         if (display == null) { dismiss(); return; }
+-        if (presentation != null && presentation.getDisplay().getDisplayId() == display.getDisplayId()) return;
++        boolean activityHost = "activity".equals(host.get());
++        if (!activityHost && presentation != null && presentation.getDisplay().getDisplayId() == display.getDisplayId()) return;
++        if (activityHost && hostDisplay == display.getDisplayId()) return; // launched (or up) there already
+         dismiss();
+-        show(display);
++        if (activityHost) launch(display); else show(display);
++    }
++
++    // ---- 0317: the activity host ----
++    private void launch(Display display) {
++        HudActivity.owner = this;
++        hostDisplay = display.getDisplayId();
++        topNoted = false;
++        try {
++            android.content.Intent i = new android.content.Intent(activity, HudActivity.class).addFlags(
++                android.content.Intent.FLAG_ACTIVITY_NEW_TASK | android.content.Intent.FLAG_ACTIVITY_MULTIPLE_TASK
++                | android.content.Intent.FLAG_ACTIVITY_NO_ANIMATION);
++            android.app.ActivityOptions o = android.app.ActivityOptions.makeBasic();
++            o.setLaunchDisplayId(hostDisplay);
++            activity.startActivity(i, o.toBundle());
++            note.accept("HUD: second screen activity launched on display " + hostDisplay + " (" + display.getName() + ")");
++        } catch (RuntimeException e) {
++            note.accept("HUD: cannot launch the second screen's activity on display " + hostDisplay + ": " + e);
++            hostDisplay = -1;
++        }
++    }
++
++    /** HudActivity.onCreate: the surface it shows, or null when it is not wanted (it then finishes itself). */
++    HudSurface attach(HudActivity a) {
++        int d = -1;
++        try { d = a.getDisplay().getDisplayId(); } catch (RuntimeException ignored) { }
++        if (!resumed || d != hostDisplay || hostActivity != null) return null;
++        hostActivity = a;
++        surface = new HudSurface(a, stateFile, gameDir.get(), demo);
++        surface.setPaused(paused);
++        Log.i(TAG, "hud: second screen activity up on display " + d);
++        return surface;
++    }
++
++    /** HudActivity got the system's top (it starts as the top-resumed activity): the game's task takes it back. */
++    void hostGotTop() {
++        try {
++            ((android.app.ActivityManager) activity.getSystemService(Activity.ACTIVITY_SERVICE)).moveTaskToFront(activity.getTaskId(), 0);
++        } catch (RuntimeException e) {
++            Log.w(TAG, "hud: moveTaskToFront: " + e);
++        }
++        if (!topNoted) { topNoted = true; note.accept("HUD: the second screen's activity took the top; given back to the game"); }
++    }
++
++    /** HudActivity.onDestroy (closed by us, or by the system or the player on that display). */
++    void detached(HudActivity a) {
++        if (a != hostActivity) return;
++        hostActivity = null;
++        surface = null;
++        hostDisplay = -1;
+     }
+ 
+     private static Display target(Activity activity, DisplayManager dm) {
+@@ -132,6 +188,14 @@ final class HudScreen implements DisplayManager.DisplayListener {
+     }
+ 
+     private void dismiss() {
++        if (hostActivity != null) {
++            HudActivity a = hostActivity;
++            hostActivity = null;
++            surface = null; // stopped by the activity's onDestroy
++            try { a.finishAndRemoveTask(); } catch (RuntimeException ignored) { }
++            note.accept("HUD: second screen activity closed");
++        }
++        hostDisplay = -1;
+         if (surface != null) surface.stop();
+         if (presentation != null) {
+             try { presentation.dismiss(); } catch (RuntimeException ignored) { }
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/HudSurface.java b/tools/android/frontend/src/com/lazaer/ds3/HudSurface.java
+index d9aa2e4..c90e7fe 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/HudSurface.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/HudSurface.java
+@@ -79,6 +79,7 @@ final class HudSurface extends SurfaceView implements SurfaceHolder.Callback {
+             HudState st = demo != null ? HudState.demo(SystemClock.uptimeMillis() - demoStart) : HudState.read(stateFile);
+             if (st == null) { worker.postDelayed(this, POLL_MS); return; } // mid-write: keep what is shown
+             if (renderer.setState(st)) dirty = true;
++            if (renderer.prepare()) dirty = true; // 0316: icons and the area made here, outside the canvas lock
+             boolean inGame = renderer.inGame();
+             if (lastInGame == null || lastInGame != inGame) {
+                 if (lastInGame != null) fadeStart = SystemClock.uptimeMillis();
+@@ -191,6 +192,7 @@ final class HudSurface extends SurfaceView implements SurfaceHolder.Callback {
+             while (!Thread.currentThread().isInterrupted()) {
+                 HudState st = HudState.read(stateFile);
+                 if (st != null) v.setState(st);
++                v.prepare();
+                 for (int i = 0; i < 40 && v.animate(SystemClock.uptimeMillis()); ++i) { }
+                 v.draw(new Canvas(bmp));
+                 File tmp = new File(png.getPath() + ".tmp");
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/HudView.java b/tools/android/frontend/src/com/lazaer/ds3/HudView.java
+index f280ec1..db8f505 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/HudView.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/HudView.java
+@@ -84,6 +84,18 @@ final class HudView {
+ 
+     void setPaused(boolean p) { if (p != paused) { paused = p; signature = ""; } }
+ 
++    /** 0316: makes (or loads) what the current state needs, on the HUD's thread, before a draw (never inside one).
++     *  True when something new became ready (a redraw is due). */
++    boolean prepare() {
++        if (art == null || !art.ready() || !state.player) return false;
++        boolean made = false;
++        if (!art.hasArea(state.map)) { art.area(state.map); made = true; }
++        for (HudState.Slot[] list : new HudState.Slot[][] {state.right, state.left, state.quick, state.spells})
++            for (HudState.Slot s : list)
++                if (!s.empty() && !art.hasIcon(s.icon)) { art.icon(s.icon); made = true; }
++        return made;
++    }
++
+     /** True when what is drawn changed. */
+     boolean setState(HudState s) {
+         state = s;
+@@ -125,7 +137,7 @@ final class HudView {
+ 
+     // ---- pieces ----
+     private void ground(Canvas c) {
+-        android.graphics.Bitmap bg = art != null && art.ready() && state.player ? art.area(state.map) : null;
++        android.graphics.Bitmap bg = art != null && art.ready() && state.player ? art.areaIfReady(state.map) : null;
+         if (bg == null) bg = piece("ground");
+         if (bg != null) { blit(c, bg, 0, 0, W, H); return; }
+         fill.setShader(new LinearGradient(0, 0, 0, H, 0xFF1A1714, GROUND, Shader.TileMode.CLAMP));
+@@ -142,7 +154,7 @@ final class HudView {
+     private void hud(Canvas c) {
+         // Level badge: the game's covenant icon (MENU_PledgeIcon; the plain row: the ember state is not read yet),
+         // "Lv N" under it; the fallback an octagon in the gold rule.
+-        android.graphics.Bitmap badge = piece("pledge_0_" + Math.max(0, Math.min(9, state.covenant)));
++        android.graphics.Bitmap badge = art != null && art.ready() ? art.pledge(0, Math.max(0, Math.min(9, state.covenant))) : null;
+         if (badge != null) blit(c, badge, 48, 40, 163, 163);
+         else octagon(c, 48 + 82, 40 + 82, 78);
+         label(c, "Lv " + state.level, 48 + 82, 290 - 40, 30, MUTED, Paint.Align.CENTER);
+@@ -259,7 +271,7 @@ final class HudView {
+         blit(c, frame, x, y, w, h);
+         android.graphics.Bitmap dish = piece("dish");
+         if (dish != null) blit(c, dish, x + 3 * k, y + 43 * k, 38.4f * k, 14.4f * k);
+-        android.graphics.Bitmap icon = art.icon(s.icon);
++        android.graphics.Bitmap icon = art.iconIfReady(s.icon);
+         if (icon != null) { float sz = w * 0.9f; blit(c, icon, x + (w - sz) / 2, y + h * 0.42f - sz / 2, sz, sz); }
+     }
+ 
+@@ -272,7 +284,7 @@ final class HudView {
+             if (bottom != null) blit(c, bottom, x, y + h, w, h * 6 / 152f);
+             if (dish != null) blit(c, dish, x + w * 8 / 112f, y + h * 108 / 152f, w * 96 / 112f, h * 36 / 152f);
+             if (s == null || s.empty()) return;
+-            android.graphics.Bitmap icon = art.icon(s.icon);
++            android.graphics.Bitmap icon = art.iconIfReady(s.icon);
+             if (icon != null) { float sz = w * 0.92f; blit(c, icon, x + (w - sz) / 2, y + h * 0.42f - sz / 2, sz, sz); return; }
+             String n = names.name(kind, s.id);
+             wrapped(c, n.isEmpty() ? "#" + s.id : n, x + w / 2, y + h * 0.30f, w - 24, 24);
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+index 9573162..6c8725e 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+@@ -162,7 +162,8 @@ public final class MainActivity extends Activity {
+         // renders it to files/bbport/hud_preview.png every 5 s instead (phones without a second screen).
+         // DS3 port (0311): OFF by default until it has been checked on the Thor and the review's fixes are in (the
+         // owner's play builds come from this tree too): bbport.ini ctrl_hud=1 turns it on.
+-        hudScreen=new HudScreen(this,new File(BASE,"hud.shm"),() -> gameDir,() -> hudEnabled(),appNotes::add);
++        // 0317: bbport.ini ctrl_hud_host=activity hosts it in HudActivity instead of a Presentation (design 8.3).
++        hudScreen=new HudScreen(this,new File(BASE,"hud.shm"),() -> gameDir,() -> hudEnabled(),() -> setting("ctrl_hud_host"),appNotes::add);
+         if (new File(BASE,"hud_preview").isFile())
+             hudPreview=HudSurface.preview(getFilesDir(),new File(BASE,"hud.shm"),gameDir,new File(BASE,"hud_preview.png"));
+         hudArtSetup(); // DS3 port (0310): the HUD art is made once, at setup (a folder chosen before this version)

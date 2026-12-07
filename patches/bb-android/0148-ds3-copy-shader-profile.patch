@@ -1,0 +1,138 @@
+diff --git a/gpu/games/darksouls3.cpp b/gpu/games/darksouls3.cpp
+new file mode 100644
+index 0000000..f07b4ac
+--- /dev/null
++++ b/gpu/games/darksouls3.cpp
+@@ -0,0 +1,24 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Dark Souls III (The Fire Fades Edition, CUSA07439): what the translator knows about it.
++#include "game_profile.h"
++
++namespace Game {
++namespace {
++constexpr const char* Serials[] = {"CUSA07439", "CUSA03388"};
++} // namespace
++
++extern const Profile DarkSouls3Profile = {
++    .name = "Dark Souls III",
++    .serials = Serials,
++    // The engine's buffer-copy compute shader (in eboot.bin, OrbShdr at file offset 0x4a4ba18;
++    // 20 dwords): group g reads {dst, src, end} from its control buffer and copies elements
++    // src..src+end of the source to dst.. of the destination, 64 threads a group. The same list
++    // shape as Bloodborne's (vk_shader_hle.cpp). Its destination V# spans the whole GPU heap
++    // (653 MiB): without sparse binding, binding that as one written buffer made a 700 MiB arena
++    // and uploads of as much, and the Adreno 640 lost the device in the pass after it at the
++    // first level load. Replaced by our own copies there, only the ranges it names are touched.
++    .buffer_copy_shader = 0x1550f894,
++    .copy_shader_without_sparse_only = true,
++};
++
++} // namespace Game
+diff --git a/gpu/games/game_profile.cpp b/gpu/games/game_profile.cpp
+index 0046453..dd041eb 100644
+--- a/gpu/games/game_profile.cpp
++++ b/gpu/games/game_profile.cpp
+@@ -12,10 +12,12 @@ namespace Game {
+ 
+ // One per game (games/<game>.cpp).
+ extern const Profile BloodborneProfile;
++extern const Profile DarkSouls3Profile;
+ 
+ namespace {
+-constexpr std::array<const Profile*, 1> Profiles = {&BloodborneProfile};
++constexpr std::array<const Profile*, 2> Profiles = {&BloodborneProfile, &DarkSouls3Profile};
+ std::atomic<const Profile*> active{nullptr};
++std::atomic<int> sparse_binding{-1}; ///< -1 not told yet, 0 none, 1 supported
+ } // namespace
+ 
+ void Select(const char* serial) {
+@@ -41,6 +43,37 @@ const Profile* Active() {
+     return active.load(std::memory_order_acquire);
+ }
+ 
++std::uint64_t BufferCopyShader() {
++    const Profile* profile = Active();
++    if (!profile) {
++        return 0;
++    }
++    if (!profile->copy_shader_without_sparse_only) {
++        return profile->buffer_copy_shader;
++    }
++    static const int forced = [] {
++        const char* env = std::getenv("DS3_COPY_SHADER_HLE");
++        return env && (env[0] == '0' || env[0] == '1') ? env[0] - '0' : -1;
++    }();
++    if (forced >= 0) {
++        return forced ? profile->buffer_copy_shader : 0;
++    }
++    return sparse_binding.load(std::memory_order_relaxed) == 0 ? profile->buffer_copy_shader : 0;
++}
++
++void NoteSparseBinding(bool supported) {
++    sparse_binding.store(supported ? 1 : 0, std::memory_order_relaxed);
++    const Profile* profile = Active();
++    if (profile && profile->copy_shader_without_sparse_only) {
++        const std::uint64_t known = BufferCopyShader();
++        std::printf("Game profile: %s: buffer copy shader %llx %s (sparse binding %s; "
++                    "DS3_COPY_SHADER_HLE=1 always, 0 never)\n",
++                    profile->name, (unsigned long long)profile->buffer_copy_shader,
++                    known ? "is replaced by our own copies" : "runs as the game's shader",
++                    supported ? "yes" : "no");
++    }
++}
++
+ bool IsDynamicWriter(std::uint64_t guest_rip) {
+     const Profile* profile = Active();
+     return profile && std::ranges::any_of(profile->dynamic_writers, [&](const CodeRange& r) {
+diff --git a/gpu/games/game_profile.h b/gpu/games/game_profile.h
+index b7e446e..85e4eab 100644
+--- a/gpu/games/game_profile.h
++++ b/gpu/games/game_profile.h
+@@ -36,6 +36,11 @@ struct Profile {
+     /// A compute shader (GCN program hash) that only copies buffers, into memory the translator
+     /// reads on the CPU: its stores go through to the game's memory; 0 = none known.
+     std::uint64_t buffer_copy_shader = 0;
++    /// DS3 port: the copy shader is only known (replaced by our own copies) on a driver without
++    /// sparse binding, where guest buffers are copies in arenas that own their memory; with
++    /// sparse binding the game's shader runs as before. DS3_COPY_SHADER_HLE=1: known everywhere,
++    /// 0: nowhere.
++    bool copy_shader_without_sparse_only = false;
+ };
+ 
+ /// Chooses the profile for the game by its TITLE_ID (bbgpu_init). BB_GAME_PROFILE=none runs the
+@@ -46,10 +51,11 @@ void Select(const char* serial);
+ const Profile* Active();
+ 
+ /// The active profile's buffer copy shader, or 0.
+-inline std::uint64_t BufferCopyShader() {
+-    const Profile* profile = Active();
+-    return profile ? profile->buffer_copy_shader : 0;
+-}
++std::uint64_t BufferCopyShader();
++
++/// DS3 port: the device's sparseBinding feature, told once the device is known (see
++/// Profile::copy_shader_without_sparse_only).
++void NoteSparseBinding(bool supported);
+ 
+ /// Whether guest_rip is in code the active profile knows to write per-frame data.
+ bool IsDynamicWriter(std::uint64_t guest_rip);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+index f3e19b6..e9478cd 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+@@ -11,6 +11,7 @@
+ #include "common/types.h"
+ #include "imgui/renderer/imgui_core.h"
+ #include "sdl_window.h"
++#include "game_profile.h"
+ #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+ #include "bbport_toggles.h"
+ #include "video_core/renderer_vulkan/vk_dlss.h"
+@@ -240,6 +241,7 @@ bool Instance::CreateDevice() {
+         vk::PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE,
+         vk::PhysicalDeviceCooperativeMatrixFeaturesKHR, vk::PhysicalDeviceShaderFloat8FeaturesEXT>();
+     features = feature_chain.get().features;
++    Game::NoteSparseBinding(features.sparseBinding); // DS3 port: see game_profile.h
+     std::printf("GPU sparse features: sparseBinding=%u sparseResidencyBuffer=%u\n",
+                 features.sparseBinding, features.sparseResidencyBuffer);
+ 

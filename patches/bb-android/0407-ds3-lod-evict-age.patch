@@ -1,0 +1,141 @@
+bb-android 0407: DS3_LOD_EVICT_AGE, no eviction thrash in the LOD-gen / cluster-cull worker's memory budget (issue #24).
+
+q225s (S10, vista, 32 MB budget, DS3_LOD_GEN=0, cluster cull on): the scene's meshes do not fit the budget, and MakeRoom
+evicted the least recently drawn mesh (only this frame's were safe), which the next frames drew again: every 600 frames
+~9,500 meshes were evicted, read back from the cluster store (5.2 GB) and rebuilt, 33 s of worker CPU (0.8 of a core on
+the S10), while ~94 draws a frame were still "not ready" (drawn whole, uncullled).
+- A mesh drawn within the last DS3_LOD_EVICT_AGE frames (default 60; 0 = the old rule) is never evicted for room, in
+  MakeRoom and in RoomFor alike.
+- With the age on and no room for a lower bound of its size (2 bytes an index), a new mesh is refused at first sight
+  (no worker read and build that Install would refuse); it is drawn whole, as a not-ready mesh is.
+- RoomFor counts the evictable bytes once per frame (and again after an install or eviction), since retries are now
+  frequent (Fable code review, 2026-12-02: go with these two fixes).
+- A mesh refused for room checks again after the evict age (RoomRetry; RetryAfter, 1800 frames, with the age off), with
+  the cheap RoomFor test of 0270: room appears once meshes out of view age out, so a new area is still culled quickly.
+The cull is exact, so pictures are the same; only which meshes get culled while the budget is full changes. On by
+default (the old rule's churn buys nothing). The budget itself (32 MB below Adreno 7xx) is a separate question.
+
+diff -ru a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp	2026-12-02 09:21:48.004868442 +0800
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp	2026-12-02 09:21:48.029759685 +0800
+@@ -446,6 +446,19 @@
+         std::printf("LOD gen: DS3_LOD_EVICT_PROTECT=1 (0271): a mesh drawn this frame or the one before is never evicted "
+                     "for room (a new mesh that finds none is refused and waits)\n");
+     }
++    // 0407: DS3_LOD_EVICT_AGE=<frames> (default 60; 0 = the eviction of before). With a working set larger than the
++    // budget, evicting the least recently drawn mesh (one not drawn this frame) evicts meshes the next frames draw
++    // again, and the worker reads and builds them again: q225s on the S10 at the vista, 32 MB, ~9,500 meshes rebuilt and
++    // 5.2 GB read every 600 frames, 0.8 of a core, with ~94 draws a frame still not ready. Now a mesh drawn within the
++    // last DS3_LOD_EVICT_AGE frames is never evicted; a new mesh that finds no room is refused and drawn whole (as a
++    // not-ready mesh is), and its retry waits for room (0270). The cull is exact, so pictures do not change.
++    if (const char* env = std::getenv("DS3_LOD_EVICT_AGE")) {
++        evict_age = u32(std::clamp<unsigned long>(std::strtoul(env, nullptr, 10), 0ul, 100000ul));
++    }
++    std::printf("LOD gen: DS3_LOD_EVICT_AGE=%u (0407): %s\n", evict_age,
++                evict_age ? "a mesh drawn within that many frames is never evicted for room; a new mesh that finds "
++                            "none is refused and drawn whole until there is room"
++                          : "off (the least recently drawn mesh is evicted for room)");
+     if (cluster && ClusterMode() != 2) {
+         std::printf("Cluster cull: DS3_CLUSTER_CULL=%u: the LOD-gen worker makes meshoptimizer v1.3 meshlets (at most "
+                     "%u vertices, %u triangles, cone weight %.2f) of the meshes above%s, their triangles in cluster "
+@@ -1009,6 +1022,7 @@
+         for (auto it = meshes.begin(); it != meshes.end(); ++it) {
+             // 0271: DS3_LOD_EVICT_PROTECT=1, nor one drawn the frame before.
+             if (it->second.last_used != at && !(evict_protect && it->second.last_used + 1 == at) &&
++                at - it->second.last_used >= evict_age && // 0407
+                 (victim == meshes.end() || it->second.last_used < victim->second.last_used)) {
+                 victim = it;
+             }
+@@ -1028,19 +1042,32 @@
+     return true;
+ }
+ 
++u32 Ds3LodGen::RoomRetry() const { // 0407
++    return evict_age ? std::max<u32>(evict_age, 1) : RetryAfter;
++}
++
+ bool Ds3LodGen::RoomFor(u64 bytes, u32 at) const {
+     // DS3 port (0270): MakeRoom's room without evicting: free bytes plus the meshes not drawn this frame or the last
+     // (at a draw's lookup this frame's later draws have not marked theirs yet; the last frame's stand for them).
+     if (used_bytes + bytes <= cap_bytes) {
+         return true;
+     }
+-    u64 evictable = 0;
+-    for (const auto& [content, entry] : meshes) {
+-        if (entry.last_used != at && entry.last_used + 1 != at) {
+-            evictable += entry.bytes;
+-        }
++    // 0407: the evictable bytes once per frame (retries come every evict-age frames now, each scanned every mesh);
++    // an install or eviction changes used_bytes or the count and so recounts. Meshes drawn later in the frame can
++    // make the count high for the rest of it: at worst one build that Install then refuses.
++    if (room_at != at || room_used != used_bytes || room_count != meshes.size()) {
++        u64 evictable = 0;
++        for (const auto& [content, entry] : meshes) {
++            if (entry.last_used != at && entry.last_used + 1 != at && at - entry.last_used >= evict_age) { // 0407
++                evictable += entry.bytes;
++            }
++        }
++        room_at = at;
++        room_used = used_bytes;
++        room_count = meshes.size();
++        room_evictable = evictable;
+     }
+-    return used_bytes + bytes <= cap_bytes + evictable;
++    return used_bytes + bytes <= cap_bytes + room_evictable;
+ }
+ 
+ void Ds3LodGen::EvictIdle(u32 at) {
+@@ -1154,7 +1181,7 @@
+     const u64 gpu_cluster_size = gpu_clusters ? bytes - order_offset : 0;
+     if (!MakeRoom(bytes + cluster_size, at)) {
+         ++totals.over_cap;
+-        Reject(b, at, RetryAfter, OverCap);
++        Reject(b, at, RoomRetry(), OverCap); // 0407: the evict age when on
+         b.over_cap_bytes = bytes + cluster_size; // 0270: its retry reads it only when there is room
+         return;
+     }
+@@ -1401,7 +1428,7 @@
+             // budget would refuse it again after a worker read and build, once every RetryAfter frames).
+             if (b.over_cap_bytes != 0 && !RoomFor(b.over_cap_bytes, at)) {
+                 b.last_used = at;
+-                b.retry_frame = std::max<u32>(at + RetryAfter, 1); // 0271: 0 means never, as in Reject
++                b.retry_frame = std::max<u32>(at + RoomRetry(), 1); // 0271: 0 means never; 0407: the evict age when on
+                 ++totals.over_cap_waits;
+                 return nullptr;
+             }
+@@ -1462,6 +1489,17 @@
+         bindings.emplace(key, b);
+         return nullptr;
+     }
++    // 0407: with the eviction age on and no room (nothing old enough to evict), a new mesh is refused at first sight
++    // instead of being read and built for an Install that refuses it; its retry waits for room (0270).
++    // (a lower bound of its size, its index list in cluster order at 2 bytes an index; a binding whose content is
++    // already held needs none, and binds at its retry after RoomRetry frames.)
++    if (evict_age && !RoomFor(u64(s.count) * 2, at)) {
++        ++totals.over_cap;
++        Reject(b, at, RoomRetry(), OverCap);
++        b.over_cap_bytes = std::max<u64>(u64(s.count) * 2, 1);
++        bindings.emplace(key, b);
++        return nullptr;
++    }
+     b.generation = next_generation++;
+     bindings.emplace(key, b);
+     ++queued;
+diff -ru a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h	2026-12-02 09:21:48.010041781 +0800
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h	2026-12-02 09:21:48.029138973 +0800
+@@ -478,6 +478,14 @@
+     void PollLive();
+     bool MakeRoom(u64 bytes, u32 frame);
+     bool evict_protect = false; ///< 0271: DS3_LOD_EVICT_PROTECT=1, MakeRoom keeps meshes drawn the frame before too
++    u32 evict_age = 60; ///< 0407: DS3_LOD_EVICT_AGE, a mesh drawn within this many frames is never evicted (0: off)
++    /// 0407: a mesh refused for room checks for room again after this many frames (a cheap RoomFor test): with the
++    /// eviction age on, room appears once meshes out of view age out, so the evict age; else RetryAfter as before.
++    u32 RoomRetry() const;
++    /// 0407: RoomFor's evictable bytes, counted once per frame (and again after an install or eviction).
++    mutable u32 room_at = ~0u;
++    mutable u64 room_used = 0, room_evictable = 0;
++    mutable size_t room_count = 0;
+     /// 0270: whether MakeRoom could find `bytes` now without evicting a mesh drawn this frame or the one before.
+     [[nodiscard]] bool RoomFor(u64 bytes, u32 frame) const;
+ 

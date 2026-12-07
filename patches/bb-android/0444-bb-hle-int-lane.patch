@@ -1,0 +1,277 @@
+bb-android 0444: BB_HLE_INT, the HLE integer lane: integer-only host functions called without vector marshalling (q321t,
+issue #24; the GX-worker draw-recording job).
+
+q321t's dispatch census (Thor, owner_1204b): ~20,300 host-function calls a frame on the five GX workers (memcpy 11,200,
+scePthreadMutexLock and Unlock 2,600 each, memset 690) and ~37,000 on the main thread. With q317t's simpleperf (the
+host-call path ~0.96 ms CPU a frame on the workers, memcpy_opt 0.48 ms) a copy costs ~110 ns, ~43 ns of it the copy: the
+call path dominates. Every host call goes through CallHostFn, which copies the six integer argument registers, ten guest
+stack slots and all eight 16-byte vector registers into HostArgs, runs bbcpu_host_call (a loop copying the stack slots to
+the host stack) and copies x0, x1, v0 and v1 back.
+- The runtime knows which of its host functions take at most six integer or pointer arguments and return an integer, a
+  pointer or nothing: runtime_int_only (src/runtime.c: guest_memset, guest_memcpy, guest_memmove, guest_memcmp,
+  guest_strlen; src/runtime_mutex.c runtime_mutex_int_only: mutex_lock, mutex_trylock, mutex_unlock and their posix
+  wrappers). src/probe.c binds those through the new guest_cpu_host_function_int (the same stub slot, marked; src/guest_cpu.h;
+  src/runtime_cpu.c's version for the non-AOT build returns the function as before).
+- BB_HLE_INT=1 (off by default until measured; same conditions as 0411's lane: off with BB_AOT_TRACE or BB_GUEST_PROF): a
+  call of a marked slot from the dispatchers' out-of-image path (0440's DispatchOutside) goes to HostCallInt: the return
+  address, bbcpu_host_call_int (cpu/host_call_arm64.S: rdi..r9 into x0..x5, a tail branch through x16), RAX = x0,
+  rsp += 8, rip = the return address. With BB_AOT_STATS it runs HostCall (full marshalling) and counts the calls.
+- Not written on this lane: RDX, XMM0 and XMM1 (CallHostFn writes the host's x1, v0 and v1 there). They are caller-saved in
+  the guest's SysV ABI, and these functions return in RAX only, so compiled callers cannot depend on them.
+- Start line "AOT: HLE integer lane on|off"; the stats report counts the lane's calls and the functions bound integer-only.
+- Needs 0405-0411 and 0440 (DispatchOutside). Runtime only (libbbcpu.so, bb-probe), no AOT rebuild.
+
+diff -ruN a/cpu/guest_cpu_aot.cpp b/cpu/guest_cpu_aot.cpp
+--- a/cpu/guest_cpu_aot.cpp
++++ b/cpu/guest_cpu_aot.cpp
+@@ -139,6 +139,11 @@
+     // away (HostCallFast) instead of through Slow. Set once in guest_cpu_init, before any guest code; off with BB_AOT_TRACE or
+     // BB_GUEST_PROF (their bookkeeping lives in Slow and HostCall).
+     bool hle_fast = false;
++    // BB_HLE_INT=1 (0444, q321t): a host function the runtime bound as integer-only (guest_cpu_host_function_int: memcpy,
++    // memset, memmove, memcmp, strlen, the mutex lock/trylock/unlock family) is called with the six integer argument
++    // registers only (bbcpu_host_call_int), not CallHostFn's eight vector registers, stack-slot copy and two vector results.
++    // Same conditions as hle_fast (off with BB_AOT_TRACE or BB_GUEST_PROF).
++    bool hle_int = false;
+     // Code the guest may run besides the image (guest_cpu_code ranges).
+     std::vector<std::pair<uintptr_t, size_t>> ranges;
+     bool stats = false;
+@@ -167,6 +172,7 @@
+                                                          // a non-zero initial value made the compiler move this field to .data)
+     uint8_t slow = 0;                                    // BB_AOT_STATS or BB_DISPATCH_CENSUS
+     uint8_t hle_fast = 0;                                // E.hle_fast
++    uint8_t hle_int = 0;                                 // E.hle_int (0444)
+ };
+ DispatchHot H;
+ 
+@@ -207,6 +213,10 @@
+ std::atomic<uint64_t> unwound_runs {0};
+ std::atomic<uint64_t> dcache_fills {0};   // BB_AOT_STATS only (hits = unit entries via the dispatcher - fills)
+ std::atomic<uint64_t> hle_fast_calls {0}, hle_slow_calls {0};   // BB_AOT_STATS only (0411): host function calls by lane
++std::atomic<uint64_t> hle_int_calls {0};                         // BB_AOT_STATS only (0444): calls on the integer lane
++// 0444: per host-function stub slot (16 bytes each, cpu/guest_cpu_native.cpp's 1 MiB region): 1 = bound as integer-only.
++uint8_t stub_int[1 << 16];
++std::atomic<uint32_t> stub_int_marked {0};
+ 
+ void RegisterThread(Thread* t) {
+     Thread* head = E.threads.load();
+@@ -229,6 +239,8 @@
+                      (unsigned long long)dcache_fills.load());
+     std::fprintf(stderr, "  HLE fast lane %s: %llu host function calls on it, %llu through Slow\n", E.hle_fast ? "on" : "off",
+                  (unsigned long long)hle_fast_calls.load(), (unsigned long long)hle_slow_calls.load());
++    std::fprintf(stderr, "  HLE integer lane %s: %llu host function calls on it (%u functions bound integer-only)\n",
++                 E.hle_int ? "on" : "off", (unsigned long long)hle_int_calls.load(), stub_int_marked.load());
+     static uint64_t last = 0;
+     const uint64_t now = Ticks();
+     const double window = last ? double(now - last) : 0;
+@@ -384,6 +396,12 @@
+     __uint128_t v[2];
+ };
+ extern "C" void bbcpu_host_call(void* fn, const HostArgs* args, HostResult* result);
++extern "C" uint64_t bbcpu_host_call_int(void* fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
++// 0444: an integer-only host function: the six argument registers in, RAX out. RDX and XMM0-1 are not written (CallHostFn
++// writes the host's x1 and v0-v1 there); they are caller-saved in the guest's SysV ABI and these functions return in RAX only.
++inline void CallHostInt(GuestState* s, void* fn) {
++    s->gregs[RAX] = bbcpu_host_call_int(fn, s->gregs[RDI], s->gregs[RSI], s->gregs[RDX], s->gregs[RCX], s->gregs[R8], s->gregs[R9]);
++}
+ static_assert(offsetof(HostArgs, stack_count) == 64 && offsetof(HostArgs, stack) == 72 && offsetof(HostArgs, v) == 80);
+ static_assert(offsetof(HostResult, v) == 16);
+ 
+@@ -406,6 +424,7 @@
+ }
+ #else
+ [[noreturn]] void CallHostFn(GuestState*, void*) { Fatal("host function calls need an AArch64 host (this x86-64 build is for the unit tests)"); }
++[[noreturn]] void CallHostInt(GuestState*, void*) { Fatal("host function calls need an AArch64 host (this x86-64 build is for the unit tests)"); }
+ #endif
+ thread_local uint64_t guest_rsp_at_host_call;
+ inline void NoteGuestRsp(uint64_t rsp) { guest_rsp_at_host_call = rsp; }
+@@ -579,6 +598,19 @@
+     s->gregs[RSP] = sp + 8;
+     s->rip = ret;
+ }
++// 0444 (BB_HLE_INT=1): HostCallFast for a host function bound as integer-only: CallHostInt instead of CallHostFn.
++[[gnu::noinline]] void HostCallInt(GuestState* s, void* fn) {
++    if (E.stats) {   // statistics: HostCall keeps counting host calls and host time per thread (full marshalling)
++        hle_int_calls.fetch_add(1, std::memory_order_relaxed);
++        HostCall(s, fn, Current());
++        return;
++    }
++    const uint64_t sp = s->gregs[RSP];
++    const uint64_t ret = *reinterpret_cast<const uint64_t*>(sp);
++    CallHostInt(s, fn);
++    s->gregs[RSP] = sp + 8;
++    s->rip = ret;
++}
+ // The stub's host function when `target` is a host-function stub, else null (then Slow decides, as without the lane).
+ [[gnu::always_inline]] inline void* FastStub(uint64_t target) {
+     const uint64_t offset = target - E.stub_base;
+@@ -1123,12 +1155,14 @@
+     if (census_on) CensusNote(s, 4, target);
+     Slow(s, target, tail);
+ }
+-// A target outside the image: 0411's fast lane for a host-function stub, else Slow (as before 0440).
++// A target outside the image: 0444's integer lane or 0411's fast lane for a host-function stub, else Slow (as before 0440).
+ [[gnu::noinline]] void DispatchOutside(GuestState* s, uint64_t target, bool tail) {
+-    if (H.hle_fast) {
++    if (H.hle_fast | H.hle_int) {
+         if (void* host = FastStub(target)) {
+             if (census_on) CensusNote(s, tail ? 3 : 2, target);
+-            return HostCallFast(s, host);
++            if (H.hle_int && stub_int[(target - H.stub_base) >> 4]) return HostCallInt(s, host);
++            if (H.hle_fast) return HostCallFast(s, host);
++            return Slow(s, target, tail);
+         }
+     }
+     if (census_on) CensusNote(s, target - H.stub_base < H.stub_bytes ? (tail ? 3 : 2) : 4, target);
+@@ -1324,6 +1358,15 @@
+         std::printf("AOT: HLE fast lane %s\n", E.hle_fast ? "on (BB_HLE_FAST=1)"
+                     : want ? "off: BB_AOT_TRACE or BB_GUEST_PROF is set (or no host-function stubs)" : "off (BB_HLE_FAST=1 turns it on)");
+     }
++    {   // 0444: BB_HLE_INT=1 turns the integer lane on (off by default until measured)
++        const char* hi = std::getenv("BB_HLE_INT");
++        const bool want = hi && std::strcmp(hi, "1") == 0;
++        const bool can = E.stub_fns && E.stub_bytes && !E.trace && !E.gprof;
++        E.hle_int = want && can;
++        H.hle_int = E.hle_int;
++        std::printf("AOT: HLE integer lane %s\n", E.hle_int ? "on (BB_HLE_INT=1): integer-only host functions without vector marshalling"
++                    : want ? "off: BB_AOT_TRACE or BB_GUEST_PROF is set (or no host-function stubs)" : "off (BB_HLE_INT=1 turns it on)");
++    }
+     if (E.stats) {
+         std::atexit([] { Report("exit"); });
+         std::thread(StatsThread).detach();
+@@ -1352,6 +1395,18 @@
+ }
+ 
+ uintptr_t guest_cpu_host_function(void* fn) { return bbnative::HostFunction(fn); }
++uintptr_t guest_cpu_host_function_int(void* fn) {   // 0444: the same slot, marked integer-only for BB_HLE_INT
++    const uintptr_t address = bbnative::HostFunction(fn);
++    uintptr_t base = 0;
++    size_t bytes = 0;
++    bbnative::Stubs(&base, &bytes);
++    const uint64_t index = (address - base) >> 4;
++    if (address - base < bytes && index < sizeof(stub_int) && !stub_int[index]) {
++        stub_int[index] = 1;
++        stub_int_marked.fetch_add(1, std::memory_order_relaxed);
++    }
++    return address;
++}
+ 
+ uint64_t guest_cpu_call_floats(uintptr_t fn, unsigned count, const uint64_t* args, unsigned nfloats, const float* floats);
+ uint64_t guest_cpu_call(uintptr_t fn, unsigned count, const uint64_t* args) { return guest_cpu_call_floats(fn, count, args, 0, nullptr); }
+diff -ruN a/cpu/host_call_arm64.S b/cpu/host_call_arm64.S
+--- a/cpu/host_call_arm64.S
++++ b/cpu/host_call_arm64.S
+@@ -41,4 +41,22 @@
+     ldp x29, x30, [sp], #32
+     ret
+     .size bbcpu_host_call, .-bbcpu_host_call
++
++// uint64_t bbcpu_host_call_int(void *fn, uint64_t a0, ..., uint64_t a5) (bb-android 0444, BB_HLE_INT): a host function
++// bound as integer-only (at most six integer or pointer arguments, an integer or pointer result, no vector argument or
++// result) called with the guest's six argument registers and nothing else; its x0 is the result. A tail call through x16
++// (a BTI "c" landing pad accepts br x16).
++    .globl bbcpu_host_call_int
++    .type bbcpu_host_call_int, %function
++    .p2align 4
++bbcpu_host_call_int:
++    mov x16, x0
++    mov x0, x1
++    mov x1, x2
++    mov x2, x3
++    mov x3, x4
++    mov x4, x5
++    mov x5, x6
++    br x16
++    .size bbcpu_host_call_int, .-bbcpu_host_call_int
+     .section .note.GNU-stack,"",%progbits
+diff -ruN a/src/guest_cpu.h b/src/guest_cpu.h
+--- a/src/guest_cpu.h
++++ b/src/guest_cpu.h
+@@ -33,6 +33,9 @@
+ /* The guest-callable address of host function `fn` (SysV ABI on the guest side, at most 14
+  * integer arguments and 8 vector arguments; no structures by value, no va_list). */
+ uintptr_t guest_cpu_host_function(void *fn);
++/* guest_cpu_host_function for a host function that takes at most six integer or pointer arguments and returns an integer
++ * or pointer (or nothing): the AOT engine may call it without vector marshalling (bb-android 0444, BB_HLE_INT=1). */
++uintptr_t guest_cpu_host_function_int(void *fn);
+ /* Calls guest function `fn` with `count` integer arguments; returns RAX. On this thread's current
+  * guest stack when the host was called by guest code, else on the stack set by
+  * guest_cpu_thread_stack (or one allocated for the thread). */
+diff -ruN a/src/probe.c b/src/probe.c
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -2235,7 +2235,11 @@
+             const uint64_t index = relocs[i].value;
+             uint8_t state = 0;
+             uintptr_t resolved = runtime_resolve(names[relocs[i].value], relocs[i].kind == 2);
+-            if (resolved && relocs[i].kind == 1) { value = guest_cpu_host_function((void *)resolved); state = 1; }
++            if (resolved && relocs[i].kind == 1) {
++                /* bb-android 0444: integer-only host functions are bound as such (BB_HLE_INT=1 calls them without vector marshalling) */
++                value = runtime_int_only(resolved) ? guest_cpu_host_function_int((void *)resolved) : guest_cpu_host_function((void *)resolved);
++                state = 1;
++            }
+             else if (resolved) { value = resolved + relocs[i].addend; state = 1; }
+             else if (native_libc && bindings[relocs[i].value]) {
+                 uint64_t address=bindings[relocs[i].value];
+diff -ruN a/src/runtime.c b/src/runtime.c
+--- a/src/runtime.c
++++ b/src/runtime.c
+@@ -275,6 +275,12 @@
+     if (file) return file;
+     return bbgpu_resolve(name);
+ }
++/* bb-android 0444: the integer-only host functions of this file and runtime_mutex.c (q321t: ~16,000 calls a frame on the GX
++ * workers, memcpy and the mutex pair most). */
++int runtime_int_only(uintptr_t fn) {
++    return fn == (uintptr_t)guest_memset || fn == (uintptr_t)guest_memcpy || fn == (uintptr_t)guest_memmove ||
++           fn == (uintptr_t)guest_memcmp || fn == (uintptr_t)guest_strlen || runtime_mutex_int_only(fn);
++}
+ uintptr_t runtime_resolve(const char *name, int is_data) {
+     if (!(capabilities & 1)) return 0;
+     uintptr_t found = resolve_exact(name, is_data);
+diff -ruN a/src/runtime.h b/src/runtime.h
+--- a/src/runtime.h
++++ b/src/runtime.h
+@@ -39,6 +39,10 @@
+     do { static int runtime_stub_id_; \
+          runtime_stub_call((name_), (what_), (uintptr_t)__builtin_return_address(0), &runtime_stub_id_); } while (0)
+ uintptr_t runtime_mutex_resolve(const char *name);
++/* bb-android 0444: 1 when a resolved host function takes at most six integer or pointer arguments and returns an integer, a
++ * pointer or nothing (guest_cpu_host_function_int may bind it). */
++int runtime_int_only(uintptr_t fn);
++int runtime_mutex_int_only(uintptr_t fn);
+ void runtime_mutex_report(void);
+ /* DS3 port (0241): condition variable signals and broadcasts BB_COND_FAST=1 found nobody waiting for (tests). */
+ size_t runtime_cond_wakeups_skipped(void);
+diff -ruN a/src/runtime_cpu.c b/src/runtime_cpu.c
+--- a/src/runtime_cpu.c
++++ b/src/runtime_cpu.c
+@@ -19,6 +19,7 @@
+ void guest_cpu_code(uintptr_t base, size_t size) { (void)base; (void)size; }
+ void guest_cpu_set_panic_text(size_t (*get)(char *out, size_t size)) { (void)get; }
+ uintptr_t guest_cpu_host_function(void *fn) { return (uintptr_t)fn; }
++uintptr_t guest_cpu_host_function_int(void *fn) { return (uintptr_t)fn; }
+ uint64_t guest_cpu_call(uintptr_t fn, unsigned count, const uint64_t *args) {
+     typedef uint64_t (ABI *Fn)(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
+     uint64_t a[6]={0};
+diff -ruN a/src/runtime_mutex.c b/src/runtime_mutex.c
+--- a/src/runtime_mutex.c
++++ b/src/runtime_mutex.c
+@@ -366,6 +366,11 @@
+ }
+ /* DS3 port (0241): signals and broadcasts BB_COND_FAST skipped so far (tests, diagnostics). */
+ size_t runtime_cond_wakeups_skipped(void) { return __atomic_load_n(&wakeups_skipped, __ATOMIC_RELAXED); }
++/* bb-android 0444: the mutex lock, trylock and unlock functions (one pointer argument, an int result) are integer-only. */
++int runtime_mutex_int_only(uintptr_t fn) {
++    return fn == (uintptr_t)mutex_lock || fn == (uintptr_t)mutex_trylock || fn == (uintptr_t)mutex_unlock ||
++           fn == (uintptr_t)posix_mutex_lock || fn == (uintptr_t)posix_mutex_trylock || fn == (uintptr_t)posix_mutex_unlock;
++}
+ #else
+ static ABI int32_t posix_cond_init(GuestCond **c, void **a) { return posix_result(cond_init(c, a, NULL)); }
+ static ABI int32_t posix_cond_destroy(GuestCond **c) { return posix_result(cond_destroy(c)); }
+@@ -388,4 +393,5 @@
+     if (!strcmp(name,"JGgj7Uvrl+A#p#J")) return (uintptr_t)cond_broadcast;
+     if (!strcmp(name,"IafI2PxcPnQ#p#J")) return (uintptr_t)mutex_timedlock; (void)name; return 0; }
+ void runtime_mutex_report(void) { puts("Runtime: Windows mutex backend not implemented"); }
++int runtime_mutex_int_only(uintptr_t fn) { (void)fn; return 0; }   /* bb-android 0444 */
+ #endif

@@ -1,0 +1,208 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index c678831..ca166f5 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -229,6 +229,142 @@ void ProfileGeometry(const GraphicsPipeline* pipeline, u64 vertices, u32 indices
+     profiler->NoteGeometry(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
+                            ps_info ? ps_info->pgm_hash : 0, vertices, indices, instances, flags);
+ }
++
++// ---- DS3 port (DS3_COPY_HLE2=1, off by default): two more of the game's compute shaders only copy
++// buffers, one 32-bit word per thread (their IR, out of the shader dump):
++//   12b159b3: i = group * 64 + thread; if (i < user data 6) dst[i] = src[i]       (buffers 0 -> 1)
++//   dbb5dd3e: c = buffer 0 (two words); if (i < c[0] && i < user data 6) dst[i] = src[i & c[1]]
++//             (buffers 1 -> 2)
++// Their dispatch is replaced by a vkCmdCopyBuffer of the same words. Everything else of the
++// dispatch stays: its buffers are bound and tracked as for the shader (BindResources: uploads,
++// GPU write tracking of the destination, barriers), the copy is recorded where the dispatch
++// would be (in the stream or hoisted in front of the pass), and it uses the very buffers and
++// offsets the descriptors got. What the copy cannot do exactly as the shader would is left to
++// the shader: a null or paged binding, a range past a bound buffer, source and destination
++// overlapping, a mask that is not a power of two minus one, more than 16 regions, constants
++// not taken from the constant ring (they must be the bytes the dispatch was decoded with).
++struct Ds3CopyPlan {
++    bool active = false; ///< replace the dispatch (with `count` regions, possibly none)
++    vk::Buffer src, dst;
++    u32 count = 0;
++    std::array<vk::BufferCopy, 16> regions;
++};
++thread_local Ds3CopyPlan ds3_copy_plan;
++
++bool Ds3CopyHle2On() {
++    static const bool on = [] {
++        const char* env = std::getenv("DS3_COPY_HLE2");
++        const bool value = env && env[0] == '1' && Game::BufferCopyShader() == 0x1550f894;
++        if (value) {
++            std::printf("Copy HLE 2: on (DS3_COPY_HLE2=1): compute shaders 12b159b3 and dbb5dd3e "
++                        "run as buffer copies\n");
++        }
++        return value;
++    }();
++    return on;
++}
++
++Ds3CopyPlan Ds3PlanCopy(const Shader::Info& cs, const AmdGpu::ComputeProgram& program,
++                        std::span<const vk::DescriptorBufferInfo> infos,
++                        const Shader::PushData& push, const ConstantRing* ring) {
++    Ds3CopyPlan plan;
++    const bool plain = cs.pgm_hash == 0x12b159b3ull;
++    const bool masked = cs.pgm_hash == 0xdbb5dd3eull;
++    if ((!plain && !masked) || !Ds3CopyHle2On()) {
++        return plan;
++    }
++    // Per shader, every 5 s: what ran as copies and what was left to the shader.
++    struct Stats {
++        u64 copies = 0, bytes = 0, regions = 0, left = 0;
++    };
++    static std::array<Stats, 2> stats;
++    static u32 printed = 0;
++    Stats& stat = stats[masked ? 1 : 0];
++    const auto report = [&] {
++        const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
++        if (now - printed < 5) {
++            return;
++        }
++        printed = now;
++        for (u32 i = 0; i < 2; ++i) {
++            std::printf("Copy HLE 2: cs %s in 5 s: %llu dispatches as copies (%llu regions, %.2f "
++                        "MiB), %llu left to the shader\n",
++                        i ? "dbb5dd3e" : "12b159b3", (unsigned long long)stats[i].copies,
++                        (unsigned long long)stats[i].regions,
++                        double(stats[i].bytes) / (1024.0 * 1024.0),
++                        (unsigned long long)stats[i].left);
++            stats[i] = {};
++        }
++    };
++    const auto leave = [&] {
++        ++stat.left;
++        report();
++        return Ds3CopyPlan{};
++    };
++    const u32 src_index = masked ? 1 : 0, dst_index = masked ? 2 : 1;
++    const auto user_data = cs.UserData();
++    if (program.dim_y != 1 || program.dim_z != 1 || user_data.size() <= 6 ||
++        cs.buffers.size() <= dst_index || infos.size() < cs.buffers.size()) {
++        return leave();
++    }
++    for (u32 i = 0; i <= dst_index; ++i) {
++        const auto& desc = cs.buffers[i];
++        if (desc.IsSpecial() || desc.IsUniform() || desc.is_written != (i == dst_index) ||
++            !infos[i].buffer ||
++            Shader::IsPagedBuffer(VideoCore::BufferCache::LayerPagedActive(), desc.GetSharp(cs))) {
++            return leave();
++        }
++    }
++    u64 words = std::min<u64>(user_data[6], u64(program.dim_x) * 64);
++    u64 pattern = ~0ull; // source words before it repeats
++    if (masked) {
++        // The two constants, as the dispatch was decoded with them: the constant ring's copy.
++        if (!ring || infos[0].buffer != ring->Handle() || infos[0].range < 8) {
++            return leave();
++        }
++        u32 constants[2];
++        std::memcpy(constants, const_cast<ConstantRing*>(ring)->Data(infos[0].offset + push.buf_offsets[0]),
++                    sizeof(constants));
++        words = std::min<u64>(words, constants[0]);
++        const u64 mask = constants[1];
++        if ((mask & (mask + 1)) != 0) {
++            return leave();
++        }
++        pattern = mask + 1;
++    }
++    const u64 src_offset = infos[src_index].offset + push.buf_offsets[src_index];
++    const u64 dst_offset = infos[dst_index].offset + push.buf_offsets[dst_index];
++    const u64 src_words = std::min(words, pattern);
++    if (infos[src_index].range == VK_WHOLE_SIZE || infos[dst_index].range == VK_WHOLE_SIZE ||
++        src_words * 4 + push.buf_offsets[src_index] > infos[src_index].range ||
++        words * 4 + push.buf_offsets[dst_index] > infos[dst_index].range) {
++        return leave();
++    }
++    if (infos[src_index].buffer == infos[dst_index].buffer && src_offset < dst_offset + words * 4 &&
++        dst_offset < src_offset + src_words * 4) {
++        return leave();
++    }
++    const u64 num_regions = words == 0 ? 0 : (words + src_words - 1) / src_words;
++    if (num_regions > plan.regions.size()) {
++        return leave();
++    }
++    plan.active = true;
++    plan.src = infos[src_index].buffer;
++    plan.dst = infos[dst_index].buffer;
++    for (u64 k = 0; k < num_regions; ++k) {
++        const u64 first = k * src_words;
++        plan.regions[plan.count++] = vk::BufferCopy{
++            .srcOffset = src_offset,
++            .dstOffset = dst_offset + first * 4,
++            .size = std::min(src_words, words - first) * 4,
++        };
++        stat.bytes += plan.regions[plan.count - 1].size;
++    }
++    ++stat.copies;
++    stat.regions += num_regions;
++    report();
++    return plan;
++}
+ } // namespace
+ 
+ bool Rasterizer::HonestLabels() {
+@@ -2593,6 +2729,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+     if (buffer_cache.ArenaMerges() != merges) {
+         RebaseMergedBindings(false, false);
+     }
++    // DS3 port (DS3_COPY_HLE2): the dispatch as a buffer copy, from the buffers just bound.
++    ds3_copy_plan = Ds3PlanCopy(cs, cs_program, {buffer_infos.data(), buffer_infos.size()},
++                                push_data, constant_ring.get());
+ 
+     // DS3 port (BB_FRAME_STATS): per compute shader, how many and why they need barriers
+     // (PrintPassStats).
+@@ -2634,6 +2773,18 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+ 
+     scheduler.EndRendering();
+     mark();
++    if (ds3_copy_plan.active) {
++        // DS3 port (DS3_COPY_HLE2): the same words, copied; where the dispatch would be.
++        if (ds3_copy_plan.count != 0) {
++            scheduler.Record([plan = ds3_copy_plan](vk::CommandBuffer cmdbuf) {
++                cmdbuf.copyBuffer(plan.src, plan.dst, plan.count, plan.regions.data());
++            });
++        }
++        DebugState.IncDispatch();
++        ResetBindings(true);
++        scheduler.KickRecording();
++        return;
++    }
+     pipeline->BindResources(set_writes, DispatchPushData(), {image_infos.data(), image_infos.size()},
+                             {buffer_infos.data(), buffer_infos.size()});
+ 
+@@ -2781,7 +2932,7 @@ bool Rasterizer::HoistDispatch(const ComputePipeline* pipeline, const Shader::In
+     const size_t bytes = barriers.size_bytes() + set_writes.size() * sizeof(vk::WriteDescriptorSet) +
+                          image_infos.size() * sizeof(vk::DescriptorImageInfo) +
+                          buffer_infos.size() * sizeof(vk::DescriptorBufferInfo) +
+-                         sizeof(Shader::PushData) + 512;
++                         sizeof(Shader::PushData) + 512 + sizeof(Ds3CopyPlan);
+     if (bytes > RecordChunk::Capacity / 4) {
+         return refuse(RefuseOther);
+     }
+@@ -2829,14 +2980,20 @@ bool Rasterizer::HoistDispatch(const ComputePipeline* pipeline, const Shader::In
+             write.pBufferInfo = buffers.data() + (write.pBufferInfo - buffer_infos.data());
+         }
+     }
+-    scheduler.RecordHoisted([image_barriers, descriptor_writes, layout, handle, push, x, y,
+-                             z](vk::CommandBuffer cmdbuf) {
++    scheduler.RecordHoisted([image_barriers, descriptor_writes, layout, handle, push, x, y, z,
++                             plan = ds3_copy_plan](vk::CommandBuffer cmdbuf) {
+         if (!image_barriers.empty()) {
+             cmdbuf.pipelineBarrier2({
+                 .imageMemoryBarrierCount = static_cast<u32>(image_barriers.size()),
+                 .pImageMemoryBarriers = image_barriers.data(),
+             });
+         }
++        if (plan.active) { // DS3 port (DS3_COPY_HLE2): the dispatch as a buffer copy
++            if (plan.count != 0) {
++                cmdbuf.copyBuffer(plan.src, plan.dst, plan.count, plan.regions.data());
++            }
++            return;
++        }
+         cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(push), &push);
+         if (!descriptor_writes.empty()) {
+             cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0,

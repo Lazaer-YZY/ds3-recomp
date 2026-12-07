@@ -1,0 +1,65 @@
+Prefetch (BBR_PREFETCH=1; off when unset): x86 PREFETCH* become llvm.prefetch (AArch64 PRFM) instead of being dropped.
+The DS3 port's DECISIONS 2026-12-07 ("material rebind read"): the DS3 eboot has 4,339 prefetch instructions (mostly prefetchnta) in
+138 functions, which take ~3.4 ms a frame of CPU over all threads on the AYN Thor (q357t); the per-draw cost of GX pass 69/5 is load
+stalls on cold game data. A prefetch is a hint: PRFM never faults and changes no architectural state, so the guest's results are the
+same with or without it.
+- lower_ops.cpp: OP_PREFETCH (FEX IR: ForStore = prefetchw, Stream = prefetchnta, CacheLevel t0 = 1, t1 = 2, t2 = 3) ->
+  llvm.prefetch(addr, rw = ForStore, locality = Stream ? 0 : level 1/2/3 -> 3/2/1, data). Off: dropped, as before.
+- lower_llvm.h: LowerOptions::prefetch. compile.cpp: set from BBR_PREFETCH=1 for the core compile; the variant modules inherit it
+  (vj.lower = lo); the in-process JIT does not. With it on the options key gets "prefetch" (a build without it keeps its key).
+- The lowered CFG is unchanged, but the intrinsic is a call the optimiser keeps, so the optimised CFG of some functions changes
+  and their PGO hash no longer matches a profile from a build without prefetches (Fable's review, 2026-12-07): with q233t,
+  7 functions lose their profile (0x20c8f40, 0x1b236a0, 0x1b16a80, 0x1b1b8e0, 0x239e190, 0x43dee0, 0x43e080; "hash mismatch" lines
+  in the compile log). A/B prefetches without PGO on both sides, or with a profile from a BBR_PREFETCH=1 instrumented build.
+Applied by tools/wsl/build_rebuild_tool_prefetch.sh (needs 0009).
+
+--- a/src/lower_llvm.h
++++ b/src/lower_llvm.h
+@@ -43,6 +43,8 @@
+   bool tsoAlignCheck = true;                    // an ordered access of 2, 4 or 8 bytes tests its address first; unaligned: a plain access with a barrier (the FEX half
+                                                 // barrier). false (--tso-unaligned=trap): no test, the runtime must emulate the faulting ldapr/stlr
+   bool lockDmb = false;                         // --lock-dmb: a full barrier after every `lock` operation
++  bool prefetch = false;                        // BBR_PREFETCH=1: x86 PREFETCH* (prefetchnta/t0/t1/t2/w) become llvm.prefetch (AArch64 PRFM), a hint with no
++                                                // architectural effect; false: dropped, as before (the DS3 port's rebuild-tool 0010)
+   bool stableHookRefs = false;                  // reach a site's slot through the symbol bbr_hook_slot_<hex vaddr> (the table object defines it as &bbr_hook_slot[k]) and
+                                                 // derive k at run time, so that no unit depends on the catalog order of the sites (delta rebuild); false: bbr_hook_slot[k] with k a constant
+ };
+--- a/src/lower_ops.cpp
++++ b/src/lower_ops.cpp
+@@ -1054,7 +1054,17 @@
+     setVar(o->OutSrcAddress, B.CreateSelect(back, B.CreateSub(src, bytes), B.CreateAdd(src, bytes)));
+     return true;
+   }
+-  case OP_PREFETCH: return true;
++  case OP_PREFETCH: {
++    // rebuild-tool 0010 (BBR_PREFETCH=1): the guest's prefetch as llvm.prefetch(address, rw, locality, data). FEX's IR keeps the x86 form: ForStore
++    // (prefetchw), Stream (prefetchnta) and the level (t0 = 1, t1 = 2, t2 = 3). Locality 0 is AArch64's STRM, 3/2/1 are KEEP into L1/L2/L3. PRFM never
++    // faults and changes no architectural state, so an address the guest would not touch costs nothing but the hint. Off: dropped, as before.
++    if (!m.O.prefetch) return true;
++    auto* o = op->C<IROp_Prefetch>();
++    Value* a = memAddr(o->Addr, o->Offset, o->OffsetType, o->OffsetScale);
++    const uint32_t loc = o->Stream ? 0u : o->CacheLevel <= 1 ? 3u : o->CacheLevel == 2 ? 2u : 1u;
++    B.CreateIntrinsic(Intrinsic::prefetch, {Ptr}, {B.CreateIntToPtr(a, Ptr), c32(o->ForStore ? 1u : 0u), c32(loc), c32(1)});
++    return true;
++  }
+   default: return false;
+   }
+ }
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -713,6 +713,7 @@
+   lo.dirtyCheck = opt.dirtyCheck;
+   lo.tsoAlignCheck = opt.tsoAlignCheck;
+   lo.lockDmb = opt.lockDmb;
++  if (const char* pf = getenv("BBR_PREFETCH"); pf && strcmp(pf, "1") == 0) lo.prefetch = true; // rebuild-tool 0010 (variants inherit it through vj.lower)
+   if (!hookSites.empty()) lo.hookSites = &hookSites;
+   lo.stableHookRefs = true; // a unit names a site by its address, not by its place in the catalog (delta rebuild: the table object defines the symbols)
+   lo.unitIndex = [&starts](uint64_t v) -> int64_t { auto it = std::lower_bound(starts.begin(), starts.end(), v); return it != starts.end() && *it == v ? it - starts.begin() : -1; };
+@@ -766,6 +767,7 @@
+     // (a build without guards keeps its key; the pass's own code is covered like the rest only by BBR_COMPILER_VERSION: after a change to
+     // guardDispatchSites, build without --resume)
+     if (haveGuards) { h.str("dispatch-guards"); h.u64(guards.hash); h.u64(guards.localBase); }
++    if (lo.prefetch) h.str("prefetch"); // (a build without it keeps its key)
+   }
+   const std::string optionsKey = globalKey.hex();
+   // Per shard: the function range, the functions, and the hook sites (address, resume points) that lie in the code of the shard. That code is its functions plus

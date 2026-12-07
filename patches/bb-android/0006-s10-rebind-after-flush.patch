@@ -1,0 +1,168 @@
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index 2299bac..4bca559 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -1746,6 +1746,13 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
+     const u64 first_page = first_block >> blocks_per_arena_page_shift;
+     const u64 last_page = last_block >> blocks_per_arena_page_shift;
+     if (non_sparse_arenas) {
++        // DS3 port: the packet's housekeeping first, which EnsureResident would otherwise run
++        // after this. It may merge arenas itself (ProcessLateWrites): run later, it could
++        // replace the arena returned here, and the caller would then mark blocks resident and
++        // write page table entries in an arena that is freed once the GPU is past it.
++        if (maintained_epoch != packet_epoch) {
++            Maintain();
++        }
+         return GetArenaOwned(first_page, last_page);
+     }
+     ASSERT_MSG(last_page - first_page <= 1,
+@@ -1863,25 +1870,28 @@ void BufferCache::FreeRetiredArenas() {
+     // DS3 port: arenas replaced in an earlier packet get the current tick: whatever was recorded
+     // with them (that packet's commands, before and after any submission inside it) is in a
+     // submission up to this one. Those replaced in this packet wait for a later one.
+-    // Retirements are in packet order, so a merged arena replaced in turn gets a tick no earlier
+-    // than the arenas it replaced, and is never freed before them (LiveArena follows the chain).
++    // The list is in retirement order, and its ticks never decrease along it (the current tick
++    // only grows; this packet's, still 0, come last). Only its leading run the GPU is done with
++    // is freed, and the walk stops at the first entry it is not done with: the GPU tick may
++    // advance during the walk, and an arena further on (a merged arena replaced in turn) must
++    // never go before an entry that names it as its replacement (LiveArena follows the chain).
+     for (auto& retired : arena_retired) {
+         if (retired.tick == 0 && retired.epoch != packet_epoch) {
+             retired.tick = scheduler.CurrentTick();
+         }
+     }
+-    std::erase_if(arena_retired, [&](const RetiredArena& retired) {
+-        if (retired.tick == 0 || !scheduler.GetWorkSemaphore()->IsFree(retired.tick)) {
+-            return false;
+-        }
++    auto kept = arena_retired.begin();
++    while (kept != arena_retired.end() && kept->tick != 0 &&
++           scheduler.GetWorkSemaphore()->IsFree(kept->tick)) {
+         for (auto it = arenas.begin(); it != arenas.end(); ++it) {
+-            if (&*it == retired.arena) {
++            if (&*it == kept->arena) {
+                 arenas.erase(it);
+                 break;
+             }
+         }
+-        return true;
+-    });
++        ++kept;
++    }
++    arena_retired.erase(arena_retired.begin(), kept);
+ }
+ 
+ std::pair<const Buffer*, u64> BufferCache::LiveArena(const Buffer* buffer, u64 offset) const {
+diff --git a/gpu/shadps4/video_core/page_manager.cpp b/gpu/shadps4/video_core/page_manager.cpp
+index e8d45b8..a945098 100644
+--- a/gpu/shadps4/video_core/page_manager.cpp
++++ b/gpu/shadps4/video_core/page_manager.cpp
+@@ -313,8 +313,17 @@ struct PageManager::Impl {
+         self = this;
+     }
+     virtual ~Impl() {
+-        // DS3 port: the page state table is a mapping of its own (see cached_pages).
++        // DS3 port: the fault handler leaves faults alone from here on (GuestFaultSignalHandler):
++        // the tables below go away.
++        if (self == this) {
++            self = nullptr;
++        }
++        // DS3 port: the page state table and the image watcher table are mappings of their own
++        // (see cached_pages, UpdateImageTraps).
+         munmap(cached_pages, NUM_ADDRESS_PAGES * sizeof(PageState));
++        if (image_watchers) {
++            munmap(image_watchers, NUM_ADDRESS_PAGES * sizeof(u16));
++        }
+     }
+     /// bbport BB_UMA: the one instance, for the fault handler (static).
+     inline static Impl* self = nullptr;
+@@ -542,6 +551,10 @@ struct PageManager::Impl {
+     }
+ 
+     static bool GuestFaultSignalHandler(void* context, void* fault_address) {
++        // DS3 port: none of ours after the manager is gone (~Impl unmapped its tables).
++        if (!self) {
++            return false;
++        }
+         const auto addr = reinterpret_cast<VAddr>(fault_address);
+         const u64 rip = NoteFaultSite(context, addr);
+         // bbport: the draw recording thread handles its faults inline too (vk_draw_pipe.h).
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 241be98..b59e13c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1763,6 +1763,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+         RebaseMergedBindings(true, is_indexed);
+     }
+     const u64 merges_emitted = buffer_cache.ArenaMerges();
++    const u64 tick_emitted = scheduler.CurrentTick(); // DS3 port: see below
+     EmitVertexBuffers();
+     if (is_indexed) {
+         EmitIndexBuffer();
+@@ -1890,12 +1891,17 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+         (regs.num_indices > 6 || regs.num_instances.NumInstances() > 1)) {
+         draw_jitter = upscaler->Jitter();
+     }
+-    // DS3 port: a merge after the binds were recorded comes only from a readback this thread ran
+-    // inline (a read fault, e.g. the object motion code above reading guest memory the GPU wrote).
+-    // The bindings move as above, and the vertex and index binds are recorded again (the draw
+-    // uses the last ones); the barriers go before the draw's render pass begins, as above.
+-    if (buffer_cache.ArenaMerges() != merges_emitted) {
+-        RebaseMergedBindings(true, is_indexed);
++    // DS3 port: between the binds and the draw this thread may run a readback inline (a read
++    // fault, e.g. the object motion code above reading guest memory the GPU wrote). It may merge
++    // arenas: the bindings move as above. It may also submit (DownloadMemory waits for the GPU):
++    // the draw then goes into a new command buffer, which has none of the binds. Either way the
++    // vertex and index binds are recorded again (the draw uses the last ones); the barriers go
++    // before the draw's render pass begins, as above. Neither: the draw records as before.
++    const bool merged_since_emit = buffer_cache.ArenaMerges() != merges_emitted;
++    if (merged_since_emit || scheduler.CurrentTick() != tick_emitted) {
++        if (merged_since_emit) {
++            RebaseMergedBindings(true, is_indexed);
++        }
+         EmitVertexBuffers();
+         if (is_indexed) {
+             EmitIndexBuffer();
+@@ -2024,9 +2030,13 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
+     }
+     const auto state = BeginRendering(pipeline);
+ 
+-    BindVertexBuffers(pipeline);
++    // DS3 port: the vertex and index buffers, the arguments and the count are all resolved before
++    // any of their binds is recorded (below): resolving one may merge arenas or submit (a
++    // readback, a texture home's rebuild), which would leave binds recorded before it on a
++    // replaced arena or in a command buffer the draw is not in.
++    ResolveVertexBuffers(pipeline, nullptr);
+     if (is_indexed) {
+-        BindIndexBuffer();
++        ResolveIndexBuffer(0);
+     }
+ 
+     // bbport BB_UMA: what these bindings are (the buffer cache may share their memory).
+@@ -2047,19 +2057,18 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
+     }
+     // DS3 port: a merge while this draw resolved its buffers (the arguments and the count last):
+     // the bindings move to the merged arena (RebaseMergedBindings), the arguments and the count
+-    // too. The vertex and index binds were recorded before the arguments were resolved; they are
+-    // recorded again here (the draw uses the last ones) rather than moved after the arguments,
+-    // so the draw records exactly as before when nothing merged.
++    // too. Nothing of the draw is recorded yet.
+     if (buffer_cache.ArenaMerges() != merges) {
+         RebaseMergedBindings(true, is_indexed);
+         std::tie(buffer, base) = buffer_cache.LiveArena(buffer, base);
+         if (count_address != 0) {
+             std::tie(count_buffer, count_offset) = buffer_cache.LiveArena(count_buffer, count_offset);
+         }
+-        EmitVertexBuffers();
+-        if (is_indexed) {
+-            EmitIndexBuffer();
+-        }
++    }
++    // Nothing from here to the draw resolves a buffer or submits.
++    EmitVertexBuffers();
++    if (is_indexed) {
++        EmitIndexBuffer();
+     }
+ 
+     if (needs_barrier) {

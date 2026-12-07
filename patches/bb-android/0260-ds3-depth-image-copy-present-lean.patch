@@ -1,0 +1,977 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/host_passes/pp_pass.cpp b/gpu/shadps4/video_core/renderer_vulkan/host_passes/pp_pass.cpp
+index 252df0f..4b037c7 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/host_passes/pp_pass.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/host_passes/pp_pass.cpp
+@@ -196,11 +196,14 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
+         .levelCount = 1,
+         .layerCount = 1,
+     };
++    // DS3 port (0260, DS3_PRESENT_LEAN): the draw below writes every pixel of the frame (a full-screen triangle,
++    // viewport and scissor the frame, no blending, every component, no discard): the clear before it is not needed
++    // (on a tiler working in system memory it is a real fill of the frame).
+     const std::array<vk::RenderingAttachmentInfo, 1> attachments{{
+         {
+             .imageView = frame.image_view,
+             .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+-            .loadOp = vk::AttachmentLoadOp::eClear,
++            .loadOp = Ds3PresentLean() != 0 ? vk::AttachmentLoadOp::eDontCare : vk::AttachmentLoadOp::eClear,
+             .storeOp = vk::AttachmentStoreOp::eStore,
+         },
+     }};
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+index 7d8ed17..4e75e18 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+@@ -129,6 +129,84 @@ static vk::Rect2D FitImage(s32 frame_width, s32 frame_height, s32 swapchain_widt
+                          dst_rect.offset.x, dst_rect.offset.y);
+ }
+ 
++// ---- DS3 port (0260): DS3_PRESENT_LEAN (default off) ----
++// After the game's display pass the presenter (1920x1080 on the Thor) ran: the post process pass into the presentation
++// frame, whose load-op clear its draw overwrites; a clearColorImage of the presentation buffer right before a blit
++// that covers all of it; and the overlay's load/store pass (FPS counter, CTRL menu) also when it draws nothing (pass
++// audit q111: 0.55 ms a frame for the chain). DS3_PRESENT_LEAN=1 leaves each out where the next step writes every
++// pixel anyway:
++//   - the post process pass: load op don't-care (pp_pass.cpp: its full-screen draw writes all of the frame);
++//   - the presentation buffer (pre-rotated: the landscape intermediate) is cleared only when the blit leaves bars
++//     (FitImage's rectangle is not all of it: another aspect ratio, letterboxing);
++//   - the overlay pass is begun only when ImGui has something to draw (its texture updates still go out).
++// 2: also the overlay pass's render area is only the rectangle its draws are clipped to (load and store: the pixels
++// outside keep the blit's picture; every overlay draw is scissored to its clip rectangle).
++// The pre-rotated draw into the buffer already loads nothing when it covers it (Ds3Prerotate::Draw). Display direct
++// (0257) on or off: its frames take the same blit and overlay; the post process pass is what it leaves out.
++// Log: a start-up line, and every 5 s while on a count line ("Present lean ... in 5 s").
++int Ds3PresentLean() {
++    static const int level = [] {
++        const char* env = std::getenv("DS3_PRESENT_LEAN");
++        const int want = env && (env[0] == '1' || env[0] == '2') ? env[0] - '0' : 0;
++        if (want != 0) {
++            std::printf("Present lean: on (DS3_PRESENT_LEAN=%d): no clear in the post process pass (its draw covers "
++                        "the frame), no clear of the presentation buffer under a blit that covers it (kept for "
++                        "bars), no overlay pass when it draws nothing%s\n",
++                        want, want == 2 ? "; the overlay pass's render area only where it draws" : "");
++        }
++        return want;
++    }();
++    return level;
++}
++
++namespace {
++/// Present thread: the counts of the 5 s line (DS3_PRESENT_LEAN).
++struct PresentLeanStats {
++    u64 presents = 0, clears_left_out = 0, clears_kept = 0, overlay_passes = 0, overlay_left_out = 0;
++    u64 overlay_area = 0; ///< percent of the buffer, summed over the overlay passes
++};
++PresentLeanStats present_lean_stats;
++
++/// `cleared`: -1 no clear was due (pre-rotated straight from the frame), 0 left out, 1 kept (bars).
++/// `overlay`: BbOverlay::Render's result (-1 nothing drawn: no pass; -2 not shown; else its area in percent).
++void NotePresentLean(int cleared, int overlay) {
++    auto& st = present_lean_stats;
++    ++st.presents;
++    if (cleared == 0) {
++        ++st.clears_left_out;
++    } else if (cleared == 1) {
++        ++st.clears_kept;
++    }
++    if (overlay == -1) {
++        ++st.overlay_left_out;
++    } else if (overlay >= 0) {
++        ++st.overlay_passes;
++        st.overlay_area += u64(overlay);
++    }
++    static auto last = std::chrono::steady_clock::now();
++    const auto now = std::chrono::steady_clock::now();
++    if (now - last < std::chrono::seconds(5)) {
++        return;
++    }
++    last = now;
++    std::printf("Present lean (DS3_PRESENT_LEAN=%d) in 5 s: %llu presents; presentation clears left out %llu, kept "
++                "for bars %llu; overlay passes %llu (render area %.0f%% of the buffer on average), left out with "
++                "nothing to draw %llu\n",
++                Ds3PresentLean(), (unsigned long long)st.presents, (unsigned long long)st.clears_left_out,
++                (unsigned long long)st.clears_kept, (unsigned long long)st.overlay_passes,
++                st.overlay_passes ? double(st.overlay_area) / double(st.overlay_passes) : 0.0,
++                (unsigned long long)st.overlay_left_out);
++    st = {};
++}
++
++/// The blit's rectangle in a target of `extent` covers all of it (no bars for a clear to make black).
++bool BlitCovers(u32 frame_width, u32 frame_height, vk::Extent2D extent) {
++    const vk::Rect2D fit = FitImage(s32(frame_width), s32(frame_height), s32(extent.width), s32(extent.height));
++    return fit.offset.x == 0 && fit.offset.y == 0 && fit.extent.width == extent.width &&
++           fit.extent.height == extent.height;
++}
++} // namespace
++
+ // bbport: screenshot capture and ImGui overlays removed; the port presents directly.
+ 
+ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_)
+@@ -929,15 +1007,21 @@ bool Presenter::SubmitToSwapchain(const PresentSource& source) {
+         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                                vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
+                                {}, {}, pre_barriers);
+-        const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
+-        Ds3PassAudit::TagNext(cmdbuf, "presenter clear"); // DS3 port (0259, DS3_PASS_AUDIT)
+-        cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black, color_range);
+-        const vk::MemoryBarrier clear_done{
+-            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+-            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+-        };
+-        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
+-                               vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
++        // DS3 port (0260, DS3_PRESENT_LEAN): the clear only makes the bars a blit that does not cover the buffer
++        // leaves; the blit writes every pixel of its rectangle.
++        const bool lean = Ds3PresentLean() != 0;
++        const bool clear = !lean || !BlitCovers(source.width, source.height, extent);
++        if (clear) {
++            const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
++            Ds3PassAudit::TagNext(cmdbuf, "presenter clear"); // DS3 port (0259, DS3_PASS_AUDIT)
++            cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black, color_range);
++            const vk::MemoryBarrier clear_done{
++                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
++                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
++            };
++            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
++                                   vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
++        }
+         Ds3PassAudit::TagNext(cmdbuf, "presenter blit"); // DS3 port (0259, DS3_PASS_AUDIT)
+         cmdbuf.blitImage(source.image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
+                          vk::ImageLayout::eTransferDstOptimal,
+@@ -974,8 +1058,9 @@ bool Presenter::SubmitToSwapchain(const PresentSource& source) {
+         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                vk::PipelineStageFlagBits::eAllCommands,
+                                vk::DependencyFlagBits::eByRegion, {}, {}, post_barriers);
++        int overlay_drawn = -2;
+         if (overlay) {
+-            BbOverlay::Render(cmdbuf, swapchain.ImageView(), extent);
++            overlay_drawn = BbOverlay::Render(cmdbuf, swapchain.ImageView(), extent, Ds3PresentLean());
+             const vk::ImageMemoryBarrier to_present{
+                 .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+                 .dstAccessMask = vk::AccessFlagBits::eNone,
+@@ -990,6 +1075,9 @@ bool Presenter::SubmitToSwapchain(const PresentSource& source) {
+                                    vk::PipelineStageFlagBits::eBottomOfPipe,
+                                    vk::DependencyFlagBits::eByRegion, {}, {}, to_present);
+         }
++        if (lean) {
++            NotePresentLean(clear ? 1 : 0, overlay_drawn); // DS3 port (0260)
++        }
+     }
+     if (EmulatorSettings.IsVkHostMarkersEnabled()) {
+         cmdbuf.endDebugUtilsLabelEXT();
+@@ -1078,6 +1166,7 @@ void Presenter::RecordPrerotated(vk::CommandBuffer cmdbuf, const PresentSource&
+     vk::ImageView picture;
+     vk::ImageLayout picture_layout;
+     vk::Rect2D rect;
++    int lean_cleared = -1, lean_overlay = -2; // DS3 port (0260, DS3_PRESENT_LEAN): NotePresentLean
+     if (direct) {
+         const vk::ImageMemoryBarrier to_sample{
+             .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eTransferWrite,
+@@ -1126,15 +1215,21 @@ void Presenter::RecordPrerotated(vk::CommandBuffer cmdbuf, const PresentSource&
+         };
+         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer,
+                                vk::DependencyFlagBits::eByRegion, {}, {}, pre_barriers);
+-        const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
+-        Ds3PassAudit::TagNext(cmdbuf, "presenter clear (prerotated)"); // DS3 port (0259, DS3_PASS_AUDIT)
+-        cmdbuf.clearColorImage(target, vk::ImageLayout::eTransferDstOptimal, black, color_range);
+-        const vk::MemoryBarrier clear_done{
+-            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+-            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+-        };
+-        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
+-                               vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
++        // DS3 port (0260, DS3_PRESENT_LEAN): as the blit path, the clear only for bars (the intermediate is the
++        // picture's extent).
++        const bool clear = Ds3PresentLean() == 0 || !BlitCovers(source.width, source.height, extent);
++        lean_cleared = clear ? 1 : 0;
++        if (clear) {
++            const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
++            Ds3PassAudit::TagNext(cmdbuf, "presenter clear (prerotated)"); // DS3 port (0259, DS3_PASS_AUDIT)
++            cmdbuf.clearColorImage(target, vk::ImageLayout::eTransferDstOptimal, black, color_range);
++            const vk::MemoryBarrier clear_done{
++                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
++                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
++            };
++            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
++                                   vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
++        }
+         Ds3PassAudit::TagNext(cmdbuf, "presenter blit (prerotated)"); // DS3 port (0259, DS3_PASS_AUDIT)
+         cmdbuf.blitImage(source.image, vk::ImageLayout::eTransferSrcOptimal, target,
+                          vk::ImageLayout::eTransferDstOptimal,
+@@ -1170,7 +1265,7 @@ void Presenter::RecordPrerotated(vk::CommandBuffer cmdbuf, const PresentSource&
+         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eAllCommands,
+                                vk::DependencyFlagBits::eByRegion, {}, {}, post_barriers);
+         if (overlay) {
+-            BbOverlay::Render(cmdbuf, prerotate->IntermediateView(), extent);
++            lean_overlay = BbOverlay::Render(cmdbuf, prerotate->IntermediateView(), extent, Ds3PresentLean());
+             const vk::ImageMemoryBarrier to_sample{
+                 .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+                 .dstAccessMask = vk::AccessFlagBits::eShaderRead,
+@@ -1232,6 +1327,9 @@ void Presenter::RecordPrerotated(vk::CommandBuffer cmdbuf, const PresentSource&
+         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eFragmentShader, vk::PipelineStageFlagBits::eAllCommands,
+                                vk::DependencyFlagBits::eByRegion, {}, {}, sampled);
+     }
++    if (Ds3PresentLean() != 0) {
++        NotePresentLean(lean_cleared, lean_overlay); // DS3 port (0260)
++    }
+ }
+ 
+ void Presenter::PollLsfgState() {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h
+index 8eb7183..fe6e270 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h
+@@ -63,6 +63,10 @@ enum SchedulerType {
+     CpuFlip,
+ };
+ 
++/// DS3 port (0260): DS3_PRESENT_LEAN=1|2 (default off; vk_presenter.cpp, "DS3_PRESENT_LEAN"): the presenter's chain
++/// without the work its next step overwrites. 0: off.
++int Ds3PresentLean();
++
+ class Rasterizer;
+ 
+ class Presenter final : public Ds3DisplayDirect::Host {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 8553dfd..c0ebfd2 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -776,8 +776,278 @@ Ds3CopyPlan Ds3PlanCopy(const Shader::Info& cs, const AmdGpu::ComputeProgram& pr
+     report();
+     return plan;
+ }
++
++// ---- DS3 port (0260): DS3_DEPTH_IMAGE_COPY (default off) ----
++// Dark Souls III copies GPU-written images through their memory with cs 12b159b3: at the native-720p vista a 1280x720
++// D32S8 depth over another 1280x720 D32S8 depth (0x109a248000, read as a texture) and a 640x360 depth over a 640x360
++// R32F texture (0x10a2ab8000), each once a frame ("Image refreshes: ... by shader 12b159b3"). Through memory that is
++// the source written back into its memory (an image download and its tile dispatch), the copy, and the destination
++// marked for refresh and uploaded again at its next use (its detile dispatch and upload): ~1 ms a frame for the two.
++// TextureCache::Ds3CopyImageOver says when a copy is one image's whole memory over another image of the same layout:
++//   1: the copy through memory stays (the game's memory gets the bytes it got before), and after it the destination
++//      is also copied from the source image: up to date with its memory, it is not uploaded and detiled again.
++//   2: as 1, but a single dispatch whose copy is that whole memory is replaced by the image copy alone: no download,
++//      no memory copy. The destination is then GPU-written like a render target: its memory is not updated (a
++//      texel-buffer read of it from its start brings the image's data there, as for any render target). Only for a
++//      destination the GPU wrote before that has a hash (else as 1).
++// Consecutive dispatches whose copies continue each other over one pair (pieces) count as one copy: on the draw
++// recording thread only, when nothing else ran between them (a packet of the draw pipe or a drain on the GPU command
++// thread: Rasterizer::ds3_work_serial), the image copy follows the last piece. The pieces themselves always run as
++// before (at 2 too: nothing is held back, so no other work can come between a piece and its place in the stream).
++// Any doubt (a piece out of order, another image at either address, another layout or format, a CPU write, a scene
++// proxy, a hoisted dispatch...): the dispatch runs as before, and the reason is counted.
++// Log: a start-up line; while on, the first copies and pieces seen, and every 5 s a count line.
++int Ds3DepthCopyLevel() {
++    static const int level = [] {
++        const char* env = std::getenv("DS3_DEPTH_IMAGE_COPY");
++        const int want = env && (env[0] == '1' || env[0] == '2') ? env[0] - '0' : 0;
++        if (want == 0) {
++            return 0;
++        }
++        if (Ds3CopyHle2Level() >= 2) {
++            std::printf("Depth image copy: DS3_DEPTH_IMAGE_COPY=%d is off with DS3_COPY_HLE2=2 (its skip keeps a "
++                        "record of each copy's destination memory)\n",
++                        want);
++            return 0;
++        }
++        std::printf("Depth image copy: on (DS3_DEPTH_IMAGE_COPY=%d): a copy by cs 12b159b3 of one GPU-written "
++                    "image's whole memory over another image of its layout %s\n",
++                    want,
++                    want == 2 ? "is an image copy in place of the dispatch (no download, no memory copy) when it "
++                                "is one dispatch and the destination's hash guards it; else, and for pieces, the "
++                                "memory copy stays and the image is copied after it"
++                              : "also copies the image after the memory copy: the destination is not uploaded "
++                                "again");
++        return want;
++    }();
++    return level;
++}
++
++const char* Ds3ImageCopyName(VideoCore::TextureCache::ImageCopy why) {
++    using IC = VideoCore::TextureCache::ImageCopy;
++    switch (why) {
++    case IC::Done:
++        return "done";
++    case IC::NoSource:
++        return "no GPU-written image at the source";
++    case IC::SourceAlias:
++        return "two such images at the source";
++    case IC::NoDestination:
++        return "no image at the destination";
++    case IC::DestinationAlias:
++        return "two images at the destination";
++    case IC::Overlap:
++        return "overlap";
++    case IC::Size:
++        return "size";
++    case IC::Layout:
++        return "layout";
++    case IC::Tiling:
++        return "tiling";
++    case IC::Format:
++        return "format";
++    case IC::Special:
++        return "proxy, home or display";
++    case IC::State:
++        return "state (CPU-dirty, not marked by the copy)";
++    case IC::CpuBuffer:
++        return "CPU bytes in the buffer cache";
++    case IC::Hash:
++        return "no hash yet";
++    case IC::NotGpu:
++        return "destination never GPU-written";
++    default:
++        return "?";
++    }
++}
++
++/// Recording thread (or the GPU command thread after a drain): the counts of the 5 s line.
++struct Ds3DepthCopyStats {
++    u64 seen = 0, replaced = 0, kept_whole = 0, kept_runs = 0, kept_pieces = 0, bytes = 0;
++    u64 not_plain = 0, runs = 0, broken = 0, hoisted = 0, unbound = 0, off_stage = 0;
++    std::array<u64, u32(VideoCore::TextureCache::ImageCopy::Count)> left{};      ///< left as before, by reason
++    std::array<u64, u32(VideoCore::TextureCache::ImageCopy::Count)> skip_kept{}; ///< 2: kept as 1, by reason
++    VAddr last_src = 0, last_dst = 0;
++    VideoCore::TextureCache::ImageCopyInfo last{};
++};
++Ds3DepthCopyStats ds3_depth_stats;
++
++std::string Ds3ImageCopyReasons(const std::array<u64, u32(VideoCore::TextureCache::ImageCopy::Count)>& counts) {
++    std::string out;
++    for (u32 i = 1; i < counts.size(); ++i) {
++        if (counts[i] != 0) {
++            out += fmt::format("{}{} {}", out.empty() ? "" : ", ",
++                               Ds3ImageCopyName(VideoCore::TextureCache::ImageCopy(i)), counts[i]);
++        }
++    }
++    return out.empty() ? "none" : out;
++}
++
++void Ds3DepthCopyReport() {
++    static u32 printed = 0;
++    const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
++    if (now - printed < 5) {
++        return;
++    }
++    printed = now;
++    auto& st = ds3_depth_stats;
++    const u64 copies = st.replaced + st.kept_whole + st.kept_runs;
++    std::printf("Depth image copy (DS3_DEPTH_IMAGE_COPY=%d) in 5 s: %llu image copies (%.1f MiB): %llu in place of "
++                "a dispatch, %llu after the memory copy (%llu of one dispatch, %llu of a run of pieces, %llu "
++                "pieces); %llu dispatches of cs 12b159b3 (%llu not a plain copy), %llu runs of pieces begun, %llu "
++                "broken, %llu with a hoisted or unrecorded piece, %llu pieces off the recording thread; left as "
++                "before: %s; at 2 kept as memory copies: %s; last %#llx -> %#llx %ux%u %s -> %s\n",
++                Ds3DepthCopyLevel(), (unsigned long long)copies, double(st.bytes) / (1024.0 * 1024.0),
++                (unsigned long long)st.replaced, (unsigned long long)(st.kept_whole + st.kept_runs),
++                (unsigned long long)st.kept_whole, (unsigned long long)st.kept_runs,
++                (unsigned long long)st.kept_pieces, (unsigned long long)st.seen, (unsigned long long)st.not_plain,
++                (unsigned long long)st.runs, (unsigned long long)st.broken,
++                (unsigned long long)(st.hoisted + st.unbound), (unsigned long long)st.off_stage,
++                Ds3ImageCopyReasons(st.left).c_str(), Ds3ImageCopyReasons(st.skip_kept).c_str(),
++                (unsigned long long)st.last_src, (unsigned long long)st.last_dst, st.last.width, st.last.height,
++                vk::to_string(st.last.src_format).c_str(), vk::to_string(st.last.dst_format).c_str());
++    st = {};
++}
++
++/// The first copies and pieces seen (a few lines in all): what the images are.
++void Ds3DepthCopyNoteFirst(const char* what, VAddr src, VAddr dst, u64 bytes, u64 image_size,
++                           const VideoCore::TextureCache::ImageCopyInfo& info) {
++    static u32 lines = 0;
++    if (lines >= 12) {
++        return;
++    }
++    ++lines;
++    std::printf("Depth image copy: %s: %#llx (%ux%u %s) over %#llx (%s), %llu of %llu bytes\n", what,
++                (unsigned long long)src, info.width, info.height, vk::to_string(info.src_format).c_str(),
++                (unsigned long long)dst, vk::to_string(info.dst_format).c_str(), (unsigned long long)bytes,
++                (unsigned long long)image_size);
++}
+ } // namespace
+ 
++bool Rasterizer::Ds3DepthCopyBefore(const Shader::Info& cs, const AmdGpu::ComputeProgram& program,
++                                    Ds3DepthKeep& keep) {
++    using IC = VideoCore::TextureCache::ImageCopy;
++    using Mode = VideoCore::TextureCache::ImageCopyMode;
++    auto& st = ds3_depth_stats;
++    auto& run = ds3_depth_run;
++    ++st.seen;
++    CopyEntry piece;
++    const bool plain = Ds3PlainCopyRange(cs, program.dim_x, program.dim_y, program.dim_z,
++                                         [&](VAddr address, u64 bytes) {
++                                             return address != 0 && memory->IsValidGpuMapping(address, 0) &&
++                                                    memory->ClampRangeSize(address, bytes) == bytes;
++                                         },
++                                         piece);
++    if (!plain) {
++        ++st.not_plain;
++        if (run.size != 0) {
++            ++st.broken;
++            run = {};
++        }
++        Ds3DepthCopyReport();
++        return false;
++    }
++    const bool stage_b = DrawPipe::OnStageB();
++    if (run.size != 0) {
++        // The next piece of the run: right after the last one (nothing else ran between them) and where it ended.
++        if (stage_b && ds3_work_serial == run.serial + 1 && piece.src == run.src + run.covered &&
++            piece.dst == run.dst + run.covered && run.covered + piece.size <= run.size) {
++            run.covered += piece.size;
++            run.serial = ds3_work_serial;
++            ++run.pieces;
++            if (run.covered == run.size) {
++                keep = {run.src, run.dst, run.size, run.pieces};
++                run = {};
++            }
++            Ds3DepthCopyReport();
++            return false; // the piece runs as before
++        }
++        ++st.broken;
++        run = {};
++    }
++    // A copy from one image's start to another's.
++    u64 image_size = 0;
++    VideoCore::TextureCache::ImageCopyInfo info{};
++    const IC why = texture_cache.Ds3CopyImageOver(piece.src, piece.dst, 0, Mode::Check, &image_size, &info);
++    if (why != IC::Done) {
++        ++st.left[u32(why)];
++        Ds3DepthCopyReport();
++        return false;
++    }
++    if (piece.size < image_size) {
++        // The first piece of a run (the image copy follows its last piece).
++        if (!stage_b) {
++            ++st.off_stage;
++        } else {
++            run = {piece.src, piece.dst, image_size, piece.size, ds3_work_serial, 1};
++            ++st.runs;
++            Ds3DepthCopyNoteFirst("a run of pieces begins", piece.src, piece.dst, piece.size, image_size, info);
++        }
++        Ds3DepthCopyReport();
++        return false;
++    }
++    if (piece.size != image_size) {
++        ++st.left[u32(IC::Size)];
++        Ds3DepthCopyReport();
++        return false;
++    }
++    if (Ds3DepthCopyLevel() >= 2) {
++        const IC skip = texture_cache.Ds3CopyImageOver(piece.src, piece.dst, piece.size, Mode::Skip, nullptr, &info);
++        if (skip == IC::Done) {
++            ++st.replaced;
++            st.bytes += piece.size;
++            st.last_src = piece.src;
++            st.last_dst = piece.dst;
++            st.last = info;
++            Ds3DepthCopyNoteFirst("in place of the dispatch", piece.src, piece.dst, piece.size, image_size, info);
++            Ds3DepthCopyReport();
++            return true;
++        }
++        ++st.skip_kept[u32(skip)];
++    }
++    keep = {piece.src, piece.dst, piece.size, 1};
++    Ds3DepthCopyReport();
++    return false;
++}
++
++void Rasterizer::Ds3DepthCopyAfter(const Ds3DepthKeep& keep) {
++    using IC = VideoCore::TextureCache::ImageCopy;
++    if (keep.size == 0) {
++        return;
++    }
++    auto& st = ds3_depth_stats;
++    VideoCore::TextureCache::ImageCopyInfo info{};
++    const IC why = texture_cache.Ds3CopyImageOver(keep.src, keep.dst, keep.size,
++                                                  VideoCore::TextureCache::ImageCopyMode::Keep, nullptr, &info);
++    if (why == IC::Done) {
++        if (keep.pieces > 1) {
++            ++st.kept_runs;
++            st.kept_pieces += keep.pieces;
++        } else {
++            ++st.kept_whole;
++        }
++        st.bytes += keep.size;
++        st.last_src = keep.src;
++        st.last_dst = keep.dst;
++        st.last = info;
++        Ds3DepthCopyNoteFirst(keep.pieces > 1 ? "after a run of pieces" : "after the memory copy", keep.src,
++                              keep.dst, keep.size, keep.size, info);
++    } else {
++        ++st.left[u32(why)];
++    }
++    Ds3DepthCopyReport();
++}
++
++void Rasterizer::Ds3DepthCopyDrop(const Ds3DepthKeep& keep, bool hoisted) {
++    // A piece hoisted in front of the open pass, or not recorded: its run, and the copy after it, are left out (the
++    // destination is uploaded from its memory at its next use, as before).
++    auto& st = ds3_depth_stats;
++    if (keep.size != 0 || ds3_depth_run.size != 0) {
++        ++(hoisted ? st.hoisted : st.unbound);
++    }
++    ds3_depth_run = {};
++}
++
+ bool Rasterizer::HonestLabels() {
+     static const bool on = [] {
+         const char* env = std::getenv("BB_HONEST_LABELS");
+@@ -1802,10 +2072,14 @@ void Rasterizer::DrainDrawPipe(u32 reason, u32 line, const char* function) {
+     static const bool stats = std::getenv("BB_FRAME_STATS") != nullptr;
+     if (!stats) {
+         draw_pipe->Drain(reason);
++        // DS3 port (0260): the recording thread is idle and this thread may do anything now (DS3_DEPTH_IMAGE_COPY:
++        // a run of copy pieces ends here).
++        ++ds3_work_serial;
+         return;
+     }
+     const u64 before = draw_pipe->drain_cycles;
+     draw_pipe->Drain(reason);
++    ++ds3_work_serial; // DS3 port (0260): as above
+     if (const u64 waited = draw_pipe->drain_cycles - before) {
+         drain_sites[function][line] += waited;
+     }
+@@ -2298,6 +2572,7 @@ std::array<u64, TaskKinds> task_cycles{}, task_counts{};
+ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
+     BB_SECTION(Packet);
+     auto& self = *static_cast<Rasterizer*>(context);
++    ++self.ds3_work_serial; // DS3 port (0260, DS3_DEPTH_IMAGE_COPY): one more piece of work, whatever it is
+     if (*reinterpret_cast<const PacketKind*>(data) == PacketKind::Task) {
+         BB_SECTION(Task);
+         self.buffer_cache.NewPacket();
+@@ -4373,6 +4648,17 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+             return;
+         }
+     }
++    // DS3 port (0260, DS3_DEPTH_IMAGE_COPY): one image's whole memory copied over another's, as an image copy:
++    // in place of the dispatch (2), or after its memory copy (`depth_keep`, Ds3DepthCopyAfter). Before anything
++    // is bound (the binding downloads the source and marks the destination for refresh).
++    Ds3DepthKeep depth_keep{};
++    if (Ds3DepthCopyLevel() != 0 && cs.pgm_hash == 0x12b159b3ull) {
++        if (Ds3DepthCopyBefore(cs, cs_program, depth_keep)) {
++            DebugState.IncDispatch();
++            scheduler.KickRecording();
++            return;
++        }
++    }
+     bool hle;
+     {
+         BB_SECTION(ShaderHle);
+@@ -4390,6 +4676,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+     const bool bound = BindResources(pipeline);
+     buffer_cache.force_writes_in_place = false;
+     if (!bound) {
++        if (Ds3DepthCopyLevel() != 0 && cs.pgm_hash == 0x12b159b3ull) {
++            Ds3DepthCopyDrop(depth_keep, false); // DS3 port (0260): not recorded here
++        }
+         return;
+     }
+     // DS3 port: a merge while the bindings were resolved: those taken before it move to the
+@@ -4451,6 +4740,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+             if (ds3_copy_plan.active && ds3_copy_plan.fill_bytes != 0) {
+                 Ds3NoteFillClear(FillClear::Hoisted, 0, ds3_copy_plan); // re-uploaded, as before
+             }
++            if (Ds3DepthCopyLevel() != 0 && cs.pgm_hash == 0x12b159b3ull) {
++                Ds3DepthCopyDrop(depth_keep, true); // DS3 port (0260): refreshed, as before
++            }
+             if (FrameCapture::Active()) {
+                 FrameCapture::Dispatch(cs.pgm_hash, cs_program.dim_x, cs_program.dim_y,
+                                        cs_program.dim_z);
+@@ -4482,6 +4774,12 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+                 Ds3RecordPlan(cmdbuf, plan);
+             });
+         }
++        // DS3 port (0260, DS3_DEPTH_IMAGE_COPY): the destination image copied too, right after its memory.
++        if (ds3_copy_plan.count != 0) {
++            Ds3DepthCopyAfter(depth_keep);
++        } else if (Ds3DepthCopyLevel() != 0 && cs.pgm_hash == 0x12b159b3ull) {
++            Ds3DepthCopyDrop(depth_keep, false); // no memory copy recorded
++        }
+         // DS3 port (DS3_COPY_HLE2_CLEAR): the image over the filled memory, cleared right after
+         // the fill (its barrier from its last use first), then up to date with that memory.
+         if (ds3_copy_plan.fill_bytes != 0) {
+@@ -4519,6 +4817,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+         cmdbuf.dispatch(dim_x, dim_y, dim_z);
+     });
+     DebugState.IncDispatch();
++    // DS3 port (0260, DS3_DEPTH_IMAGE_COPY): the destination image copied too, right after the shader's copy.
++    Ds3DepthCopyAfter(depth_keep);
+ 
+     ResetBindings(true);
+     scheduler.KickRecording();
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 3afe21e..975d114 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -794,6 +794,32 @@ private:
+     /// Traces those that write images (DS3_VIEW_TRACE).
+     void Ds3BeforeDispatch(const Shader::Info& cs, const AmdGpu::ComputeProgram* program, u32 x,
+                            u32 y, u32 z);
++    /// DS3 port (0260, DS3_DEPTH_IMAGE_COPY; vk_rasterizer.cpp, "DS3_DEPTH_IMAGE_COPY"): a copy by cs 12b159b3 of one
++    /// image's whole memory over another image of its layout. A run of consecutive pieces over one pair, on the
++    /// recording thread: where it began, how much of the pair it covered, and the work serial after its last piece.
++    struct Ds3DepthRun {
++        VAddr src = 0, dst = 0;
++        u64 size = 0;    ///< the images' memory (0: no run)
++        u64 covered = 0; ///< bytes copied so far from the start
++        u64 serial = 0;  ///< ds3_work_serial after its last piece
++        u32 pieces = 0;
++    };
++    Ds3DepthRun ds3_depth_run{};
++    /// Counts every packet the recording thread runs and every drain of the GPU command thread: two pieces with
++    /// nothing between them are one apart.
++    u64 ds3_work_serial = 0;
++    /// A pair to copy as an image after the dispatch's memory copy is recorded (size 0: none).
++    struct Ds3DepthKeep {
++        VAddr src = 0, dst = 0;
++        u64 size = 0;
++        u32 pieces = 0;
++    };
++    /// Before anything of a cs 12b159b3 dispatch is bound: true when the image copy replaced it (2); `keep` gets the
++    /// pair to copy after its memory copy (Ds3DepthCopyAfter, right after the dispatch or its copy is recorded).
++    bool Ds3DepthCopyBefore(const Shader::Info& cs, const AmdGpu::ComputeProgram& program, Ds3DepthKeep& keep);
++    void Ds3DepthCopyAfter(const Ds3DepthKeep& keep);
++    /// The dispatch was hoisted in front of the open pass, or its copy not recorded: no image copy, the run ends.
++    void Ds3DepthCopyDrop(const Ds3DepthKeep& keep, bool hoisted);
+     /// The display-size image at `address` the GPU wrote last (Ds3StretchView), or null.
+     VideoCore::Image* Ds3DisplayImage(VAddr address, VideoCore::ImageId& id);
+     /// DMA copies and fills: one from or over the pending target's memory stretches it first.
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index 387ddaf..c83b105 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -526,6 +526,167 @@ TextureCache::FillClear TextureCache::ClearFilledOne(ImageId image_id, u64 size,
+     return FillClear::Cleared;
+ }
+ 
++namespace {
++/// DS3 port (0260): formats whose texels a copy between them moves bit for bit: the same format, or 32-bit
++/// single-channel ones (a 32-bit depth read as R32 through its memory: Runtime::CopyColorAndDepth, a depth/colour
++/// vkCmdCopyImage with VK_KHR_maintenance8). Depth formats that differ (with and without stencil) are not copyable.
++bool Ds3CopyFormatsMatch(vk::Format a, vk::Format b) {
++    if (a == b) {
++        return a != vk::Format::eUndefined;
++    }
++    const auto depth32 = [](vk::Format f) {
++        return f == vk::Format::eD32Sfloat || f == vk::Format::eD32SfloatS8Uint;
++    };
++    const auto colour32 = [](vk::Format f) {
++        return f == vk::Format::eR32Sfloat || f == vk::Format::eR32Uint || f == vk::Format::eR32Sint;
++    };
++    return (colour32(a) && colour32(b)) || (depth32(a) && colour32(b)) || (colour32(a) && depth32(b));
++}
++} // namespace
++
++TextureCache::ImageCopy TextureCache::Ds3CopyImageOver(VAddr src, VAddr dst, u64 size, ImageCopyMode mode,
++                                                       u64* image_size, ImageCopyInfo* copy_info) {
++    using R = ImageCopy;
++    std::scoped_lock lock{mutex};
++    if (src == dst) {
++        return R::Overlap;
++    }
++    // The source: the image a read of its memory downloads first (FindImageFromRange's choice), one only.
++    ImageId src_id{}, dst_id{};
++    u32 sources = 0, destinations = 0;
++    ForEachImageInRegion(src, 1, [&](ImageId image_id, Image& image) {
++        if (image.info.guest_address == src && image.info.skip_levels == 0 && image.SafeToDownload()) {
++            src_id = image_id;
++            ++sources;
++        }
++    });
++    if (sources == 0) {
++        return R::NoSource;
++    }
++    if (sources > 1) {
++        return R::SourceAlias;
++    }
++    // The destination: every image starting there is marked for refresh by the memory copy; one only, so that the
++    // image copy leaves none of them out of date.
++    ForEachImageInRegion(dst, 1, [&](ImageId image_id, Image& image) {
++        if (image.info.guest_address == dst) {
++            dst_id = image_id;
++            ++destinations;
++        }
++    });
++    if (destinations == 0) {
++        return R::NoDestination;
++    }
++    if (destinations > 1) {
++        return R::DestinationAlias;
++    }
++    Image& source = slot_images[src_id];
++    Image& target = slot_images[dst_id];
++    const ImageInfo& s = source.info;
++    const ImageInfo& d = target.info;
++    if (copy_info) {
++        *copy_info = {s.size.width, s.size.height, s.pixel_format, d.pixel_format};
++    }
++    if (image_size) {
++        *image_size = s.guest_size;
++    }
++    if (src < dst + s.guest_size && dst < src + s.guest_size) {
++        return R::Overlap;
++    }
++    // The bytes copied are the whole memory of both.
++    if (s.guest_size != d.guest_size || (size != 0 && size != s.guest_size)) {
++        return R::Size;
++    }
++    if (s.type != d.type || s.props.is_volume || d.props.is_volume || s.props.is_block || d.props.is_block ||
++        s.size.width != d.size.width || s.size.height != d.size.height || s.size.depth != d.size.depth ||
++        s.pitch != d.pitch || s.resources.levels != 1 || d.resources.levels != 1 || s.resources.layers != 1 ||
++        d.resources.layers != 1 || s.num_samples != 1 || d.num_samples != 1 || s.skip_levels != 0 ||
++        d.skip_levels != 0) {
++        return R::Layout;
++    }
++    // Laid out alike in memory: what the tiler and detiler take (TileManager::GetTilingPipeline and its parameters).
++    // Linear and small images (read back for the CPU) keep the memory path, as for TryDmaImageCopy.
++    if (!s.props.is_tiled || !d.props.is_tiled || s.tile_mode != d.tile_mode || s.array_mode != d.array_mode ||
++        s.bank_swizzle != d.bank_swizzle || s.alt_tile != d.alt_tile || s.micro_tiled_mips != d.micro_tiled_mips ||
++        s.props.is_pow2 != d.props.is_pow2 || s.mips_layout[0].pitch != d.mips_layout[0].pitch ||
++        s.size.width < 64 || s.size.height < 64) {
++        return R::Tiling;
++    }
++    // Depth and colour: only where vkCmdCopyImage copies between them (VK_KHR_maintenance8). Without it
++    // CopyColorAndDepth goes through a 128 MiB staging buffer each time (taken anew while earlier ones are in flight).
++    if (s.num_bits != d.num_bits || !Ds3CopyFormatsMatch(s.pixel_format, d.pixel_format) ||
++        (s.props.is_depth != d.props.is_depth && !instance.IsMaintenance8Supported())) {
++        return R::Format;
++    }
++    // A scene proxy, a home (BB_TEX_HOME) or a display buffer drawn into a presentation frame (0257) has its own
++    // rules for its content.
++    const bool homed = homes_count.load(std::memory_order_relaxed) != 0 &&
++                       (TexHomeTicketOf(src_id) != 0 || TexHomeTicketOf(dst_id) != 0);
++    if (source.scene_proxy || target.scene_proxy || source.ds3_direct_stale || target.ds3_direct_stale || homed) {
++        return R::Special;
++    }
++    if (False(source.flags & ImageFlagBits::Registered) || False(target.flags & ImageFlagBits::Registered) ||
++        True(target.flags & (ImageFlagBits::CpuDirty | ImageFlagBits::MaybeCpuDirty))) {
++        return R::State;
++    }
++    // Keep: the state RefreshImage would start from, marked by this memory copy only (as ClearFilledOne).
++    if (mode == ImageCopyMode::Keep && False(target.flags & ImageFlagBits::GpuDirty)) {
++        return R::State;
++    }
++    const bool has_hash = !target.mip_hashes.empty() && target.mip_hashes[0] != 0;
++    const bool target_gpu = True(target.flags & ImageFlagBits::GpuModified);
++    // Skip: the destination's memory goes stale. Only an image the GPU wrote before (its refresh hashed the memory
++    // then, so a CPU write elsewhere in its pages does not upload that memory over the image unless it changed).
++    if (mode == ImageCopyMode::Skip && !target_gpu) {
++        return R::NotGpu;
++    }
++    // A GPU-modified image without a hash yet: its refresh hashes the guest's bytes; that refresh runs as before.
++    static const bool rehash_gpu_dirty = [] {
++        const char* env = std::getenv("BB_GPU_DIRTY_REHASH");
++        return env && env[0] == '1';
++    }();
++    if (target_gpu && (!has_hash || rehash_gpu_dirty)) {
++        return R::Hash;
++    }
++    if (mode == ImageCopyMode::Check) {
++        return R::Done;
++    }
++    // As UpdateImage before a refresh: tracked again, so a CPU write from here on marks it dirty. A CPU write the
++    // buffer cache saw over its memory: the memory path, as before.
++    TrackImage(dst_id);
++    if (buffer_cache.IsRegionCpuModified(dst, s.guest_size)) {
++        return R::CpuBuffer;
++    }
++    WatchImage(target, mode == ImageCopyMode::Skip
++                           ? "copied from an image in place of a memory copy (DS3_DEPTH_IMAGE_COPY=2)"
++                           : "copied from an image after a memory copy, as refreshed (DS3_DEPTH_IMAGE_COPY)");
++    const Ds3PassAudit::CallerScope audit_caller{"Ds3CopyImageOver"};
++    // A GPU profile label of its own (BB_GPU_PROFILE), the one before it resumed after.
++    scheduler.EndRendering();
++    const Vulkan::Runtime::TransferMark mark{runtime,
++                                             mode == ImageCopyMode::Skip
++                                                 ? "depth image copy (in place of the copy shader)"
++                                                 : "depth image copy (after the copy shader)",
++                                             target};
++    runtime.CopyColorAndDepth(&source, &target); // depth aspect only, as the memory holds
++    if (mode == ImageCopyMode::Skip) {
++        // Written by the GPU as a render target is (TextureCache::FindRenderTarget).
++        target.flags |= ImageFlagBits::GpuModified;
++        target.gpu_write_tick = scheduler.CurrentTick();
++        target.NoteGpuWritten();
++    } else {
++        // As RefreshImage leaves it: up to date with its memory, GPU-modified as it was.
++        if (!target_gpu) {
++            target.flags &= ~ImageFlagBits::GpuModified;
++        }
++        target.tex_home_stamp = u32(std::chrono::duration_cast<std::chrono::seconds>(
++                                        std::chrono::steady_clock::now().time_since_epoch())
++                                        .count()) | 1u;
++    }
++    target.flags &= ~ImageFlagBits::Dirty;
++    return R::Done;
++}
++
+ void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
+     // bbport BB_TEX_HOME: homes in the range back first, without the lock (from a guest thread the GPU
+     // command thread does it, and it may need the lock meanwhile). The memory may stay allocated and
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.h b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+index 9ab471e..f4813a6 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.h
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+@@ -136,6 +136,34 @@ public:
+     };
+     FillClear ClearFilledImage(VAddr address, u64 size, u64 pattern, bool dry_run, u32* left);
+ 
++    /// DS3 port (0260, DS3_DEPTH_IMAGE_COPY): a GPU copy of the memory [src, src + size) over
++    /// [dst, dst + size) (Dark Souls III's cs 12b159b3) between two images of one layout, as an
++    /// image copy. The source is the one image starting at `src` that holds the newest data
++    /// (SafeToDownload: the image a read of its memory downloads first), the destination the one
++    /// image starting at `dst`; both of `size` bytes, with the same tiling, pitch, size and texel
++    /// size, so that the bytes copied are the source's texels laid out as the destination's.
++    ///   Check: only whether the pair is that (size 0: any size; `image_size` gets the images').
++    ///   Keep: the memory copy was just recorded (it marked the destination for refresh): the
++    ///         destination is copied from the source image too and left as its refresh would leave
++    ///         it (tracked, not dirty): its next use uploads and detiles nothing.
++    ///   Skip: no memory copy is recorded: the image copy is the copy. The destination is then
++    ///         GPU-written like a render target (its memory is not updated; a texel-buffer read of
++    ///         it brings the image there, SynchronizeMemoryFromImage). Only for a destination the
++    ///         GPU wrote before and whose hash guards it against a stale upload (else NotGpu/Hash:
++    ///         the caller keeps the memory copy).
++    /// Anything else (and any doubt) changes nothing and says why.
++    enum class ImageCopy : u8 {
++        Done, NoSource, SourceAlias, NoDestination, DestinationAlias, Overlap, Size, Layout, Tiling,
++        Format, Special, State, CpuBuffer, Hash, NotGpu, Count
++    };
++    enum class ImageCopyMode : u8 { Check, Keep, Skip };
++    struct ImageCopyInfo {
++        u32 width = 0, height = 0;
++        vk::Format src_format{}, dst_format{};
++    };
++    ImageCopy Ds3CopyImageOver(VAddr src, VAddr dst, u64 size, ImageCopyMode mode,
++                               u64* image_size = nullptr, ImageCopyInfo* info = nullptr);
++
+     /// Evicts any images that overlap the unmapped range.
+     void UnmapMemory(VAddr cpu_addr, size_t size);
+ 
+diff --git a/gpu/shim/bbport_overlay.cpp b/gpu/shim/bbport_overlay.cpp
+index 4048939..8d83f44 100644
+--- a/gpu/shim/bbport_overlay.cpp
++++ b/gpu/shim/bbport_overlay.cpp
+@@ -967,7 +967,7 @@ bool CapturesInput() {
+     return menu_open || prompt_active;
+ }
+ 
+-void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
++int Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, int lean) {
+ 
+     // Present interval for the FPS readout (measured also while nothing is drawn).
+     const auto now = std::chrono::steady_clock::now();
+@@ -981,7 +981,7 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
+         ScriptedKeys();
+     }
+     if (!Visible()) {
+-        return;
++        return -2;
+     }
+     std::scoped_lock lock{imgui_mutex};
+     ImGuiIO& io = ImGui::GetIO();
+@@ -1009,6 +1009,66 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
+     }
+     ImGui::Render();
+ 
++    // DS3 port (0260, DS3_PRESENT_LEAN): where the draws can write: the union of their clip rectangles in the
++    // target, as ImGui_ImplVulkan_RenderDrawData projects and clamps them into its scissors (a command it would skip
++    // adds nothing; a user callback may draw anywhere).
++    ImDrawData* const draw_data = ImGui::GetDrawData();
++    vk::Rect2D area{{0, 0}, extent};
++    if (lean != 0 && draw_data) {
++        const ImVec2 clip_off = draw_data->DisplayPos;
++        const ImVec2 clip_scale = draw_data->FramebufferScale;
++        const int fb_width = static_cast<int>(draw_data->DisplaySize.x * clip_scale.x);
++        const int fb_height = static_cast<int>(draw_data->DisplaySize.y * clip_scale.y);
++        bool anywhere = false, any = false;
++        float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
++        for (const ImDrawList* list : draw_data->CmdLists) {
++            for (const ImDrawCmd& cmd : list->CmdBuffer) {
++                if (cmd.UserCallback != nullptr) {
++                    anywhere = true;
++                    continue;
++                }
++                if (cmd.ElemCount == 0) {
++                    continue;
++                }
++                const float lo_x = std::max((cmd.ClipRect.x - clip_off.x) * clip_scale.x, 0.0f);
++                const float lo_y = std::max((cmd.ClipRect.y - clip_off.y) * clip_scale.y, 0.0f);
++                const float hi_x = std::min((cmd.ClipRect.z - clip_off.x) * clip_scale.x, float(fb_width));
++                const float hi_y = std::min((cmd.ClipRect.w - clip_off.y) * clip_scale.y, float(fb_height));
++                if (hi_x <= lo_x || hi_y <= lo_y) {
++                    continue;
++                }
++                x0 = any ? std::min(x0, lo_x) : lo_x;
++                y0 = any ? std::min(y0, lo_y) : lo_y;
++                x1 = any ? std::max(x1, hi_x) : hi_x;
++                y1 = any ? std::max(y1, hi_y) : hi_y;
++                any = true;
++            }
++        }
++        if (!any && !anywhere) {
++            // Nothing drawn: no pass (the target keeps the blit's picture, in this layout). Texture updates (the
++            // font atlas) still go out, as RenderDrawData sends them first; they submit themselves.
++            if (draw_data->Textures != nullptr) {
++                for (ImTextureData* tex : *draw_data->Textures) {
++                    if (tex->Status != ImTextureStatus_OK) {
++                        std::scoped_lock submit_lock{Vulkan::Scheduler::submit_mutex};
++                        ImGui_ImplVulkan_UpdateTexture(tex);
++                    }
++                }
++            }
++            return -1;
++        }
++        if (lean >= 2 && !anywhere && fb_width > 0 && fb_height > 0) {
++            // Whole pixels around every scissor (the backend's are truncated inside these bounds).
++            const s32 left = std::max(s32(std::floor(x0)), 0);
++            const s32 top = std::max(s32(std::floor(y0)), 0);
++            const s32 right = std::min(s32(std::ceil(x1)), s32(extent.width));
++            const s32 bottom = std::min(s32(std::ceil(y1)), s32(extent.height));
++            if (right > left && bottom > top) {
++                area = vk::Rect2D{{left, top}, {u32(right - left), u32(bottom - top)}};
++            }
++        }
++    }
++
+     const vk::RenderingAttachmentInfo attachment{
+         .imageView = view,
+         .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+@@ -1016,7 +1076,7 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
+         .storeOp = vk::AttachmentStoreOp::eStore,
+     };
+     cmdbuf.beginRendering(vk::RenderingInfo{
+-        .renderArea = {{0, 0}, extent},
++        .renderArea = area,
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &attachment,
+@@ -1024,9 +1084,11 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
+     {
+         // Font atlas uploads submit to the graphics queue themselves.
+         std::scoped_lock submit_lock{Vulkan::Scheduler::submit_mutex};
+-        ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmdbuf);
++        ImGui_ImplVulkan_RenderDrawData(draw_data, cmdbuf);
+     }
+     cmdbuf.endRendering();
++    const u64 whole = u64(extent.width) * extent.height;
++    return whole ? int(u64(area.extent.width) * area.extent.height * 100 / whole) : 100;
+ }
+ 
+ } // namespace BbOverlay
+diff --git a/gpu/shim/bbport_overlay.h b/gpu/shim/bbport_overlay.h
+index d62ad97..8bb3add 100644
+--- a/gpu/shim/bbport_overlay.h
++++ b/gpu/shim/bbport_overlay.h
+@@ -29,8 +29,11 @@ void UpdateTextInput(SDL_Window* window);
+ /// Whether anything is drawn this frame (menu open or FPS counter on).
+ bool Visible();
+ 
+-/// Present thread: draws into `view` (layout ColorAttachmentOptimal).
+-void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent);
++/// Present thread: draws into `view` (layout ColorAttachmentOptimal, left so).
++/// DS3 port (0260, DS3_PRESENT_LEAN, `lean`): 1: no render pass when nothing is drawn (texture updates still go
++/// out); 2: also the pass's render area only the rectangle its draws are clipped to. Returns the percent of `extent`
++/// the pass's render area covers, -1 when no pass was begun (nothing drawn), -2 when the overlay is not shown.
++int Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, int lean = 0);
+ 
+ /// The menu or the text dialog is open: the game's input is held neutral.
+ bool CapturesInput();

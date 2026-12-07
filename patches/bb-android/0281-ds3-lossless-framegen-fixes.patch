@@ -1,0 +1,476 @@
+From 5f6b6a8f72ced242a5dbd08a17a12b41db7e92bd Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Sun, 29 Nov 2026 18:51:57 +0800
+Subject: [PATCH] DS3 port (0281): Lossless Scaling frame generation for Dark
+ Souls III in CTRL (multiplier, flow scale, performance, FP16; live), the
+ player Lossless.dll chosen from a file, the display mode at FPS limit x
+ multiplier; libbloodframe.so and its licences shipped again; run-bionic.sh
+ sets app0_dir again; RuntimeInstaller no longer wants the PKG tool or patch
+ parts
+
+---
+ tools/android/build_release_runtime.py        | 20 +++-
+ .../src/com/lazaer/ds3/CtrlDialog.java        | 52 +++++++++-
+ .../src/com/lazaer/ds3/CtrlSettings.java      | 32 ++++++
+ .../src/com/lazaer/ds3/MainActivity.java      | 97 ++++++++++++++++++-
+ .../src/com/lazaer/ds3/RuntimeInstaller.java  |  7 +-
+ tools/android/run-bionic.sh                   | 40 +++++++-
+ 6 files changed, 234 insertions(+), 14 deletions(-)
+
+diff --git a/tools/android/build_release_runtime.py b/tools/android/build_release_runtime.py
+index f15482e..6ac22c8 100644
+--- a/tools/android/build_release_runtime.py
++++ b/tools/android/build_release_runtime.py
+@@ -8,7 +8,9 @@ DS3 port (0279): Dark Souls III only: none of Bloodborne's patch parts, Bloodfra
+ 
+ Archive layout (everything under bbport/, extracted into the app's files directory):
+   bbport/bionic/bin/   bb-probe bb-prepare kgsl-chip-id   (stripped, executable)
+-  bbport/bionic/lib/   libbbgpu.so libbbcpu.so libc++_shared.so
++  bbport/bionic/lib/   libbbgpu.so libbbcpu.so libbloodframe.so libc++_shared.so   (libbloodframe.so: Lossless Scaling
++                       frame generation, loaded by libbbgpu only when it is on; needs the player's own Lossless.dll: 0281)
++  bbport/licenses/     bloodframe-* (the licences of what libbloodframe.so contains)
+   bbport/run-bionic.sh bbport/bbport.default.ini
+   bbport/data bbport/logs bbport/user   (empty folders)
+ """
+@@ -28,9 +30,12 @@ NDK_STRIP = next(iter(sorted((ROOT / '.local-deps/android/sdk/ndk').glob(
+     '*/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip'))), None)
+ OUT = ROOT / 'out/release'
+ PROGRAMS = ('bb-probe', 'bb-prepare', 'kgsl-chip-id')
+-LIBRARIES = ('libbbgpu.so', 'libbbcpu.so', 'libc++_shared.so')
++LIBRARIES = ('libbbgpu.so', 'libbbcpu.so', 'libbloodframe.so', 'libc++_shared.so')
+ # Built by build_bionic.sh but not shipped (Bloodborne's frame generation and online play).
+-NOT_SHIPPED = ('libbloodframe.so', 'libbbnet20.so')
++NOT_SHIPPED = ('libbbnet20.so',)
++# build_bloodframe.sh (run by build_bionic.sh): the licences of libbloodframe.so's contents, shipped with it.
++LSFG_LICENSES = ('bloodframe-lsfg-vk.LICENSE.md', 'bloodframe-dxbc.LICENSE', 'bloodframe-pe-parse.LICENSE', 'bloodframe-volk.LICENSE.md',
++                 'bloodframe-source.txt')
+ FILES = (
+     ('tools/android/run-bionic.sh', 'run-bionic.sh', 0o755),
+     ('tools/android/thor.ini', 'bbport.default.ini', 0o644),
+@@ -104,6 +109,15 @@ def main():
+             owned_by_root(info)
+             with open(ROOT / source, 'rb') as handle:
+                 tar.addfile(info, handle)
++        for name in LSFG_LICENSES:
++            source = BIONIC / 'licenses' / name
++            if not source.is_file():
++                raise SystemExit(f'Missing {source}: tools/android/build_bloodframe.sh writes it')
++            info = tar.gettarinfo(str(source), arcname='bbport/licenses/' + name)
++            info.mode = 0o644
++            owned_by_root(info)
++            with open(source, 'rb') as handle:
++                tar.addfile(info, handle)
+         for name in EMPTY_DIRS:
+             info = tarfile.TarInfo(name)
+             info.type = tarfile.DIRTYPE
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java b/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
+index 5b6d965..d201072 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
+@@ -32,6 +32,8 @@ import java.util.Map;
+  *     options (only with GSR 2), the FPS counter;
+  *   Graphics: level of detail, the game's quality levels, anti-aliasing, motion blur, mesh simplification, cluster
+  *     culling;
++ *   Frame generation (0281): Lossless Scaling's multiplier, flow scale, performance mode and FP16 (live), and the
++ *     player's own Lossless.dll;
+  *   Controls: the on-screen controller, its layout, remapping, the face buttons' check, vibration, the CTRL button;
+  *   Game: pause, save backups, game folder, restart;
+  *   Advanced: memory profile, CPU tuning, the mesh simplification's error, characters and budget;
+@@ -67,6 +69,11 @@ final class CtrlDialog {
+         void checkFaceButtons();
+         boolean ctrlHidden();
+         void setCtrlHidden(boolean hidden);
++        /** DS3 port (0281): Lossless Scaling frame generation: the player's own Lossless.dll (bbport/Lossless.dll), its
++         *  picker (done: back from it), and the display mode after a change (FPS limit x multiplier). */
++        boolean losslessDll();
++        void chooseLosslessDll(Runnable done);
++        void frameGenChanged();
+         /** The dialog opened (true) or closed (false: back to the immersive game). */
+         void opened(boolean open);
+     }
+@@ -252,6 +259,7 @@ final class CtrlDialog {
+         List<TextView> headers = new ArrayList<>();
+         List<LinearLayout> bodies = new ArrayList<>();
+         LinearLayout rate = section(content, scroll, headers, bodies, "Frame rate and resolution");
++        LinearLayout framegen = section(content, scroll, headers, bodies, "Frame generation"); // 0281
+         LinearLayout detail = section(content, scroll, headers, bodies, "Graphics");
+         LinearLayout controls = section(content, scroll, headers, bodies, "Controls");
+         LinearLayout game = section(content, scroll, headers, bodies, "Game");
+@@ -288,6 +296,29 @@ final class CtrlDialog {
+         RadioGroup dynmask = onOff(gsr2Group, "GSR 2 sharp moving objects", start.dynmask, defaults.dynmask);
+         CheckBox overlay = option(rate, "FPS counter", start.overlay);
+ 
++        // --- Frame generation (0281: lsfg_*; at once through lsfg.state). Lossless Scaling needs the player's own DLL.
++        RadioGroup lsfg = levels(framegen, "Lossless Scaling", indexOf(CtrlSettings.LSFG_VALUES, start.lsfg), CtrlSettings.LSFG_NAMES);
++        final LinearLayout lsfgGroup = group(framegen);
++        header(lsfgGroup, "Flow scale");
++        final SeekBar flow = new SeekBar(activity);
++        flow.setMax(15); // 0.25 .. 1.00 in steps of 0.05
++        flow.setProgress(Math.round((start.lsfgFlow - 0.25f) / 0.05f));
++        flow.setFocusable(true);
++        lsfgGroup.addView(flow);
++        final TextView flowText = hint(lsfgGroup, "");
++        final Runnable flowShow = () -> flowText.setText(String.format(java.util.Locale.ROOT, "%.2f", 0.25f + flow.getProgress() * 0.05f));
++        flowShow.run();
++        CheckBox lsfgPerf = option(lsfgGroup, "Performance mode", start.lsfgPerf);
++        CheckBox lsfgFp16 = option(lsfgGroup, "Half precision (FP16)", start.lsfgFp16);
++        final Button dll = button(framegen, "");
++        final TextView dllHint = hint(framegen, "Lossless Scaling (Steam) is yours to provide: copy its Lossless.dll to the phone and choose it here.");
++        final Runnable dllShow = () -> {
++            boolean have = host.losslessDll();
++            dll.setText(have ? "Lossless.dll: found (choose another)" : "Choose Lossless.dll");
++            dllHint.setVisibility(have ? View.GONE : View.VISIBLE);
++        };
++        dllShow.run();
++
+         // --- Graphics (ctrl_lod, ctrl_q_*, ctrl_aa_mode, ctrl_motion_blur, ctrl_object_blur, ctrl_lod_gen, ctrl_cluster_cull).
+         RadioGroup lod = levels(detail, "Level of detail", start.lod, CtrlSettings.LOD_NAMES);
+         final RadioGroup[] quality = new RadioGroup[CtrlSettings.Q_MENU.length];
+@@ -416,6 +447,11 @@ final class CtrlDialog {
+             }
+             int a = choice(aa); // 0262
+             if (a >= 0) s.setAaMode(CtrlSettings.AA_VALUES[a]);
++            int fg = choice(lsfg); // 0281
++            if (fg >= 0) s.lsfg = CtrlSettings.LSFG_VALUES[fg];
++            s.lsfgFlow = 0.25f + flow.getProgress() * 0.05f;
++            s.lsfgPerf = lsfgPerf.isChecked();
++            s.lsfgFp16 = lsfgFp16.isChecked();
+             return s;
+         };
+         refresh[0] = () -> {
+@@ -424,11 +460,12 @@ final class CtrlDialog {
+             upscaleGroup.setVisibility("native".equals(s.scene) ? View.GONE : View.VISIBLE);
+             sharpGroup.setVisibility("off".equals(s.upscaler) ? View.GONE : View.VISIBLE);
+             gsr2Group.setVisibility(s.temporal() ? View.VISIBLE : View.GONE);
++            lsfgGroup.setVisibility("0".equals(s.lsfg) ? View.GONE : View.VISIBLE); // 0281
+             Button apply = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+             if (apply != null) apply.setText(running && s.restartDiffers(start) ? "Apply and restart game" : "Apply");
+         };
+         RadioGroup.OnCheckedChangeListener changed = (group, id) -> refresh[0].run();
+-        for (RadioGroup group : new RadioGroup[] {cap, scene, lod, upscale, dynmask, gsr2Res, cpu, cull, memory, aa, lodMb})
++        for (RadioGroup group : new RadioGroup[] {cap, scene, lod, upscale, dynmask, gsr2Res, cpu, cull, memory, aa, lodMb, lsfg})
+             group.setOnCheckedChangeListener(changed);
+         for (RadioGroup group : quality) group.setOnCheckedChangeListener(changed);
+         // 0221: a level sets the max error to its own; the slider fine-tunes it.
+@@ -449,6 +486,12 @@ final class CtrlDialog {
+             @Override public void onStopTrackingTouch(SeekBar bar) {}
+         });
+         overlay.setOnCheckedChangeListener((b, on) -> refresh[0].run());
++        flow.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() { // 0281
++            @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) { flowShow.run(); }
++            @Override public void onStartTrackingTouch(SeekBar bar) {}
++            @Override public void onStopTrackingTouch(SeekBar bar) {}
++        });
++        dll.setOnClickListener(v -> host.chooseLosslessDll(dllShow));
+         blur.setOnCheckedChangeListener((b, on) -> refresh[0].run());
+         fullBlur.setOnCheckedChangeListener((b, on) -> refresh[0].run());
+ 
+@@ -497,10 +540,15 @@ final class CtrlDialog {
+             boolean live = true;
+             try { CtrlSettings.writeLive(host.base(), s); }
+             catch (Exception e) { live = false; android.util.Log.e("Bloodborne", "CTRL: " + e); }
++            if (s.lsfgDiffers(start)) { // 0281: frame generation follows lsfg.state at once; the display mode follows it
++                try { CtrlSettings.writeLsfgState(host.base(), s); }
++                catch (Exception e) { live = false; android.util.Log.e("Bloodborne", "CTRL: lsfg.state: " + e); }
++                host.frameGenChanged();
++            }
+             boolean restartNow = running && host.gameRunning() && s.restartDiffers(start);
+             dialog.dismiss();
+             if (restartNow) host.restartGame();
+-            else if (s.detailDiffers(start) && host.gameRunning())
++            else if ((s.detailDiffers(start) || s.lsfgDiffers(start)) && host.gameRunning())
+                 Toast.makeText(activity, live ? "Changed in the game." : "Saved: applies at the next start.",
+                     Toast.LENGTH_SHORT).show();
+         });
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java b/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
+index a45d9da..855f870 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
+@@ -64,6 +64,8 @@ import java.util.Map;
+ final class CtrlSettings {
+     static final String[] FPS_VALUES = {"30", "40", "60", "0"}; // 0276: 0 is uncapped
+     static final String[] FPS_NAMES = {"30", "40", "60", "Uncapped"};
++    static final String[] LSFG_VALUES = {"0", "2", "3", "4"}; // 0281
++    static final String[] LSFG_NAMES = {"Off", "2×", "3×", "4×"};
+     // DS3 port (0195): 640x360 too (the variant catalog's third group; run-bionic.sh checks the native code has it).
+     static final String[] SCENE_VALUES = {"640x360", "960x540", "1280x720", "native"};
+     // DS3 port (0200): named by their scale to the 1920 x 1080 output, as the upscalers' presets are (PLAN 12.5).
+@@ -181,6 +183,10 @@ final class CtrlSettings {
+     String cpuTuning = "auto";   // auto / 1 / 0
+     String memoryProfile = "auto"; // DS3 port (0250): one of MEMORY_VALUES
+     String aaMode = "game";        // DS3 port (0262): one of AA_VALUES; quality[1] (the game's level) follows it
++    // DS3 port (0281): Lossless Scaling frame generation (lsfg_*; live through lsfg.state, writeLsfgState).
++    String lsfg = "0";             // one of LSFG_VALUES
++    float lsfgFlow = 0.75f;        // 0.25 .. 1.00
++    boolean lsfgPerf = true, lsfgFp16 = true;
+ 
+     private CtrlSettings() {}
+ 
+@@ -228,6 +234,12 @@ final class CtrlSettings {
+         // 0262: Anti-aliasing; without the key (a bbport.ini from before it) the game's level says it.
+         String aa = value(ini, "ctrl_aa_mode");
+         s.setAaMode(aa != null && indexOfValue(AA_VALUES, aa) >= 0 ? aa : s.quality[1] == 0 ? "off" : "game");
++        String lsfg = value(ini, "lsfg_multiplier"); // 0281
++        s.lsfg = lsfg != null && indexOfValue(LSFG_VALUES, lsfg) >= 0 ? lsfg : "0";
++        try { s.lsfgFlow = Math.max(0.25f, Math.min(1f, Float.parseFloat(String.valueOf(value(ini, "lsfg_flow_scale"))))); }
++        catch (NumberFormatException ignored) {}
++        s.lsfgPerf = !"0".equals(value(ini, "lsfg_performance"));
++        s.lsfgFp16 = !"0".equals(value(ini, "lsfg_fp16"));
+         return s;
+     }
+ 
+@@ -267,6 +279,7 @@ final class CtrlSettings {
+         s.clusterCull = clusterCull; s.dynmask = dynmask; s.gsr2Res = gsr2Res; s.cpuTuning = cpuTuning; // 0239
+         s.memoryProfile = memoryProfile; // 0250
+         s.aaMode = aaMode; // 0262
++        s.lsfg = lsfg; s.lsfgFlow = lsfgFlow; s.lsfgPerf = lsfgPerf; s.lsfgFp16 = lsfgFp16; // 0281
+         return s;
+     }
+ 
+@@ -293,9 +306,28 @@ final class CtrlSettings {
+         m.put("ctrl_cpu_tuning", cpuTuning);
+         m.put("ctrl_memory_profile", memoryProfile); // 0250
+         m.put("ctrl_aa_mode", aaMode); // 0262
++        m.put("lsfg_multiplier", lsfg); // 0281
++        m.put("lsfg_flow_scale", lsfgFlowText());
++        m.put("lsfg_performance", lsfgPerf ? "1" : "0");
++        m.put("lsfg_fp16", lsfgFp16 ? "1" : "0");
++        m.put("lsfg_model", "lsfg");
+         return m;
+     }
+ 
++    /** 0281: the flow scale as run-bionic.sh takes it (0.25, 0.30 ... 1.00). */
++    String lsfgFlowText() { return String.format(Locale.ROOT, "%.2f", Math.round(lsfgFlow * 20f) / 20f); }
++
++    boolean lsfgDiffers(CtrlSettings other) {
++        return !lsfg.equals(other.lsfg) || !lsfgFlowText().equals(other.lsfgFlowText()) || lsfgPerf != other.lsfgPerf
++            || lsfgFp16 != other.lsfgFp16;
++    }
++
++    /** 0281: bbport/lsfg.state, which libbbgpu follows while the game runs (gpu/shim/bb_lsfg_state.h). */
++    static void writeLsfgState(File base, CtrlSettings s) throws java.io.IOException {
++        SafeWrite.write(new File(base, "lsfg.state"), "multiplier=" + s.lsfg + "\nflow=" + s.lsfgFlowText() + "\nperformance="
++            + (s.lsfgPerf ? 1 : 0) + "\nfp16=" + (s.lsfgFp16 ? 1 : 0) + "\nmodel=lsfg\n");
++    }
++
+     String lodGenPxText() { return String.format(Locale.ROOT, "%.2f", lodGenPx); } // 0221
+ 
+     String sharpnessText() { return String.format(Locale.ROOT, "%.2f", sharpness); }
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+index 3d72c19..ffa108e 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+@@ -43,7 +43,7 @@ public final class MainActivity extends Activity {
+     private String FILES, BASE;
+     /** The game (e.g. CUSA03173, with eboot.bin) in shared storage, chosen by the player. */
+     private String gameDir;
+-    private static final int REQUEST_FOLDER=1, REQUEST_STORAGE=2, REQUEST_DRIVER=3; // 11: NativeCpuDialog, 13: save backups
++    private static final int REQUEST_FOLDER=1, REQUEST_STORAGE=2, REQUEST_DRIVER=3, REQUEST_DLL=10; // 11: NativeCpuDialog, 13: save backups
+     private SurfaceHolder pendingHolder;
+     private final Handler main=new Handler(Looper.getMainLooper());
+     private final ExecutorService worker=Executors.newSingleThreadExecutor();
+@@ -555,6 +555,12 @@ public final class MainActivity extends Activity {
+             if (result==RESULT_OK && data!=null && data.getData()!=null) installDriver(data.getData());
+             return;
+         }
++        if (code==REQUEST_DLL) { // 0281: the player's Lossless.dll
++            Uri dll=result==RESULT_OK && data!=null ? data.getData() : null;
++            Runnable done=dllDone; dllDone=null;
++            if (dll!=null) copyDll(dll,done); else if (done!=null) done.run();
++            return;
++        }
+         if (code==NativeCpuDialog.REQUEST_FILES) { nativeCpu.onResult(result,data); return; }
+         if (code==REQUEST_BACKUP_FOLDER) { // DS3 port (0190): the save backups' folder (SaveSnapshots)
+             Uri tree=result==RESULT_OK && data!=null ? data.getData() : null;
+@@ -587,6 +593,85 @@ public final class MainActivity extends Activity {
+         else if (displayReady && game==null) worker.execute(() -> startGame()); // the message for missing native code was up: check again with this folder
+         else startPending();
+     }
++    // ---- Lossless.dll for Lossless Scaling frame generation (DS3 port 0281; libbloodframe.so reads its shaders) ----
++    /** Runs when the Lossless.dll picker returns (the CTRL menu shows the new state). */
++    private Runnable dllDone;
++    /** The app's own copy of the player's Lossless.dll (bbport/Lossless.dll), or null. */
++    private File losslessDll() {
++        File dll=new File(BASE,"Lossless.dll");
++        return dll.isFile() && dll.length()>0 ? dll : null;
++    }
++    /** Copies the chosen file to bbport/Lossless.dll when it is a Windows DLL (MZ header, PE signature), as large as
++     *  Lossless.dll can be (about 1-2 MB; 64 MB at most). */
++    private void copyDll(Uri source,Runnable done) {
++        Thread copy=new Thread(() -> {
++            String problem=null;
++            File target=new File(BASE,"Lossless.dll"), part=new File(BASE,"Lossless.dll.part");
++            try (java.io.InputStream in=getContentResolver().openInputStream(source);
++                 java.io.FileOutputStream out=new java.io.FileOutputStream(part)) {
++                if (in==null) throw new java.io.IOException("Cannot open the file");
++                byte[] buffer=new byte[65536]; long total=0; int count;
++                while ((count=in.read(buffer))>0) {
++                    total+=count;
++                    if (total>64L<<20) throw new java.io.IOException("The file is too large for Lossless.dll");
++                    out.write(buffer,0,count);
++                }
++                out.getFD().sync();
++                if (total==0) throw new java.io.IOException("The file is empty");
++                if (!isPeFile(part)) throw new java.io.IOException("That is not a Windows DLL (no PE header)");
++                if (!part.renameTo(target)) throw new java.io.IOException("Could not save Lossless.dll");
++            } catch (Exception ex) {
++                part.delete();
++                problem=ex.getMessage()!=null ? ex.getMessage() : ex.toString();
++                android.util.Log.w("Bloodborne","Lossless.dll: "+ex);
++            }
++            final String failure=problem;
++            main.post(() -> {
++                if (destroyed) return;
++                toast(failure==null ? "Lossless.dll is ready." : "Lossless.dll not saved: "+failure);
++                if (done!=null) done.run();
++            });
++        },"Lossless-dll");
++        copy.setDaemon(true); copy.start();
++    }
++    /** "MZ" at 0 and "PE\0\0" where the DOS header's e_lfanew (offset 0x3c) points. */
++    private static boolean isPeFile(File file) {
++        try (java.io.RandomAccessFile f=new java.io.RandomAccessFile(file,"r")) {
++            if (f.length()<0x40) return false;
++            byte[] mz=new byte[2]; f.readFully(mz);
++            if (mz[0]!='M' || mz[1]!='Z') return false;
++            f.seek(0x3c);
++            int offset=Integer.reverseBytes(f.readInt());
++            if (offset<0x40 || offset>f.length()-4) return false;
++            f.seek(offset);
++            byte[] pe=new byte[4]; f.readFully(pe);
++            return pe[0]=='P' && pe[1]=='E' && pe[2]==0 && pe[3]==0;
++        } catch (Exception ex) { return false; }
++    }
++    /** Frame generation presents 2-4 frames per game frame, spaced evenly only when the display runs at FPS limit x
++     *  frames: that mode when the display has it (30x2: 60 Hz, 30x4, 40x3, 60x2: 120 Hz), else the fastest one.
++     *  Without frame generation (or without a Lossless.dll), the system's choice. */
++    private void pickRefreshRate() {
++        String lsfg=setting("lsfg_multiplier");
++        int frames=lsfg!=null && lsfg.matches("[234]") && losslessDll()!=null ? Integer.parseInt(lsfg) : 1;
++        String limit=setting("fps_limit"); // as run-bionic.sh: 40, 45, 60, 0 (none), else 30
++        final float target=frames*("40".equals(limit) || "45".equals(limit) || "60".equals(limit)
++            ? Integer.parseInt(limit) : "0".equals(limit) ? 1000 : 30);
++        main.post(() -> {
++            if (destroyed) return;
++            android.view.Display display=Build.VERSION.SDK_INT>=30 ? getDisplay() : getWindowManager().getDefaultDisplay();
++            android.view.Display.Mode current=display.getMode();
++            int id=0, fastest=0; float best=0;
++            if (frames>1) for (android.view.Display.Mode mode:display.getSupportedModes()) {
++                if (mode.getPhysicalWidth()!=current.getPhysicalWidth() || mode.getPhysicalHeight()!=current.getPhysicalHeight()) continue;
++                if (Math.abs(mode.getRefreshRate()-target)<1) id=mode.getModeId();
++                if (mode.getRefreshRate()>best) { best=mode.getRefreshRate(); fastest=mode.getModeId(); }
++            }
++            if (id==0) id=fastest;
++            WindowManager.LayoutParams attrs=getWindow().getAttributes();
++            if (attrs.preferredDisplayModeId!=id) { attrs.preferredDisplayModeId=id; getWindow().setAttributes(attrs); }
++        });
++    }
+     // ---- Save data ----
+     /** The save folder chosen in the Bloodborne port's menu (pref saves_dir), or null for the app's own: still honoured. */
+     private String customSaves() { String s=getSharedPreferences("bloodborne",MODE_PRIVATE).getString("saves_dir",null); return s==null || s.isEmpty() ? null : s; }
+@@ -661,6 +746,15 @@ public final class MainActivity extends Activity {
+                 getSharedPreferences("bloodborne",MODE_PRIVATE).edit().putBoolean("ctrl_hidden",hidden).apply();
+                 if (ctrlButton!=null) ctrlButton.setHidden(hidden);
+             }
++            // DS3 port (0281): Lossless Scaling frame generation.
++            @Override public boolean losslessDll() { return MainActivity.this.losslessDll()!=null; }
++            @Override public void chooseLosslessDll(Runnable done) {
++                Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
++                dllDone=done;
++                try { startActivityForResult(pick,REQUEST_DLL); }
++                catch (Exception ex) { dllDone=null; toast("No file picker: "+ex); }
++            }
++            @Override public void frameGenChanged() { pickRefreshRate(); }
+             @Override public void opened(boolean open) {
+                 if (ctrlButton!=null) ctrlButton.setDialogOpen(open);
+                 if (open) { controllerOverlay.release(); pad.reset(); }
+@@ -1127,6 +1221,7 @@ public final class MainActivity extends Activity {
+         main.post(() -> { if (!destroyed) { nativeRequired.hide(); rebuild.dismissWhenReady(); if (offerUpdate) rebuild.offerUpdate(bundledCatalog,offerQuick); } });
+         releasePause(false);
+         playing=false; gameState(true);
++        pickRefreshRate(); // 0281: the display mode for frame generation
+         new File(BASE,"ime.request").delete(); new File(BASE,"ime.request.result").delete();
+         try {
+             // The game folder: the launch script takes it from BB_APP0_DIR.
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/RuntimeInstaller.java b/tools/android/frontend/src/com/lazaer/ds3/RuntimeInstaller.java
+index f2edac8..7185257 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/RuntimeInstaller.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/RuntimeInstaller.java
+@@ -27,13 +27,12 @@ final class RuntimeInstaller {
+         return out.toString();
+     }
+ 
+-    /** The runtime's key files are there and executable: the game process, the preparation tool, the PKG tool and the script. */
++    /** The runtime's key files are there and executable: the game process, the preparation tool and the script.
++     *  DS3 port (0281): no PKG tool or patch parts any more (0279 stopped shipping them). */
+     private static boolean installed(File files) {
+         return new File(files, "bbport/bionic/bin/bb-probe").canExecute() &&
+                 new File(files, "bbport/bionic/bin/bb-prepare").canExecute() &&
+-                new File(files, "bbport/bionic/bin/ps4-pkg-tool").canExecute() &&
+-                new File(files, "bbport/run-bionic.sh").isFile() &&
+-                new File(files, "bbport/patch-parts").isDirectory();
++                new File(files, "bbport/run-bionic.sh").isFile();
+     }
+ 
+     private static void log(String line) { android.util.Log.i("Bloodborne", line); }
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index badf4d0..17efea3 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -165,10 +165,41 @@ large_heaps=0
+ export BB_FULLSCREEN=1 BB_UPSCALER=$upscaler BB_UPSCALE_PRESET=$preset
+ # FSR 3.1 frame generation (frame_generation=1): a frame between each two, with FSR 3.1 only.
+ [ "$(setting frame_generation)" = 1 ] && [ "$upscaler" = fsr3 ] && export BB_FRAME_GEN=1
+-# DS3 port (0279): no Lossless Scaling / MAKO-FG frame generation (Bloodframe is not shipped). BB_LSFG_STATE_FILE is
+-# not set, so libbbgpu never polls for it.
+-lsfg=
+-unset BB_LSFG_STATE_FILE BB_LSFG_DLL
++# Lossless Scaling frame generation (DS3 port 0281; CTRL -> Frame generation, lsfg_multiplier 2-4): libbbgpu loads
++# libbloodframe.so (Bloodframe: lsfg-vk by way of GameNative's Android fork, MIT) only while it is on, and it reads its
++# shaders from the player's own Lossless.dll, which the app copies to bbport/Lossless.dll. Generated frames look right
++# only when each is shown for one refresh: the app sets the display to FPS limit x multiplier (pickRefreshRate). It is
++# LIVE: the CTRL menu rewrites bbport/lsfg.state (BB_LSFG_STATE_FILE) and libbbgpu follows it; here is its start, from
++# bbport.ini. No MAKO-FG model (0279).
++lsfg_requested=$(setting lsfg_multiplier)
++case $lsfg_requested in 2|3|4) ;; *) lsfg_requested=0 ;; esac
++lsfg=$lsfg_requested
++[ "$lsfg" = 0 ] && lsfg=
++unset BB_LSFG_DLL BB_LSFG_MULTIPLIER BB_LSFG_FLOW_SCALE BB_LSFG_PERFORMANCE BB_LSFG_FP16 BB_LSFG_MODEL
++lsfg_dll=
++[ -f "$base/Lossless.dll" ] && lsfg_dll=$base/Lossless.dll
++[ -n "$lsfg_dll" ] && export BB_LSFG_DLL=$lsfg_dll
++flow=$(setting lsfg_flow_scale)
++case $flow in 0.25|0.[3-9]|0.[3-9]0|0.[3-9]5|1.00|1.0|1) ;; *) flow=0.75 ;; esac
++performance=1; [ "$(setting lsfg_performance)" = 0 ] && performance=0
++fp16=1; [ "$(setting lsfg_fp16)" = 0 ] && fp16=0
++export BB_LSFG_STATE_FILE="$base/lsfg.state"
++printf 'multiplier=%s\nflow=%s\nperformance=%s\nfp16=%s\nmodel=lsfg\n' "$lsfg_requested" "$flow" "$performance" "$fp16" \
++    > "$BB_LSFG_STATE_FILE.tmp" && mv "$BB_LSFG_STATE_FILE.tmp" "$BB_LSFG_STATE_FILE"
++if [ -n "$lsfg" ]; then
++    if [ -z "$lsfg_dll" ]; then
++        echo "Lossless Scaling frame generation: no Lossless.dll ($base/Lossless.dll; CTRL -> Frame generation): off"
++        lsfg=
++    elif [ ! -f "$bionic/lib/libbloodframe.so" ]; then
++        echo "Lossless Scaling frame generation: $bionic/lib/libbloodframe.so is missing: off"
++        lsfg=
++    else
++        unset BB_FRAME_GEN
++        echo "Lossless Scaling frame generation (Bloodframe): x$lsfg, flow scale $flow, performance mode $performance, half precision $fp16, $lsfg_dll (live: $BB_LSFG_STATE_FILE)"
++    fi
++else
++    echo "Lossless Scaling frame generation: off at start (CTRL -> Frame generation turns it on while you play)"
++fi
+ # The GPU's check of indirect dispatch counts (vk_indirect_guard.h) is off; BB_INDIRECT_GUARD=1 in
+ # bionic-local.sh turns it on.
+ export BB_INDIRECT_GUARD=${BB_INDIRECT_GUARD:-0}
+@@ -423,6 +454,7 @@ if [ "${1:-game}" = game ]; then
+     # from its own folder with its own code.
+     unset BB_MODS_DIR BB_CHEATS_FILE
+     patch_args=
++    app0_dir=${BB_APP0_DIR:-$game_dir}
+ fi
+ 
+ # The game's code runs as ahead-of-time recompiled native code and nothing else (docs/STATIC_RECOMPILE_PLAN.md): the Bloodborne Android
+-- 
+2.43.0
+

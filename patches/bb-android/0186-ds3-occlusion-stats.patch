@@ -1,0 +1,444 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
+index ba41703..e60e10e 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
+@@ -71,6 +71,41 @@ GpuProfiler::GpuProfiler(const Instance& instance, Scheduler& scheduler_)
+             std::printf("GPU profile: pipeline statistics per pass on (one query per segment)\n");
+         }
+     }
++    // DS3 port: BB_OCCLUSION_STATS (its queries travel with the draws' geometry notes).
++    if (const char* o = std::getenv("BB_OCCLUSION_STATS"); all && o && (o[0] == '1' || o[0] == '2')) {
++        geometry = true;
++        occlusion = true;
++        const vk::QueryPoolCreateInfo occ_info = {
++            .queryType = vk::QueryType::eOcclusion,
++            .queryCount = NumSlices * OccSliceQueries,
++        };
++        occ_pool = Check<"create occlusion query pool">(device.createQueryPoolUnique(occ_info));
++        device.resetQueryPool(*occ_pool, 0, NumSlices * OccSliceQueries);
++        const char* clip = "";
++        if (o[0] == '2') {
++            if (gpu_stats) {
++                clip = "; no clipper query: BB_GEOMETRY_STATS=2 has a statistics query over every "
++                       "segment";
++            } else if (!instance.GetPhysicalDevice().getFeatures().pipelineStatisticsQuery) {
++                clip = "; no clipper query: no pipeline statistics queries on this device";
++            } else {
++                const vk::QueryPoolCreateInfo clip_info = {
++                    .queryType = vk::QueryType::ePipelineStatistics,
++                    .queryCount = NumSlices * OccSliceQueries,
++                    .pipelineStatistics = vk::QueryPipelineStatisticFlagBits::eClippingPrimitives,
++                };
++                clip_pool =
++                    Check<"create clipper query pool">(device.createQueryPoolUnique(clip_info));
++                device.resetQueryPool(*clip_pool, 0, NumSlices * OccSliceQueries);
++                occ_clip = true;
++                clip = "; with a clipper query per draw (primitives out of the clipper)";
++            }
++        }
++        std::printf("GPU profile: occlusion statistics on (BB_OCCLUSION_STATS=%c): an occlusion "
++                    "query per draw with the depth test on in G-buffer (5+ colour targets) and "
++                    "depth-only passes, up to %u a frame%s\n",
++                    o[0], OccSliceQueries, clip);
++    }
+     if (const char* n = std::getenv("BB_GPU_PROFILE_FRAMES")) {
+         window_frames = u32(std::clamp(std::atol(n), 0l, 100000l));
+     }
+@@ -147,6 +182,13 @@ void GpuProfiler::BeginFrame() {
+             device.resetQueryPool(*stat_pool, slice * SliceQueries, used[slice]);
+         }
+     }
++    if (occ_used[slice]) { // BB_OCCLUSION_STATS: read in Collect (or their frame was not kept)
++        device.resetQueryPool(*occ_pool, slice * OccSliceQueries, occ_used[slice]);
++        if (occ_clip) {
++            device.resetQueryPool(*clip_pool, slice * OccSliceQueries, occ_used[slice]);
++        }
++        occ_used[slice] = 0;
++    }
+     used[slice] = 0;
+     keys[slice].clear();
+     notes[slice].clear();
+@@ -155,6 +197,23 @@ void GpuProfiler::BeginFrame() {
+     Print();
+ }
+ 
++u32 GpuProfiler::TakeOcclusionQuery(OcclusionKind kind) {
++    occ_pending = ~0u;
++    occ_pending_kind = OccNone;
++    // Only in a frame whose timestamps are read (Collect waits for its last one before the
++    // queries are reset): a segment open and room for the closing timestamp.
++    if (!occlusion || kind == OccNone || used[slice] == 0 || used[slice] + 1 >= SliceQueries) {
++        return ~0u;
++    }
++    if (occ_used[slice] >= OccSliceQueries) {
++        ++occ_over;
++        return ~0u;
++    }
++    occ_pending = slice * OccSliceQueries + occ_used[slice]++;
++    occ_pending_kind = kind;
++    return occ_pending;
++}
++
+ void GpuProfiler::Collect(u32 which) {
+     const u32 count = used[which];
+     std::vector<u64> stamps(count);
+@@ -225,6 +284,43 @@ void GpuProfiler::Collect(u32 which) {
+             draw.second += note.vertices;
+         }
+     }
++    if (occlusion && occ_used[which] != 0) {
++        // BB_OCCLUSION_STATS: two values per query, the count and whether it is there (never a
++        // wait: a query of a draw not recorded is never available).
++        const u32 queries = occ_used[which];
++        std::vector<u64> samples(size_t(queries) * 2);
++        (void)device.getQueryPoolResults(
++            *occ_pool, which * OccSliceQueries, queries, samples.size() * sizeof(u64),
++            samples.data(), 2 * sizeof(u64),
++            vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
++        std::vector<u64> clipped;
++        if (occ_clip) {
++            clipped.resize(size_t(queries) * 2);
++            (void)device.getQueryPoolResults(
++                *clip_pool, which * OccSliceQueries, queries, clipped.size() * sizeof(u64),
++                clipped.data(), 2 * sizeof(u64),
++                vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
++        }
++        for (const auto& note : geo[which]) {
++            if (note.occ == ~0u || note.segment + 1 >= count) {
++                continue;
++            }
++            const u32 local = note.occ - which * OccSliceQueries;
++            if (local >= queries || samples[size_t(local) * 2 + 1] == 0 ||
++                (occ_clip && clipped[size_t(local) * 2 + 1] == 0)) {
++                ++occ_unread;
++                continue;
++            }
++            const bool no_sample = samples[size_t(local) * 2] == 0;
++            const bool no_primitive = occ_clip && clipped[size_t(local) * 2] == 0;
++            const u8 kind = note.occ_kind < occ_by_kind.size() ? note.occ_kind : 0;
++            occ_by_kind[kind].Add(note.vertices, no_sample, no_primitive);
++            occ_by_shader[{kind, note.vs, note.ps}].Add(note.vertices, no_sample, no_primitive);
++            occ_draws[{keys[which][note.segment], note.vs, note.ps, note.indices, note.instances,
++                       kind}]
++                .Add(note.vertices, no_sample, no_primitive);
++        }
++    }
+     ++frames;
+ }
+ 
+@@ -677,6 +773,98 @@ void GpuProfiler::PrintGeometry(FILE* out) {
+     geo_draws.clear();
+ }
+ 
++void GpuProfiler::PrintOcclusion(FILE* out) {
++    const double n = double(std::max<u64>(frames, 1));
++    const auto pct = [](u64 part, u64 whole) {
++        return whole ? 100.0 * double(part) / double(whole) : 0.0;
++    };
++    static constexpr std::array<const char*, 3> kind_names{
++        "?", "G-buffer", "depth only"};
++    std::fprintf(out,
++                 "# occlusion (BB_OCCLUSION_STATS): draws with the depth test on in G-buffer passes "
++                 "(5+ colour targets and depth) and depth-only passes, each in an occlusion query%s; "
++                 "per frame %.1f draws not measured (queries used up), %.1f without a result. "
++                 "\"No sample\": no sample passed the depth and stencil tests%s\n",
++                 occ_clip ? " and a clipper query" : "", double(occ_over) / n,
++                 double(occ_unread) / n,
++                 occ_clip ? "; of those \"nothing in view\": no primitive out of the clipper (outside "
++                            "the view volume), the rest \"hidden\" (behind other geometry, back "
++                            "faces, or discarded)"
++                          : " (hidden behind other geometry, outside the view, back faces only, or "
++                            "discarded; BB_OCCLUSION_STATS=2 tells the view apart)");
++    for (u32 k = 1; k < occ_by_kind.size(); ++k) {
++        const auto& s = occ_by_kind[k];
++        std::fprintf(out,
++                     "  %s: %.1f draws and %.0f vertices per frame; no sample: %.1f draws (%.1f%% "
++                     "of the draws), %.0f vertices (%.1f%% of the vertices)",
++                     kind_names[k], double(s.draws) / n, double(s.vertices) / n,
++                     double(s.hidden) / n, pct(s.hidden, s.draws), double(s.hidden_vertices) / n,
++                     pct(s.hidden_vertices, s.vertices));
++        if (occ_clip) {
++            std::fprintf(out,
++                         "; nothing in view %.1f draws, %.0f vertices (%.1f%%); hidden %.1f draws, "
++                         "%.0f vertices (%.1f%%)",
++                         double(s.outside) / n, double(s.outside_vertices) / n,
++                         pct(s.outside_vertices, s.vertices), double(s.hidden - s.outside) / n,
++                         double(s.hidden_vertices - s.outside_vertices) / n,
++                         pct(s.hidden_vertices - s.outside_vertices, s.vertices));
++        }
++        std::fprintf(out, "\n");
++    }
++    {
++        using Entry = std::pair<std::tuple<u8, u64, u64>, OccSum>;
++        std::vector<Entry> list(occ_by_shader.begin(), occ_by_shader.end());
++        std::ranges::sort(list, [](const Entry& a, const Entry& b) {
++            return a.second.hidden_vertices > b.second.hidden_vertices;
++        });
++        std::fprintf(out, "# occlusion by shader pair (most vertices with no sample first): "
++                          "no-sample vertices/frame, %% of the pair's vertices, no-sample "
++                          "draws/frame, draws/frame%s, pass kind, vs/ps\n",
++                     occ_clip ? ", nothing-in-view vertices/frame" : "");
++        for (size_t i = 0; i < list.size() && i < 20 && list[i].second.hidden != 0; ++i) {
++            const auto& [kind, vs, ps] = list[i].first;
++            const auto& s = list[i].second;
++            std::fprintf(out, "  %10.0f\t%5.1f\t%7.1f\t%7.1f\t", double(s.hidden_vertices) / n,
++                         pct(s.hidden_vertices, s.vertices), double(s.hidden) / n,
++                         double(s.draws) / n);
++            if (occ_clip) {
++                std::fprintf(out, "%10.0f\t", double(s.outside_vertices) / n);
++            }
++            std::fprintf(out, "%s\t%s\n", kind_names[kind],
++                         fmt::format("{:x}/{:x}", vs, ps).c_str());
++        }
++    }
++    {
++        using Entry = std::pair<std::tuple<u64, u64, u64, u32, u32, u8>, OccSum>;
++        std::vector<Entry> list(occ_draws.begin(), occ_draws.end());
++        std::ranges::sort(list, [](const Entry& a, const Entry& b) {
++            return a.second.hidden_vertices > b.second.hidden_vertices;
++        });
++        std::fprintf(out, "# largest draws with no sample (by no-sample vertices/frame): no-sample "
++                          "vertices/frame, vertices per draw, times with no sample/frame, "
++                          "times/frame%s, indices, instances, pass kind, vs/ps, pass\n",
++                     occ_clip ? ", times with nothing in view/frame" : "");
++        for (size_t i = 0; i < list.size() && i < 20 && list[i].second.hidden != 0; ++i) {
++            const auto& [label, vs, ps, indices, instances, kind] = list[i].first;
++            const auto& s = list[i].second;
++            std::fprintf(out, "  %10.0f\t%9llu\t%6.2f\t%6.2f\t", double(s.hidden_vertices) / n,
++                         static_cast<unsigned long long>(s.hidden ? s.hidden_vertices / s.hidden : 0),
++                         double(s.hidden) / n, double(s.draws) / n);
++            if (occ_clip) {
++                std::fprintf(out, "%6.2f\t", double(s.outside) / n);
++            }
++            std::fprintf(out, "%8u\t%6u\t%s\t%s\t%s\n", indices, instances, kind_names[kind],
++                         fmt::format("{:x}/{:x}", vs, ps).c_str(),
++                         described.contains(label) ? described[label].c_str() : "?");
++        }
++    }
++    occ_by_kind = {};
++    occ_by_shader.clear();
++    occ_draws.clear();
++    occ_over = 0;
++    occ_unread = 0;
++}
++
+ void GpuProfiler::Print() {
+     const auto now = std::chrono::steady_clock::now();
+     const bool due = window_frames ? frames >= window_frames
+@@ -823,6 +1011,9 @@ void GpuProfiler::PrintAll(double sum) {
+     if (geometry) {
+         PrintGeometry(out);
+     }
++    if (occlusion) {
++        PrintOcclusion(out);
++    }
+     std::fprintf(out, "== end of window %llu\n", static_cast<unsigned long long>(window_index));
+     if (out != stdout) {
+         std::fclose(out);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
+index 2c6491d..ed04194 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
+@@ -23,6 +23,7 @@
+ #include <string>
+ #include <tuple>
+ #include <unordered_map>
++#include <utility>
+ #include <vector>
+ 
+ #include "common/types.h"
+@@ -104,10 +105,36 @@ public:
+     /// A draw in the open segment: `vertices` submitted in all (indices x instances, summed over
+     /// an indirect draw's commands), `indices` and `instances` of it (of its first command).
+     void NoteGeometry(u64 vs, u64 ps, u64 vertices, u32 indices, u32 instances, u8 flags) {
++        const u32 occ = std::exchange(occ_pending, ~0u); // BB_OCCLUSION_STATS: this draw's
++        const u8 occ_kind = std::exchange(occ_pending_kind, u8(OccNone));
+         if (!geometry || used[slice] == 0) {
+             return;
+         }
+-        geo[slice].push_back({used[slice] - 1, vs, ps, vertices, indices, instances, flags});
++        geo[slice].push_back(
++            {used[slice] - 1, vs, ps, vertices, indices, instances, flags, occ, occ_kind});
++    }
++
++    /// DS3 port (measurement only): BB_OCCLUSION_STATS=1 with BB_GPU_PROFILE_ALL=1 (implies
++    /// BB_GEOMETRY_STATS=1): every draw with the depth test on in a pass of 5 or more colour
++    /// targets with depth (the G-buffer) or of depth only (shadow maps, depth prepasses) runs
++    /// inside an occlusion query, begun and ended with the draw in the same recorded command
++    /// (so in one command buffer and one render pass instance). Per window: the draws no sample
++    /// of which passed, by pass kind, by shader pair, and the largest. =2 adds a pipeline
++    /// statistics query per draw (primitives out of the clipper) to tell a draw with nothing in
++    /// the view from one hidden behind other geometry (not with BB_GEOMETRY_STATS=2, whose
++    /// statistics query spans the segment).
++    enum OcclusionKind : u8 { OccNone = 0, OccGBuffer = 1, OccDepthOnly = 2 };
++    [[nodiscard]] bool Occlusion() const noexcept {
++        return occlusion;
++    }
++    /// The query of the draw about to be recorded (its NoteGeometry takes it); ~0u: none (no
++    /// segment open, or the frame's queries are used up). The same index in ClipPool() with =2.
++    u32 TakeOcclusionQuery(OcclusionKind kind);
++    [[nodiscard]] vk::QueryPool OcclusionPool() const noexcept {
++        return *occ_pool;
++    }
++    [[nodiscard]] vk::QueryPool ClipPool() const noexcept {
++        return occ_clip ? *clip_pool : vk::QueryPool{};
+     }
+     /// DS3 port (measurement only): BB_GEOMETRY_STATS=2 adds GPU pipeline statistics per pass
+     /// (vertices against vertex shader invocations, primitives into and out of the clipper,
+@@ -215,6 +242,8 @@ private:
+         u64 vertices;
+         u32 indices, instances;
+         u8 flags;
++        u32 occ = ~0u;   ///< BB_OCCLUSION_STATS: its query, ~0u none
++        u8 occ_kind = 0; ///< OcclusionKind
+     };
+     struct GeoSum {
+         u64 draws = 0, vertices = 0, instanced = 0, instances = 0, indirect = 0, unread = 0;
+@@ -241,6 +270,40 @@ private:
+     std::map<std::tuple<u64, u64, u64, u32, u32, u8>, std::pair<u64, u64>> geo_draws;
+     void PrintGeometry(FILE* out);
+ 
++    // DS3 port: BB_OCCLUSION_STATS.
++    static constexpr u32 OccSliceQueries = 8192;
++    bool occlusion = false;
++    bool occ_clip = false; ///< =2: the clipper query too
++    vk::UniqueQueryPool occ_pool;
++    vk::UniqueQueryPool clip_pool;
++    std::array<u32, NumSlices> occ_used{};
++    u32 occ_pending = ~0u;
++    u8 occ_pending_kind = OccNone;
++    u64 occ_over = 0; ///< draws left unmeasured in the window: the frame's queries used up
++    struct OccSum {
++        u64 draws = 0, vertices = 0;
++        u64 hidden = 0, hidden_vertices = 0;   ///< no sample passed
++        u64 outside = 0, outside_vertices = 0; ///< of those (=2): no primitive out of the clipper
++        void Add(u64 v, bool no_sample, bool no_primitive) {
++            ++draws;
++            vertices += v;
++            if (no_sample) {
++                ++hidden;
++                hidden_vertices += v;
++                if (no_primitive) {
++                    ++outside;
++                    outside_vertices += v;
++                }
++            }
++        }
++    };
++    std::array<OccSum, 3> occ_by_kind;
++    u64 occ_unread = 0; ///< measured draws without a result
++    std::map<std::tuple<u8, u64, u64>, OccSum> occ_by_shader; ///< (kind, vs, ps)
++    /// (label, vs, ps, indices, instances, kind)
++    std::map<std::tuple<u64, u64, u64, u32, u32, u8>, OccSum> occ_draws;
++    void PrintOcclusion(FILE* out);
++
+     // DS3 port: BB_GEOMETRY_STATS=2.
+     bool geometry_deep = false;
+     bool gpu_stats = false; ///< pipeline statistics queries, one per segment
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 0f9b44e..48ab83c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -231,6 +231,65 @@ void ProfileGeometry(const GraphicsPipeline* pipeline, u64 vertices, u32 indices
+                            ps_info ? ps_info->pgm_hash : 0, vertices, indices, instances, flags);
+ }
+ 
++/// DS3 port (BB_OCCLUSION_STATS, measurement only): the queries a draw about to be recorded
++/// runs in, begun and ended with it in its own recorded command (one command buffer, one render
++/// pass instance); `query` ~0u: none. Draws with the depth test on in a pass of 5 or more colour
++/// targets with depth (the G-buffer) or of depth only. Not while the game's own occlusion
++/// queries are translated (BB_OCCLUSION_QUERIES): one occlusion query is active at a time.
++struct OcclusionStatsDraw {
++    u32 query = ~0u;
++    vk::QueryPool samples{}, clipper{};
++
++    OcclusionStatsDraw(const RenderState& state, const AmdGpu::Regs& regs) {
++        auto* profiler = GpuProfiler::Get();
++        if (!profiler || !profiler->Occlusion()) {
++            return;
++        }
++        if (Rasterizer::OcclusionTranslated()) {
++            static bool told = false;
++            if (!std::exchange(told, true)) {
++                std::printf("GPU profile: occlusion statistics off: the game's occlusion queries are "
++                            "translated (BB_OCCLUSION_QUERIES)\n");
++            }
++            return;
++        }
++        if (!state.depth_stencil_attachment.image_view || !regs.depth_control.depth_enable) {
++            return;
++        }
++        u32 colors = 0;
++        for (u32 i = 0; i < state.num_color_attachments && i < state.color_attachments.size(); ++i) {
++            colors += state.color_attachments[i].image_view ? 1 : 0;
++        }
++        const auto kind = colors >= 5   ? GpuProfiler::OccGBuffer
++                          : colors == 0 ? GpuProfiler::OccDepthOnly
++                                        : GpuProfiler::OccNone;
++        if (kind == GpuProfiler::OccNone) {
++            return;
++        }
++        query = profiler->TakeOcclusionQuery(kind);
++        if (query != ~0u) {
++            samples = profiler->OcclusionPool();
++            clipper = profiler->ClipPool();
++        }
++    }
++    void Begin(vk::CommandBuffer cmdbuf) const {
++        if (samples) {
++            cmdbuf.beginQuery(samples, query, {});
++            if (clipper) {
++                cmdbuf.beginQuery(clipper, query, {});
++            }
++        }
++    }
++    void End(vk::CommandBuffer cmdbuf) const {
++        if (samples) {
++            if (clipper) {
++                cmdbuf.endQuery(clipper, query);
++            }
++            cmdbuf.endQuery(samples, query);
++        }
++    }
++};
++
+ // ---- DS3 port (DS3_COPY_HLE2=1, off by default): two more of the game's compute shaders only copy
+ // buffers, one 32-bit word per thread (their IR, out of the shader dump):
+ //   12b159b3: i = group * 64 + thread; if (i < user data 6) dst[i] = src[i]       (buffers 0 -> 1)
+@@ -2552,14 +2611,17 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+         .count = {num_indices, num_instances, 0},
+     };
+     if (!no_effect) {
++        const OcclusionStatsDraw occ{state, regs}; // DS3 port: BB_OCCLUSION_STATS
+         scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
+             cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
++            occ.Begin(cmdbuf);
+             if (is_indexed) {
+                 cmdbuf.drawIndexed(num_indices, num_instances, 0, s32(first_vertex),
+                                    first_instance);
+             } else {
+                 cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
+             }
++            occ.End(cmdbuf);
+         });
+     }
+     if (!empty_draw) {
+@@ -2841,8 +2903,10 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
+         .count = {max_count, stride, 0},
+     };
+     if (!no_effect) {
++        const OcclusionStatsDraw occ{state, Regs()}; // DS3 port: BB_OCCLUSION_STATS
+         scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
+             cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
++            occ.Begin(cmdbuf);
+             if (is_indexed) {
+                 if (counts) {
+                     cmdbuf.drawIndexedIndirectCount(args, args_offset, counts, counts_offset, max_count,
+@@ -2855,6 +2919,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
+             } else {
+                 cmdbuf.drawIndirect(args, args_offset, max_count, stride);
+             }
++            occ.End(cmdbuf);
+         });
+     }
+     if (!empty_draw) {

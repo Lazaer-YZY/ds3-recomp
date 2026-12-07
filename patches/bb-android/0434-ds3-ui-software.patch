@@ -1,0 +1,244 @@
+bb-android 0434: our own UI drawn without GPU texture sampling (bbport.ini ctrl_ui_software), a mitigation experiment for
+the Thor's garbled pictures outside the game. DECISIONS 2026-12-05 "Thor: garbled pictures outside the game" and "the AHB
+errors at RB_CCU_CNTL are not Turnip's render path"; photos docs/bugs/2026-12-05_thor_hud_lower_screen_garbled.jpg,
+..._ctrl_radio_grey_square.png, ..._ctrl_spinner_noise_sheet.png, 2026-12-01_thor_second_screen_garbled.jpg.
+
+Why: while the game runs on the AYN Thor (Adreno 740, Turnip), other GPU clients' bitmaps come out tile-scrambled: the
+second-screen HUD's art, gauges and icons in a houndstooth pattern with its text clean, CTRL's radio buttons and spinner
+arrows as grey or noise squares, AYN's launcher the same. A reboot cleared it once (q300t, q301t), but it came back at
+10.5 h uptime, so long uptime is not the whole story; the cause is open. What gets garbled is what HWUI samples as a
+GPU texture (bitmaps, vector-drawable caches); so this draws our UI with the CPU instead. It fixes nothing in the
+driver or for other apps (the launcher), and the main screen's own composition is unchanged.
+
+What:
+- HudSurface: a CPU canvas (Surface.lockCanvas(null): Skia rasterises into the buffer, SurfaceFlinger composes it on a
+  layer of its own) beside the hardware canvas (lockHardwareCanvas), picked by chooseCanvas(base) on the HUD thread
+  before the first frame; HudView.draw paints every pixel (drawColor first), so a full-buffer lock is right. One log
+  line per surface: "hud: drawn with the CPU (lockCanvas)" or "... GPU (lockHardwareCanvas)", the key and the GPU.
+  The 10-s draw statistics then time the whole raster (with the hardware canvas only the recording).
+- HudScreen: chooseCanvas(base) after making the surface (Presentation and activity hosts).
+- HudActivity: FLAG_HARDWARE_ACCELERATED kept (comment only): its only view is the SurfaceView, whose pixels bypass the
+  window; the window draws a black ground and the hole, no bitmaps; Android cannot turn acceleration off per window.
+- CtrlDialog: with the key on, the dialog's decor view gets LAYER_TYPE_SOFTWARE before show: every widget (radio
+  buttons, check boxes, spinner arrows, text) is rasterised by the CPU into one bitmap that HWUI uploads and draws; the
+  drop-down lists' popups are windows of their own and stay on the GPU. Troubleshooting -> Advanced gets the row "Draw
+  menus and second screen without the GPU" ("Draw menus without the GPU" without a second screen), hint "Try it if menu
+  pictures look scrambled."; Apply writes the key only when the box changed (auto when it matches this phone's Auto).
+- CtrlSettings: UI_SOFTWARE_KEY, uiSoftwareAuto(Device) (Device.adreno == 7), uiSoftwareOn(value, Device), iniValue().
+- MainActivity: one line at start, "UI: second screen and CTRL drawn by the CPU|GPU (ctrl_ui_software=...; Auto is on|off
+  for <gpu>)", from a short thread (Device reads sysfs).
+The setting: bbport.ini ctrl_ui_software = auto (default, missing) / 1 / 0; auto is ON for an Adreno 7xx
+(CtrlSettings.Device: the kgsl gpu_model, else the SoC; the Thor), off elsewhere (the S10's Adreno 640 and Adreno 8xx keep the GPU).
+Takes effect: CTRL at its next opening; the HUD when its surface is next made (next start, or the second screen off/on).
+run-bionic.sh, the runtime and the AOT: unchanged.
+
+Cost (estimated, not measured): HudSurface draws only when what it shows changes (the state file is polled every 100 ms,
+250 ms without a player) and at ~30 fps (FRAME_MS 33) only while a bar eases or a 320-ms fade runs. A CPU raster of the
+lower screen (1240x1080 class: the scaled area backdrop, gradients, ~10 icons, text) is estimated at 4-8 ms on one big
+core. Exploring (a few redraws a second): under 3% of one core. Combat with bars easing back to back (30 fps): about
+12-24% of one core while it lasts, on the HUD's own thread at normal priority. Per frame the buffer is 5.4 MB of CPU
+writes (RGBX). The CTRL dialog only redraws on interaction or scroll (a few ms each, only while the menu is open).
+Hardware path: unchanged and selectable (ctrl_ui_software=0).
+Checks: git apply --check on the frontend as build_0433.sh's set sees it (0380 reversed), reverse check, javac of all
+frontend sources against android-35. To judge it on the Thor: the HUD log line, the HUD's draw statistics, and whether the
+lower screen and CTRL stay clean the next time the game's own surfaces or the launcher garble.
+Applies after 0433 (build_0434.sh: build_0433.sh's set + 0434).
+
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java b/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
+index eb02e5b..a02a722 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
+@@ -45,6 +45,10 @@ import java.util.Map;
+  * unlock in the section's closed Advanced part (the cap sets it), and Image split into the common rows and a closed
+  * Advanced part (level of detail, object motion blur, mesh simplification and its error, characters and memory, cluster
+  * culling).
++ * 0434: Troubleshooting's Advanced part also holds "Draw menus and second screen without the GPU" (bbport.ini
++ * ctrl_ui_software, auto: on for an Adreno 7xx); while it is on this dialog's window draws through a software layer
++ * (its widgets rasterised by the CPU, one finished bitmap handed to the GPU), a mitigation for the Thor's garbled
++ * widgets (DECISIONS 2026-12-05). Its drop-down lists' popups are windows of their own and stay on the GPU.
+  * Choices that need a restart turn Apply into "Apply and restart game". The settings live in bbport.ini (CtrlSettings).
+  */
+ final class CtrlDialog {
+@@ -532,6 +536,13 @@ final class CtrlDialog {
+         CheckBox capLean = option(advanced, "Power saving at 30 fps cap",
+             CtrlSettings.on(start.capLean, defaults.capLean));
+         hint(advanced, "Cooler and fewer watts at a 30 fps cap. Off: slightly steadier 1% lows.");
++        // DS3 port (0434): ctrl_ui_software (auto / 1 / 0; anything else reads as auto).
++        final String uiRaw = ini.get(CtrlSettings.UI_SOFTWARE_KEY);
++        final String uiWas = "1".equals(uiRaw) || "0".equals(uiRaw) ? uiRaw : "auto";
++        final boolean uiAuto = CtrlSettings.uiSoftwareAuto(device), uiOn = CtrlSettings.uiSoftwareOn(uiWas, device);
++        CheckBox uiSoft = option(advanced, host.secondScreen() ? "Draw menus and second screen without the GPU"
++            : "Draw menus without the GPU", uiOn);
++        hint(advanced, "Try it if menu pictures look scrambled.");
+ 
+         scroll.addView(content);
+         // The title row with Pause game (amber) left of Quit game (red), as DS2's (the owner: "an exit button top right in
+@@ -562,6 +573,9 @@ final class CtrlDialog {
+             .setNegativeButton("Cancel", null)
+             .create();
+         dialog.setOnDismissListener(d -> host.opened(false));
++        // DS3 port (0434): the window's views rasterised by the CPU (a software layer on the decor view) while
++        // ctrl_ui_software is on; set before show, so no frame is drawn the other way.
++        if (uiOn && dialog.getWindow() != null) dialog.getWindow().getDecorView().setLayerType(View.LAYER_TYPE_SOFTWARE, null);
+ 
+         // The choices as they stand in the dialog.
+         final Runnable[] refresh = new Runnable[1];
+@@ -747,6 +761,8 @@ final class CtrlDialog {
+             Map<String, String> lines = s.ini();
+             if (s.sharpness == start.sharpness) lines.remove("sharpness"); // 0200: a value another menu wrote stays as it is
+             if (indexOf(CtrlSettings.FPS_VALUES, s.fps) < 0) lines.remove("fps_limit"); // a cap set by hand: as it is
++            String uiNow = storedOnOff(uiSoft, uiWas, uiAuto); // 0434: written only when the box changed
++            if (!uiNow.equals(uiWas)) lines.put(CtrlSettings.UI_SOFTWARE_KEY, uiNow);
+             if (!host.ini().setAll(lines)) {
+                 new AlertDialog.Builder(activity).setMessage("The settings could not be saved.").setPositiveButton("OK", null).show();
+                 return;
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java b/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
+index 76d8dec..5bb2b76 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
+@@ -83,6 +83,10 @@ import java.util.Map;
+  *                       hides the parts it draws (bars, the shortcut cross, souls, the covenant emblem; bb-android 0432).
+  *                       Only on a device with a second screen (the CTRL row and HudScreen's request exist only there).
+  *                       At once: HudScreen writes DS3_HUD_HIDE=1/0 into ctrl-live.state through setHudHide below
++ *   ctrl_ui_software    auto / 1 / 0 (0434): the second screen's HUD (HudSurface) and the CTRL dialog drawn by the CPU, not
++ *                       sampled as GPU textures (the Thor's garbled bitmaps, DECISIONS 2026-12-05); auto: on for an Adreno
++ *                       7xx (Device.adreno). The CTRL dialog at its next opening, the HUD when its surface is next made
++ *                       (the next start, or the second screen turned off and on)
+  * Before each start the app writes files/bbport/ctrl-settings.sh from them (run-bionic.sh sources it before
+  * bionic-local.sh, so a test's own value there wins) and ctrl-live.state, the detail choices, which the game
+  * process follows while it runs (DS3_CTRL_LIVE in probe.c; the renderer follows DS3_UPSCALER and DS3_SHARPNESS in
+@@ -554,6 +558,24 @@ final class CtrlSettings {
+     /** The runtime's renewal file (DS3_HUD_HIDE_ALIVE): HudSurface touches it while it draws live values. */
+     static File hudHideAliveFile(File base) { return new File(base, "hud-hide.alive"); }
+ 
++    // ---- DS3 port (0434): ctrl_ui_software, our UI drawn by the CPU ----
++    static final String UI_SOFTWARE_KEY = "ctrl_ui_software";
++    /** Its Auto: an Adreno 7xx (the AYN Thor's class, where other GPU clients' bitmaps came out garbled). */
++    static boolean uiSoftwareAuto(Device d) { return d.adreno == 7; }
++    /** "1" on, "0" off, anything else (auto, missing) the Auto. */
++    static boolean uiSoftwareOn(String value, Device d) {
++        return "1".equals(value) ? true : "0".equals(value) ? false : uiSoftwareAuto(d);
++    }
++    /** The last value of a bbport.ini key in {@code base} (as run-bionic.sh reads it), or null. Blocks: a file read. */
++    static String iniValue(File base, String key) {
++        String value = null;
++        try (BufferedReader r = new BufferedReader(new FileReader(new File(base, "bbport.ini")))) {
++            for (String line; (line = r.readLine()) != null; )
++                if (line.startsWith(key + "=")) value = line.substring(key.length() + 1).trim();
++        } catch (Exception ignored) {}
++        return value;
++    }
++
+     // ctrl-live.state has several readers in the game process (src/probe.c, the renderer's upscaler, anti-aliasing and
+     // mesh simplification, runtime_hud.c's hide): each applies the whole file at every change, and a name missing from it
+     // puts the game's or the start's own value back. So the file is only ever written whole, here, under one lock: the
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/HudActivity.java b/tools/android/frontend/src/com/lazaer/ds3/HudActivity.java
+index 41e1c7f..1d1e7d4 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/HudActivity.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/HudActivity.java
+@@ -35,6 +35,10 @@ public final class HudActivity extends Activity {
+     @Override protected void onCreate(Bundle saved) {
+         super.onCreate(saved);
+         Window w = getWindow();
++        // 0434: the flag stays with HudSurface's CPU canvas (ctrl_ui_software) too. The window's only view is the
++        // SurfaceView, whose pixels go to SurfaceFlinger on a layer of their own (the window draws its black ground and
++        // the hole, no bitmaps); the app's windows are accelerated anyway (the manifest's default), and Android cannot
++        // turn acceleration off for one window.
+         w.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+             | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
+         w.setBackgroundDrawable(new ColorDrawable(Color.BLACK));
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/HudScreen.java b/tools/android/frontend/src/com/lazaer/ds3/HudScreen.java
+index c35ce2b..44e1ec1 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/HudScreen.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/HudScreen.java
+@@ -158,6 +158,7 @@ final class HudScreen implements DisplayManager.DisplayListener {
+         if (!resumed || d != hostDisplay || hostActivity != null) return null;
+         hostActivity = a;
+         surface = new HudSurface(a, stateFile, gameDir.get(), demo, CtrlSettings.hudHideAliveFile(base));
++        surface.chooseCanvas(base); // 0434: ctrl_ui_software
+         surface.setPaused(paused);
+         Log.i(TAG, "hud: second screen activity up on display " + d);
+         syncHide(); // 0433
+@@ -207,6 +208,7 @@ final class HudScreen implements DisplayManager.DisplayListener {
+     private void show(Display display) {
+         try {
+             surface = new HudSurface(activity, stateFile, gameDir.get(), demo, CtrlSettings.hudHideAliveFile(base));
++            surface.chooseCanvas(base); // 0434: ctrl_ui_software
+             surface.setPaused(paused);
+             presentation = new Screen(activity, display, surface);
+             presentation.show();
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/HudSurface.java b/tools/android/frontend/src/com/lazaer/ds3/HudSurface.java
+index 0fc4692..40a8eab 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/HudSurface.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/HudSurface.java
+@@ -19,6 +19,10 @@ import java.io.File;
+  * measured design): its own thread at normal priority, Android's hardware canvas, a poll of the state file every
+  * POLL_MS (POLL_IDLE_MS without a player), a redraw only when what is shown changed, ~30 fps only while a bar eases
+  * or a fade runs. Scene changes (no player / in game) dip through dark. Draw-time statistics go to the log every 10 s.
++ * 0434: or the CPU's canvas (Surface.lockCanvas: Skia rasterises into the buffer, SurfaceFlinger composes it; no GPU
++ * texture sampling in our process), bbport.ini ctrl_ui_software (CtrlSettings.uiSoftware; auto: on for an Adreno 7xx),
++ * a mitigation for the Thor's garbled bitmaps of other GPU clients (DECISIONS 2026-12-05). The draw-time statistics
++ * then count the whole raster, not only the recording.
+  */
+ final class HudSurface extends SurfaceView implements SurfaceHolder.Callback {
+     private static final String TAG = "ds3hud";
+@@ -44,6 +48,7 @@ final class HudSurface extends SurfaceView implements SurfaceHolder.Callback {
+     // fresh (src/runtime_hud.c), so a second screen that stops drawing brings them back within seconds.
+     private final File alive;
+     private long aliveTouched; // worker thread only
++    private boolean software; // 0434: the CPU's canvas; worker thread only
+ 
+     HudSurface(Context context, File stateFile, String gameDir, String demo) { this(context, stateFile, gameDir, demo, null); }
+ 
+@@ -71,6 +76,19 @@ final class HudSurface extends SurfaceView implements SurfaceHolder.Callback {
+         });
+     }
+ 
++    /** 0434: picks the canvas from bbport.ini ctrl_ui_software in {@code base} (on the worker: a sysfs and an ini read),
++     *  before the first frame when called before {@link #start}. Without the call: the hardware canvas. */
++    void chooseCanvas(File base) {
++        worker.post(() -> {
++            String value = CtrlSettings.iniValue(base, CtrlSettings.UI_SOFTWARE_KEY);
++            CtrlSettings.Device d = CtrlSettings.device();
++            software = CtrlSettings.uiSoftwareOn(value, d);
++            Log.i(TAG, "hud: drawn with the " + (software ? "CPU (lockCanvas)" : "GPU (lockHardwareCanvas)")
++                + "; ctrl_ui_software=" + (value == null ? "auto (missing)" : value) + ", " + d.gpu);
++            dirty = true;
++        });
++    }
++
+     /** The game is held (the app's pause): the last values stay, with "Paused". */
+     void setPaused(boolean p) {
+         paused = p;
+@@ -151,7 +169,9 @@ final class HudSurface extends SurfaceView implements SurfaceHolder.Callback {
+             if (!hasSurface) return;
+             Canvas c = null;
+             try {
+-                c = getHolder().getSurface().lockHardwareCanvas();
++                // 0434: the CPU's canvas covers the whole buffer (null: no dirty rectangle); HudView.draw paints every
++                // pixel (drawColor first), so no older buffer's content shows through.
++                c = software ? getHolder().getSurface().lockCanvas(null) : getHolder().getSurface().lockHardwareCanvas();
+                 long t0 = System.nanoTime();
+                 renderer.draw(c);
+                 if (t < 1f) {
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+index 66ff9c5..4f4a992 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+@@ -173,6 +173,16 @@ public final class MainActivity extends Activity {
+         // 0433: and the main screen's HUD hide request (bbport.ini ctrl_hud_hide; CtrlSettings.setHudHide).
+         hudScreen=new HudScreen(this,new File(BASE,"hud.shm"),() -> gameDir,() -> hudEnabled(),() -> setting("ctrl_hud_host"),appNotes::add,
+             new File(BASE),() -> hudHideEnabled());
++        // DS3 port (0434): one line at start saying how the second screen and CTRL draw (bbport.ini ctrl_ui_software;
++        // CtrlSettings.device reads sysfs, so off the UI thread).
++        Thread uiPath=new Thread(() -> {
++            CtrlSettings.Device d=CtrlSettings.device();
++            String v=setting(CtrlSettings.UI_SOFTWARE_KEY);
++            android.util.Log.i("Bloodborne","UI: second screen and CTRL drawn by the "+(CtrlSettings.uiSoftwareOn(v,d) ? "CPU" : "GPU")
++                +" (ctrl_ui_software="+(v==null ? "auto, missing" : v)+"; Auto is "+(CtrlSettings.uiSoftwareAuto(d) ? "on" : "off")
++                +" for "+d.gpu+")");
++        },"DS3 UI path");
++        uiPath.setDaemon(true); uiPath.start();
+         if (new File(BASE,"hud_preview").isFile())
+             hudPreview=HudSurface.preview(getFilesDir(),new File(BASE,"hud.shm"),gameDir,new File(BASE,"hud_preview.png"));
+         hudArtSetup(); // DS3 port (0310): the HUD art is made once, at setup (a folder chosen before this version)

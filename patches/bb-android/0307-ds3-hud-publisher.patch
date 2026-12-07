@@ -1,0 +1,283 @@
+diff --git a/src/runtime_hud.c b/src/runtime_hud.c
+index b54f2ff..b3d5425 100755
+--- a/src/runtime_hud.c
++++ b/src/runtime_hud.c
+@@ -1,4 +1,5 @@
+-/* DS3 port (0273): the second screen's HUD reader, step 2 of docs/design/ds3_dual_screen.md (the probe).
++/* DS3 port (0273): the second screen's HUD reader. Step 2 of docs/design/ds3_dual_screen.md, the probe (below);
++ * step 3, the publisher (0307, DS3_HUD_FILE: the state channel the app reads; see "The publisher" further down).
+  * DS3_HUD_PROBE=1 (off by default; logging only, it writes nothing to the game): a thread that follows the god mode's
+  * chain (src/runtime_godmode.c, 0251: WorldChrMan +0x4ac8b50 -> PlayerIns +0x80 -> module bag +0x18c0 -> data
+  * module +0x18, every link checked the same way) and watches three regions of the game's heap:
+@@ -616,19 +617,259 @@ static void *hud_probe_thread(void *arg) {
+     return NULL;
+ }
+ 
++
++/* ==== The publisher (0307): DS3_HUD_FILE=<path>, the second screen's state channel ====
++ * docs/design/ds3_dual_screen.md section 4; the fields are those of docs/analysis/ds3_hud_re.md (probe rounds 1-5).
++ * A 4096-byte shared file, rewritten 10 times a second with a player and 4 times without, read by the app (HudState)
++ * with the same seqlock as the Atlas's (src/runtime_atlas.c). Little endian:
++ *    0 u32 magic 0x48335344 ("DS3H")   4 u32 version 1        8 u32 seq (odd while writing)
++ *   12 u32 tick                        16 u32 flags: 1 world, 2 player       20 u32 fingerprint ok
++ *   24 u64 player object (a new object = a new character)   32 u32 player serial   36 u32 body length
++ *   40..63 reserved
++ *   64.. UTF-8 body "key=value;key=value;..." (the app ignores keys it does not know, so this side can grow):
++ *     hp hpmax fp fpmax st stmax   from the data module (+0xd8 +0xdc +0xe4 +0xe8 +0xf0 +0xf4)
++ *     lv souls cov                 PlayerGameData +0x70, +0x74, the byte at +0xf7 (cov: the PC layout, unverified)
++ *     map                          PlayerIns +0x1908, hex (mAA_BB_CC_DD as bytes)
++ *     r=id:icon,id:icon,id:icon ar=<0..2>   the right hand's three weapons and the active one (G +0x330/+0x338/+0x340,
++ *     l=...                  al=<0..2>   G +0x2c0); the left hand's (G +0x32c/+0x334/+0x33c, G +0x2bc)
++ *     q=id:icon:count,... (5)  aq=<0..4>     the quick items (G +0x490: handle, index; the active one G +0x4e0),
++ *                                            through the inventory (16-byte entries: handle, item, quantity)
++ *     s=id:icon,...           as=<n>        the attuned spells ([G +0x470] +0x18.., the active one +0x88)
++ *   An empty slot is "-1:0". Ids are the game's item ids (the item FMGs name them, app-side); icon is the param row's
++ *   icon id = the menu/knowledge file number (weapons +0xba, goods +0x2c, magic +0x10).
++ * The same reads as the probe (the backing view, the pipe for statics, every link checked); the param rows are
++ * looked up only when an id is new (a 64-entry cache). Nothing is written to the game. The thread runs at default
++ * priority on the little cores (it takes the VMA table's read lock briefly; see the probe's note). */
++#include <sys/mman.h>
++#include <sys/stat.h>
++
++enum { HudFileSize = 4096, HudBodyAt = 64, HudTickMs = 100, HudIdleMs = 250, IconCache = 64 };
++
++static unsigned char *hud_map;
++static uint32_t hud_seq;
++
++static uint64_t param_file_of(const char *want) {
++    uint64_t inst = 0;
++    if (!static_read(SoloParamSlot, &inst, 8) || !inst) return 0;
++    for (int i = 0; i < 40; ++i) {
++        uint64_t cap = 0, link = 0, p = 0;
++        if (!heap_read(inst + 0x78 + 0x48u * i, &cap, 8) || !object_vt(cap)) break;
++        uint16_t rc;
++        if (!heap_read(cap + 0x70, &link, 8) || !heap_read(link + 0x70, &p, 8) || !looks_like_param(p, &rc)) continue;
++        char ty[48];
++        param_type(p, ty, sizeof(ty));
++        if (!strcmp(ty, want)) return p;
++    }
++    return 0;
++}
++
++/* The u16 at `field` of the row `id` (binary search: the rows are sorted by id); -1 when there is no such row. */
++static int param_u16(uint64_t file, int32_t id, uint32_t field) {
++    uint16_t n;
++    if (!file || !heap_read(file + 0x0a, &n, 2)) return -1;
++    uint32_t lo = 0, hi = n;
++    while (lo < hi) {
++        const uint32_t mid = (lo + hi) / 2;
++        unsigned char e[0x10];
++        if (!heap_read(file + 0x40 + 0x18u * mid, e, sizeof(e))) return -1;
++        int32_t rid;
++        uint64_t off;
++        memcpy(&rid, e, 4);
++        memcpy(&off, e + 8, 8);
++        if (rid == id) {
++            uint16_t v;
++            return off < 0x8000000u && heap_read(file + off + field, &v, 2) ? v : -1;
++        }
++        if (rid < id) lo = mid + 1; else hi = mid;
++    }
++    return -1;
++}
++
++typedef struct { int32_t id; int16_t icon; uint8_t kind, used; } IconEntry;
++static IconEntry icon_cache[IconCache];
++static uint64_t param_files[5]; /* weapon, protector, accessory, goods, magic */
++static const char *const param_types[5] = {"EQUIP_PARAM_WEAPON_ST", "EQUIP_PARAM_PROTECTOR_ST",
++                                           "EQUIP_PARAM_ACCESSORY_ST", "EQUIP_PARAM_GOODS_ST", "MAGIC_PARAM_ST"};
++static const uint32_t icon_field[5] = {0xba, 0xa2, 0x22, 0x2c, 0x10};
++
++/* The icon id of an item of a table (0 weapon, 3 goods, 4 magic); 0 when unknown. Weapons: the exact row, else the
++ * row without the upgrade level (id - id % 100), else without the infusion (id - id % 10000). */
++static int icon_of(int kind, int32_t id) {
++    if (id <= 0) return 0;
++    for (int i = 0; i < IconCache; ++i)
++        if (icon_cache[i].used && icon_cache[i].kind == kind && icon_cache[i].id == id) return icon_cache[i].icon;
++    if (!param_files[kind]) param_files[kind] = param_file_of(param_types[kind]);
++    int v = param_u16(param_files[kind], id, icon_field[kind]);
++    if (v < 0 && kind == 0) v = param_u16(param_files[kind], id - id % 100, icon_field[kind]);
++    if (v < 0 && kind == 0) v = param_u16(param_files[kind], id - id % 10000, icon_field[kind]);
++    if (v < 0) v = 0;
++    static int next;
++    icon_cache[next] = (IconEntry){id, (int16_t)v, (uint8_t)kind, 1};
++    next = (next + 1) % IconCache;
++    return v;
++}
++
++/* An inventory entry by handle: G's bytes from +0x800 (16-byte entries: handle, item, quantity). */
++static int inventory_find(const unsigned char *inv, uint32_t n, uint32_t handle, uint32_t *item, uint32_t *qty) {
++    for (uint32_t o = 0; o + 16 <= n; o += 16) {
++        uint32_t h;
++        memcpy(&h, inv + o, 4);
++        if (h == handle) { memcpy(item, inv + o + 4, 4); memcpy(qty, inv + o + 8, 4); return 1; }
++    }
++    return 0;
++}
++
++static void hud_put32(unsigned at, uint32_t v) { __atomic_store_n((uint32_t *)(hud_map + at), v, __ATOMIC_RELAXED); }
++
++static void hud_publish(uint32_t flags, uint64_t player, uint32_t serial, const char *body, uint32_t len) {
++    static uint32_t tick;
++    if (len > HudFileSize - HudBodyAt) len = HudFileSize - HudBodyAt;
++    __atomic_store_n((uint32_t *)(hud_map + 8), hud_seq + 1, __ATOMIC_RELAXED);
++    __atomic_thread_fence(__ATOMIC_RELEASE);
++    hud_put32(12, ++tick);
++    hud_put32(16, flags);
++    hud_put32(20, 1);
++    hud_put32(24, (uint32_t)player);
++    hud_put32(28, (uint32_t)(player >> 32));
++    hud_put32(32, serial);
++    hud_put32(36, len);
++    memcpy(hud_map + HudBodyAt, body, len);
++    __atomic_store_n((uint32_t *)(hud_map + 8), hud_seq + 2, __ATOMIC_RELEASE);
++    hud_seq += 2;
++}
++
++#define BODY(...) do { if (k < (int)sizeof(body)) k += snprintf(body + k, sizeof(body) - (size_t)k, __VA_ARGS__); } while (0)
++
++static void *hud_publish_thread(void *arg) {
++    (void)arg;
++    cpu_set_t little;
++    CPU_ZERO(&little);
++    for (int c = 0; c < 3; ++c) CPU_SET(c, &little);
++    sched_setaffinity(0, sizeof(little), &little);
++    uint64_t last_player = 0;
++    uint32_t serial = 0;
++    static unsigned char g[0x600], inv[0x1000];
++    for (;;) {
++        Chain c;
++        char body[2048];
++        int k = 0;
++        uint64_t world = 0;
++        static_read(WorldChrManSlot, &world, 8);
++        if (!read_chain(&c)) {
++            hud_publish(world ? 1u : 0u, 0, serial, "", 0);
++            last_player = 0;
++            sleep_ms(HudIdleMs);
++            continue;
++        }
++        if (c.player != last_player) {
++            ++serial;
++            last_player = c.player;
++            memset(param_files, 0, sizeof(param_files)); /* a load can move the tables */
++            memset(icon_cache, 0, sizeof(icon_cache));
++            printf("HUD: player %#" PRIx64 " (serial %u), PlayerGameData %#" PRIx64 "\n", c.player, serial, c.game);
++            fflush(stdout);
++        }
++        int32_t d[8];
++        if (heap_read(c.data + 0xd8, d, sizeof(d)))
++            BODY("hp=%d;hpmax=%d;fp=%d;fpmax=%d;st=%d;stmax=%d;", d[0], d[1], d[3], d[4], d[6], d[7]);
++        uint32_t map_id = 0;
++        if (heap_read(c.player + 0x1908, &map_id, 4)) BODY("map=%08x;", map_id);
++        if (c.game && heap_read(c.game, g, sizeof(g))) {
++            int32_t lv, souls, ar, al, aq;
++            memcpy(&lv, g + 0x70, 4);
++            memcpy(&souls, g + 0x74, 4);
++            BODY("lv=%d;souls=%d;cov=%u;", lv, souls, (unsigned)g[0xf7]);
++            memcpy(&al, g + 0x2bc, 4);
++            memcpy(&ar, g + 0x2c0, 4);
++            const uint32_t right[3] = {0x330, 0x338, 0x340}, left[3] = {0x32c, 0x334, 0x33c};
++            BODY("r=");
++            for (int i = 0; i < 3; ++i) {
++                int32_t id;
++                memcpy(&id, g + right[i], 4);
++                BODY("%s%d:%d", i ? "," : "", id, icon_of(0, id));
++            }
++            BODY(";ar=%d;l=", ar);
++            for (int i = 0; i < 3; ++i) {
++                int32_t id;
++                memcpy(&id, g + left[i], 4);
++                BODY("%s%d:%d", i ? "," : "", id, icon_of(0, id));
++            }
++            BODY(";al=%d;", al);
++            const int have_inv = heap_read(c.game + 0x800, inv, sizeof(inv));
++            memcpy(&aq, g + 0x4e0, 4);
++            BODY("q=");
++            for (int i = 0; i < 5; ++i) {
++                uint32_t handle, item = 0, qty = 0;
++                memcpy(&handle, g + 0x490 + 8 * i, 4);
++                if (handle && handle != 0xffffffffu && have_inv && inventory_find(inv, sizeof(inv), handle, &item, &qty)) {
++                    const int32_t id = (int32_t)(item & 0x0fffffffu);
++                    BODY("%s%d:%d:%u", i ? "," : "", id, icon_of(3, id), qty);
++                } else {
++                    BODY("%s-1:0:0", i ? "," : "");
++                }
++            }
++            BODY(";aq=%d;", aq);
++            uint64_t spells = 0;
++            unsigned char sp[0x90];
++            if (heap_read(c.game + 0x470, &spells, 8) && object_vt(spells) && heap_read(spells, sp, sizeof(sp))) {
++                int32_t as;
++                memcpy(&as, sp + 0x88, 4);
++                BODY("s=");
++                for (int i = 0; i < 14; ++i) {
++                    int32_t id;
++                    memcpy(&id, sp + 0x18 + 8 * i, 4);
++                    if (id <= 0) break;
++                    BODY("%s%d:%d", i ? "," : "", id, icon_of(4, id));
++                }
++                BODY(";as=%d;", as);
++            }
++        }
++        hud_publish(3u, c.player, serial, body, k < (int)sizeof(body) ? (uint32_t)k : (uint32_t)sizeof(body) - 1);
++        sleep_ms(HudTickMs);
++    }
++    return NULL;
++}
++
++/* DS3_HUD_FILE: the publisher; started by runtime_hud_start (the fingerprint and the pipe are shared). */
++static void hud_publish_start(const char *path) {
++    const int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
++    if (fd < 0) { printf("HUD: cannot open %s (%s)\n", path, strerror(errno)); fflush(stdout); return; }
++    struct stat st;
++    if (fstat(fd, &st) || (st.st_size < HudFileSize && ftruncate(fd, HudFileSize))) { close(fd); return; }
++    void *m = mmap(NULL, HudFileSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    close(fd);
++    if (m == MAP_FAILED) return;
++    hud_map = m;
++    uint32_t old;
++    memcpy(&old, hud_map + 8, 4);
++    hud_seq = old & ~1u; /* a file left by an earlier run keeps its sequence moving forward */
++    memset(hud_map, 0, HudFileSize);
++    memcpy(hud_map + 8, &hud_seq, 4);
++    hud_put32(0, 0x48335344u);
++    hud_put32(4, 1);
++    pthread_t thread;
++    if (pthread_create(&thread, NULL, hud_publish_thread, NULL) != 0) { puts("HUD: its thread did not start"); return; }
++    pthread_setname_np(thread, "ds3-hud-pub");
++    pthread_detach(thread);
++    printf("HUD: publishing to %s (%d ms with a player, %d ms without)\n", path, HudTickMs, HudIdleMs);
++    fflush(stdout);
++}
++
+ void runtime_hud_start(unsigned char *image, uint64_t size) {
+     const char *v = getenv("DS3_HUD_PROBE");
+-    if (!v || strcmp(v, "1") || !image) return;
++    const char *file = getenv("DS3_HUD_FILE");
++    const int probe = v && !strcmp(v, "1");
++    if ((!probe && !(file && *file)) || !image) return;
+     for (size_t i = 0; i < sizeof(hud_sites) / sizeof(*hud_sites); ++i) {
+         if (size < (uint64_t)hud_sites[i].at + hud_sites[i].len ||
+             memcmp(image + hud_sites[i].at, hud_sites[i].code, hud_sites[i].len)) {
+-            printf("HUD probe: DS3_HUD_PROBE=1 but the code at +%#x is not DS3 1.00's: off\n", hud_sites[i].at);
++            printf("HUD: the code at +%#x is not DS3 1.00's: the HUD reader is off\n", hud_sites[i].at);
+             fflush(stdout);
+             return;
+         }
+     }
+     if (size < (uint64_t)RoEnd || pipe2(hud_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+-        puts("HUD probe: DS3_HUD_PROBE=1 but no pipe or a short image: off");
++        puts("HUD: no pipe or a short image: the HUD reader is off");
+         fflush(stdout);
+         return;
+     }
+@@ -636,6 +877,8 @@ void runtime_hud_start(unsigned char *image, uint64_t size) {
+     hud_size = size;
+     const char *g = getenv("DS3_HUD_PROBE_GAMEDATA");
+     if (g && *g) GameDataGuessAt = (uint32_t)strtoul(g, NULL, 16) & ~7u;
++    if (file && *file) hud_publish_start(file);
++    if (!probe) return;
+     printf("HUD probe: on (DS3_HUD_PROBE=1, logging only): D data module 0x200, P PlayerIns 0x2000, G [P+%#x] 0x1000;"
+            " %d-ms ticks, changes merged per second; baseline 15 s\n", GameDataGuessAt, TickMs);
+     fflush(stdout);

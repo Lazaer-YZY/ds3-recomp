@@ -1,0 +1,496 @@
+diff --git a/gpu/shadps4/shader_recompiler/profile.h b/gpu/shadps4/shader_recompiler/profile.h
+index 5888a8e..44c8cd7 100644
+--- a/gpu/shadps4/shader_recompiler/profile.h
++++ b/gpu/shadps4/shader_recompiler/profile.h
+@@ -62,6 +62,10 @@ struct Profile {
+     /// bbport: the output's aspect ratio is not 16:9 (BbDisplay): vertex shaders snap the UI's
+     /// full-screen fills to the output's corners (EmitUiEdgeStretch, push constant motion_param).
+     bool ui_edge_stretch{};
++    /// DS3 port: shaders reach memory by address (BB_DIRECT_MEMORY_ACCESS) and bind the BDA page
++    /// table. Without it the buffer cache keeps a 64 KiB stand-in of the table, so shaders compiled
++    /// with it must not come back from the shader cache.
++    bool direct_memory_access{};
+ 
+     bool operator==(const Profile&) const = default;
+ };
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index 93153e8..2299bac 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -662,9 +662,11 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
+     if (non_sparse_arenas) {
+         // bbport: no sparse probe: an arena is a plain buffer with its own memory, so its size is
+         // bound by the buffer and allocation limits. The page (VA granule of one arena) is
+-        // 128 MiB, BB_NONSPARSE_ARENA_MB=N (a power of two, 128..4096) for another: memory is
+-        // committed for a whole page the first time the game touches it, and a request spanning
+-        // more than two pages is refused (GetArena), so smaller pages are not allowed.
++        // 128 MiB, BB_NONSPARSE_ARENA_MB=N (a power of two) for another: memory is committed for
++        // a whole page the first time the game touches it.
++        // DS3 port: N may be 8..4096 (see below). A request over several pages, or over pages of
++        // several arenas, gets one arena over their union (GetArenaOwned); the arenas it replaces
++        // are freed once the GPU is done with them (FreeRetiredArenas).
+         const auto pdev = instance.GetPhysicalDevice();
+         vk::PhysicalDeviceMaintenance3Properties m3;
+         vk::PhysicalDeviceMaintenance4Properties m4;
+@@ -1811,9 +1813,11 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
+ 
+ // DS3 port (S10 memory, docs/design/s10_memory.md step 2): arenas that own their memory, over any number
+ // of pages. A request whose pages hold several arenas (or none for some) gets one arena over their union:
+-// the resident blocks are copied into it (MigrateBackedArenas) and the replaced arenas are retired with
+-// the current tick, then freed once the GPU is past it (FreeRetiredArenas), as the layer's mirrors are.
++// the resident blocks are copied into it (MigrateBackedArenas) and the replaced arenas are retired, then
++// freed once the GPU is past the packet that replaced them (FreeRetiredArenas).
+ // Upstream kept every replaced arena for good: on an 8 GB phone that memory was the difference.
++// DS3 port: bindings of the same packet resolved before the merge still name a replaced arena; the
++// rasterizer moves them to the merged one before recording (ArenaMerges, LiveArena).
+ const Buffer* BufferCache::GetArenaOwned(u64 first_page, u64 last_page) {
+     const Buffer* first = address_space[first_page];
+     bool uniform = true;
+@@ -1843,10 +1847,11 @@ const Buffer* BufferCache::GetArenaOwned(u64 first_page, u64 last_page) {
+     auto* arena = &arenas.emplace_back(instance, lo, hi - lo, MemoryType::Backed);
+     if (!replaced.empty()) {
+         MigrateBackedArenas(arena, lo >> block_shift, hi >> block_shift);
+-        const u64 tick = scheduler.CurrentTick();
++        // DS3 port: no tick yet (RetiredArena): the packet being recorded may still use them.
+         for (const Buffer* old : replaced) {
+-            arena_retired.push_back({old, tick});
++            arena_retired.push_back({old, arena, packet_epoch, 0});
+         }
++        ++arena_merges;
+     }
+     for (u64 page = lo >> arena_page_bits; page < (hi >> arena_page_bits); ++page) {
+         address_space[page] = arena;
+@@ -1855,12 +1860,22 @@ const Buffer* BufferCache::GetArenaOwned(u64 first_page, u64 last_page) {
+ }
+ 
+ void BufferCache::FreeRetiredArenas() {
+-    std::erase_if(arena_retired, [&](const auto& retired) {
+-        if (!scheduler.GetWorkSemaphore()->IsFree(retired.second)) {
++    // DS3 port: arenas replaced in an earlier packet get the current tick: whatever was recorded
++    // with them (that packet's commands, before and after any submission inside it) is in a
++    // submission up to this one. Those replaced in this packet wait for a later one.
++    // Retirements are in packet order, so a merged arena replaced in turn gets a tick no earlier
++    // than the arenas it replaced, and is never freed before them (LiveArena follows the chain).
++    for (auto& retired : arena_retired) {
++        if (retired.tick == 0 && retired.epoch != packet_epoch) {
++            retired.tick = scheduler.CurrentTick();
++        }
++    }
++    std::erase_if(arena_retired, [&](const RetiredArena& retired) {
++        if (retired.tick == 0 || !scheduler.GetWorkSemaphore()->IsFree(retired.tick)) {
+             return false;
+         }
+         for (auto it = arenas.begin(); it != arenas.end(); ++it) {
+-            if (&*it == retired.first) {
++            if (&*it == retired.arena) {
+                 arenas.erase(it);
+                 break;
+             }
+@@ -1869,10 +1884,50 @@ void BufferCache::FreeRetiredArenas() {
+     });
+ }
+ 
++std::pair<const Buffer*, u64> BufferCache::LiveArena(const Buffer* buffer, u64 offset) const {
++    // DS3 port: a chain of merges in one packet is at most as long as the retired list.
++    for (size_t step = 0; buffer && step <= arena_retired.size(); ++step) {
++        const auto it = std::ranges::find(arena_retired, buffer, &RetiredArena::arena);
++        if (it == arena_retired.end()) {
++            break;
++        }
++        offset += buffer->cpu_addr - it->replacement->cpu_addr;
++        buffer = it->replacement;
++    }
++    return {buffer, offset};
++}
++
++std::pair<vk::Buffer, u64> BufferCache::LiveArena(vk::Buffer handle, u64 offset) const {
++    if (!handle || arena_retired.empty()) {
++        return {handle, offset};
++    }
++    // Every retired arena is still allocated (freed when it leaves the list): its handle is its own.
++    const auto it = std::ranges::find_if(
++        arena_retired, [&](const RetiredArena& retired) { return retired.arena->Handle() == handle; });
++    if (it == arena_retired.end()) {
++        return {handle, offset};
++    }
++    const auto [live, live_offset] = LiveArena(it->arena, offset);
++    return {live->Handle(), live_offset};
++}
++
++std::optional<vk::DeviceAddress> BufferCache::OwnedArenaAddress(VAddr address) const {
++    if (!non_sparse_arenas) {
++        return std::nullopt; // sparse arenas are never freed: their device addresses stay valid
++    }
++    const u64 page = address >> arena_page_bits;
++    if (page >= address_space.size() || !address_space[page]) {
++        return std::nullopt;
++    }
++    const Buffer* arena = address_space[page];
++    return arena->BufferDeviceAddress() + (address - arena->cpu_addr);
++}
++
+ void BufferCache::MigrateBackedArenas(const Buffer* merged, u64 base_block, u64 end_block) {
+-    // The old arenas stay in `arenas` and keep their memory (it is not reclaimed): commands
+-    // recorded so far may still use them. Their blocks resident now are copied into the merged
+-    // arena, which every later binding uses.
++    // The old arenas stay in `arenas` and keep their memory for now: commands recorded so far may
++    // still use them. Their blocks resident now are copied into the merged arena, which every
++    // later binding uses. DS3 port: GetArenaOwned retires them, and FreeRetiredArenas frees them
++    // once the GPU is past the packet that replaced them.
+     struct Moved {
+         u64 start, end;
+         const Buffer* source;
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.h b/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
+index 8dac2ba..45af616 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
+@@ -156,6 +156,26 @@ public:
+     /// bbport: GPU writes of the bindings resolved now stay in the game's memory (no VRAM copy).
+     bool force_writes_in_place = false;
+ 
++    /// DS3 port: how many times an arena that owns its memory was replaced by a merge
++    /// (GetArenaOwned). A draw or dispatch compares it before and after resolving its bindings: a
++    /// change means a (buffer, offset) taken earlier in the packet may name a replaced arena, whose
++    /// data now lives in the merged one (Rasterizer::RebaseMergedBindings).
++    [[nodiscard]] u64 ArenaMerges() const noexcept {
++        return arena_merges;
++    }
++    /// DS3 port: where `offset` into `buffer` lives now. A replaced arena maps to the arena that
++    /// took its range over (followed through later merges); the guest address stays the same, so
++    /// the offset grows by the difference of the two bases (arenas are page aligned: an aligned
++    /// offset stays aligned). Any other buffer comes back unchanged. Only for buffers resolved in
++    /// the current packet: a replaced arena is not freed before a later packet (FreeRetiredArenas).
++    [[nodiscard]] std::pair<const Buffer*, u64> LiveArena(const Buffer* buffer, u64 offset) const;
++    /// The same for a raw handle (descriptors, vertex and index bindings).
++    [[nodiscard]] std::pair<vk::Buffer, u64> LiveArena(vk::Buffer handle, u64 offset) const;
++    /// DS3 port: the device address of `address` in the arena that owns its memory over it now;
++    /// none without such an arena there. For device addresses kept beyond the packet that bound
++    /// them (OcclusionQueries' pending results): a merge may have replaced, then freed, that arena.
++    [[nodiscard]] std::optional<vk::DeviceAddress> OwnedArenaAddress(VAddr address) const;
++
+     /// Finds a buffer for the specified region.
+     /// `force_resident`: a small read-only range does not take the stream buffer (a copy that
+     /// leaves no VRAM block behind) but gets its block bound and uploaded: the page-fault
+@@ -325,7 +345,8 @@ private:
+     const Buffer* GetArena(u64 first_block, u64 last_block);
+     /// DS3 port: GetArena for arenas that own their memory, over any number of pages.
+     const Buffer* GetArenaOwned(u64 first_page, u64 last_page);
+-    /// DS3 port: frees the arenas replaced by a merge that the GPU is done with.
++    /// DS3 port: frees the arenas replaced by a merge that the GPU is done with. An arena replaced
++    /// in the packet being recorded gets its tick only in a later packet (see RetiredArena).
+     void FreeRetiredArenas();
+     /// bbport, non_sparse_arenas: the blocks resident in the arenas that `merged` (covering blocks
+     /// [base_block, end_block)) replaces are copied into it on the GPU, in stream order, and their
+@@ -650,8 +671,19 @@ private:
+     std::vector<const Buffer*> address_space; ///< num_arena_pages entries
+     /// DS3 port: a list, so an arena replaced by a merge can be freed without moving the others.
+     std::list<Buffer> arenas;
+-    /// DS3 port: arenas that own their memory, replaced by a merge, with the tick to wait for.
+-    std::vector<std::pair<const Buffer*, u64>> arena_retired;
++    /// DS3 port: an arena that owns its memory, replaced by a merge. The packet that replaced it
++    /// may still record commands with it after a submission inside the packet (a scheduler Finish
++    /// in a readback or a texture home's rebuild between two bindings): the tick taken at the merge
++    /// would then be too early. So the tick is taken in a later packet, when everything recorded
++    /// with a pointer from the merge's packet is in a submission up to that tick.
++    struct RetiredArena {
++        const Buffer* arena;
++        const Buffer* replacement; ///< the merged arena over its range (may be replaced in turn)
++        u64 epoch;                 ///< packet_epoch at the merge
++        u64 tick;                  ///< 0 until a later packet; then the tick the GPU must pass
++    };
++    std::vector<RetiredArena> arena_retired;
++    u64 arena_merges = 0; ///< DS3 port: see ArenaMerges()
+     std::vector<ArenaBinds> pending_binds;
+     std::mutex preupload_mutex;               ///< the map hooks come from guest threads
+     std::map<VAddr, VAddr> preupload_ranges; ///< start -> end of pre-uploaded guest memory
+diff --git a/gpu/shadps4/video_core/page_manager.cpp b/gpu/shadps4/video_core/page_manager.cpp
+index f73d572..e8d45b8 100644
+--- a/gpu/shadps4/video_core/page_manager.cpp
++++ b/gpu/shadps4/video_core/page_manager.cpp
+@@ -312,7 +312,10 @@ struct PageManager::Impl {
+     Impl() {
+         self = this;
+     }
+-    virtual ~Impl() = default;
++    virtual ~Impl() {
++        // DS3 port: the page state table is a mapping of its own (see cached_pages).
++        munmap(cached_pages, NUM_ADDRESS_PAGES * sizeof(PageState));
++    }
+     /// bbport BB_UMA: the one instance, for the fault handler (static).
+     inline static Impl* self = nullptr;
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_occlusion.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_occlusion.cpp
+index ba233e7..e6a21af 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_occlusion.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_occlusion.cpp
+@@ -146,7 +146,12 @@ void OcclusionQueries::Resolve() {
+     entries.reserve(std::max<size_t>(pending.size(), 1));
+     const u64 tick = scheduler.CurrentTick();
+     for (const auto& event : pending) {
+-        entries.push_back({u32(event.address), u32(event.address >> 32), event.pairs,
++        // DS3 port: the counters where their guest range lives now (see Pending::owned_arena).
++        u64 address = event.address;
++        if (event.owned_arena) {
++            address = buffer_cache.OwnedArenaAddress(event.guest_address).value_or(address);
++        }
++        entries.push_back({u32(address), u32(address >> 32), event.pairs,
+                            u32(event.upto - resolved)});
+         if (BbStats::enabled && event.guest_address != 0) {
+             written_at[event.guest_address] = tick;
+@@ -335,7 +340,12 @@ void OcclusionQueries::Event(VAddr address, u32 pairs) {
+             ++(!valid ? queries_invalid : samples ? queries_passed : queries_hidden);
+         }
+     }
+-    pending.push_back({buffer->BufferDeviceAddress() + offset, pairs, begun, address, events + 1});
++    // DS3 port: the results are written later, often packets later (Resolve): an arena that owns
++    // its memory may be replaced by a merge meanwhile and freed once the GPU is past it.
++    const u64 counters = buffer->BufferDeviceAddress() + offset;
++    const auto owned = buffer_cache.OwnedArenaAddress(address);
++    pending.push_back(
++        {counters, pairs, begun, address, events + 1, owned.has_value() && *owned == counters});
+     if (ReadTrace()) {
+         WatchReads(address, events + 1);
+     }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_occlusion.h b/gpu/shadps4/video_core/renderer_vulkan/vk_occlusion.h
+index 6b7b717..b1b8733 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_occlusion.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_occlusion.h
+@@ -74,8 +74,12 @@ private:
+         u64 address; ///< device address of the first counter
+         u32 pairs;
+         u64 upto; ///< segments ended before the event
+-        VAddr guest_address = 0; ///< statistics (written_at)
++        VAddr guest_address = 0; ///< statistics (written_at); DS3 port: and `owned_arena`
+         u64 id = 0;              ///< the event's number (BB_OCCLUSION_READ_TRACE)
++        /// DS3 port: `address` is in an arena that owns its memory (BufferCache::OwnedArenaAddress):
++        /// taken again from guest_address when the results are written, since a merge in between
++        /// may have replaced that arena (and freed it once the GPU was past it).
++        bool owned_arena = false;
+     };
+     /// An event on a page watched for the game's first access (BB_OCCLUSION_READ_TRACE).
+     struct Watched {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 1448bb4..297c630 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -422,6 +422,10 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+         .buffer_copy_shader_hash = Game::BufferCopyShader(),
+         // bbport: another aspect ratio than 16:9 (part of the profile the shader cache is checked against).
+         .ui_edge_stretch = BbDisplay::NonNative(),
++        // DS3 port: shaders with direct memory access bind the BDA page table, a 64 KiB stand-in
++        // without the setting (or the layer's memory module): part of the profile the shader
++        // cache is checked against, as above.
++        .direct_memory_access = EmulatorSettings.IsDirectMemoryAccessEnabled(),
+     };
+     WarmUp();
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+index d6f26d5..f5f5f5f 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+@@ -14,7 +14,10 @@
+ 
+ namespace Serialization {
+ /* You should increment versions below once corresponding serialization scheme is changed. */
+-static constexpr u32 ShaderBinaryVersion = 11u; // UI edge stretch in vertex shaders (Profile::ui_edge_stretch)
++// DS3 port: 12 for Profile::direct_memory_access (11: UI edge stretch in vertex shaders,
++// Profile::ui_edge_stretch). The field fits in the profile's tail padding, so the size check
++// passes and a cache saved before it would read a padding byte as the field: rebuilt once.
++static constexpr u32 ShaderBinaryVersion = 12u;
+ static constexpr u32 ShaderMetaVersion = 7u; // bbport: ImageResource::needs_native
+ static constexpr u32 PipelineKeyVersion = 5u; // bbport: Info layout (ImageResource::needs_native)
+ } // namespace Serialization
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index d18ce11..241be98 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1683,6 +1683,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+                             bool is_indexed, u32 index_offset) {
+     BB_SECTION(DrawRecord);
+     buffer_cache.NewPacket();
++    const u64 merges = buffer_cache.ArenaMerges(); // DS3 port: see RebaseMergedBindings
+     if (DrawPipe::OnStageB()) {
+         FrameCapture::Poll();
+         scheduler.PopPendingOperations();
+@@ -1756,6 +1757,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+             ResolveIndexBuffer(index_offset);
+         }
+     }
++    // DS3 port: every buffer of the draw is resolved now and nothing of it is recorded yet: a
++    // merge since the packet began moves the bindings taken before it to the merged arena.
++    if (buffer_cache.ArenaMerges() != merges) {
++        RebaseMergedBindings(true, is_indexed);
++    }
++    const u64 merges_emitted = buffer_cache.ArenaMerges();
+     EmitVertexBuffers();
+     if (is_indexed) {
+         EmitIndexBuffer();
+@@ -1883,6 +1890,20 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+         (regs.num_indices > 6 || regs.num_instances.NumInstances() > 1)) {
+         draw_jitter = upscaler->Jitter();
+     }
++    // DS3 port: a merge after the binds were recorded comes only from a readback this thread ran
++    // inline (a read fault, e.g. the object motion code above reading guest memory the GPU wrote).
++    // The bindings move as above, and the vertex and index binds are recorded again (the draw
++    // uses the last ones); the barriers go before the draw's render pass begins, as above.
++    if (buffer_cache.ArenaMerges() != merges_emitted) {
++        RebaseMergedBindings(true, is_indexed);
++        EmitVertexBuffers();
++        if (is_indexed) {
++            EmitIndexBuffer();
++        }
++        if (needs_barrier) {
++            runtime.FlushBarriers();
++        }
++    }
+     UpdateDynamicState(pipeline, is_indexed);
+     MarkPass(pipeline, state);
+     scheduler.BeginRendering(state);
+@@ -1979,6 +2000,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_indexed,
+                                     const IndirectDraw& indirect) {
+     buffer_cache.NewPacket();
++    const u64 merges = buffer_cache.ArenaMerges(); // DS3 port: see RebaseMergedBindings
+     if (DrawPipe::OnStageB()) {
+         FrameCapture::Poll();
+         scheduler.PopPendingOperations();
+@@ -2008,7 +2030,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
+     }
+ 
+     // bbport BB_UMA: what these bindings are (the buffer cache may share their memory).
+-    const auto [buffer, base] = [&] {
++    auto [buffer, base] = [&] {
+         const BbUma::ClassScope indirect_class{BbUma::Class::Indirect};
+         return buffer_cache.ObtainBuffer(indirect.args, stride * max_count, false);
+     }();
+@@ -2023,6 +2045,22 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
+         needs_barrier |= runtime.IsBufferAccessed(count_buffer, count_offset, 4);
+         hoist_notes.push_back({count_buffer, count_offset, 4, false});
+     }
++    // DS3 port: a merge while this draw resolved its buffers (the arguments and the count last):
++    // the bindings move to the merged arena (RebaseMergedBindings), the arguments and the count
++    // too. The vertex and index binds were recorded before the arguments were resolved; they are
++    // recorded again here (the draw uses the last ones) rather than moved after the arguments,
++    // so the draw records exactly as before when nothing merged.
++    if (buffer_cache.ArenaMerges() != merges) {
++        RebaseMergedBindings(true, is_indexed);
++        std::tie(buffer, base) = buffer_cache.LiveArena(buffer, base);
++        if (count_address != 0) {
++            std::tie(count_buffer, count_offset) = buffer_cache.LiveArena(count_buffer, count_offset);
++        }
++        EmitVertexBuffers();
++        if (is_indexed) {
++            EmitIndexBuffer();
++        }
++    }
+ 
+     if (needs_barrier) {
+         runtime.FlushBarriers();
+@@ -2107,6 +2145,7 @@ void Rasterizer::DispatchDirect() {
+ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+     BB_SECTION(DispatchRecord);
+     buffer_cache.NewPacket();
++    const u64 merges = buffer_cache.ArenaMerges(); // DS3 port: see RebaseMergedBindings
+     FrameCapture::Poll();
+     gbuffer_draw = false;
+ 
+@@ -2200,6 +2239,12 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+     if (!bound) {
+         return;
+     }
++    // DS3 port: a merge while the bindings were resolved: those taken before it move to the
++    // merged arena. BindResources resolved everything this dispatch binds; its descriptors are
++    // recorded below.
++    if (buffer_cache.ArenaMerges() != merges) {
++        RebaseMergedBindings(false, false);
++    }
+ 
+     if (needs_barrier) {
+         runtime.FlushBarriers();
+@@ -2253,6 +2298,7 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr address,
+                                         u32 size) {
+     buffer_cache.NewPacket();
++    const u64 merges = buffer_cache.ArenaMerges(); // DS3 port: see RebaseMergedBindings
+     scheduler.PopPendingOperations();
+     const u32 offset = 0;
+ 
+@@ -2265,6 +2311,11 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
+         return buffer_cache.ObtainBuffer(address + offset, size, false);
+     }();
+     needs_barrier |= runtime.IsBufferAccessed(buffer, base, size);
++    // DS3 port: a merge while the bindings or the arguments were resolved: the bindings move to
++    // the merged arena. The arguments were resolved last, so they are in the live arena already.
++    if (buffer_cache.ArenaMerges() != merges) {
++        RebaseMergedBindings(false, false);
++    }
+ 
+     if (needs_barrier) {
+         runtime.FlushBarriers();
+@@ -2990,6 +3041,51 @@ void Rasterizer::ResetBindings(bool is_compute) {
+     needs_barrier = false;
+ }
+ 
++void Rasterizer::RebaseMergedBindings(bool vertex_inputs, bool indexed) {
++    // DS3 port: arenas that own their memory (no sparse binding) merge when a binding spans pages
++    // of several (BufferCache::GetArenaOwned). The merge copies the old arenas' data into the new
++    // one before this draw or dispatch is recorded, and every later binding uses the new one, so a
++    // binding of this packet resolved before the merge must not stay on an old arena: its writes
++    // would land where nothing reads them again (and the old arena is freed later).
++    // Not re-resolved (ObtainBuffer again): that repeats uploads and residency checks, may merge
++    // again, and re-binding the textures would record copies where a render pass may be open.
++    // Moving is what a re-resolve would give: the same guest range, now in the merged arena at
++    // the same address (BufferCache::LiveArena; the data was migrated, its uploads done before the
++    // merge are part of it). No retries: nothing is resolved again, so nothing can merge again.
++    // What moved is checked against pending accesses like a fresh binding (the merge's copy
++    // wrote the new arena).
++    for (auto& info : buffer_infos) {
++        std::tie(info.buffer, info.offset) = buffer_cache.LiveArena(info.buffer, info.offset);
++    }
++    for (auto& bound : bound_buffers) {
++        const auto [live, offset] = buffer_cache.LiveArena(bound.buffer, bound.offset);
++        if (live != bound.buffer) {
++            bound.buffer = live;
++            bound.offset = offset;
++            needs_barrier |= runtime.IsBufferAccessed(live, offset, bound.size, bound.is_written);
++        }
++    }
++    for (auto& note : hoist_notes) {
++        const auto [live, offset] = buffer_cache.LiveArena(note.buffer, note.offset);
++        if (live != note.buffer) {
++            note.buffer = live;
++            note.offset = offset;
++            needs_barrier |= runtime.IsBufferAccessed(live, offset, note.size, note.is_written);
++        }
++    }
++    if (vertex_inputs) {
++        auto& v = vertex_binds;
++        for (size_t i = 0; i < v.host_buffers.size(); ++i) {
++            std::tie(v.host_buffers[i], v.host_offsets[i]) =
++                buffer_cache.LiveArena(v.host_buffers[i], v.host_offsets[i]);
++        }
++    }
++    if (indexed) {
++        std::tie(index_bind.handle, index_bind.offset) =
++            buffer_cache.LiveArena(index_bind.handle, index_bind.offset);
++    }
++}
++
+ namespace {
+ // bbport BB_LAYER_MEMORY: the page table the info collection pass appends to every shader with
+ // guest buffers is not one of the shader's own (the HLE patterns below count those).
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 61adaad..6bf7535 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -443,6 +443,10 @@ private:
+     void EmitIndexBuffer();
+ 
+     void ResetBindings(bool is_compute);
++    /// DS3 port: arenas that own their memory were merged (BufferCache::ArenaMerges changed) while
++    /// this packet resolved its buffers: the bindings resolved so far (descriptors, bound and noted
++    /// ranges; the vertex and index binds when asked) move to the arenas over their ranges now.
++    void RebaseMergedBindings(bool vertex_inputs, bool indexed);
+ 
+     bool IsComputeMetaClear(const Pipeline* pipeline);
+     bool IsComputeImageCopy(const Pipeline* pipeline, bool dry_run = false);

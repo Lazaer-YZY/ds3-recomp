@@ -1,0 +1,67 @@
+bb-android 0437: the guest memory-call counter only with BB_MEMORY_CALLS=1 (q317t, issue #24; the GX-worker recording job).
+
+Every guest memcpy, memset, memmove and memcmp (src/runtime.c guest_mem*) added one to memory_calls, an atomic on one
+cache line shared by every thread, read only by the runtime's exit line "Runtime: memory operations=N". q317t (Thor,
+owner_1204b, simpleperf): the add (__aarch64_ldadd8_relax) was ~0.25 ms of CPU a frame on the five GX workers alone,
+which copy in parallel while the main thread waits for them, plus the other threads' copies.
+- BB_MEMORY_CALLS=1 (read once by a load-time constructor): counted and printed as before. Unset or anything else: not
+  counted; the exit line says "Runtime: memory operations not counted (BB_MEMORY_CALLS=1 counts them)".
+- Exact: the copies, the write-fault preparation and the write notes are unchanged; only the diagnostic count goes.
+- No AOT rebuild; bb-probe only.
+
+--- a/src/runtime.c
++++ b/src/runtime.c
+@@ -21,6 +21,16 @@
+ static _Atomic size_t guards_acquired, guards_released;
+ static uint64_t stack_canary;
+ static _Atomic size_t memory_calls;
++/* DS3 port (0437, q317t): the count of guest memcpy/memset/memmove/memcmp calls is a diagnostic (one exit line), but
++ * its atomic add on one shared cache line cost ~0.25 ms of CPU a frame on the five GX workers alone (contended
++ * between threads). Counted only with BB_MEMORY_CALLS=1, read once when the runtime library loads. */
++static int memory_counting;
++__attribute__((constructor)) static void memory_counting_init(void) {
++    const char *v=getenv("BB_MEMORY_CALLS");
++    memory_counting=v && v[0]=='1' && !v[1];
++}
++#define COUNT_MEMORY_CALL() do { if (__builtin_expect(memory_counting,0)) \
++    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed); } while (0)
+ /* Dynamic TLS of linked modules: module IDs 2..7 (1 is the eboot's static TLS). */
+ #define TLS_MODULES 8
+ static struct { const void *data; uint64_t filesz, memsz; } tls_modules[TLS_MODULES];
+@@ -101,7 +111,8 @@
+     runtime_file_report();
+     runtime_stub_report(1);
+     bbgpu_exit_report();
+-    printf("Runtime: memory operations=%zu\n", (size_t)memory_calls);
++    if (memory_counting) printf("Runtime: memory operations=%zu\n", (size_t)memory_calls);
++    else puts("Runtime: memory operations not counted (BB_MEMORY_CALLS=1 counts them)");
+ }
+ static ABI void init_env(void) {
+     /* prepare.py verified the supplied libc export consists of exactly C3. */
+@@ -182,22 +193,22 @@
+     exit(22);
+ }
+ static ABI void *guest_memset(void *dst, int value, size_t size) {
+-    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed);
++    COUNT_MEMORY_CALL();
+     runtime_memory_prepare_cpu_write((uintptr_t)dst, size);
+     memset(dst, value, size); runtime_memory_note_cpu_write((uintptr_t)dst, size); return dst;
+ }
+ static ABI void *guest_memcpy(void *dst, const void *src, size_t size) {
+-    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed);
++    COUNT_MEMORY_CALL();
+     runtime_memory_prepare_cpu_write((uintptr_t)dst, size);
+     memcpy(dst, src, size); runtime_memory_note_cpu_write((uintptr_t)dst, size); return dst;
+ }
+ static ABI void *guest_memmove(void *dst, const void *src, size_t size) {
+-    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed);
++    COUNT_MEMORY_CALL();
+     runtime_memory_prepare_cpu_write((uintptr_t)dst, size);
+     memmove(dst, src, size); runtime_memory_note_cpu_write((uintptr_t)dst, size); return dst;
+ }
+ static ABI int guest_memcmp(const void *a, const void *b, size_t size) {
+-    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed); return memcmp(a, b, size);
++    COUNT_MEMORY_CALL(); return memcmp(a, b, size);
+ }
+ static ABI size_t guest_strlen(const char *text) { return strlen(text); }
+ static ABI __attribute__((noreturn)) void guest_libc_exit(int status) {

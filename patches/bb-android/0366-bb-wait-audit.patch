@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Tue, 01 Dec 2026 09:06:08 +0800
+Subject: [PATCH] DS3 port (0366): wait audit fixes (off by default): BB_EQUEUE_TIMER_SLEEP=1 sleeps to 100 us before a small kqueue timer instead of yielding through it; BB_LOCK_NOSTATS=1 drops the shared per-lock counters
+
+---
+diff --git a/gpu/shadps4/core/libraries/kernel/equeue.cpp b/gpu/shadps4/core/libraries/kernel/equeue.cpp
+index fc6f1ee..c4aa0cb 100644
+--- a/gpu/shadps4/core/libraries/kernel/equeue.cpp
++++ b/gpu/shadps4/core/libraries/kernel/equeue.cpp
+@@ -6,6 +6,7 @@
+ #include <algorithm>
+ #include <chrono>
+ #include <cstdio>
++#include <cstdlib> // DS3 port (0366): getenv
+ #include <mutex>
+ #include <string>
+ #include <vector>
+@@ -279,15 +280,49 @@ bool EqueueInternal::AddSmallTimer(EqueueEvent& ev) {
+     return true;
+ }
+ 
++// DS3 port (0366): BB_EQUEUE_TIMER_SLEEP=1 (default off). The loop below waits for a small timer (an interval
++// under HrTimerSpinlockThresholdNs) with std::this_thread::yield, which returns at once on an otherwise idle core: a
++// busy spin for the whole interval. With the switch, while the earliest timer is more than 150 us away the thread
++// sleeps until 100 us before it (or the wait's end) and yields only the rest, as before. A timer added meanwhile by
++// another thread is seen at most that sleep later. A line at the first wait and then at most one a minute.
++static int EqueueTimerSleep() {
++    static const int on = [] {
++        const char* e = std::getenv("BB_EQUEUE_TIMER_SLEEP");
++        return e && e[0] == '1' && e[1] == 0 ? 1 : 0;
++    }();
++    return on;
++}
++static std::atomic<u64> g_st_waits{0}, g_st_sleeps{0}, g_st_sleep_ns{0}, g_st_yields{0};
++static std::atomic<s64> g_st_next_log{0};
++static void EqueueTimerSleepLog(std::chrono::steady_clock::time_point now) {
++    const s64 t = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
++    s64 next = g_st_next_log.load(std::memory_order_relaxed);
++    if (t < next || !g_st_next_log.compare_exchange_strong(next, t + 60000000000ll)) {
++        return;
++    }
++    const u64 waits = g_st_waits.exchange(0), sleeps = g_st_sleeps.exchange(0),
++              ns = g_st_sleep_ns.exchange(0), yields = g_st_yields.exchange(0);
++    std::printf("Equeue small timers (BB_EQUEUE_TIMER_SLEEP): %llu waits, %llu sleeps (%.1f ms), %llu yields since the "
++                "last line%s\n",
++                (unsigned long long)waits, (unsigned long long)sleeps, ns / 1e6, (unsigned long long)yields,
++                next == 0 ? " (the first wait)" : "");
++    std::fflush(stdout);
++}
++
+ int EqueueInternal::WaitForSmallTimer(OrbisKernelEvent* ev, int num, u32 micros) {
+     ASSERT(num >= 1);
+ 
++    const bool timer_sleep = EqueueTimerSleep(); // DS3 port (0366)
++    if (timer_sleep) {
++        g_st_waits.fetch_add(1, std::memory_order_relaxed);
++    }
+     auto curr_clock = std::chrono::steady_clock::now();
+     const auto wait_end_us = (micros == 0) ? std::chrono::steady_clock::time_point::max()
+                                            : curr_clock + std::chrono::microseconds{micros};
+     int count = 0;
+     do {
+         curr_clock = std::chrono::steady_clock::now();
++        auto earliest = std::chrono::steady_clock::time_point::max(); // DS3 port (0366)
+         {
+             std::scoped_lock lock{m_mutex};
+             for (auto it = m_small_timers.begin(); it != m_small_timers.end() && count < num;) {
+@@ -297,12 +332,33 @@ int EqueueInternal::WaitForSmallTimer(OrbisKernelEvent* ev, int num, u32 micros)
+                     ev[count++] = st.event;
+                     it = m_small_timers.erase(it);
+                 } else {
++                    if (timer_sleep) {
++                        earliest = std::min(earliest, st.added + st.interval);
++                    }
+                     ++it;
+                 }
+             }
+ 
+-            if (count > 0)
++            if (count > 0) {
++                if (timer_sleep) {
++                    EqueueTimerSleepLog(curr_clock);
++                }
+                 return count;
++            }
++        }
++        if (timer_sleep) { // DS3 port (0366)
++            const auto until = std::min(earliest, wait_end_us);
++            if (until != std::chrono::steady_clock::time_point::max() &&
++                until - curr_clock > std::chrono::microseconds{150}) {
++                std::this_thread::sleep_until(until - std::chrono::microseconds{100});
++                const auto woke = std::chrono::steady_clock::now();
++                g_st_sleeps.fetch_add(1, std::memory_order_relaxed);
++                g_st_sleep_ns.fetch_add(
++                    u64(std::chrono::duration_cast<std::chrono::nanoseconds>(woke - curr_clock).count()),
++                    std::memory_order_relaxed);
++                continue;
++            }
++            g_st_yields.fetch_add(1, std::memory_order_relaxed);
+         }
+         std::this_thread::yield();
+     } while (curr_clock < wait_end_us);
+diff --git a/src/runtime_mutex.c b/src/runtime_mutex.c
+index fa85a57..e079f19 100644
+--- a/src/runtime_mutex.c
++++ b/src/runtime_mutex.c
+@@ -11,6 +11,21 @@
+ typedef struct { int type; } GuestAttr;
+ typedef struct { pthread_mutex_t native; } GuestMutex;
+ static size_t created, locks, unlocks;
++/* DS3 port (0366): BB_LOCK_NOSTATS=1 (default off): the lock, unlock, wait and wakeup counters below are plain globals
++ * on one cache line that every guest thread writes on every lock call (cpu_perdraw_hw540.md section 4: "shared
++ * statistics counters on every guest lock"), so each lock also moves that line between cores; with the switch
++ * they are not kept (the exit report says so). Read once, on its own cache line. */
++static int lock_nostats_flag __attribute__((aligned(64))) = -1;
++static int lock_nostats(void) {
++    int v = __atomic_load_n(&lock_nostats_flag, __ATOMIC_RELAXED);
++    if (__builtin_expect(v >= 0, 1)) return v;
++    const char *e = getenv("BB_LOCK_NOSTATS");
++    v = e && e[0] == '1' && !e[1];
++    if (v) printf("Runtime: guest lock statistics off (BB_LOCK_NOSTATS=1: no shared counter writes per lock, wait or wakeup)\n");
++    __atomic_store_n(&lock_nostats_flag, v, __ATOMIC_RELAXED);
++    return v;
++}
++#define COUNT_STAT(x) do { if (!lock_nostats()) ++(x); } while (0)
+ static int32_t orbis_error(int e) {
+     if (!e) return 0;
+     unsigned code;
+@@ -89,21 +104,21 @@ static ABI int32_t mutex_lock(GuestMutex **mutex) {
+         if (profile) runtime_wait_note(1, runtime_wait_clock() - start);
+     }
+     e = orbis_error(r);
+-    if (!e) ++locks;
++    if (!e) COUNT_STAT(locks);
+     return e;
+ }
+ static ABI int32_t mutex_trylock(GuestMutex **mutex) {
+     int32_t e = ensure_mutex(mutex);
+     if (e) return e;
+     e = orbis_error(pthread_mutex_trylock(&(*mutex)->native));
+-    if (!e) ++locks;
++    if (!e) COUNT_STAT(locks);
+     return e;
+ }
+ static ABI int32_t mutex_unlock(GuestMutex **mutex) {
+     if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
+     if ((uintptr_t)*mutex < 2) return orbis_error(EPERM);
+     int32_t e = orbis_error(pthread_mutex_unlock(&(*mutex)->native));
+-    if (!e) ++unlocks;
++    if (!e) COUNT_STAT(unlocks);
+     return e;
+ }
+ static ABI int32_t mutex_destroy(GuestMutex **mutex) {
+@@ -127,7 +142,7 @@ static ABI int32_t mutex_timedlock(GuestMutex **mutex, uint32_t usec) {
+     struct timespec end;
+     if (deadline_after(&end, usec)) return orbis_error(EINVAL);
+     e = timed_error(pthread_mutex_timedlock(&(*mutex)->native, &end));
+-    if (!e) ++locks;
++    if (!e) COUNT_STAT(locks);
+     return e;
+ }
+ /* Condition variables: opaque handles over host pthread_cond (CLOCK_REALTIME,
+@@ -216,7 +231,7 @@ static ABI int32_t cond_wait(GuestCond **cond, GuestMutex **mutex) {
+     int32_t e = ensure_cond(cond, &c);
+     if (e) return e;
+     if (!mutex || (uintptr_t)*mutex < 3) return orbis_error(EINVAL);
+-    ++waits;
++    COUNT_STAT(waits);
+     const int profile = runtime_wait_profiling();
+     const uint64_t start = profile ? runtime_wait_clock() : 0;
+     const int fast = cond_fast();
+@@ -231,7 +246,7 @@ static int32_t cond_wait_until(GuestCond **cond, GuestMutex **mutex, const struc
+     int32_t e = ensure_cond(cond, &c);
+     if (e) return e;
+     if (!mutex || (uintptr_t)*mutex < 3 || !end) return orbis_error(EINVAL);
+-    ++waits;
++    COUNT_STAT(waits);
+     const int profile = runtime_wait_profiling();
+     const uint64_t start = profile ? runtime_wait_clock() : 0;
+     const int fast = cond_fast();
+@@ -256,7 +271,7 @@ static ABI int32_t cond_signal(GuestCond **cond) {
+     GuestCond *c;
+     int32_t e = ensure_cond(cond, &c);
+     if (e) return e;
+-    ++wakeups;
++    COUNT_STAT(wakeups);
+     if (cond_nobody_waits(c)) return 0;
+     return orbis_error(pthread_cond_signal(&c->native));
+ }
+@@ -264,7 +279,7 @@ static ABI int32_t cond_broadcast(GuestCond **cond) {
+     GuestCond *c;
+     int32_t e = ensure_cond(cond, &c);
+     if (e) return e;
+-    ++wakeups;
++    COUNT_STAT(wakeups);
+     if (cond_nobody_waits(c)) return 0;
+     return orbis_error(pthread_cond_broadcast(&c->native));
+ }
+@@ -325,6 +340,7 @@ uintptr_t runtime_mutex_resolve(const char *name) {
+     return 0;
+ }
+ void runtime_mutex_report(void) {
++    if (lock_nostats()) printf("Runtime: lock, unlock, wait and wakeup counts not kept (BB_LOCK_NOSTATS=1)\n");
+     printf("Runtime: mutexes created=%zu, locks=%zu, unlocks=%zu\n", created, locks, unlocks);
+     printf("Runtime: condition variables created=%zu, waits=%zu, wakeups=%zu", conds, waits, wakeups);
+     if (cond_fast()) printf(", %zu of them with nobody waiting (no syscall, BB_COND_FAST=1)",
+-- 
+2.43.0

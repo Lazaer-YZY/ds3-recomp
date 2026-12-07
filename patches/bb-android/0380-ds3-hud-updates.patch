@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Tue, 01 Dec 2026 22:00:00 +0800
+Subject: [PATCH] DS3 port (0380): the second screen follows the game (issue #18): all ten quick item slots, the inventory every tick (32 KB), a failed part keeps only its own last text, and the app maps the state file again when its inode changes
+
+---
+diff --git a/src/runtime_hud.c b/src/runtime_hud.c
+index 8ded2d8..18db2ca 100755
+--- a/src/runtime_hud.c
++++ b/src/runtime_hud.c
+@@ -636,19 +636,32 @@ static void *hud_probe_thread(void *arg) {
+  *     map                          PlayerIns +0x1908, hex (mAA_BB_CC_DD as bytes)
+  *     r=id:icon,id:icon,id:icon ar=<0..2>   the right hand's three weapons and the active one (G +0x330/+0x338/+0x340,
+  *     l=...                  al=<0..2>   G +0x2c0); the left hand's (G +0x32c/+0x334/+0x33c, G +0x2bc)
+- *     q=id:icon:count,... (5)  aq=<0..4>     the quick items (G +0x490: handle, index; the active one G +0x4e0),
++ *     q=id:icon:count,... (10) aq=<0..9>     the quick items (G +0x490: handle, index; the active one G +0x4e0),
+  *                                            through the inventory (16-byte entries: handle, item, quantity)
++ *                                            (0380: all ten slots; 0307-0379 sent five)
+  *     s=id:icon,...           as=<n>        the attuned spells ([G +0x470] +0x18.., the active one +0x88)
+  *   An empty slot is "-1:0". Ids are the game's item ids (the item FMGs name them, app-side); icon is the param row's
+  *   icon id = the menu/knowledge file number (weapons +0xba, goods +0x2c, magic +0x10).
+  * The same reads as the probe (the backing view, the pipe for statics, every link checked); the param rows are
+  * looked up only when an id is new (a 64-entry cache). Nothing is written to the game. 0312: the review's fixes
+  * (Fable, 2026-11-29): a fully allocated file, fewer lock takes per tick, failures not cached, misses tolerated. The thread runs at default
+- * priority on the little cores (it takes the VMA table's read lock briefly; see the probe's note). */
++ * priority on the little cores (it takes the VMA table's read lock briefly; see the probe's note).
++ * 0380 (issue #18, "the second screen doesn't update when things change in game"):
++ *   - the quick items are ten slots (G +0x490..+0x4df, 8 bytes each, then the active index at +0x4e0; the probe's
++ *     snapshot shows ten {handle, index} pairs before it). 0307 sent five: an item in slots 6-10, or the active index
++ *     5-9, showed an empty frame and never changed;
++ *   - the inventory is read every tick (0312: once a second or when a handle changed), so a count (Estus after a
++ *     drink) follows within a tick, and from G +0x800 for 32 KB (the list's capacity is 1920 entries of 16 bytes from
++ *     about G +0x970; 0307 read 4 KB, ~230 entries: an item acquired later was never found). Two lock takes a tick
++ *     more (one read); a failed 32 KB read falls back to the first 4 KB;
++ *   - a failed read of PlayerGameData or of the attuned spells keeps only that part's last text: 0312 republished the
++ *     whole last body, so one part that kept failing froze every value (the first body for ever when the first tick
++ *     was already partial). The change is logged once each way. */
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ 
+-enum { HudFileSize = 4096, HudBodyAt = 64, HudTickMs = 100, HudIdleMs = 250, IconCache = 64 };
++enum { HudFileSize = 4096, HudBodyAt = 64, HudTickMs = 100, HudIdleMs = 250, IconCache = 64,
++       QuickSlots = 10, InvAt = 0x800, InvBytes = 0x8000, InvSmall = 0x1000 };
+ 
+ static unsigned char *hud_map;
+ static uint32_t hud_seq;
+@@ -772,7 +785,8 @@ static void hud_publish(uint32_t flags, uint64_t player, uint32_t serial, const
+  * pointer, the data module's values (with its owner, so a reused block is noticed), PlayerGameData's first 0x600
+  * bytes and the attuned spells (~10 lock takes); the map and the inventory (4 KB) once a second or when the quick
+  * item handles change. A chain that fails three ticks running is "no player"; a failed read inside a tick keeps the
+- * last published body. */
++ * last published body. 0380: the inventory every tick (32 KB, one read), the map still once a second, and a failed
++ * part keeps only its own last text (see the publisher's header). */
+ static void *hud_publish_thread(void *arg) {
+     (void)arg;
+     cpu_set_t little;
+@@ -780,13 +794,12 @@ static void *hud_publish_thread(void *arg) {
+     for (int c = 0; c < 3; ++c) CPU_SET(c, &little);
+     sched_setaffinity(0, sizeof(little), &little);
+     uint64_t last_player = 0, verified_ms = 0, slow_ms = 0;
+-    uint32_t serial = 0, quick_sig = 0, map_id = 0;
+-    int misses = 0, have_inv = 0;
++    uint32_t serial = 0, map_id = 0;
++    int misses = 0, g_failing = 0, s_failing = 0;
+     Chain c;
+     memset(&c, 0, sizeof(c));
+-    static unsigned char g[0x600], inv[0x1000];
+-    static char body[2048], last_body[2048];
+-    uint32_t last_len = 0;
++    static unsigned char g[0x600], inv[InvBytes];
++    static char body[2048], last_g[1024], last_s[512]; /* 0380: each part's last good text */
+     for (;;) {
+         const uint64_t now = ms_now(CLOCK_MONOTONIC);
+         uint64_t world = 0, player = 0;
+@@ -807,7 +820,7 @@ static void *hud_publish_thread(void *arg) {
+                 hud_publish(world ? 1u : 0u, 0, serial, "", 0);
+                 last_player = 0;
+                 memset(&c, 0, sizeof(c));
+-                last_len = 0;
++                last_g[0] = last_s[0] = 0;
+             }
+             sleep_ms(misses >= 3 ? HudIdleMs : HudTickMs);
+             continue;
+@@ -820,25 +833,33 @@ static void *hud_publish_thread(void *arg) {
+             memset(icon_cache, 0, sizeof(icon_cache));
+             param_scan_ms = 0;
+             slow_ms = 0;
+-            quick_sig = 0;
+-            have_inv = 0;
++            last_g[0] = last_s[0] = 0;
+             printf("HUD: player %#" PRIx64 " (serial %u), PlayerGameData %#" PRIx64 "\n", c.player, serial, c.game);
+             fflush(stdout);
+         }
+-        int k = 0, partial = 0;
++        int k = 0;
+         int32_t dv[8];
+         memcpy(dv, d + 0xd8, sizeof(dv));
+         BODY("hp=%d;hpmax=%d;fp=%d;fpmax=%d;st=%d;stmax=%d;", dv[0], dv[1], dv[3], dv[4], dv[6], dv[7]);
+-        if (!c.game || !heap_read(c.game, g, sizeof(g))) {
+-            partial = 1;
++        const int have_g = c.game && heap_read(c.game, g, sizeof(g));
++        if (have_g == g_failing) { /* 0380: the change, once each way */
++            g_failing = !have_g;
++            printf("HUD: PlayerGameData %s\n", have_g ? "readable again" : "not readable: its last values are kept");
++            fflush(stdout);
++        }
++        if (!have_g) {
++            BODY("%s", last_g);
+         } else {
+-            uint32_t qs = 0;
+-            for (int i = 0; i < 10; ++i) { uint32_t w; memcpy(&w, g + 0x490 + 4 * i, 4); qs = qs * 31u + w; }
+-            if (now - slow_ms >= 1000 || qs != quick_sig) {
++            const int gk = k;
++            if (now - slow_ms >= 1000) {
+                 slow_ms = now;
+-                quick_sig = qs;
+                 if (!heap_read(c.player + 0x1908, &map_id, 4)) map_id = 0;
+-                have_inv = heap_read(c.game + 0x800, inv, sizeof(inv));
++            }
++            uint32_t inv_n = InvBytes;
++            int have_inv = heap_read(c.game + InvAt, inv, inv_n);
++            if (!have_inv) {
++                inv_n = InvSmall;
++                have_inv = heap_read(c.game + InvAt, inv, inv_n);
+             }
+             BODY("map=%08x;", map_id);
+             int32_t lv, souls, ar, al, aq;
+@@ -863,10 +884,10 @@ static void *hud_publish_thread(void *arg) {
+             BODY(";al=%d;", al);
+             memcpy(&aq, g + 0x4e0, 4);
+             BODY("q=");
+-            for (int i = 0; i < 5; ++i) {
++            for (int i = 0; i < QuickSlots; ++i) {
+                 uint32_t handle, item = 0, qty = 0;
+                 memcpy(&handle, g + 0x490 + 8 * i, 4);
+-                if (handle && handle != 0xffffffffu && have_inv && inventory_find(inv, sizeof(inv), handle, &item, &qty)) {
++                if (handle && handle != 0xffffffffu && have_inv && inventory_find(inv, inv_n, handle, &item, &qty)) {
+                     const int32_t id = (int32_t)(item & 0x0fffffffu);
+                     BODY("%s%d:%d:%u", i ? "," : "", id, icon_of(3, id), qty);
+                 } else {
+@@ -874,33 +895,38 @@ static void *hud_publish_thread(void *arg) {
+                 }
+             }
+             BODY(";aq=%d;", aq);
+-            uint64_t spells = 0;
+-            unsigned char sp[0x90];
+-            memcpy(&spells, g + 0x470, 8);
+-            if (object_vt(spells) && heap_read(spells, sp, sizeof(sp))) {
+-                int32_t as;
+-                memcpy(&as, sp + 0x88, 4);
+-                /* 0312: every slot, empty ones as -1:0, so "as" (a slot index) stays aligned (the review). */
+-                BODY("s=");
+-                for (int i = 0; i < 14; ++i) {
+-                    int32_t id;
+-                    memcpy(&id, sp + 0x18 + 8 * i, 4);
+-                    if (id > 0) BODY("%s%d:%d", i ? "," : "", id, icon_of(4, id));
+-                    else BODY("%s-1:0", i ? "," : "");
+-                }
+-                BODY(";as=%d;", as);
+-            } else {
+-                partial = 1;
+-            }
++            if (k < (int)sizeof(body)) snprintf(last_g, sizeof(last_g), "%.*s", k - gk, body + gk);
+         }
+-        uint32_t len = k < (int)sizeof(body) ? (uint32_t)k : (uint32_t)sizeof(body) - 1;
+-        if (partial && last_len) {
+-            hud_publish(3u, c.player, serial, last_body, last_len);
++        uint64_t spells = 0;
++        unsigned char sp[0x90];
++        if (have_g) memcpy(&spells, g + 0x470, 8);
++        const int have_s = have_g && object_vt(spells) && heap_read(spells, sp, sizeof(sp));
++        if (have_s == s_failing && (have_g || have_s)) { /* 0380: logged once each way (not again with G failing) */
++            s_failing = !have_s;
++            printf("HUD: the attuned spells %s\n", have_s ? "readable again" : "not readable: their last values are kept");
++            fflush(stdout);
++        }
++        if (have_s) {
++            const int sk = k;
++            int32_t as;
++            memcpy(&as, sp + 0x88, 4);
++            /* 0312: every slot, empty ones as -1:0, so "as" (a slot index) stays aligned (the review). */
++            BODY("s=");
++            for (int i = 0; i < 14; ++i) {
++                int32_t id;
++                memcpy(&id, sp + 0x18 + 8 * i, 4);
++                if (id > 0) BODY("%s%d:%d", i ? "," : "", id, icon_of(4, id));
++                else BODY("%s-1:0", i ? "," : "");
++            }
++            BODY(";as=%d;", as);
++            if (k < (int)sizeof(body)) snprintf(last_s, sizeof(last_s), "%.*s", k - sk, body + sk);
+         } else {
+-            hud_publish(3u, c.player, serial, body, len);
+-            memcpy(last_body, body, len);
+-            last_len = len;
++            BODY("%s", last_s);
+         }
++        /* 0380: always the fresh vitals; a part that could not be read is its last good text (0312 republished the
++         * whole last body: one failing part froze them all). */
++        const uint32_t len = k < (int)sizeof(body) ? (uint32_t)k : (uint32_t)sizeof(body) - 1;
++        hud_publish(3u, c.player, serial, body, len);
+         sleep_ms(HudTickMs);
+     }
+     return NULL;
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/HudState.java b/tools/android/frontend/src/com/lazaer/ds3/HudState.java
+index dd8e025..79216cb 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/HudState.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/HudState.java
+@@ -84,22 +84,40 @@ final class HudState {
+         return s;
+     }
+ 
++    private static long mappedInode = -1, inodeCheckedAt;
++
+     private static synchronized MappedByteBuffer map(File file) {
+         long now = System.currentTimeMillis();
+-        if (mapped != null && file.equals(mappedFile)) return mapped;
++        if (mapped != null && file.equals(mappedFile)) {
++            // 0380 (issue #18): once a second, the file's inode. The mapping is kept for the app's life, so a state file
++            // made again (removed and created by a later game run, a cleared folder) would show the old file's last
++            // state for ever; a new inode is mapped again.
++            if (now - inodeCheckedAt < 1000) return mapped;
++            inodeCheckedAt = now;
++            if (inode(file) == mappedInode) return mapped;
++            mapped = null;
++            mappedAt = 0;
++        }
+         if (now - mappedAt < 1000) return null; // retry once a second while the game has not made it yet
+         mappedAt = now;
+         if (!file.isFile() || file.length() < 4096) return null;
+         try (RandomAccessFile f = new RandomAccessFile(file, "r"); FileChannel ch = f.getChannel()) {
++            long ino = inode(file);
+             mapped = ch.map(FileChannel.MapMode.READ_ONLY, 0, 4096);
+             mapped.order(ByteOrder.LITTLE_ENDIAN);
+             mappedFile = file;
++            mappedInode = ino;
++            inodeCheckedAt = now;
+             return mapped;
+         } catch (Exception e) {
+             return null;
+         }
+     }
+ 
++    private static long inode(File file) {
++        try { return android.system.Os.stat(file.getPath()).st_ino; } catch (Exception e) { return -1; }
++    }
++
+     // ---- the body ----
+     void parse(String text) {
+         Map<String, String> kv = new HashMap<>();

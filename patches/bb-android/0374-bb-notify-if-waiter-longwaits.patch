@@ -1,0 +1,359 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Tue, 01 Dec 2026 21:00:00 +0800
+Subject: [PATCH] DS3 port (0374): BB_NOTIFY_IF_WAITER=1 notifies the recorder-idle and GPU-submit condition variables only when a thread waits; BB_SPIN_US_LONGWAITS=n sets the spin budget at the long-wait sites (deferred signals, host copies, the draw pipe's stage A); both off by default; lines a minute
+
+---
+diff --git a/gpu/shadps4/video_core/amdgpu/liverpool.cpp b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+index bb217ec..3021e7e 100644
+--- a/gpu/shadps4/video_core/amdgpu/liverpool.cpp
++++ b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+@@ -14,6 +14,7 @@
+ #include <time.h>
+ #include "bbport_cpu.h"
+ #include "bbport_wait.h"
++#include "bbport_cpu_relief.h" // DS3 port (0374)
+ #include "bbport_threads.h"
+ #include "bbport_ce_stats.h"
+ #include "bbport_timeline.h"
+@@ -301,7 +302,16 @@ void Liverpool::Process(std::stop_token stoken) {
+                         ++gfx_decoded;
+                     }
+                     frame_end = !frame_ends.empty() && frame_ends.front().first <= decoded_total;
+-                    submit_cv.notify_all();
++                    // DS3 port (0374): BB_NOTIFY_IF_WAITER=1 notifies only a WaitGpuIdle waiter (counted under
++                    // submit_mutex, held here); this thread is the condition variable's only other waiter.
++                    if (!BbRelief::NotifyIfWaiter()) {
++                        submit_cv.notify_all();
++                    } else if (submit_idle_waiters != 0) {
++                        submit_cv.notify_all();
++                        BbRelief::NotifyCount(BbRelief::SubmitNotify);
++                    } else {
++                        BbRelief::NotifyCount(BbRelief::SubmitSkip);
++                    }
+                 }
+                 // BB_SUBMIT_LOCK=frame: the last submission of a frame (any queue) is decoded.
+                 if (frame_end) {
+diff --git a/gpu/shadps4/video_core/amdgpu/liverpool.h b/gpu/shadps4/video_core/amdgpu/liverpool.h
+index 73cd7e1..7d4e49c 100644
+--- a/gpu/shadps4/video_core/amdgpu/liverpool.h
++++ b/gpu/shadps4/video_core/amdgpu/liverpool.h
+@@ -149,7 +149,9 @@ public:
+ 
+     void WaitGpuIdle() noexcept {
+         std::unique_lock lk{submit_mutex};
++        ++submit_idle_waiters; // DS3 port (0374): BB_NOTIFY_IF_WAITER
+         submit_cv.wait(lk, [this] { return num_submits == 0; });
++        --submit_idle_waiters;
+     }
+ 
+     /// bbport: also the draw recording thread and the fences it deferred are done (see
+@@ -371,6 +373,9 @@ private:
+     std::atomic<bool> submit_done{};
+     std::atomic<bool> early_submit{}; ///< DS3 port (0320): set and cleared under submit_mutex
+     std::mutex submit_mutex;
++    /// DS3 port (0374): threads in WaitGpuIdle (under submit_mutex). The GPU thread's notify after each decoded
++    /// submission can only wake them (the GPU thread is the other waiter, and the notifier there).
++    int submit_idle_waiters = 0;
+     std::condition_variable_any submit_cv;
+     std::queue<Common::UniqueFunction<void>> command_queue{};
+     std::thread::id gpu_id;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h b/gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h
+index 98d0813..3184397 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h
+@@ -25,6 +25,7 @@
+ #include <thread>
+ #include "bbport_cpu.h"
+ #include "bbport_wait.h"
++#include "bbport_cpu_relief.h" // DS3 port (0374)
+ 
+ #include "common/assert.h"
+ #include "common/thread.h"
+@@ -271,7 +272,7 @@ private:
+     template <typename Done>
+     void WaitConsumed(u64 want_position, u64 want_packet, Done&& done) {
+         if (!LazyWakes()) {
+-            BbWait::SpinThenWait(consumed_event, done);
++            SpinThenWaitConsumed(done);
+             return;
+         }
+         // The target is stored before Event::Wait's registration and seq_cst fence: a stage B
+@@ -284,7 +285,7 @@ private:
+         } else {
+             eager_waiters.fetch_add(1, std::memory_order_seq_cst);
+         }
+-        BbWait::SpinThenWait(consumed_event, done);
++        SpinThenWaitConsumed(done);
+         if (owner) {
+             want_consumed.store(NoTarget, std::memory_order_relaxed);
+             want_packets.store(NoTarget, std::memory_order_relaxed);
+@@ -294,6 +295,24 @@ private:
+         }
+     }
+ 
++    /// DS3 port (0374): BbWait::SpinThenWait on consumed_event; with BB_SPIN_US_LONGWAITS its spin budget instead of
++    /// BB_SPIN_US (stage A's waits here are usually long), counted for the minute line.
++    template <typename Done>
++    void SpinThenWaitConsumed(Done&& done) {
++        if (!BbRelief::LongWaitBudgetSet()) {
++            BbWait::SpinThenWait(consumed_event, done);
++            return;
++        }
++        if (done()) {
++            return;
++        }
++        const bool spun = BbWait::SpinFor(BbRelief::LongWaitCycles(BbWait::SpinCycles()), done);
++        if (!spun) {
++            consumed_event.Wait(done);
++        }
++        BbRelief::LongWaitCount(BbRelief::DrawPipe, !spun);
++    }
++
+     /// Stage B: publishes its position and wakes stage A when it sleeps in a wait above.
+     void PublishConsumed(u64 at) {
+         consumed.store(at, std::memory_order_release);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+index a4a13cb..76cc0a6 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -18,6 +18,7 @@
+ #include "bbport_copy.h"
+ #include "bbport_cpu.h"
+ #include "bbport_wait.h"
++#include "bbport_cpu_relief.h" // DS3 port (0374)
+ #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+ #include "bbport_toggles.h"
+ #include "ds3_perdraw.h"
+@@ -1366,9 +1367,13 @@ void Scheduler::WaitDeferredSignals() {
+         BbCopy::WaitAsync();
+         if (BbWait::Spinning()) {
+             std::this_thread::yield();
+-        } else if (!BbWait::SpinFor(BbWait::SpinCycles(), signalled)) {
++        } else if (!BbWait::SpinFor(BbRelief::LongWaitCycles(BbWait::SpinCycles()), signalled)) {
+             // bbport: sleeps until a signal ran; after 1 ms helps the copy threads again.
++            // DS3 port (0374): BB_SPIN_US_LONGWAITS sets the spin above (this wait is usually long).
++            BbRelief::LongWaitCount(BbRelief::DeferredSignals, true);
+             deferred_signals_event.Wait(signalled, 1'000'000);
++        } else {
++            BbRelief::LongWaitCount(BbRelief::DeferredSignals, false);
+         }
+     }
+ }
+@@ -1451,9 +1456,15 @@ void Scheduler::WaitHostCopies() {
+             }
+         } else {
+             // bbport: spin briefly, then sleep until the recording thread ran the copies.
+-            BbWait::SpinThenWait(host_copies_event, [this] {
++            // DS3 port (0374): BB_SPIN_US_LONGWAITS sets the spin (this wait is usually long).
++            const auto copies_done = [this] {
+                 return host_copies_done.load(std::memory_order_acquire) >= host_copies_issued;
+-            });
++            };
++            const bool spun = BbWait::SpinFor(BbRelief::LongWaitCycles(BbWait::SpinCycles()), copies_done);
++            if (!spun) {
++                host_copies_event.Wait(copies_done);
++            }
++            BbRelief::LongWaitCount(BbRelief::HostCopies, !spun);
+         }
+     }
+     BbStats::WaitTimer timer{BbStats::copy_threads_wait_ns};
+@@ -1663,6 +1674,27 @@ bool Scheduler::OrderedReady() const {
+     return next.batch->recorded[next.segment] >= next.after;
+ }
+ 
++namespace {
++/// DS3 port (0374): threads in SyncRecording's wait, changed under a scheduler's recorder_mutex (an atomic so that
++/// two schedulers' counts never race; a count from another scheduler only makes a notify happen, as before).
++std::atomic<int> recorder_idle_waiters{0};
++
++/// DS3 port (0374): recorder_mutex held. BB_NOTIFY_IF_WAITER=1: only when a thread waits (bionic makes a futex
++/// wake for every notify_all of a condition variable, waiter or not).
++void NotifyRecorderIdle(std::condition_variable_any& cv) {
++    if (!BbRelief::NotifyIfWaiter()) {
++        cv.notify_all();
++        return;
++    }
++    if (recorder_idle_waiters.load(std::memory_order_relaxed) != 0) {
++        cv.notify_all();
++        BbRelief::NotifyCount(BbRelief::RecorderIdleNotify);
++    } else {
++        BbRelief::NotifyCount(BbRelief::RecorderIdleSkip);
++    }
++}
++} // namespace
++
+ void Scheduler::SyncRecording() {
+     if (workers.empty()) {
+         return;
+@@ -1670,7 +1702,10 @@ void Scheduler::SyncRecording() {
+     KickRecording(true, true); // DS3 port: everything, a prepass segment's chunks too
+     BbStats::WaitTimer timer{BbStats::sync_recording_ns};
+     std::unique_lock lk{recorder_mutex};
++    // DS3 port (0374): BB_NOTIFY_IF_WAITER counts this waiter (under recorder_mutex, which the notifiers hold).
++    recorder_idle_waiters.fetch_add(1, std::memory_order_relaxed);
+     recorder_idle_cv.wait(lk, [this] { return RecordingIdle(); });
++    recorder_idle_waiters.fetch_sub(1, std::memory_order_relaxed);
+ }
+ 
+ void Scheduler::EnterDirectMode() {
+@@ -1822,7 +1857,7 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
+             }
+             ordered.clear();
+             ordered_running = false;
+-            recorder_idle_cv.notify_all();
++            NotifyRecorderIdle(recorder_idle_cv); // DS3 port (0374): recorder_idle_cv.notify_all(), with BB_NOTIFY_IF_WAITER only to a waiter
+             continue;
+         }
+         // The segment's command buffer is begun by the first chunk; it is ended at the
+@@ -1838,7 +1873,7 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
+             free_chunks.push_back(std::move(chunk));
+             worker.busy = false;
+             if (worker.queue.empty()) {
+-                recorder_idle_cv.notify_all();
++                NotifyRecorderIdle(recorder_idle_cv); // DS3 port (0374)
+             }
+         }
+     }
+diff --git a/gpu/shim/bbport_cpu_relief.h b/gpu/shim/bbport_cpu_relief.h
+new file mode 100644
+index 0000000..1ea5f21
+--- /dev/null
++++ b/gpu/shim/bbport_cpu_relief.h
+@@ -0,0 +1,136 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0374, 0377): small helpers for the CPU-relief switches of the inherited-renderer audit
++// (docs/analysis/inherited_cpu_audit_2026-12-01.md in the DS3 repo). Each switch is read once and is off by default.
++//   BB_NOTIFY_IF_WAITER=1   (0374, audit #17): the recorder-idle and GPU-submit condition variables are notified only
++//                           when a thread waits on them (waiters counted under the mutex the notifier holds).
++//   BB_SPIN_US_LONGWAITS=n  (0374, audit #18): the spin budget, in microseconds, at the sites whose waits are usually
++//                           long (deferred signals, host copies, the draw pipe's stage A); the other sites keep
++//                           BB_SPIN_US. Unset: BB_SPIN_US everywhere, as before.
++// MinuteGate: true once a minute for one caller (the cycle counter, a relaxed load on the fast path).
++#pragma once
++
++#include <algorithm>
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++
++#include "bbport_cpu.h"
++
++namespace BbRelief {
++
++/// True for one caller once a minute; the first minute starts at the first call.
++class MinuteGate {
++public:
++    bool Due() noexcept {
++        const std::uint64_t now = BbCpu::Cycles();
++        std::uint64_t next = next_.load(std::memory_order_relaxed);
++        if (next != 0 && now < next) {
++            return false;
++        }
++        const std::uint64_t then = now + Minute();
++        if (!next_.compare_exchange_strong(next, then, std::memory_order_relaxed)) {
++            return false;
++        }
++        return next != 0; // the first call only starts the minute
++    }
++
++private:
++    static std::uint64_t Minute() noexcept {
++        static const std::uint64_t cycles = BbCpu::MicrosToCycles(60000000ull);
++        return cycles;
++    }
++    std::atomic<std::uint64_t> next_{0};
++};
++
++inline bool EnvIsOne(const char* name) {
++    const char* e = std::getenv(name);
++    return e && e[0] == '1' && e[1] == 0;
++}
++
++// ---- BB_NOTIFY_IF_WAITER (0374) ----
++inline bool NotifyIfWaiter() {
++    static const bool on = [] {
++        const bool v = EnvIsOne("BB_NOTIFY_IF_WAITER");
++        if (v) {
++            std::printf("Notify if waiter: on (BB_NOTIFY_IF_WAITER=1: the recorder-idle and GPU-submit condition "
++                        "variables are notified only when a thread waits on them; a line a minute)\n");
++            std::fflush(stdout);
++        }
++        return v;
++    }();
++    return on;
++}
++
++enum NotifySite { RecorderIdleNotify, RecorderIdleSkip, SubmitNotify, SubmitSkip, NotifySiteCount };
++inline std::atomic<std::uint64_t> g_notify[NotifySiteCount];
++inline MinuteGate g_notify_gate;
++
++inline void NotifyCount(NotifySite site) {
++    g_notify[site].fetch_add(1, std::memory_order_relaxed);
++    if (g_notify_gate.Due()) {
++        std::uint64_t n[NotifySiteCount];
++        for (int i = 0; i < NotifySiteCount; ++i) {
++            n[i] = g_notify[i].exchange(0, std::memory_order_relaxed);
++        }
++        std::printf("Notify if waiter (BB_NOTIFY_IF_WAITER): recorder idle %llu notified, %llu skipped (no waiter); "
++                    "GPU submit %llu notified, %llu skipped (no waiter) in 60 s\n",
++                    (unsigned long long)n[RecorderIdleNotify], (unsigned long long)n[RecorderIdleSkip],
++                    (unsigned long long)n[SubmitNotify], (unsigned long long)n[SubmitSkip]);
++        std::fflush(stdout);
++    }
++}
++
++// ---- BB_SPIN_US_LONGWAITS (0374) ----
++/// The spin budget at the long-wait sites in BbCpu::Cycles() ticks; `fallback` (BB_SPIN_US's) when unset.
++inline bool LongWaitBudgetSet() {
++    static const bool set = std::getenv("BB_SPIN_US_LONGWAITS") != nullptr;
++    return set;
++}
++
++inline std::uint64_t LongWaitCycles(std::uint64_t fallback) {
++    static const std::int64_t cycles = [] {
++        const char* e = std::getenv("BB_SPIN_US_LONGWAITS");
++        if (!e) {
++            return std::int64_t(-1);
++        }
++        const long us = std::max(0L, std::strtol(e, nullptr, 10));
++        std::printf("Spin budget at long waits: %ld us (BB_SPIN_US_LONGWAITS: deferred signals, host copies, the draw "
++                    "pipe's stage A; other waits keep BB_SPIN_US); a line a minute\n",
++                    us);
++        std::fflush(stdout);
++        return std::int64_t(BbCpu::MicrosToCycles(std::uint64_t(us)));
++    }();
++    return cycles < 0 ? fallback : std::uint64_t(cycles);
++}
++
++enum LongWaitSite { DeferredSignals, HostCopies, DrawPipe, LongWaitSiteCount };
++inline std::atomic<std::uint64_t> g_long_waits[LongWaitSiteCount];
++inline std::atomic<std::uint64_t> g_long_waits_blocked{0};
++inline MinuteGate g_long_wait_gate;
++
++/// A wait at a long-wait site that was not done at once; `blocked`: it slept (the spin did not see it done).
++inline void LongWaitCount(LongWaitSite site, bool blocked) {
++    if (!LongWaitBudgetSet()) {
++        return;
++    }
++    g_long_waits[site].fetch_add(1, std::memory_order_relaxed);
++    if (blocked) {
++        g_long_waits_blocked.fetch_add(1, std::memory_order_relaxed);
++    }
++    if (g_long_wait_gate.Due()) {
++        std::uint64_t n[LongWaitSiteCount];
++        for (int i = 0; i < LongWaitSiteCount; ++i) {
++            n[i] = g_long_waits[i].exchange(0, std::memory_order_relaxed);
++        }
++        std::printf("Spin budget at long waits (BB_SPIN_US_LONGWAITS): %llu waits in 60 s (deferred signals %llu, "
++                    "host copies %llu, draw pipe %llu), %llu of them slept\n",
++                    (unsigned long long)(n[DeferredSignals] + n[HostCopies] + n[DrawPipe]),
++                    (unsigned long long)n[DeferredSignals], (unsigned long long)n[HostCopies],
++                    (unsigned long long)n[DrawPipe],
++                    (unsigned long long)g_long_waits_blocked.exchange(0, std::memory_order_relaxed));
++        std::fflush(stdout);
++    }
++}
++
++} // namespace BbRelief

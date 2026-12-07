@@ -1,0 +1,238 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index ce30e59..9cc57d0 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1,6 +1,8 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <algorithm>
++#include <cmath>
+ #include <dlfcn.h>
+ #include <map>
+ #include <unordered_set>
+@@ -4160,12 +4162,14 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+             push_data.scene_size = begin_memo.scene_size;
+             target_scale = begin_memo.target_scale;
+             ui_placement = begin_memo.ui_placement;
++            pass_extent = {begin_memo.state.width, begin_memo.state.height};
+             return begin_memo.state;
+         }
+         ++begin_memo_misses;
+     }
+     begin_memo.valid = false;
+     RenderState state = BeginRenderingFull(pipeline);
++    pass_extent = {state.width, state.height};
+     if (memo_on && !attachment_feedback_loop) {
+         // (is_clear of the depth attachment shares its bytes with has_depth.)
+         bool clears = state.depth_stencil_attachment.depth_clear ||
+@@ -5094,8 +5098,53 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
+                              [&](auto&& command) { scheduler.Record(std::move(command)); });
+ }
+ 
++namespace {
++/// DS3 port: Dark Souls III with its own scene size (bbport.ini ds3_scene_res; src/probe.c patches
++/// the game's view size) draws its view, WxH, centred in its 1920x1080 display: the scene's last
++/// pass and whatever else it draws with the view's viewport land in that rectangle of the back
++/// buffer. DS3_VIEW_STRETCH=WxH (run-bionic.sh) maps the rectangle onto the whole display: a draw
++/// into a display-size pass whose viewport is the view's rectangle gets its viewport and scissor
++/// scaled about the rectangle's corner. Draws with any other viewport (the display's own: UI drawn
++/// for 1920x1080) and screen-space draws (clipping off) are left as they are. Read once.
++struct ViewStretch {
++    bool on = false;
++    float x = 0, y = 0, w = 0, h = 0; ///< the view's rectangle in the display
++    float sx = 1, sy = 1;
++};
++constexpr u32 Ds3DisplayWidth = 1920, Ds3DisplayHeight = 1080;
++const ViewStretch& Ds3ViewStretch() {
++    static const ViewStretch stretch = [] {
++        ViewStretch v;
++        const char* env = std::getenv("DS3_VIEW_STRETCH");
++        u32 w = 0, h = 0;
++        if (!env || !env[0] || std::sscanf(env, "%ux%u", &w, &h) != 2 || w < 16 || h < 16 ||
++            w > Ds3DisplayWidth || h > Ds3DisplayHeight ||
++            (w == Ds3DisplayWidth && h == Ds3DisplayHeight)) {
++            return v;
++        }
++        v.on = true;
++        v.w = float(w);
++        v.h = float(h);
++        v.x = float((Ds3DisplayWidth - w) / 2);
++        v.y = float((Ds3DisplayHeight - h) / 2);
++        v.sx = float(Ds3DisplayWidth) / v.w;
++        v.sy = float(Ds3DisplayHeight) / v.h;
++        std::printf("View stretch: draws with the %ux%u view at %.0f,%.0f of a %ux%u pass cover "
++                    "the pass (DS3_VIEW_STRETCH)\n",
++                    w, h, double(v.x), double(v.y), Ds3DisplayWidth, Ds3DisplayHeight);
++        return v;
++    }();
++    return stretch;
++}
++} // namespace
++
+ void Rasterizer::UpdateViewportScissorState() const {
+     const auto& regs = Regs();
++    // DS3 port: only in a pass of the display's size that nothing else scales.
++    const ViewStretch& view = Ds3ViewStretch();
++    const bool view_pass = view.on && pass_extent[0] == Ds3DisplayWidth &&
++                           pass_extent[1] == Ds3DisplayHeight && target_scale[0] == 1.0f &&
++                           target_scale[1] == 1.0f && !regs.IsClipDisabled();
+ 
+     const auto combined_scissor_value_tl = [](s16 scr, s16 win, s16 gen, s16 win_offset) {
+         return std::max({scr, s16(win + win_offset), s16(gen + win_offset)});
+@@ -5185,6 +5234,29 @@ void Rasterizer::UpdateViewportScissorState() const {
+             viewport.height = yscale * 2.0f * target_scale[1];
+         }
+ 
++        // DS3 port: the view's rectangle (a negative height is the same rectangle, flipped).
++        bool stretched = false;
++        if (view_pass) {
++            const float top = std::min(viewport.y, viewport.y + viewport.height);
++            stretched = std::abs(viewport.x - view.x) <= 1.0f && std::abs(top - view.y) <= 1.0f &&
++                        std::abs(viewport.width - view.w) <= 1.0f &&
++                        std::abs(std::abs(viewport.height) - view.h) <= 1.0f;
++            if (stretched) {
++                viewport.x = (viewport.x - view.x) * view.sx;
++                viewport.y = (viewport.y - view.y) * view.sy;
++                viewport.width *= view.sx;
++                viewport.height *= view.sy;
++                static bool said = false;
++                if (!said) {
++                    said = true;
++                    std::printf("View stretch: first draw stretched (viewport now %.0f,%.0f "
++                                "%.0fx%.0f)\n",
++                                double(viewport.x), double(viewport.y), double(viewport.width),
++                                double(viewport.height));
++                }
++            }
++        }
++
+         viewports.push_back(viewport);
+ 
+         auto vp_scsr = scsr;
+@@ -5198,7 +5270,22 @@ void Rasterizer::UpdateViewportScissorState() const {
+             vp_scsr.bottom_right_y = std::min(AmdGpu::Scissor::Clamp(vp_scsr.bottom_right_y),
+                                               regs.viewport_scissors[i].bottom_right_y);
+         }
+-        if (target_scale[0] != 1.0f || target_scale[1] != 1.0f) {
++        if (stretched) {
++            // DS3 port: the scissor follows the viewport, cut to the display.
++            const auto map = [](s32 v, float origin, float f, s32 limit) {
++                return std::clamp(s32(std::lround((float(v) - origin) * f)), 0, limit);
++            };
++            const s32 x0 = map(vp_scsr.top_left_x, view.x, view.sx, s32(Ds3DisplayWidth));
++            const s32 y0 = map(vp_scsr.top_left_y, view.y, view.sy, s32(Ds3DisplayHeight));
++            const s32 x1 = map(vp_scsr.top_left_x + s32(vp_scsr.GetWidth()), view.x, view.sx,
++                               s32(Ds3DisplayWidth));
++            const s32 y1 = map(vp_scsr.top_left_y + s32(vp_scsr.GetHeight()), view.y, view.sy,
++                               s32(Ds3DisplayHeight));
++            scissors.push_back({
++                .offset = {x0, y0},
++                .extent = {u32(std::max(x1 - x0, 0)), u32(std::max(y1 - y0, 0))},
++            });
++        } else if (target_scale[0] != 1.0f || target_scale[1] != 1.0f) {
+             const auto scale = [](s32 v, float f) { return s32(std::lround(float(v) * f)); };
+             const s32 x0 = scale(vp_scsr.top_left_x, target_scale[0]);
+             const s32 y0 = scale(vp_scsr.top_left_y, target_scale[1]);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index cc39306..272a0b3 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -481,6 +481,9 @@ private:
+     std::array<float, 2> draw_jitter{};         ///< viewport offset of the current draw, pixels
+     std::array<float, 2> target_scale{1.0f, 1.0f}; ///< pass drawn into the upscaler's output-size images
+     UiPlacement ui_placement;                      ///< the same pass on an output of another aspect ratio
++    /// DS3 port: the render area of the current pass (BeginRendering), for the view stretch
++    /// (DS3_VIEW_STRETCH, UpdateViewportScissorState).
++    std::array<u32, 2> pass_extent{};
+     /// The UI's full-screen fills reach the output's edges (motion_param, EmitUiEdgeStretch).
+     void UiEdgeStretch(const GraphicsPipeline* pipeline);
+     const bool host_markers_enabled;
+diff --git a/src/probe.c b/src/probe.c
+index c943233..b870446 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -706,6 +706,38 @@ static void apply_patches(const char *path, Segment *segments, uint64_t ns, cons
+     fclose(f);
+     printf("Patches: %" PRIu64 " writes, %" PRIu64 " bytes applied, %" PRIu64 " pointers rebased\n",count,bytes,rebased);
+ }
++/* DS3 port: the game's own scene size (run-bionic.sh: bbport.ini ds3_scene_res -> DS3_SCENE_RES=WxH).
++ * Dark Souls III sizes its 3D targets from its view (device+0x98 -> view+0xf8/+0xfc), which device
++ * init (image +0x210d500) takes from the display entry the view shows on. At +0x210f237 that code
++ * rounds the view's width (ecx) and height (eax) up to a multiple of 4, 12 bytes:
++ *     add ecx,3; add eax,3; and ecx,~3; and eax,~3
++ * They become `mov ecx,W; mov eax,H; nop`: the view is WxH, centred in the 1920x1080 display entry
++ * (the code that follows computes the offset), and the video-out buffers, the back buffer and the
++ * frame-buffer globals (UI scale, camera aspect) stay 1920x1080. The renderer stretches the view's
++ * rectangle over the display (DS3_VIEW_STRETCH, vk_rasterizer.cpp).
++ * Only the sizes the native code library has a variant of device init for (the DS3 repo's
++ * data/ds3_patches/ds3-scene.txt): a function patched any other way has no native code and the
++ * game would stop at its first call. */
++#define DS3_VIEW_SIZE_SITE 0x210f237u
++static void ds3_scene_size(uint64_t image_size) {
++    static const unsigned char original[12]={0x83,0xc1,0x03,0x83,0xc0,0x03,0x83,0xe1,0xfc,0x83,0xe0,0xfc};
++    const char *env=getenv("DS3_SCENE_RES");
++    unsigned w=0,h=0;
++    if (!env || !env[0]) return;
++    if (sscanf(env,"%ux%u",&w,&h)!=2 || !((w==1280 && h==720) || (w==960 && h==540))) {
++        printf("Scene: DS3_SCENE_RES=%s is not 1280x720 or 960x540: the game keeps 1920x1080\n",env);
++        return;
++    }
++    if (image_size<DS3_VIEW_SIZE_SITE+sizeof(original) || memcmp(image+DS3_VIEW_SIZE_SITE,original,sizeof(original))) {
++        printf("Scene: unexpected code at +%#x (another build of the game?): the game keeps 1920x1080\n",DS3_VIEW_SIZE_SITE);
++        return;
++    }
++    const unsigned char code[12]={0xb9,(unsigned char)w,(unsigned char)(w>>8),0,0,
++                                  0xb8,(unsigned char)h,(unsigned char)(h>>8),0,0,0x66,0x90};
++    memcpy(image+DS3_VIEW_SIZE_SITE,code,sizeof(code));
++    runtime_code_patch_note((uintptr_t)(image+DS3_VIEW_SIZE_SITE),sizeof(code),"ds3-scene");
++    printf("Scene: the game's own scene size %ux%u (its view, at +%#x); display and UI 1920x1080\n",w,h,DS3_VIEW_SIZE_SITE);
++}
+ /* Restarts the game through run.sh (the settings menu: a new render resolution is a patch
+  * applied at start). Descriptors are closed first so the old GPU device and its memory are
+  * released before the new process opens its own. */
+@@ -1047,6 +1079,7 @@ int main(int argc, char **argv) {
+         patch_count = 0;
+     }
+     for (int i=0;i<patch_count;++i) apply_patches(patch_files[i], segments, ns, relocs, nr);
++    if (runtime_game() == RUNTIME_GAME_DS3) ds3_scene_size(size); /* DS3 port: DS3_SCENE_RES */
+     if (!cpu_only) {
+         bbgpu_patch_image(image, size); /* Bloodborne's hooks and patches only (bbgpu.cpp) */
+         /* The fallback patches are Bloodborne's frame rate patch. */
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 60be399..677dab4 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -585,6 +585,32 @@ if [ -z "${BB_AOT:-}" ]; then
+ fi
+ export BB_AOT; echo "AOT: $BB_AOT"
+ 
++# DS3 port: Dark Souls III's own scene size (bbport.ini ds3_scene_res=1280x720 or 960x540; missing or native:
++# its 1920x1080). bb-probe patches the game's view size at load (src/probe.c, DS3_SCENE_RES): the game then
++# allocates its 3D targets at that size by itself, and its display, back buffer and UI stay 1920x1080. The
++# renderer stretches the view's rectangle over the display (DS3_VIEW_STRETCH; ds3_view_stretch=0: the scene
++# stays centred at its own size, for testing). The renderer's reduced copies of the scene (scene_res,
++# BB_SCENE_RES) are off with it: the game's targets are small already.
++# The patched function needs its variant in the native code library (the DS3 repo's data/ds3_patches): a
++# library built without variant catalogs (catalog_hash cbf29ce484222325 in libbbaot.json) has none, and the
++# game would stop at start.
++unset DS3_SCENE_RES DS3_VIEW_STRETCH
++if [ "$game_kind" = ds3 ] && [ "${1:-game}" = game ]; then
++    ds3_scene=$(setting ds3_scene_res)
++    case $ds3_scene in
++        ''|native|1920x1080) ;;
++        1280x720|960x540)
++            if grep -q '"catalog_hash": *"cbf29ce484222325"' "${BB_AOT%.so}.json" 2>/dev/null; then
++                echo "Scene: ds3_scene_res=$ds3_scene needs a native code library with the scene-size variants: this one has none; the game's 1920x1080"
++            else
++                export DS3_SCENE_RES=$ds3_scene BB_SCENE_RES=1920x1080
++                [ "$(setting ds3_view_stretch)" = 0 ] || export DS3_VIEW_STRETCH=$ds3_scene
++                echo "Scene: the game's own scene size $ds3_scene (ds3_scene_res); scene_res is off; view stretch ${DS3_VIEW_STRETCH:-off}"
++            fi ;;
++        *) echo "Scene: ds3_scene_res=$ds3_scene is not 1280x720 or 960x540: the game's 1920x1080" ;;
++    esac
++fi
++
+ # The Bionic libraries only: the app's own environment has no library path.
+ LD_LIBRARY_PATH="$bionic/lib"; export LD_LIBRARY_PATH
+ unset LD_PRELOAD

@@ -1,0 +1,182 @@
+diff --git a/tools/android/frontend/AndroidManifest.xml b/tools/android/frontend/AndroidManifest.xml
+index ce7da74..431d20e 100644
+--- a/tools/android/frontend/AndroidManifest.xml
++++ b/tools/android/frontend/AndroidManifest.xml
+@@ -48,6 +48,9 @@
+             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|uiMode" />
+         <!-- The native code build (AotBuildService): runs libbbrecomp.so, the Rebuild Tool, on the game image. -->
+         <service android:name="com.ducvd89.bloodborne.AotBuildService" android:exported="false" />
++        <!-- DS3 port: a foreground service while the game process runs (GameService): the app's priority stays above other visible apps
++             when its activity is not the system's top one (the Thor's second screen), so the game is not the first to go for memory. -->
++        <service android:name="com.ducvd89.bloodborne.GameService" android:exported="false" />
+         <!-- Serves the problem report's zip (files/reports) to the share sheet; see ReportProvider. -->
+         <provider android:name="com.ducvd89.bloodborne.ReportProvider" android:authorities="com.ducvd89.bloodborne.reports"
+             android:exported="false" android:grantUriPermissions="true" />
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/GameService.java b/tools/android/frontend/src/com/ducvd89/bloodborne/GameService.java
+new file mode 100644
+index 0000000..91693ae
+--- /dev/null
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/GameService.java
+@@ -0,0 +1,74 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++package com.ducvd89.bloodborne;
++
++import android.app.Notification;
++import android.app.NotificationChannel;
++import android.app.NotificationManager;
++import android.app.PendingIntent;
++import android.app.Service;
++import android.content.Context;
++import android.content.Intent;
++import android.graphics.drawable.Icon;
++import android.os.IBinder;
++
++/** DS3 port: a foreground service while the game process runs (MainActivity starts it with the game and stops it when the game ends).
++ *  The game process is a child of the app's process: when Android's low-memory killer kills the app's process, the system kills its
++ *  process group, the game with it (lmkd only knows the app's process; the child's own oom_score_adj is never looked at). The app's
++ *  priority (oom_score_adj) is 0 only while its activity is the system's top one; visible but not on top it is 100 plus the task's rank
++ *  (on the Thor's two screens: 102, below the launchers at 100, and lmkd took the game first). With a foreground service, a process
++ *  whose activity is visible gets 50 instead (Android 11+: "fg-service-act", PERCEPTIBLE_RECENT_FOREGROUND_APP_ADJ), under every other
++ *  visible app; in the background 200 (perceptible) instead of cached. bbport.ini game_service=0 turns it off.
++ *  Android 13 and newer ask once for the notification permission when the channel is first made (the app targets API 28): either answer
++ *  works, a refusal only hides the notification. */
++public final class GameService extends Service {
++    static final String CHANNEL = "game_running";
++    private static final int NOTIFICATION = 21;
++    /** Whether it should run (MainActivity's priority line says so). */
++    static volatile boolean requested;
++
++    static void start(Context c) { requested = true; send(c); }
++
++    static void stop(Context c) {
++        if (!requested) return;
++        requested = false;
++        send(c);
++    }
++
++    /** Starting and stopping both go through startForegroundService, in order: every onStartCommand shows the notification first and
++     *  then stops the service when it is no longer wanted (stopService before startForeground would make Android end the app). */
++    private static void send(Context c) {
++        try { createChannel(c); c.startForegroundService(new Intent(c, GameService.class)); }
++        catch (RuntimeException e) { android.util.Log.w("Bloodborne", "game service: " + e); }
++    }
++
++    private static void createChannel(Context c) {
++        NotificationManager nm = (NotificationManager) c.getSystemService(NOTIFICATION_SERVICE);
++        if (nm != null && nm.getNotificationChannel(CHANNEL) == null) {
++            NotificationChannel ch = new NotificationChannel(CHANNEL, "Game running", NotificationManager.IMPORTANCE_MIN);
++            ch.setDescription("Shown while the game runs: it keeps the game from being the first app Android closes for memory");
++            ch.setShowBadge(false);
++            nm.createNotificationChannel(ch);
++        }
++    }
++
++    @Override public IBinder onBind(Intent intent) { return null; }
++
++    @Override public int onStartCommand(Intent intent, int flags, int startId) {
++        // The notification at once: a foreground service has a few seconds to show one.
++        createChannel(this);
++        startForeground(NOTIFICATION, notification());
++        // Not wanted (a stop, or the game ended before this start arrived): gone, unless a newer start is on its way.
++        if (!requested) stopSelf(startId);
++        return START_NOT_STICKY;
++    }
++
++    private Notification notification() {
++        Intent open = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_NEW_TASK);
++        PendingIntent content = PendingIntent.getActivity(this, 1, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
++        Notification.Builder b = new Notification.Builder(this, CHANNEL).setContentIntent(content).setOngoing(true).setShowWhen(false)
++            .setContentTitle(getApplicationInfo().loadLabel(getPackageManager()) + " is running").setContentText("Tap to return to the game");
++        int icon = getResources().getIdentifier("ic_play", "drawable", getPackageName());
++        if (icon != 0) b.setSmallIcon(Icon.createWithResource(this, icon)); else b.setSmallIcon(android.R.drawable.ic_media_play);
++        return b.build();
++    }
++}
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/MainActivity.java b/tools/android/frontend/src/com/ducvd89/bloodborne/MainActivity.java
+index 58171d3..a41a5a5 100644
+--- a/tools/android/frontend/src/com/ducvd89/bloodborne/MainActivity.java
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/MainActivity.java
+@@ -73,6 +73,10 @@ public final class MainActivity extends Activity {
+      *  (signaling, relays, keep-alives). In the background or with the screen off it is muted and its frames are
+      *  released unseen instead; a player pause is refused. Guarded by pauseLock. */
+     private boolean onlineGame;
++    /** DS3 port: lines the app adds to the game's log (android-game.log), written by the log thread before the next game line. */
++    private static final java.util.concurrent.ConcurrentLinkedQueue<String> appNotes=new java.util.concurrent.ConcurrentLinkedQueue<>();
++    /** DS3 port: the last "App priority:" line (one is added when it changes). Main thread. */
++    private String lastPriority;
+     /** The display (BbPresent's listener) is running and the game may start. */
+     private volatile boolean displayReady;
+     private volatile boolean destroyed;
+@@ -1006,6 +1010,33 @@ public final class MainActivity extends Activity {
+             atlasMini.setLayoutParams(p);
+         });
+     }
++    /** DS3 port: the app's and the game's oom_score_adj (what Android's low-memory killer goes by; -1000..1000, lower stays longer),
++     *  with whether this activity is resumed and the system's top one, and on which display, as an "App priority:" line in the game's
++     *  log when any of it changes; checked every 5 s while the game runs. lmkd kills the app's process (the game, its child, dies with
++     *  it): 0 while it is the top activity, 50 with the game service while visible but not on top (GameService), 100 and up without. */
++    private final Runnable priorityWatch=new Runnable() { @Override public void run() {
++        if (destroyed || game==null) { lastPriority=null; return; }
++        int pid; synchronized (pauseLock) { pid=gamePid; }
++        int displayId=-1;
++        try {
++            android.view.Display d=Build.VERSION.SDK_INT>=30 ? getDisplay() : getWindowManager().getDefaultDisplay();
++            if (d!=null) displayId=d.getDisplayId();
++        } catch (RuntimeException ignored) {}
++        String line="App priority: oom_score_adj app "+readAdj("self")+", game "+(pid>0 ? readAdj(String.valueOf(pid)) : "?")
++            +"; activity "+(resumed ? "resumed" : "paused")+(sysTop ? ", the system's top" : ", not the system's top")
++            +", display "+displayId+"; game service "+(GameService.requested ? "on" : "off");
++        if (!line.equals(lastPriority)) {
++            lastPriority=line;
++            appNotes.add(line);
++            android.util.Log.i("Bloodborne",line);
++        }
++        main.postDelayed(this,5000);
++    }};
++    private static String readAdj(String pid) {
++        try (BufferedReader r=new BufferedReader(new java.io.FileReader("/proc/"+pid+"/oom_score_adj"))) {
++            String v=r.readLine(); return v==null ? "?" : v.trim();
++        } catch (Exception e) { return "?"; }
++    }
+     /** The pid of a child process: Android's Process prints it ("Process[pid=1234, ...]"), else the "pid" field of its
+      *  class (any of its superclasses). 0 when neither works (the game then cannot be paused). */
+     private static int pidOf(Process p) {
+@@ -2007,6 +2038,14 @@ public final class MainActivity extends Activity {
+             game=launched;
+             synchronized (pauseLock) { gamePid=pidOf(launched); onlineGame=online.launchedOnline(); }
+             main.post(this::applyPause); // the app may be in the background already
++            // DS3 port: the game service while it runs (bbport.ini game_service=0: none), and the priority line.
++            appNotes.clear();
++            final boolean service=!"0".equals(setting("game_service"));
++            main.post(() -> {
++                if (destroyed || game!=launched) return;
++                if (service) GameService.start(this); else GameService.stop(this);
++                main.removeCallbacks(priorityWatch); lastPriority=null; main.postDelayed(priorityWatch,2000);
++            });
+             main.post(() -> { if (!destroyed) startNoticePoll(); });
+             // The map pack is brought up to date in the background when it is older than this app expects (never awaited here).
+             main.post(() -> { if (!destroyed) atlas.autoUpdate(); });
+@@ -2018,6 +2057,7 @@ public final class MainActivity extends Activity {
+                     boolean driverTrouble=false;
+                     String stopLine=null;
+                     String line; while ((line=r.readLine())!=null) {
++                        for (String note; (note=appNotes.poll())!=null;) out.println(note); // DS3 port: the app's own lines
+                         out.println(OnlineSettings.scrub(line)); out.flush();
+                         if (!driverTrouble && driverTrouble(line)) driverTrouble=true;
+                         if (line.startsWith("STOP:")) stopLine=line; // the native code's own reason (a miss, a library for another game build)
+@@ -2025,6 +2065,7 @@ public final class MainActivity extends Activity {
+                     int code=launched.waitFor();
+                     if (game==launched) {
+                         game=null; releasePause(false);
++                        main.post(() -> { if (game==null) GameService.stop(this); }); // DS3 port
+                         error("Game stopped ("+code+")."+(stopLine!=null ? "\n"+stopLine : "")+(driverTrouble
+                             ? " It looks like a GPU driver problem: Menu \u2192 GPU driver, pick another driver package"
+                               +" (Download lists more), then restart."
+@@ -2057,6 +2098,7 @@ public final class MainActivity extends Activity {
+     private void stopGame() {
+         Process p=game; game=null;
+         releasePause(true);
++        GameService.stop(this); // DS3 port (any thread)
+         playing=false; gameState(false,android.app.GameState.MODE_NONE);
+         if (p!=null) { p.destroyForcibly(); try { p.waitFor(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } }
+     }

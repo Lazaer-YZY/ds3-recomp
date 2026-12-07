@@ -1,0 +1,658 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
+index 88ad190..784a581 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
+@@ -245,49 +245,68 @@ CullBounds::Stats CullBounds::Stats::Since(const Stats& before) const {
+     d.bounded -= before.bounded;
+     d.boxes -= before.boxes;
+     d.notes -= before.notes;
++    d.timed -= before.timed;
++    d.validated -= before.validated;
+     return d;
+ }
+ 
+ std::string CullBounds::SplitText(const Stats& s) {
++    // The total over every evaluation; the parts over the timed ones (every 8th, 0196).
+     const double n = double(std::max<u64>(s.evaluations, 1));
+-    const auto us = [&](u64 ns) { return double(ns) / 1e3 / n; };
+-    char text[256];
++    const double t = double(std::max<u64>(s.timed, 1));
++    const auto part = [&](u64 ns) { return double(ns) / 1e3 / t; };
++    char text[320];
+     std::snprintf(text, sizeof(text),
+-                  "%.2f us a draw for its bounds (lock and cache %.2f, write notes %.2f, "
+-                  "GPU-written checks %.2f, sample %.2f, corners %.2f; %.1f boxes a bounded draw; "
+-                  "%.0f write notes)",
+-                  us(s.evaluation_ns), us(s.lookup_ns), us(s.writes_ns), us(s.gpu_ns),
+-                  us(s.sample_ns), us(s.transform_ns),
++                  "%.2f us a draw for its bounds (of a timed draw: lock and cache %.2f, write notes "
++                  "%.2f, GPU-written checks %.2f, sample %.2f, corners %.2f; full checks in %.0f%% "
++                  "of the draws; %.1f boxes a bounded draw; %.0f write notes)",
++                  double(s.evaluation_ns) / 1e3 / n, part(s.lookup_ns), part(s.writes_ns),
++                  part(s.gpu_ns), part(s.sample_ns), part(s.transform_ns),
++                  100.0 * double(s.validated) / n,
+                   s.bounded ? double(s.boxes) / double(s.bounded) : 0.0, double(s.notes));
+     return text;
+ }
+ 
+ u64 CullBounds::Sample(const Key& key, u32 vmin, u32 vmax) {
+-    u64 hash = 0x9e3779b97f4a7c15ull;
++    // 0196: the windows' cache lines are all asked for first and the bytes hashed in one call: the
++    // misses (large meshes, about 26 lines) overlap instead of following each other.
++    struct Window {
++        VAddr address;
++        u32 size;
++    };
++    std::array<Window, 26> windows{};
++    u32 count = 0;
+     const u64 bytes = u64(key.count) * key.index_size;
+-    const auto window = [&](u64 offset, u64 size) {
++    const auto index_window = [&](u64 offset, u64 size) {
+         size = std::min(size, bytes - std::min(offset, bytes));
+         if (size != 0) {
+-            hash = XXH3_64bits_withSeed(reinterpret_cast<const void*>(key.index_address + offset),
+-                                        size, hash);
++            windows[count++] = {key.index_address + offset, u32(size)};
+         }
+     };
+-    window(0, 256);
+-    window(bytes > 256 ? bytes - 256 : 0, 256);
++    index_window(0, 256);
++    index_window(bytes > 256 ? bytes - 256 : 0, 256);
+     for (u32 i = 1; i <= 8; ++i) {
+-        window(bytes * i / 9, 32);
++        index_window(bytes * i / 9, 32);
+     }
+     for (u32 i = 0; i < 8; ++i) {
+         const u64 vertex = vmin + (u64(vmax - vmin) * i) / 7;
+-        hash = XXH3_64bits_withSeed(
+-            reinterpret_cast<const void*>(key.position_address + vertex * key.position_stride), 12,
+-            hash);
+-        hash = XXH3_64bits_withSeed(
+-            reinterpret_cast<const void*>(key.matrix_index_address +
+-                                          vertex * key.matrix_index_stride),
+-            1, hash);
+-    }
+-    return hash;
++        windows[count++] = {key.position_address + vertex * key.position_stride, 12};
++        windows[count++] = {key.matrix_index_address + vertex * key.matrix_index_stride, 1};
++    }
++    for (u32 i = 0; i < count; ++i) {
++        for (u32 line = 0; line < windows[i].size; line += 64) {
++            __builtin_prefetch(reinterpret_cast<const void*>(windows[i].address + line));
++        }
++        __builtin_prefetch(reinterpret_cast<const void*>(windows[i].address + windows[i].size - 1));
++    }
++    std::array<u8, 1024> gathered;
++    size_t used = 0;
++    for (u32 i = 0; i < count; ++i) {
++        std::memcpy(gathered.data() + used, reinterpret_cast<const void*>(windows[i].address),
++                    windows[i].size);
++        used += windows[i].size;
++    }
++    return XXH3_64bits_withSeed(gathered.data(), used, 0x9e3779b97f4a7c15ull);
+ }
+ 
+ bool CullBounds::Analyse(const Key& key, const MeshInputs& in, Mesh& mesh, u64& budget) {
+@@ -363,29 +382,39 @@ bool CullBounds::Analyse(const Key& key, const MeshInputs& in, Mesh& mesh, u64&
+ }
+ 
+ CullResult CullBounds::Evaluate(const MeshInputs& in, const ViewInputs& view, u32 frame,
++                                bool validate,
+                                 const std::function<bool(VAddr, u64)>& gpu_written) {
+     const u64 begin = NowNs();
+     CullResult result{};
+     std::scoped_lock lock{mutex};
+-    ++stats.evaluations;
+-    u64 mark = NowNs(); // 0189: the time split (stats.*_ns)
++    // 0196: the split is timed on every 8th evaluation (the clock reads cost too).
++    const bool timed = (stats.evaluations++ & 7) == 0;
++    u64 mark = timed ? NowNs() : 0;
+     const auto lap = [&](u64& into) {
+-        const u64 now = NowNs();
+-        into += now - mark;
+-        mark = now;
++        if (timed) {
++            const u64 now = NowNs();
++            into += now - mark;
++            mark = now;
++        }
+     };
+     const auto done = [&](CullResult::Status status) {
+         result.status = status;
+         stats.evaluation_ns += NowNs() - begin;
+         return result;
+     };
+-    stats.lookup_ns += mark - begin;
+-    DrainNotes(frame);
+-    lap(stats.writes_ns);
++    if (timed) {
++        ++stats.timed;
++        stats.lookup_ns += mark - begin;
++    }
+     if (frame != budget_frame) {
+         budget_frame = frame;
+         budget_left = analysis_budget;
+     }
++    // The ring drained before it can fill up between full checks.
++    if (ring_head.load(std::memory_order_relaxed) - drained > RingSize / 2) {
++        DrainNotes(frame);
++        lap(stats.writes_ns);
++    }
+     const Key key{in.index_address,
+                   in.position_address,
+                   in.matrix_index_address,
+@@ -396,18 +425,15 @@ CullResult CullBounds::Evaluate(const MeshInputs& in, const ViewInputs& view, u3
+                   in.matrix_index_stride,
+                   u32(in.restart)};
+     const u64 index_bytes = u64(in.count) * in.index_size;
+-    const bool index_written = gpu_written(in.index_address, index_bytes);
+-    lap(stats.gpu_ns);
+-    if (index_written) {
+-        return done(CullResult::GpuWritten);
+-    }
+     auto it = meshes.find(key);
+     if (it == meshes.end()) {
+         if (meshes.size() >= 16384) {
+             meshes.clear();
+         }
++        DrainNotes(frame); // its notes from here on
+         auto mesh = std::make_unique<Mesh>();
+-        mesh->checked = drained; // notes before it were drained before its analysis began
++        mesh->checked = drained;
++        mesh->checked_frame = frame;
+         it = meshes.emplace(key, std::move(mesh)).first;
+     }
+     Mesh& mesh = *it->second;
+@@ -417,12 +443,12 @@ CullResult CullBounds::Evaluate(const MeshInputs& in, const ViewInputs& view, u3
+             return done(CullResult::Pending);
+         }
+         // Its vertex streams as a whole: the vertices it uses are not known yet.
+-        const bool streams_written =
+-            gpu_written(in.position_address,
+-                        u64(in.vertex_limit) * in.position_stride) ||
++        const bool written =
++            gpu_written(in.index_address, index_bytes) ||
++            gpu_written(in.position_address, u64(in.vertex_limit) * in.position_stride) ||
+             gpu_written(in.matrix_index_address, u64(in.vertex_limit) * in.matrix_index_stride);
+         lap(stats.gpu_ns);
+-        if (streams_written) {
++        if (written) {
+             return done(CullResult::GpuWritten);
+         }
+         const bool usable = Analyse(key, in, mesh, budget_left);
+@@ -439,58 +465,36 @@ CullResult CullBounds::Evaluate(const MeshInputs& in, const ViewInputs& view, u3
+     if (mesh.state == Mesh::State::Unusable) {
+         return done(CullResult::Unusable);
+     }
+-    const std::array<std::pair<VAddr, VAddr>, 3> ranges{{
+-        {in.index_address, in.index_address + index_bytes},
+-        {in.position_address + u64(mesh.vmin) * in.position_stride,
+-         in.position_address + u64(mesh.vmax) * in.position_stride + 12},
+-        {in.matrix_index_address + u64(mesh.vmin) * in.matrix_index_stride,
+-         in.matrix_index_address + u64(mesh.vmax) * in.matrix_index_stride + 1},
+-    }};
+-    const bool written = WrittenSince(mesh.checked, ranges);
+-    mesh.checked = drained;
+-    lap(stats.writes_ns);
+-    if (written) {
+-        meshes.erase(it);
+-        ++stats.changed_by_write;
+-        return done(CullResult::Changed);
+-    }
+-    // The vertex streams in one check when they interleave (one buffer): a wider range only
+-    // finds more GPU-written.
+-    const VAddr streams_begin = std::min(ranges[1].first, ranges[2].first);
+-    const VAddr streams_end = std::max(ranges[1].second, ranges[2].second);
+-    const bool interleaved = streams_end - streams_begin <=
+-                             (ranges[1].second - ranges[1].first) +
+-                                 (ranges[2].second - ranges[2].first) + 4096;
+-    const bool streams_written =
+-        interleaved ? gpu_written(streams_begin, streams_end - streams_begin)
+-                    : gpu_written(ranges[1].first, ranges[1].second - ranges[1].first) ||
+-                          gpu_written(ranges[2].first, ranges[2].second - ranges[2].first);
+-    lap(stats.gpu_ns);
+-    if (streams_written) {
+-        return done(CullResult::GpuWritten);
+-    }
+-    const bool same = Sample(key, mesh.vmin, mesh.vmax) == mesh.hash;
+-    lap(stats.sample_ns);
+-    if (!same) {
+-        meshes.erase(it);
+-        ++stats.changed_by_hash;
+-        return done(CullResult::Changed);
+-    }
+ 
+-    // The corners through the draw's matrices (double: the margins cover the shader's float).
+-    // Out-code bits: x < -w, x > w, y < -w, y > w, and (0189, when the pipeline clips depth) the
+-    // near plane (z < 0, or z < -w for a -w..w clip space) and the far plane (z > w).
++    // The cached boxes' corners through the draw's matrices (double: the margins cover the
++    // shader's float). Out-code bits: x < -w, x > w, y < -w, y > w, and (0189, when the pipeline
++    // clips depth) near (z < 0, or z < -w for a -w..w clip space) and far (z > w). 0196: shared by
++    // the part of the box in front of the eye, B and w >= 0: its corners there and the points where
++    // its edges cross w = 0 (the view volume needs w >= |x|, so it lies in that part).
+     const auto& p = view.projection;
+-    u32 outside = view.clips_depth ? 0x3fu : 0xfu;
+-    bool near = false;
++    const u32 tested = view.clips_depth ? 0x3fu : 0xfu;
++    const auto out_code = [&](double cx, double cy, double cz, double cw) {
++        const double tx = 1e-5 * (std::abs(cx) + std::abs(cw)) + 1e-7;
++        const double ty = 1e-5 * (std::abs(cy) + std::abs(cw)) + 1e-7;
++        const double tz = 1e-5 * (std::abs(cz) + std::abs(cw)) + 1e-7;
++        const double near_plane = view.minus_w_to_w ? -cw : 0.0;
++        return (u32(cx < -cw - tx) | u32(cx > cw + tx) << 1 | u32(cy < -cw - ty) << 2 |
++                u32(cy > cw + ty) << 3 | u32(cz < near_plane - tz) << 4 | u32(cz > cw + tz) << 5) &
++               tested;
++    };
++    u32 planes = tested;
++    bool any_front = false, any_behind = false, near = false;
+     double x0 = 1e30, y0 = 1e30, x1 = -1e30, y1 = -1e30, d0 = 1e30, d1 = -1e30;
+-    for (const Box& box : mesh.boxes) {
++    std::array<std::array<double, 4>, 8> first_corners{};
++    for (size_t b = 0; b < mesh.boxes.size(); ++b) {
++        const Box& box = mesh.boxes[b];
+         const u64 index = u64(view.matrix_base) + box.matrix;
+         if (index >= view.matrix_count) {
+             lap(stats.transform_ns);
+             return done(CullResult::Unusable);
+         }
+         const float* m = view.matrices + index * 12;
++        std::array<std::array<double, 4>, 8> c;
+         for (u32 corner = 0; corner < 8; ++corner) {
+             const double x = (corner & 1) ? box.high[0] : box.low[0];
+             const double y = (corner & 2) ? box.high[1] : box.low[1];
+@@ -498,17 +502,17 @@ CullResult CullBounds::Evaluate(const MeshInputs& in, const ViewInputs& view, u3
+             const double wx = m[0] * x + m[1] * y + m[2] * z + m[3] - view.camera[0];
+             const double wy = m[4] * x + m[5] * y + m[6] * z + m[7] - view.camera[1];
+             const double wz = m[8] * x + m[9] * y + m[10] * z + m[11] - view.camera[2];
+-            const double cx = p[0] * wx + p[1] * wy + p[2] * wz + p[3];
+-            const double cy = p[4] * wx + p[5] * wy + p[6] * wz + p[7];
+-            const double cz = p[8] * wx + p[9] * wy + p[10] * wz + p[11];
+-            const double cw = p[12] * wx + p[13] * wy + p[14] * wz + p[15];
+-            const double tx = 1e-5 * (std::abs(cx) + std::abs(cw)) + 1e-7;
+-            const double ty = 1e-5 * (std::abs(cy) + std::abs(cw)) + 1e-7;
+-            const double tz = 1e-5 * (std::abs(cz) + std::abs(cw)) + 1e-7;
+-            const double near_plane = view.minus_w_to_w ? -cw : 0.0;
+-            outside &= u32(cx < -cw - tx) | u32(cx > cw + tx) << 1 | u32(cy < -cw - ty) << 2 |
+-                       u32(cy > cw + ty) << 3 | u32(cz < near_plane - tz) << 4 |
+-                       u32(cz > cw + tz) << 5;
++            c[corner] = {p[0] * wx + p[1] * wy + p[2] * wz + p[3],
++                         p[4] * wx + p[5] * wy + p[6] * wz + p[7],
++                         p[8] * wx + p[9] * wy + p[10] * wz + p[11],
++                         p[12] * wx + p[13] * wy + p[14] * wz + p[15]};
++            const auto& [cx, cy, cz, cw] = c[corner];
++            if (cw >= 0.0) {
++                any_front = true;
++                planes &= out_code(cx, cy, cz, cw);
++            } else {
++                any_behind = true;
++            }
+             if (!(cw > 1e-3)) {
+                 near = true;
+                 continue;
+@@ -522,8 +526,29 @@ CullResult CullBounds::Evaluate(const MeshInputs& in, const ViewInputs& view, u3
+             d0 = std::min(d0, depth);
+             d1 = std::max(d1, depth);
+         }
++        // The edges crossing w = 0 (corners differing in one bit), at the crossing.
++        for (u32 corner = 0; corner < 8; ++corner) {
++            for (u32 bit = 1; bit < 8; bit <<= 1) {
++                if (corner & bit) {
++                    continue;
++                }
++                const auto& a = c[corner];
++                const auto& e = c[corner | bit];
++                if ((a[3] >= 0.0) == (e[3] >= 0.0)) {
++                    continue;
++                }
++                const double t = a[3] / (a[3] - e[3]);
++                planes &= out_code(a[0] + t * (e[0] - a[0]), a[1] + t * (e[1] - a[1]),
++                                   a[2] + t * (e[2] - a[2]), 0.0);
++            }
++        }
++        if (b == 0) {
++            first_corners = c;
++        }
+     }
+-    result.outside = outside != 0;
++    result.w_class = !any_behind ? 0 : (any_front ? 1 : 2);
++    result.planes = any_front ? u8(planes) : u8(0);
++    result.outside = !any_front || planes != 0;
+     result.near = near;
+     if (!near) {
+         const auto clamp = [](double v) { return float(std::clamp(v, -4.0, 4.0)); };
+@@ -531,9 +556,81 @@ CullResult CullBounds::Evaluate(const MeshInputs& in, const ViewInputs& view, u3
+         result.depth_min = float(std::clamp(d0, -1.0, 2.0));
+         result.depth_max = float(std::clamp(d1, -1.0, 2.0));
+     }
++    lap(stats.transform_ns);
++
++    // 0196: the full checks where the result is acted on (and every RefreshFrames frames).
++    if (validate || result.outside || frame - mesh.checked_frame >= RefreshFrames) {
++        ++stats.validated;
++        DrainNotes(frame);
++        const std::array<std::pair<VAddr, VAddr>, 3> ranges{{
++            {in.index_address, in.index_address + index_bytes},
++            {in.position_address + u64(mesh.vmin) * in.position_stride,
++             in.position_address + u64(mesh.vmax) * in.position_stride + 12},
++            {in.matrix_index_address + u64(mesh.vmin) * in.matrix_index_stride,
++             in.matrix_index_address + u64(mesh.vmax) * in.matrix_index_stride + 1},
++        }};
++        const bool written = WrittenSince(mesh.checked, ranges);
++        mesh.checked = drained;
++        lap(stats.writes_ns);
++        if (written) {
++            meshes.erase(it);
++            ++stats.changed_by_write;
++            return done(CullResult::Changed);
++        }
++        // The vertex streams in one check when they interleave (one buffer): a wider range only
++        // finds more GPU-written.
++        const VAddr streams_begin = std::min(ranges[1].first, ranges[2].first);
++        const VAddr streams_end = std::max(ranges[1].second, ranges[2].second);
++        const bool interleaved = streams_end - streams_begin <=
++                                 (ranges[1].second - ranges[1].first) +
++                                     (ranges[2].second - ranges[2].first) + 4096;
++        const bool streams_written =
++            gpu_written(in.index_address, index_bytes) ||
++            (interleaved ? gpu_written(streams_begin, streams_end - streams_begin)
++                         : gpu_written(ranges[1].first, ranges[1].second - ranges[1].first) ||
++                               gpu_written(ranges[2].first, ranges[2].second - ranges[2].first));
++        lap(stats.gpu_ns);
++        if (streams_written) {
++            return done(CullResult::GpuWritten);
++        }
++        const bool same = Sample(key, mesh.vmin, mesh.vmax) == mesh.hash;
++        lap(stats.sample_ns);
++        if (!same) {
++            meshes.erase(it);
++            ++stats.changed_by_hash;
++            return done(CullResult::Changed);
++        }
++        mesh.checked_frame = frame;
++        result.validated = true;
++    }
+     ++stats.bounded;
+     stats.boxes += mesh.boxes.size();
+-    lap(stats.transform_ns);
++
++    // 0196: every 5 s the corners of one box that reaches behind the eye, with its pipeline's
++    // depth state (why the clipper drops what a box test keeps, or not).
++    if (result.w_class != 0) {
++        const auto now = std::chrono::steady_clock::now();
++        if (now - corners_logged >= std::chrono::seconds(5)) {
++            corners_logged = now;
++            std::string corners;
++            for (const auto& [cx, cy, cz, cw] : first_corners) {
++                char text[96];
++                std::snprintf(text, sizeof(text), " (%.3g %.3g %.3g %.3g)", cx, cy, cz, cw);
++                corners += text;
++            }
++            const u8 f = view.view_flags;
++            std::printf("Cull bounds: sample corners (x y z w) of a box %s the eye, %u indices, "
++                        "%zu boxes; pipeline: key depth clip %u, key depth clamp %u, "
++                        "VK_EXT_depth_clip_enable %u, clip space %s, near and far tested %u; "
++                        "front part's shared planes %#x, outside %u:%s\n",
++                        result.w_class == 2 ? "wholly behind" : "reaching behind", in.count,
++                        mesh.boxes.size(), u32((f & CullViewKeyClip) != 0),
++                        u32((f & CullViewKeyClamp) != 0), u32((f & CullViewClipExt) != 0),
++                        (f & CullViewMinusWToW) ? "-w..w" : "0..w", u32(view.clips_depth),
++                        u32(result.planes), u32(result.outside), corners.c_str());
++            std::fflush(stdout);
++        }
++    }
+     return done(CullResult::Ok);
+ }
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
+index b24c3ec..295f58e 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
+@@ -12,7 +12,12 @@
+ //     0189: the near and far planes too when the pipeline clips depth (GCN's ZCLIP, chained as
+ //     VK_EXT_depth_clip_enable even with depth clamp; without the extension, no clamp), which is
+ //     where the geometry behind the camera is (its corners on both sides of x = 0 share no side
+-//     plane). DS3_CULL_DEPTH_PLANES=0: the side planes only, as 0188;
++//     plane). DS3_CULL_DEPTH_PLANES=0: the side planes only, as 0188. 0196: the planes are tested
++//     on the part of the box in front of the eye only (the hull of its corners with w > 0 and of
++//     the points where its 12 edges cross w = 0): the view volume needs w >= |x|, so nothing with
++//     w < 0 is in it, and a box with no corner in front of the eye is outside whatever the
++//     pipeline does with depth. A crossing point lies on w = 0 and so beyond x < -w for x < 0:
++//     a map piece that runs past the camera on its left now shares that plane;
+ //   - when every corner has w > 0, its rectangle in normalized device coordinates and its depth
+ //     range (z / w; (z / w + 1) / 2 for a -w..w clip space). Corners are extremes of both: they are
+ //     linear-fractional over the box while w stays positive.
+@@ -30,9 +35,12 @@
+ //   - a sample of its bytes (both ends of the index range, 8 windows in it, 8 vertices) hashes as
+ //     when it was analysed: with the game's memory bound in place there is no write tracking, and
+ //     a plain guest store reaches no note.
+-// Otherwise it is analysed again. Boxes are grown by 1e-4 of their size (and 1e-4 units), the plane
+-// tests by 1e-5 of |x| + |w|: float rounding of the shader's own arithmetic. The "Frustum skip:"
+-// line and BB_CULL_ORACLE's CPU line split an evaluation's time (0189).
++// Otherwise it is analysed again. 0196: these checks run only where a result is acted on (a box
++// outside: the skip; BB_CULL_ORACLE: every draw) and at least every RefreshFrames frames per mesh;
++// a draw judged by an unchecked box is drawn. The sample's cache lines are prefetched and hashed in
++// one call. Boxes are grown by 1e-4 of their size (and 1e-4 units), the plane tests by 1e-5 of
++// |x| + |w|: float rounding of the shader's own arithmetic. The "Frustum skip:" line and
++// BB_CULL_ORACLE's CPU line split an evaluation's time (0189; 0196: timed on every 8th).
+ //
+ // Switches, read once: BB_CULL_ORACLE=1 (measurement only, vk_gpu_profiler.h: with
+ // BB_GPU_PROFILE_ALL=1 and BB_OCCLUSION_STATS=1|2, two proxy rectangles before each G-buffer draw).
+@@ -103,6 +111,14 @@ struct CullResult {
+     bool near = false;    ///< a corner with w <= 1e-3: no rectangle or depth range
+     std::array<float, 4> ndc{}; ///< x0, y0, x1, y1
+     float depth_min = 0.f, depth_max = 0.f; ///< before the viewport's depth range
++    /// 0196: its corners all in front of the eye (w > 0: 0), on both sides (1), all behind (2).
++    u8 w_class = 0;
++    /// 0196: the out-code bits all of the box in front of the eye shares (x < -w, x > w, y < -w,
++    /// y > w, near, far); outside also when nothing of it is in front.
++    u8 planes = 0;
++    /// 0196: the full checks ran (write notes, GPU-written ranges, the sample): only then may
++    /// `outside` leave the draw out. Without them the cached box was used as it is.
++    bool validated = false;
+ };
+ 
+ /// A draw as the culling switches see it (Rasterizer::EvaluateCull).
+@@ -116,6 +132,16 @@ struct CullDraw {
+     bool proxy_stencil = false; ///< the second proxy with its stencil test (the first: depth only)
+     u32 query = ~0u;        ///< the proxies' first query (GpuProfiler::CullPool)
+     bool skip = false;      ///< DS3_FRUSTUM_SKIP=1: not recorded
++    u8 view_flags = 0;      ///< 0196: CullView bits of its pipeline (BB_CULL_ORACLE diagnostics)
++};
++
++/// 0196: what a draw's pipeline does with depth and its clip space (CullDraw::view_flags).
++enum CullView : u8 {
++    CullViewClipsDepth = 1,  ///< the near and far planes clip (as tested)
++    CullViewKeyClip = 2,     ///< the key's depth_clip_enable (GCN ZCLIP)
++    CullViewKeyClamp = 4,    ///< the key's depth_clamp_enable
++    CullViewMinusWToW = 8,   ///< clip space z from -w to w
++    CullViewClipExt = 16,    ///< VK_EXT_depth_clip_enable on the device
+ };
+ 
+ class CullBounds {
+@@ -167,9 +193,14 @@ public:
+         /// 0189: the pipeline clips at the near and far planes (and DS3_CULL_DEPTH_PLANES is not 0):
+         /// they may cull too (near: z < 0, or z < -w for a -w..w clip space; far: z > w).
+         bool clips_depth;
++        u8 view_flags; ///< 0196: CullView bits (the sample corners line)
+     };
+     /// `gpu_written(address, size)`: whether the GPU writes the range (BufferCache).
+-    CullResult Evaluate(const MeshInputs& mesh, const ViewInputs& view, u32 frame,
++    /// 0196: the full checks run when `validate` (BB_CULL_ORACLE), when the cached box says the draw
++    /// is outside (a skip acts on it), or when the mesh was last checked RefreshFrames frames ago or
++    /// more (its notes must stay among the kept frames); else the cached box is used unchecked
++    /// (CullResult::validated false: nothing may act on it but drawing).
++    CullResult Evaluate(const MeshInputs& mesh, const ViewInputs& view, u32 frame, bool validate,
+                         const std::function<bool(VAddr, u64)>& gpu_written);
+ 
+     /// A write to guest memory the renderer heard of (any thread, never blocks).
+@@ -187,6 +218,8 @@ public:
+         u64 transform_ns = 0; ///< the corners through the matrices
+         u64 bounded = 0, boxes = 0;
+         u64 notes = 0;        ///< write notes drained
++        u64 timed = 0;        ///< 0196: evaluations whose split was timed (every 8th)
++        u64 validated = 0;    ///< 0196: evaluations that ran the full checks
+         u64 meshes = 0;       ///< in the cache now (not a count)
+         Stats Since(const Stats& before) const;
+     };
+@@ -220,6 +253,7 @@ private:
+         std::vector<Box> boxes;
+         u32 vmin = ~0u, vmax = 0;  ///< vertices used
+         u64 hash = 0;              ///< the sample's
++        u32 checked_frame = 0;     ///< 0196: the frame of its last full check
+     };
+     /// Analyses up to `budget` more indices; false: the mesh is unusable.
+     bool Analyse(const Key& key, const MeshInputs& in, Mesh& mesh, u64& budget);
+@@ -273,9 +307,12 @@ private:
+         std::vector<WriteRange> ranges;
+     };
+     static constexpr u32 KeptWriteFrames = 240;
++    static constexpr u32 RefreshFrames = 200; ///< 0196: a mesh's full check at least this often
+     std::vector<WriteFrame> write_frames; ///< oldest first; the newest still fills
+     u64 drained = 0;                      ///< notes moved out of the ring
+     u32 drain_frame = ~0u;
++    /// 0196: the last "Cull bounds: sample corners" line (one every 5 s).
++    std::chrono::steady_clock::time_point corners_logged{};
+ };
+ 
+ /// BB_CULL_ORACLE: the proxy rectangle pipelines, one per set of render target formats.
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
+index 34ee15e..3bd4535 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
+@@ -488,10 +488,27 @@ void GpuProfiler::CollectCull(u32 which, u32 count, const std::vector<u64>& samp
+         if (c.flags & CullNearPlane) {
+             w.near.Add(v);
+         }
++        // 0196: the pipelines' depth state, and where the corners of what the clipper drops are.
++        const u32 w_class = std::min<u32>((c.view >> 5) & 3, 2);
++        w.bounded.Add(v);
++        if (c.view & CullViewClipsDepth) {
++            w.bounded_clips.Add(v);
++        }
++        if (c.view & CullViewKeyClip) {
++            w.bounded_key_clip.Add(v);
++        }
++        if (c.view & CullViewKeyClamp) {
++            w.bounded_key_clamp.Add(v);
++        }
++        if (c.view & CullViewMinusWToW) {
++            w.bounded_minus.Add(v);
++        }
+         if (occ_clip && measured && primitives == 0) {
+             w.clip_nothing.Add(v);
++            w.nothing_class[w_class].Add(v);
+             if (c.flags & CullOutsideView) {
+                 w.clip_nothing_found.Add(v);
++                w.nothing_class_found[w_class].Add(v);
+             }
+         }
+         if (c.flags & CullOutsideView) {
+@@ -592,6 +609,22 @@ void GpuProfiler::PrintCull(FILE* out) {
+                                         pct(w.clip_nothing_found.vertices, w.clip_nothing.vertices))
+                                 .c_str()
+                           : "");
++    // 0196: where the corners of the draws the clipper saw nothing of are, and the depth state.
++    std::fprintf(out,
++                 "  eye plane: of the bounded draws the clipper saw nothing of, corners all in front "
++                 "%s (found %.1f%%), straddling the eye plane %s (found %.1f%%), all behind %s "
++                 "(found %.1f%%); of the bounded draws' vertices: pipeline clips depth %.0f%%, key "
++                 "depth clip %.0f%%, key depth clamp %.0f%%, clip space -w..w %.0f%%\n",
++                 per(w.nothing_class[0]).c_str(),
++                 pct(w.nothing_class_found[0].vertices, w.nothing_class[0].vertices),
++                 per(w.nothing_class[1]).c_str(),
++                 pct(w.nothing_class_found[1].vertices, w.nothing_class[1].vertices),
++                 per(w.nothing_class[2]).c_str(),
++                 pct(w.nothing_class_found[2].vertices, w.nothing_class[2].vertices),
++                 pct(w.bounded_clips.vertices, w.bounded.vertices),
++                 pct(w.bounded_key_clip.vertices, w.bounded.vertices),
++                 pct(w.bounded_key_clamp.vertices, w.bounded.vertices),
++                 pct(w.bounded_minus.vertices, w.bounded.vertices));
+     std::fprintf(out,
+                  "  proxies at the draw: proxied %s, of those no sample in view %s; the depth "
+                  "proxy no sample %s (%.1f%% of the hidden vertices), the stencil proxy %s "
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
+index 60907be..b2a1e15 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
+@@ -147,6 +147,7 @@ public:
+         u8 flags = 0;  ///< CullNoteFlags
+         u16 blockers = 0;
+         u64 signature = 0;
++        u8 view = 0; ///< 0196: CullView bits, and CullResult::w_class << 5
+     };
+     /// The cull view of the draw about to be noted (its NoteGeometry takes it).
+     void SetCullPending(const CullNote& note) noexcept {
+@@ -372,6 +373,10 @@ private:
+         CullCount stencil_hidden, stencil_hidden_real;
+         CullCount depth_bad, stencil_bad;           ///< violations: proxy none, the draw some
+         CullCount eligible, eligible_hidden;        ///< G-buffer draws without blockers; no sample
++        /// 0196: the draws the clipper saw nothing of by where their corners are (all in front of
++        /// the eye, straddling it, all behind), and of those found outside by their bounds.
++        std::array<CullCount, 3> nothing_class{}, nothing_class_found{};
++        CullCount bounded, bounded_clips, bounded_key_clip, bounded_key_clamp, bounded_minus;
+         u64 unread = 0;                             ///< proxies without a result
+         std::vector<std::string> violations;        ///< the first few, described
+     } cull_window;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 8400835..41667e8 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -2536,14 +2536,22 @@ CullDraw Rasterizer::EvaluateCull(const GraphicsPipeline* pipeline, const Render
+     view.clips_depth = bounds->DepthPlanes() &&
+                        (graphics_key.depth_clip_enable ||
+                         (!instance.IsDepthClipEnableSupported() && !graphics_key.depth_clamp_enable));
++    // DS3 port (0196): the pipeline's depth state and clip space, for the diagnostics.
++    view.view_flags = u8((view.clips_depth ? CullViewClipsDepth : 0) |
++                         (graphics_key.depth_clip_enable ? CullViewKeyClip : 0) |
++                         (graphics_key.depth_clamp_enable ? CullViewKeyClamp : 0) |
++                         (view.minus_w_to_w ? CullViewMinusWToW : 0) |
++                         (instance.IsDepthClipEnableSupported() ? CullViewClipExt : 0));
++    cull.view_flags = view.view_flags;
++    // 0196: BB_CULL_ORACLE checks every bound in full; otherwise only where one is acted on.
+     cull.bounds = bounds->Evaluate(mesh, view,
+                                    BbStats::frame_number.load(std::memory_order_relaxed),
+-                                   gpu_written);
++                                   bounds->Oracle(), gpu_written);
+ 
+     // BB_CULL_ORACLE: proxies for a G-buffer draw whose bound has a rectangle and depth.
+     const auto& b = cull.bounds;
+     cull.proxy = bounds->Oracle() && cull_proxy && cull.gbuffer && b.status == CullResult::Ok &&
+-                 !b.outside && !b.near && b.depth_min >= 0.f &&
++                 b.validated && !b.outside && !b.near && b.depth_min >= 0.f &&
+                  !(blockers & CullOcclusionBlockers);
+     cull.proxy_stencil = cull.proxy && stencil;
+     return cull;
+@@ -2728,7 +2736,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+             skip && pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash == 0x612549bcull) {
+             const auto& b = cull.bounds;
+             const bool blocked = (cull.blockers & CullFrustumBlockers) != 0;
+-            cull.skip = skip == 1 && b.status == CullResult::Ok && b.outside && !blocked;
++            // 0196: only on a fully checked bound (Evaluate checks every box it finds outside).
++            cull.skip = skip == 1 && b.status == CullResult::Ok && b.validated && b.outside &&
++                        !blocked;
+             cull_bounds->NoteFrustum(
+                 b, blocked,
+                 u64(regs.num_indices) * std::max<u32>(regs.num_instances.NumInstances(), 1),
+@@ -2974,8 +2984,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+                     const auto& b = cull.bounds;
+                     u8 flags = GpuProfiler::CullEvaluated;
+                     flags |= cull.gbuffer ? GpuProfiler::CullGBufferDraw : 0;
+-                    flags |= b.status == CullResult::Ok && b.outside ? GpuProfiler::CullOutsideView
+-                                                                     : 0;
++                    flags |= b.status == CullResult::Ok && b.validated && b.outside
++                                 ? GpuProfiler::CullOutsideView
++                                 : 0;
+                     flags |= b.status == CullResult::Ok && (b.near || b.depth_min < 0.f)
+                                  ? GpuProfiler::CullNearPlane
+                                  : 0;
+@@ -2986,7 +2997,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+                                               .status = u8(b.status),
+                                               .flags = flags,
+                                               .blockers = cull.blockers,
+-                                              .signature = cull.signature});
++                                              .signature = cull.signature,
++                                              .view = u8(cull.view_flags | b.w_class << 5)});
+                 }
+             }
+             ProfileGeometry(pipeline, u64(num_indices) * std::max<u32>(num_instances, 1),

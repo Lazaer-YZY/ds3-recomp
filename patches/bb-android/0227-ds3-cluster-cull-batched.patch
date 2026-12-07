@@ -1,0 +1,765 @@
+diff --git a/gpu/shadps4/video_core/host_shaders/ds3_cluster_cull.comp b/gpu/shadps4/video_core/host_shaders/ds3_cluster_cull.comp
+index de2e381..39e3633 100644
+--- a/gpu/shadps4/video_core/host_shaders/ds3_cluster_cull.comp
++++ b/gpu/shadps4/video_core/host_shaders/ds3_cluster_cull.comp
+@@ -1,17 +1,20 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ // DS3 port (0226, DS3_CLUSTER_CULL=1|3; vk_ds3_cluster_cull.h): the GPU cluster cull of Dark Souls III's static world
+-// G-buffer draws. One workgroup per job (a draw's clusters, or a range of them, for one or more instance records):
+-//   1. every (record, cluster) element is tested: its bounding sphere against the record's object-space planes (the
+-//      view's sides, eye and depth planes), its normal cone against the record's object-space eye (the winding the
+-//      GPU culls; only for pipelines that cull back faces), and its box against 0219's previous-frame depth tiles
+-//      (the CPU's Ds3HiddenSkip::Test for one box, with wider margins for float); the kept elements' bits go to
+-//      shared memory;
+-//   2. a stable compaction (a prefix sum of run starts, in element order): each run of kept clusters of one record
+-//      (their index ranges are adjacent in the cluster-ordered index buffer) becomes one VkDrawIndexedIndirectCommand;
+-//      with the merge flag (instanced objects), consecutive records whose clusters are all kept become one command
+-//      with their instances. The order of commands and of triangles in them is fixed per mesh (no atomics decide it);
+-//   3. the command count for vkCmdDrawIndexedIndirectCount and the per-reason counts (atomics into the frame's
+-//      statistics block; the CPU reads them back once the GPU is done).
++// G-buffer draws. A job is a draw's clusters (or a range of them) for one or more instance records; its (record,
++// cluster) elements are cut into chunks of 64.
++// 0227: one dispatch per submission over every job of it, one workgroup per chunk (0226 had one workgroup per job,
++// its chunks in turn: the GPU idled, 4.2 ms on the S10 for 46k clusters):
++//   1. each element is tested: its bounding sphere against the record's object-space planes (the view's sides, eye
++//      and depth planes), its normal cone against the record's object-space eye (the winding the GPU culls; only for
++//      pipelines that cull back faces), and its box against 0219's previous-frame depth tiles (the CPU's
++//      Ds3HiddenSkip::Test for one box, with wider margins for float); the chunk's 64 kept bits go to the outputs;
++//   2. the job's last chunk to finish (an atomic count of its chunks done) reads all its bits back and compacts them
++//      stably (a prefix sum of run starts, in element order): each run of kept clusters of one record (their index
++//      ranges are adjacent in the cluster-ordered index buffer) becomes one VkDrawIndexedIndirectCommand; with the
++//      merge flag (instanced objects), consecutive records whose clusters are all kept become one command with their
++//      instances. The order of commands and of triangles in them is fixed per mesh (no atomics decide it);
++//   3. the command count for vkCmdDrawIndexedIndirectCount and the per-reason counts (one atomic per counter and
++//      workgroup, spread over StatSets copies; the CPU adds them up once the GPU is done).
+ // Conservative throughout: an element is culled only on a margin wider than float's error; any doubt keeps it.
+ 
+ #version 450
+@@ -26,28 +29,30 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Cl
+     vec4 v[];
+ };
+ 
+-// The frame's host-written arena: the occlusion header and depth tiles, the job tables, the instance records.
++// The frame's host-written arena: the occlusion header and depth tiles, the job and chunk tables, the records.
+ layout(binding = 0, std430) readonly buffer Arena {
+     vec4 a[];
+ };
+-// The frame's outputs: the statistics block, the commands (5 words each) and the counts.
+-layout(binding = 1, std430) buffer Out {
++// The frame's outputs: the statistics sets, per job its commands (5 words each), count, chunks done and kept bits.
++// Coherent: a job's last chunk reads the bits the others wrote.
++layout(binding = 1, std430) coherent buffer Out {
+     uint w[];
+ };
+ 
+ layout(push_constant) uniform Constants {
+     uint jobs;   // vec4 index of the batch's job table (JobVec4 each)
+     uint header; // vec4 index of the frame's occlusion header (0xffffffff: none)
+-    uint stats;  // word index of the frame's statistics block
+-    uint pad;
++    uint stats;  // word index of the frame's statistics sets
++    uint chunks; // vec4 index of the batch's chunk table (job index << 16 | chunk, four a vec4)
+ } pc;
+ 
+-const uint JobVec4 = 4;
++const uint JobVec4 = 5;
+ const uint RecordVec4 = 12;
+ const uint ClusterVec4 = 7;
+ const uint HeaderVec4 = 32;
+ const uint MaxWords = 1024; // 32768 elements a job (the CPU refuses more)
+ const uint Counters = 10;
++const uint StatSets = 16;
+ const float Inf = 3.0e38;
+ 
+ // Job flags (word j1.w).
+@@ -58,8 +63,12 @@ const uint FlagProps = 8u;
+ 
+ shared uint s_bits[MaxWords];
+ shared uint s_scan[64];
++shared uint s_why[64];    // the chunk's verdicts (0 kept, 1..3 the test, 4 past the job)
++shared uint s_weight[64]; // instances drawn alike
++shared uint s_verts[64];  // the cluster's vertices
+ shared uint s_base;
+-shared uint s_count[Counters];
++shared bool s_last;
++shared uint s_groups;
+ 
+ // ---- The occlusion test (Ds3HiddenSkip::Test for one box, vk_ds3_hidden.cpp) ----
+ 
+@@ -174,10 +183,15 @@ bool Hidden(vec3 lo, vec3 hi, uint rec, vec4 move) {
+         return false;
+     }
+     vec2 q = Query(x0 - grow, y0 - grow, x1 + grow, y1 + grow);
+-    for (uint round = 0u; t > 0.0; ++round) {
+-        if (!(Linear(q.y) < Inf)) {
+-            break; // the sky or the far plane under it: visible below
++    // 0227: visible already (the usual case): a larger rectangle's farthest depth is no nearer, so the rounds below
++    // could only end the same way.
++    {
++        const float far0 = Linear(q.y);
++        if (!(far0 < Inf && w_near > far0 * 1.002 + 2e-3)) {
++            return false;
+         }
++    }
++    for (uint round = 0u; t > 0.0; ++round) {
+         const float near_w = Linear(q.x);
+         if (!(near_w > tw + 1e-3)) {
+             return false;
+@@ -207,6 +221,9 @@ bool Hidden(vec3 lo, vec3 hi, uint rec, vec4 move) {
+             return false;
+         }
+         q = Query(x0 - grow, y0 - grow, x1 + grow, y1 + grow);
++        if (!(Linear(q.y) < Inf)) {
++            return false; // the sky or the far plane under the larger rectangle
++        }
+     }
+     // Hidden when its nearest corner lies beyond the farthest occluder under it (the CPU's 0.1% + 1 mm, doubled).
+     const float far_w = Linear(q.y);
+@@ -227,16 +244,18 @@ uint Test(ClusterData cd, uint ci, uint rec, uint flags, vec4 move) {
+             return 1u;
+         }
+     }
+-    const vec4 eye = a[rec + 7u];
+-    if ((flags & FlagBackface) != 0u && eye.w >= 0.0) {
+-        const uint set = eye.w >= 0.5 ? 1u : 0u;
+-        const vec4 apex = cd.v[ci * ClusterVec4 + 3u + set * 2u];
+-        const vec4 axis = cd.v[ci * ClusterVec4 + 4u + set * 2u];
+-        if (apex.w < 1.0) {
+-            const vec3 d = apex.xyz - eye.xyz;
+-            const float len = length(d);
+-            if (len > 0.0 && dot(d, axis.xyz) >= (apex.w + 1e-3) * len) {
+-                return 2u;
++    if ((flags & FlagBackface) != 0u) {
++        const vec4 eye = a[rec + 7u];
++        if (eye.w >= 0.0) {
++            const uint set = eye.w >= 0.5 ? 1u : 0u;
++            const vec4 apex = cd.v[ci * ClusterVec4 + 3u + set * 2u];
++            if (apex.w < 1.0) {
++                const vec4 axis = cd.v[ci * ClusterVec4 + 4u + set * 2u];
++                const vec3 d = apex.xyz - eye.xyz;
++                const float len = length(d);
++                if (len > 0.0 && dot(d, axis.xyz) >= (apex.w + 1e-3) * len) {
++                    return 2u;
++                }
+             }
+         }
+     }
+@@ -250,7 +269,7 @@ uint Test(ClusterData cd, uint ci, uint rec, uint flags, vec4 move) {
+     return 0u;
+ }
+ 
+-// ---- The kept bits ----
++// ---- The kept bits (a job's, in shared memory for its compaction) ----
+ 
+ bool Kept(uint e) {
+     return ((s_bits[e >> 5u] >> (e & 31u)) & 1u) != 0u;
+@@ -295,53 +314,88 @@ uint RunEnd(uint e, uint last) {
+ 
+ void main() {
+     const uint lid = gl_LocalInvocationID.x;
+-    const uint j = pc.jobs + gl_WorkGroupID.x * JobVec4;
++    const uint group = gl_WorkGroupID.x;
++    const uint entry = floatBitsToUint(a[pc.chunks + (group >> 2u)][group & 3u]);
++    const uint j = pc.jobs + (entry >> 16u) * JobVec4;
++    const uint chunk = entry & 0xffffu;
+     const uvec4 j0 = floatBitsToUint(a[j]);
+     const uvec4 j1 = floatBitsToUint(a[j + 1u]);
+     const uvec4 j2 = floatBitsToUint(a[j + 2u]);
+     const vec4 move = a[j + 3u];
++    const uvec4 j4 = floatBitsToUint(a[j + 4u]);
+     ClusterData cd = ClusterData(j0.xy);
+     const uint c0 = j0.z;       // the job's first cluster
+     const uint nc = j0.w;       // its clusters
+     const uint records = j1.x;
+     const uint rec0 = j1.y;     // vec4 index of its first instance record
++    const uint chunks = j1.z;
+     const uint flags = j1.w;
+     const uint cmd_word = j2.x; // word index of its first command
+     const uint count_word = j2.y;
+     const uint max_cmds = j2.z;
+     const uint vertex_offset = j2.w;
++    const uint bits_word = j4.x;
++    const uint done_word = j4.y;
+     const uint total = nc * records;
++    const uint stats = pc.stats + (group % StatSets) * 2u * Counters + ((flags & FlagProps) != 0u ? Counters : 0u);
+ 
+-    for (uint i = lid; i < MaxWords; i += 64u) {
+-        s_bits[i] = 0u;
++    // 1. The chunk's tests.
++    const uint e = chunk * 64u + lid;
++    uint why = 4u, weight = 0u, verts = 0u;
++    if (e < total) {
++        const uint r = e / nc;
++        const uint ci = c0 + (e - r * nc);
++        const uint rec = rec0 + r * RecordVec4;
++        weight = floatBitsToUint(a[rec + 11u]).y;
++        why = Test(cd, ci, rec, flags, move);
++        verts = why == 0u ? weight * floatBitsToUint(cd.v[ci * ClusterVec4 + 4u].w) : 0u;
+     }
+-    if (lid < Counters) {
+-        s_count[lid] = 0u;
++    s_why[lid] = why;
++    s_weight[lid] = weight;
++    s_verts[lid] = verts;
++    memoryBarrierShared();
++    barrier();
++    // The kept bits (two words) and the counts (lane k sums counter k over the chunk): no atomics on shared memory.
++    if (lid < 2u) {
++        uint bits = 0u;
++        for (uint k = 0u; k < 32u; ++k) {
++            bits |= s_why[lid * 32u + k] == 0u ? (1u << k) : 0u;
++        }
++        if (chunk * 2u + lid < (total + 31u) / 32u) {
++            w[bits_word + chunk * 2u + lid] = bits;
++        }
++    } else if (lid < 8u) {
++        // lid 2: elements; 3..5: frustum, back-face, occluded; 6: kept; 7: kept vertices.
++        uint sum = 0u;
++        for (uint k = 0u; k < 64u; ++k) {
++            const uint v = s_why[k];
++            sum += lid == 2u   ? (v < 4u ? s_weight[k] : 0u)
++                   : lid == 7u ? s_verts[k]
++                   : lid == 6u ? (v == 0u ? s_weight[k] : 0u)
++                               : (v == lid - 2u ? s_weight[k] : 0u);
++        }
++        if (sum != 0u) {
++            const uint counter = lid == 2u ? 0u : lid == 6u ? 4u : lid == 7u ? 5u : lid - 2u;
++            atomicAdd(w[stats + counter], sum);
++        }
+     }
++    // The job's chunks done: the last one compacts the job.
++    memoryBarrierBuffer();
++    barrier();
+     if (lid == 0u) {
++        s_last = atomicAdd(w[done_word], 1u) == chunks - 1u;
+         s_base = 0u;
++        s_groups = 0u;
+     }
+     memoryBarrierShared();
+     barrier();
+-
+-    // 1. The tests.
+-    for (uint base = 0u; base < total; base += 64u) {
+-        const uint e = base + lid;
+-        if (e < total) {
+-            const uint r = e / nc;
+-            const uint ci = c0 + (e - r * nc);
+-            const uint rec = rec0 + r * RecordVec4;
+-            const uint weight = floatBitsToUint(a[rec + 11u]).y; // instances drawn alike
+-            const uint why = Test(cd, ci, rec, flags, move);
+-            atomicAdd(s_count[0], weight);
+-            if (why == 0u) {
+-                atomicOr(s_bits[e >> 5u], 1u << (e & 31u));
+-                atomicAdd(s_count[4], weight);
+-                atomicAdd(s_count[5], weight * floatBitsToUint(cd.v[ci * ClusterVec4 + 4u].w));
+-            } else {
+-                atomicAdd(s_count[why], weight);
+-            }
+-        }
++    if (!s_last) {
++        return;
++    }
++    memoryBarrierBuffer();
++    const uint words = (total + 31u) / 32u;
++    for (uint i = lid; i < words; i += 64u) {
++        s_bits[i] = w[bits_word + i];
+     }
+     memoryBarrierShared();
+     barrier();
+@@ -349,35 +403,35 @@ void main() {
+     // 2. The commands, in element order.
+     const bool merge = (flags & FlagMerge) != 0u;
+     for (uint base = 0u; base < total; base += 64u) {
+-        const uint e = base + lid;
++        const uint el = base + lid;
+         bool start = false;
+         uvec4 cmd = uvec4(0u);
+         uint first_instance = 0u;
+-        bool group = false;
+-        if (e < total && Kept(e)) {
+-            const uint r = e / nc;
+-            const uint li = e - r * nc; // the cluster within the job
++        bool group_cmd = false;
++        if (el < total && Kept(el)) {
++            const uint r = el / nc;
++            const uint li = el - r * nc; // the cluster within the job
+             const uint rec = rec0 + r * RecordVec4;
+             const uvec4 info = floatBitsToUint(a[rec + 11u]);
+-            if (li > 0u && Kept(e - 1u)) {
++            if (li > 0u && Kept(el - 1u)) {
+                 start = false; // within a run
+-            } else if (li == 0u && merge && r > 0u && AllKept(e, nc) && AllKept(e - nc, nc)) {
++            } else if (li == 0u && merge && r > 0u && AllKept(el, nc) && AllKept(el - nc, nc)) {
+                 start = false; // within a group of whole instances
+             } else {
+                 start = true;
+                 uint last_li;
+                 uint instances = info.y;
+-                if (li == 0u && merge && AllKept(e, nc)) {
++                if (li == 0u && merge && AllKept(el, nc)) {
+                     // Whole consecutive instances (their first instances are consecutive) in one command.
+                     uint k = 1u;
+-                    while (r + k < records && AllKept(e + k * nc, nc)) {
++                    while (r + k < records && AllKept(el + k * nc, nc)) {
+                         ++k;
+                     }
+                     instances = info.y * k;
+                     last_li = nc - 1u;
+-                    group = true;
++                    group_cmd = true;
+                 } else {
+-                    last_li = RunEnd(e, r * nc + nc - 1u) - r * nc;
++                    last_li = RunEnd(el, r * nc + nc - 1u) - r * nc;
+                 }
+                 const uint first = floatBitsToUint(cd.v[(c0 + li) * ClusterVec4 + 1u].w);
+                 const uint last_first = floatBitsToUint(cd.v[(c0 + last_li) * ClusterVec4 + 1u].w);
+@@ -407,8 +461,8 @@ void main() {
+                 w[at + 3u] = cmd.w;
+                 w[at + 4u] = first_instance;
+             }
+-            if (group) {
+-                atomicAdd(s_count[7], 1u);
++            if (group_cmd) {
++                atomicAdd(s_groups, 1u);
+             }
+         }
+         memoryBarrierShared();
+@@ -420,16 +474,16 @@ void main() {
+         barrier();
+     }
+ 
+-    // 3. The count and the statistics.
++    // 3. The count and the job's statistics.
+     if (lid == 0u) {
+         w[count_word] = min(s_base, max_cmds);
+-        const uint kind = (flags & FlagProps) != 0u ? 1u : 0u;
+-        const uint at = pc.stats + kind * Counters;
+-        s_count[6] = s_base;
+-        s_count[8] = 1u;
+-        s_count[9] = s_base > max_cmds ? 1u : 0u;
+-        for (uint i = 0u; i < Counters; ++i) {
+-            atomicAdd(w[at + i], s_count[i]);
++        atomicAdd(w[stats + 6u], s_base);
++        if (s_groups != 0u) {
++            atomicAdd(w[stats + 7u], s_groups);
++        }
++        atomicAdd(w[stats + 8u], 1u);
++        if (s_base > max_cmds) {
++            atomicAdd(w[stats + 9u], 1u);
+         }
+     }
+ }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp
+index 7daaf95..388b1e9 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp
+@@ -55,7 +55,7 @@ constexpr std::array<const char*, size_t(Ds3ClusterCull::Fallback::Count)> Fallb
+ 
+ /// The shader's push constants.
+ struct Push {
+-    u32 jobs, header, stats, pad;
++    u32 jobs, header, stats, chunks;
+ };
+ static_assert(sizeof(Push) == 16);
+ 
+@@ -325,6 +325,7 @@ void Ds3ClusterCull::BeginDraw(u32 new_frame) {
+     s.jobs = {};
+     s.records = {};
+     s.vertices_before = {};
++    s.chunks = 0;
+     s.frame = frame;
+     s.used = false;
+     slot_index = next;
+@@ -343,12 +344,15 @@ void Ds3ClusterCull::Collect(Slot& s) {
+     // The GPU's statistics block and the CPU's side of the same frame.
+     const auto* words = reinterpret_cast<const u32*>(s.out.mapped);
+     if (words && s.batches) {
+-        for (u32 kind = 0; kind < 2; ++kind) {
+-            for (u32 i = 0; i < Ds3Cull::Counters; ++i) {
+-                window.gpu[kind][i] += words[kind * Ds3Cull::Counters + i];
++        for (u32 set = 0; set < Ds3Cull::StatSets; ++set) {
++            for (u32 kind = 0; kind < 2; ++kind) {
++                for (u32 i = 0; i < Ds3Cull::Counters; ++i) {
++                    window.gpu[kind][i] += words[(set * 2 + kind) * Ds3Cull::Counters + i];
++                }
+             }
+         }
+     }
++    window.chunks += s.chunks;
+     for (u32 kind = 0; kind < 2; ++kind) {
+         window.draws[kind] += s.draws[kind];
+         window.jobs[kind] += s.jobs[kind];
+@@ -534,10 +538,11 @@ bool Ds3ClusterCull::Prepare(const Ds3LodGen::Mesh& mesh, std::span<const std::a
+ }
+ 
+ bool Ds3ClusterCull::OpenBatch(Slot& s) {
+-    // The window's dispatch, hoisted in front of the pass; its job count grows as draws join (the CPU writes it
+-    // before the submission, the GPU reads it when it runs: vkCmdDispatchIndirect).
++    // The submission's dispatch, hoisted in front of the open pass; its workgroup count grows as draws join, from this
++    // pass and the later ones of the submission (the CPU writes it before the submission, the GPU reads it when it
++    // runs: vkCmdDispatchIndirect).
+     s.batch.open = false;
+-    const u64 table_bytes = u64(BatchJobs) * Ds3Cull::JobVec4 * 16 + 16;
++    const u64 table_bytes = u64(BatchJobs) * Ds3Cull::JobVec4 * 16 + u64(BatchChunks) * 4 + 16;
+     if (s.batches >= MaxBatches || s.host_used + table_bytes > s.host.size) {
+         s.host_wanted += table_bytes;
+         NoteFallback(Fallback::Arena, plan.indices, plan.vs);
+@@ -562,10 +567,12 @@ bool Ds3ClusterCull::OpenBatch(Slot& s) {
+     }
+     const u64 table = TakeHost(s, table_bytes);
+     auto& b = s.batch;
+-    b.window = scheduler.HoistWindowId();
++    b.tick = scheduler.CurrentTick();
+     b.jobs_vec4 = u32(table / 16);
+-    b.args_vec4 = u32((table + u64(BatchJobs) * Ds3Cull::JobVec4 * 16) / 16);
++    b.chunks_vec4 = u32((table + u64(BatchJobs) * Ds3Cull::JobVec4 * 16) / 16);
++    b.args_vec4 = u32((table + u64(BatchJobs) * Ds3Cull::JobVec4 * 16 + u64(BatchChunks) * 4) / 16);
+     b.jobs = 0;
++    b.chunks = 0;
+     b.open = true;
+     auto* args = reinterpret_cast<u32*>(s.host.mapped + u64(b.args_vec4) * 16);
+     args[0] = 0;
+@@ -586,7 +593,7 @@ bool Ds3ClusterCull::OpenBatch(Slot& s) {
+         profiled = profiler->TakeHoistedMark(LabelKey, [] { return std::string("cluster cull"); }, profile_pool,
+                                              profile_start, profile_resume);
+     }
+-    const Push push{.jobs = b.jobs_vec4, .header = s.header, .stats = 0, .pad = 0};
++    const Push push{.jobs = b.jobs_vec4, .header = s.header, .stats = 0, .chunks = b.chunks_vec4};
+     scheduler.RecordHoisted([pipeline = *pipeline, layout = *pipeline_layout, host = s.host.buffer,
+                              host_size = s.host.size, out = s.out.buffer, out_size = s.out.size,
+                              args_offset = u64(b.args_vec4) * 16, push, pool = timed ? *queries : vk::QueryPool{},
+@@ -645,18 +652,23 @@ bool Ds3ClusterCull::Place(s32 vertex_offset, u32 first_instance, Placed& out) {
+         jobs = std::min<u32>(MaxSplit, (n + settings.split - 1) / settings.split);
+         chunk = (n + jobs - 1) / jobs;
+     }
+-    const bool joined = s.batch.open && scheduler.HoistWindowOpen() && scheduler.HoistWindowId() == s.batch.window &&
+-                        s.batch.jobs + jobs <= BatchJobs;
++    u32 chunks = 0;
++    for (u32 k = 0; k < jobs; ++k) {
++        chunks += Ds3Cull::Chunks(std::min(chunk, n - k * chunk), plan.records);
++    }
++    // 0227: a draw of the submission whose batch is open joins it, in whatever pass (its dispatch runs before them).
++    const bool joined = s.batch.open && s.batch.tick == scheduler.CurrentTick() && s.batch.jobs + jobs <= BatchJobs &&
++                        s.batch.chunks + chunks <= BatchChunks;
+     if (!joined && !OpenBatch(s)) {
+         return false;
+     }
+     auto& b = s.batch;
+-    // Its records (first instances made absolute) and, per job, its commands and count.
++    // Its records (first instances made absolute) and, per job, its commands, count, chunks done and kept bits.
+     const u64 record_bytes = u64(plan.records) * Ds3Cull::RecordVec4 * 16;
+     u64 needed = 0;
+     for (u32 k = 0; k < jobs; ++k) {
+         const u32 nc = std::min(chunk, n - k * chunk);
+-        needed += RoundUp(u64(Ds3Cull::MaxCommands(nc, plan.records)) * Ds3Cull::CommandWords * 4 + 4, 4);
++        needed += u64(Ds3Cull::JobOutWords(Ds3Cull::MaxCommands(nc, plan.records), nc, plan.records)) * 4;
+     }
+     if (s.host_used + RoundUp(record_bytes, 16) > s.host.size || s.out_used + needed > s.out.size) {
+         s.host_wanted += RoundUp(record_bytes, 16);
+@@ -677,21 +689,30 @@ bool Ds3ClusterCull::Place(s32 vertex_offset, u32 first_instance, Placed& out) {
+     out.index_type = plan.index_type;
+     out.commands = s.out.buffer;
+     out.draws = jobs;
++    auto* chunk_table = reinterpret_cast<u32*>(s.host.mapped + u64(b.chunks_vec4) * 16);
+     for (u32 k = 0; k < jobs; ++k) {
+         const u32 c0 = k * chunk;
+         const u32 nc = std::min(chunk, n - c0);
+         const u32 max_commands = Ds3Cull::MaxCommands(nc, plan.records);
+-        const u64 at = TakeOut(s, u64(max_commands) * Ds3Cull::CommandWords * 4 + 4);
++        const u64 at = TakeOut(s, u64(Ds3Cull::JobOutWords(max_commands, nc, plan.records)) * 4);
+         const u64 count_at = at + u64(max_commands) * Ds3Cull::CommandWords * 4;
++        const u32 job = b.jobs + k;
+         Ds3Cull::MakeJob(plan.address, c0, nc, plan.records, u32(records_at / 16), plan.flags, u32(at / 4),
+-                         u32(count_at / 4), max_commands, vertex_offset, plan.eye_rel, plan.t,
+-                         table + size_t(b.jobs + k) * Ds3Cull::JobVec4 * 4);
++                         max_commands, vertex_offset, plan.eye_rel, plan.t,
++                         table + size_t(job) * Ds3Cull::JobVec4 * 4);
++        reinterpret_cast<u32*>(s.out.mapped + count_at)[1] = 0; // its chunks done
++        const u32 job_chunks = Ds3Cull::Chunks(nc, plan.records);
++        for (u32 c = 0; c < job_chunks; ++c) {
++            chunk_table[b.chunks + c] = job << 16 | c;
++        }
++        b.chunks += job_chunks;
+         out.command_offset[k] = at;
+         out.count_offset[k] = count_at;
+         out.max_count[k] = max_commands;
+     }
+     b.jobs += jobs;
+-    reinterpret_cast<u32*>(s.host.mapped + u64(b.args_vec4) * 16)[0] = b.jobs;
++    reinterpret_cast<u32*>(s.host.mapped + u64(b.args_vec4) * 16)[0] = b.chunks;
++    s.chunks += chunks;
+     s.tick = scheduler.CurrentTick();
+     s.used = true;
+     const u32 kind = plan.map_piece ? 0 : 1;
+@@ -837,8 +858,8 @@ void Ds3ClusterCull::PrintLine(u32 at) {
+         "%.1f with %.1f instances); clusters tested %.0f: frustum %.1f%%, back-face %.1f%%, occluded %.1f%%, kept "
+         "%.1f%% (map pieces %.1f%%, instanced objects %.1f%%); indirect commands %.0f (whole-instance groups %.1f%s); "
+         "vertices by estimate %.3f M -> %.3f M (%.3f M saved, %.1f%%; about %.2f ms at 1.1 ms per M on the Thor); "
+-        "GPU: the cull pass %.3f ms a frame (%.1f dispatches a frame, the longest %.3f ms; BB_GPU_PROFILE label "
+-        "\"cluster cull\"); CPU %.1f us a culled draw; memory: cluster-ordered indices and records %.1f MB (LOD-gen "
++        "GPU: the cull pass %.3f ms a frame (%.1f dispatches, %.0f workgroups a frame, the longest %.3f ms; "
++        "BB_GPU_PROFILE label \"cluster cull\"); CPU %.1f us a culled draw; memory: cluster-ordered indices and records %.1f MB (LOD-gen "
+         "budget %.1f of %llu MB), arenas %.1f MB; depth tiles in %u of %u frames, %u frames without a free arena; "
+         "hoist windows closed %llu (passes named for a prepass segment %llu), not deferred %llu, too many ranges "
+         "%llu; drawn whole a frame (draws, M indices): %s; back-face check: %llu clusters, %llu triangles (%llu crossing the eye plane "
+@@ -853,7 +874,8 @@ void Ds3ClusterCull::PrintLine(u32 at) {
+         pct(w.gpu[1][Ds3Cull::CountKept], w.gpu[1][Ds3Cull::CountElements]), per_read(g[Ds3Cull::CountCommands]),
+         per_read(g[Ds3Cull::CountGroups]), g[Ds3Cull::CountOverflow] ? "; OVERFLOW" : "", double(before) / read / Mega,
+         double(after) / read / Mega, saved, before ? 100.0 * saved * read * Mega / double(before) : 0.0, 1.1 * saved,
+-        w.timed ? double(w.gpu_ns) / read / Mega : 0.0, per_read(w.batches), double(w.gpu_max_ns) / Mega,
++        w.timed ? double(w.gpu_ns) / read / Mega : 0.0, per_read(w.batches), per_read(w.chunks),
++        double(w.gpu_max_ns) / Mega,
+         w.cpu_draws ? double(w.cpu_ns) / double(w.cpu_draws) / 1e3 : 0.0, double(lod.ClusterGpuBytes()) / double(1 << 20),
+         double(lod.UsedBytes()) / double(1 << 20), static_cast<unsigned long long>(lod.CapBytes() >> 20),
+         double(arenas) / double(1 << 20), w.tiles_frames, w.frames, w.no_slot_frames,
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h
+index 229cfa2..e0573bd 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h
+@@ -17,14 +17,18 @@
+ //     record for all its instances, as the shader reads no instance data; an instanced object: one per instance) the
+ //     planes of its view in the mesh's object space, the cone's eye and set, the rows to the depth tiles' camera
+ //     (vk_ds3_cluster_math.h);
+-//   - after BeginRendering the job goes into the frame's arena and the batch of the pass's hoist window: the first job
+-//     of a window hoists one dispatch (vkCmdDispatchIndirect, its workgroup count the batch's jobs, written by the CPU
+-//     before the submission) in front of the pass (Scheduler::TryHoist / RecordHoisted, as DS3_HOIST_DISPATCH's
+-//     dispatches; its barriers make the commands visible to the draws). No window open (a fence signal closed it, not
+-//     deferred): the original, and the pass is named for a prepass segment (Scheduler::WantPrepassSegment) so its
+-//     window stays open from its next beginning on (DS3_CLUSTER_CULL_SEGMENT=0: not);
+-//   - host_shaders/ds3_cluster_cull.comp tests each cluster (sphere against the planes, cone, box against 0219's
+-//     previous-frame 8x8 depth tiles with Ds3HiddenSkip::Test's rules), compacts the kept ones stably into
++//   - after BeginRendering the job goes into the frame's arena and the batch of the submission being recorded: its
++//     first job hoists one dispatch (vkCmdDispatchIndirect, its workgroup count the batch's chunks, written by the CPU
++//     before the submission) in front of the open pass (Scheduler::TryHoist / RecordHoisted, as DS3_HOIST_DISPATCH's
++//     dispatches; the window's closing barrier makes the commands visible to everything after it). 0227: later draws
++//     of the same submission join that batch whatever pass they are in (they all come after its dispatch), so there is
++//     one dispatch per submission (0226: one per hoist window, 26 a frame). No window open when a batch is due (a
++//     fence signal closed it, not deferred): the original, and the pass is named for a prepass segment
++//     (Scheduler::WantPrepassSegment) so its window stays open from its next beginning on (DS3_CLUSTER_CULL_SEGMENT=0:
++//     not);
++//   - host_shaders/ds3_cluster_cull.comp, one workgroup per 64 (record, cluster) elements of a job (0227), tests each
++//     cluster (sphere against the planes, cone, box against 0219's previous-frame 8x8 depth tiles with
++//     Ds3HiddenSkip::Test's rules); a job's last chunk to finish compacts its kept ones stably into
+ //     VkDrawIndexedIndirectCommands (a run of adjacent kept clusters of one instance is one command; consecutive
+ //     instances kept whole are one command, DS3_CLUSTER_CULL_MERGE) and writes the count;
+ //   - the draw becomes vkCmdDrawIndexedIndirectCount over the cluster-ordered index buffer, with the game's vertex
+@@ -177,13 +181,17 @@ private:
+     };
+     static constexpr u32 NumSlots = 3;
+     static constexpr u32 MaxBatches = 32;
+-    static constexpr u32 BatchJobs = 64;
+-    static constexpr u64 StatsBytes = 128; ///< the statistics block at the start of the outputs (2 x Counters words)
++    static constexpr u32 BatchJobs = 1024;
++    static constexpr u32 BatchChunks = 16384;
++    /// The statistics sets at the start of the outputs (StatSets x 2 kinds x Counters words).
++    static constexpr u64 StatsBytes = Ds3Cull::StatSets * 2 * Ds3Cull::Counters * 4;
+     struct Batch {
+-        u64 window = 0;
+-        u32 jobs_vec4 = 0;  ///< its job table (vec4 index in the arena)
+-        u32 args_vec4 = 0;  ///< its VkDispatchIndirectCommand
++        u64 tick = 0;        ///< 0227: the submission it belongs to (its dispatch goes out with it)
++        u32 jobs_vec4 = 0;   ///< its job table (vec4 index in the arena)
++        u32 chunks_vec4 = 0; ///< its chunk table
++        u32 args_vec4 = 0;   ///< its VkDispatchIndirectCommand
+         u32 jobs = 0;
++        u32 chunks = 0;
+         bool open = false;
+     };
+     struct Slot {
+@@ -199,6 +207,7 @@ private:
+         Batch batch{};
+         // The CPU's side of the frame's statistics (read with the GPU's).
+         std::array<u64, 2> draws{}, jobs{}, records{}, vertices_before{};
++        u64 chunks = 0;
+     };
+     struct Plan {
+         bool pending = false;
+@@ -271,6 +280,7 @@ private:
+         u32 frames = 0, read_frames = 0, no_slot_frames = 0, tiles_frames = 0;
+         std::array<std::array<u64, Ds3Cull::Counters>, 2> gpu{};
+         std::array<u64, 2> draws{}, jobs{}, records{}, vertices_before{};
++        u64 chunks = 0;
+         u64 gpu_ns = 0, gpu_max_ns = 0, batches = 0, timed = 0;
+         u64 cpu_ns = 0, cpu_draws = 0;
+         std::array<u64, u32(Fallback::Count)> fallbacks{}, fallback_indices{};
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_math.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_math.h
+index 64f1d0f..964de59 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_math.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_math.h
+@@ -8,9 +8,11 @@
+ //     when dot(n, c) + d < -r); the object-space eye of the projection and the cone set to test (w: 0 or 1, -1: no
+ //     cone test); the object-to-world rows relative to the depth tiles' camera (3 vec4); first instance, instance
+ //     count, planes;
+-//   - a job (JobVec4): cluster address (2 words), first cluster, clusters; records, first record (vec4 index), 0,
+-//     flags; first command word, count word, commands reserved, vertex offset; the camera's eye relative to the
+-//     tiles' camera and its move since them (t);
++//   - a job (JobVec4): cluster address (2 words), first cluster, clusters; records, first record (vec4 index),
++//     chunks (of 64 elements), flags; first command word, count word, commands reserved, vertex offset; the camera's
++//     eye relative to the tiles' camera and its move since them (t); 0227: its kept bits' first word and its
++//     chunks-done counter's word (in the outputs);
++//   - 0227: a batch's chunk table (one word per workgroup: job index << 16 | chunk);
+ //   - the frame's occlusion header (HeaderVec4) and the depth tiles after it (two per vec4).
+ // Every test is in the mesh's object space, exact for any affine transform (0223's derivation, vk_ds3_lod_gen.cpp
+ // TestClusters): a world plane n.p + d >= 0 is (A^T n).o + (n.t + d) >= 0 for p = A o + t, and a triangle's facing
+@@ -26,13 +28,15 @@
+ 
+ namespace Vulkan::Ds3Cull {
+ 
+-constexpr std::uint32_t JobVec4 = 4;
++constexpr std::uint32_t JobVec4 = 5; ///< 0227: 5 (the bits and the chunks done)
+ constexpr std::uint32_t RecordVec4 = 12;
+ constexpr std::uint32_t ClusterVec4 = 7;
+ constexpr std::uint32_t HeaderVec4 = 32;
+ constexpr std::uint32_t MaxPyramidLevels = 16;
+ constexpr std::uint32_t MaxElements = 32768; ///< records x clusters of one job (the shader's shared bits)
+-constexpr std::uint32_t Counters = 10;       ///< per kind in the statistics block
++constexpr std::uint32_t Counters = 10;       ///< per kind in a statistics set
++constexpr std::uint32_t StatSets = 16;       ///< 0227: copies of the counters (fewer atomics on one address)
++constexpr std::uint32_t ChunkElements = 64;  ///< 0227: a workgroup's elements
+ constexpr std::uint32_t CommandWords = 5;    ///< VkDrawIndexedIndirectCommand
+ enum Flag : std::uint32_t { FlagBackface = 1, FlagOcclusion = 2, FlagMerge = 4, FlagProps = 8 };
+ /// The statistics block's counters (per kind: map pieces, instanced objects).
+@@ -212,14 +216,27 @@ inline void MakeCluster(const std::array<float, 3>& center, float radius, const
+     put(6, axis[1], Bits(triangles));
+ }
+ 
++/// A job's chunks of ChunkElements elements.
++inline std::uint32_t Chunks(std::uint32_t clusters, std::uint32_t records) {
++    return (clusters * records + ChunkElements - 1) / ChunkElements;
++}
++
++/// 0227: a job's words in the outputs: its commands, its count, its chunks-done counter (zero before the dispatch),
++/// its kept bits (`commands` reserved; the count at commands x 5, the counter after it, the bits after that).
++inline std::uint32_t JobOutWords(std::uint32_t commands, std::uint32_t clusters, std::uint32_t records) {
++    return commands * CommandWords + 2 + (clusters * records + 31) / 32;
++}
++
+ /// A job (JobVec4 vec4s). `eye_rel`: the draw's eye relative to the tiles' camera; `t`: its move since the tiles.
++/// `out_word`: its words in the outputs (JobOutWords).
+ inline void MakeJob(std::uint64_t cluster_address, std::uint32_t first_cluster, std::uint32_t clusters,
+-                    std::uint32_t records, std::uint32_t first_record, std::uint32_t flags, std::uint32_t command_word,
+-                    std::uint32_t count_word, std::uint32_t commands, std::int32_t vertex_offset,
+-                    const std::array<float, 3>& eye_rel, float t, float* out) {
++                    std::uint32_t records, std::uint32_t first_record, std::uint32_t flags, std::uint32_t out_word,
++                    std::uint32_t commands, std::int32_t vertex_offset, const std::array<float, 3>& eye_rel, float t,
++                    float* out) {
++    const std::uint32_t count_word = out_word + commands * CommandWords;
+     const std::uint32_t words[12] = {std::uint32_t(cluster_address), std::uint32_t(cluster_address >> 32),
+-                                     first_cluster, clusters, records, first_record, 0, flags, command_word,
+-                                     count_word, commands, std::uint32_t(vertex_offset)};
++                                     first_cluster, clusters, records, first_record, Chunks(clusters, records), flags,
++                                     out_word, count_word, commands, std::uint32_t(vertex_offset)};
+     for (std::uint32_t i = 0; i < 12; ++i) {
+         out[i] = Bits(words[i]);
+     }
+@@ -227,6 +244,10 @@ inline void MakeJob(std::uint64_t cluster_address, std::uint32_t first_cluster,
+     out[13] = eye_rel[1];
+     out[14] = eye_rel[2];
+     out[15] = t;
++    out[16] = Bits(count_word + 2); // the kept bits
++    out[17] = Bits(count_word + 1); // the chunks done
++    out[18] = 0.0f;
++    out[19] = 0.0f;
+ }
+ 
+ /// The depth tiles' view for the GPU test (0219's Ds3HiddenSkip::Pyramid and its derived facts).
+diff --git a/tests/test_ds3_cluster_cull.cpp b/tests/test_ds3_cluster_cull.cpp
+index 60d08bd..c6a0a04 100644
+--- a/tests/test_ds3_cluster_cull.cpp
++++ b/tests/test_ds3_cluster_cull.cpp
+@@ -616,19 +616,20 @@ int main(int argc, char** argv) {
+         uint64_t cmd_offset, count_offset;
+         uint32_t max;
+     };
+-    const auto render = [&](const Camera& cam, const Config& cfg, bool culled, uint32_t jobs, uint32_t header,
++    const uint32_t chunk_vec4 = 1 + 64 * C::JobVec4; // the chunk table, after the job table (64 jobs)
++    const auto render = [&](const Camera& cam, const Config& cfg, bool culled, uint32_t chunks, uint32_t header,
+                             const std::vector<IndirectDraw>& draws) {
+         VK(vkResetCommandBuffer(cmd, 0));
+         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+         VK(vkBeginCommandBuffer(cmd, &bi));
+         if (culled) {
+             auto* args = reinterpret_cast<uint32_t*>(arena.p); // vec4 0: the dispatch's arguments
+-            args[0] = jobs;
++            args[0] = chunks; // 0227: one workgroup per chunk of 64 elements
+             args[1] = 1;
+             args[2] = 1;
+             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cull_pipe);
+             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cull_layout, 0, 1, &cull_set, 0, nullptr);
+-            const uint32_t push[4] = {1, header, 0, 0}; // the job table at vec4 1
++            const uint32_t push[4] = {1, header, 0, chunk_vec4}; // the job table at vec4 1
+             vkCmdPushConstants(cmd, cull_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, push);
+             vkCmdDispatchIndirect(cmd, arena.b, 0);
+             VkMemoryBarrier mbar{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+@@ -825,15 +826,17 @@ int main(int argc, char** argv) {
+             std::memset(arena.p, 0, arena.size);
+             std::memset(out.p, 0, out.size);
+             auto* a = reinterpret_cast<float*>(arena.p);
+-            const uint32_t table = 1, max_jobs = 64;
+-            const uint32_t header = table + max_jobs * C::JobVec4;
++            const uint32_t table = 1, max_jobs = 64, max_chunks = 4096;
++            const uint32_t header = table + max_jobs * C::JobVec4 + max_chunks / 4;
++            auto* chunk_table = reinterpret_cast<uint32_t*>(arena.p + size_t(table + max_jobs * C::JobVec4) * 16);
++            uint32_t chunks = 0;
+             C::MakeHeader(tv, a + header * 4);
+             float* tiles_at = a + (header + C::HeaderVec4) * 4;
+             for (uint32_t i = 0; i < tv.levels; ++i) {
+                 std::memcpy(tiles_at + size_t(tv.level[i][2]) * 2, levels[i].t.data(), levels[i].t.size() * 8);
+             }
+             uint32_t next_vec4 = header + C::HeaderVec4 + (tiles + 1) / 2;
+-            uint32_t next_word = 32; // after the statistics block
++            uint32_t next_word = C::StatSets * 2 * C::Counters; // after the statistics sets
+             uint32_t jobs = 0;
+             std::vector<IndirectDraw> draws;
+             std::array<double, 3> eye{};
+@@ -867,9 +870,12 @@ int main(int argc, char** argv) {
+                     const uint32_t c0 = p * chunk, nc = std::min(chunk, n - c0);
+                     const uint32_t maxc = C::MaxCommands(nc, records);
+                     const uint32_t cmd_word = next_word, count_word = next_word + maxc * 5;
+-                    next_word = count_word + 1;
+-                    C::MakeJob(address, c0, nc, records, rec0, flags, cmd_word, count_word, maxc, vertex_offset,
+-                               eye_rel, float(t), a + size_t(table + jobs * C::JobVec4) * 4);
++                    next_word += C::JobOutWords(maxc, nc, records);
++                    C::MakeJob(address, c0, nc, records, rec0, flags, cmd_word, maxc, vertex_offset, eye_rel,
++                               float(t), a + size_t(table + jobs * C::JobVec4) * 4);
++                    for (uint32_t k = 0; k < C::Chunks(nc, records); ++k) {
++                        chunk_table[chunks++] = jobs << 16 | k;
++                    }
+                     ++jobs;
+                     draws.push_back({index_buffer, uint64_t(cmd_word) * 4, uint64_t(count_word) * 4, maxc});
+                 }
+@@ -877,24 +883,30 @@ int main(int argc, char** argv) {
+             job(ct, addr_t, tb.b, false, 0, 1, int32_t(sc.vb_terrain), 24);
+             job(cr, addr_r, rb.b, true, 2, sc.rocks, int32_t(sc.vb_rock), 256);
+             const Frame fa = render(now, cfg, false, 0, 0, {});
+-            const Frame fb = render(now, cfg, true, jobs, occl ? header : 0xffffffffu, draws);
++            const Frame fb = render(now, cfg, true, chunks, occl ? header : 0xffffffffu, draws);
+             uint64_t diff_c = 0, diff_d = 0, covered = 0;
+             for (uint32_t i = 0; i < W * H; ++i) {
+                 diff_c += fa.color[i] != fb.color[i];
+                 diff_d += fa.depth[i] != fb.depth[i];
+                 covered += fa.color[i] != 0;
+             }
+-            const auto* st = reinterpret_cast<const uint32_t*>(out.p);
++            // The statistics sets added up (map pieces 0..9, instanced objects 10..19).
++            std::array<uint32_t, 2 * C::Counters> st{};
++            for (uint32_t set = 0; set < C::StatSets; ++set) {
++                for (uint32_t i = 0; i < 2 * C::Counters; ++i) {
++                    st[i] += reinterpret_cast<const uint32_t*>(out.p)[set * 2 * C::Counters + i];
++                }
++            }
+             uint32_t commands = 0;
+             for (const auto& d : draws) {
+                 commands += *reinterpret_cast<const uint32_t*>(out.p + d.count_offset);
+             }
+             std::printf("camera %zu (moved %.3f m), %s: clusters %u + %u: frustum %u + %u, back-face %u + %u, "
+                         "occluded %u + %u, kept %u + %u (vertices kept %u of terrain %u, rocks %u of %u); commands %u "
+-                        "(whole-instance groups %u, overflow %u); %u jobs; pixels covered %llu: colour differs %llu, "
++                        "(whole-instance groups %u, overflow %u); %u jobs, %u workgroups; pixels covered %llu: colour differs %llu, "
+                         "depth differs %llu %s\n",
+                         ci, t, cfg.name, st[0], st[10], st[1], st[11], st[2], st[12], st[3], st[13], st[4], st[14],
+-                        st[5], ct.distinct, st[15], cr.distinct * sc.rocks, commands, st[17], st[9] + st[19], st[8] + st[18],
++                        st[5], ct.distinct, st[15], cr.distinct * sc.rocks, commands, st[17], st[9] + st[19], st[8] + st[18], chunks,
+                         static_cast<unsigned long long>(covered), static_cast<unsigned long long>(diff_c),
+                         static_cast<unsigned long long>(diff_d),
+                         cfg.break_cone ? (diff_c ? "(expected: the check sees the error)" : "(ERROR NOT SEEN)")

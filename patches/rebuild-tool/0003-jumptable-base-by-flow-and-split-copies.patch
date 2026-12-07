@@ -1,0 +1,205 @@
+diff --git a/docs/COMPILER.md b/docs/COMPILER.md
+index a88cbd2..e623474 100644
+--- a/docs/COMPILER.md
++++ b/docs/COMPILER.md
+@@ -91,6 +91,12 @@ and to check a list without compiling (about 2 s):
+ 
+ `--dump-units` writes the unit table (`unit <entry> <end> <extra> <function> <granular>`), the granular functions and the weak (unresolved or only scanned) indirect jumps with the reason.
+ 
++Each unit lowers its own copy of a jump table, so the jump counts as resolved only when every unit that holds it can take every case: a case that one unit
++lacks (it could not resolve the table that a later unit of the function did, or the case lies before its entry) is an exit to an address inside the function,
++which discovery makes an entry unit; until it is one the jump is weak (`resolved by another unit of the function only`) and the function granular. When the
++walks back from a jump do not find the table base (a base kept in a register across a loop, set before it and again on the way back to its head), it is taken
++from the definitions that reach the jump over every path of the unit, when they all are the same `lea reg, [rip+T]`; a bound counts with it only when the strict walk found it.
++
+ ### The runtime's image: eboot + linked modules, discovery, secondary entries
+ 
+     bb-recomp --elf out/eboot.elf --boot out/boot-linked.bin [--prx-dir <game>/sce_module] ...
+diff --git a/src/jumptable.cpp b/src/jumptable.cpp
+index 2f5139f..e4ecfb6 100644
+--- a/src/jumptable.cpp
++++ b/src/jumptable.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ #include "jumptable.h"
+ #include <algorithm>
++#include <set>
+ #include <unordered_map>
+ 
+ namespace jt {
+@@ -14,6 +15,7 @@ const char* whyName(Why w) {
+   case Why::NoBound: return "table found, index not bounded by cmp/ja or and";
+   case Why::BadTable: return "table entries do not point into the function";
+   case Why::MemTarget: return "jmp [mem]";
++  case Why::OtherUnit: return "resolved by another unit of the function only (a unit's copy lacks cases that are no unit entry)";
+   }
+   return "?";
+ }
+@@ -35,12 +37,24 @@ struct Flow {
+   const std::vector<Ins>& ins;
+   std::unordered_map<uint64_t, size_t> idxOf;                 // pc -> index
+   std::unordered_multimap<uint64_t, size_t> takenFrom;        // branch target -> index of the conditional jump to it
++  std::unordered_multimap<uint64_t, size_t> jumpFrom;         // branch target -> index of the direct jmp to it
+   explicit Flow(const std::vector<Ins>& v) : ins(v) {
+     for (size_t i = 0; i < v.size(); ++i) {
+       idxOf[v[i].pc] = i;
+       if (v[i].kind == K::Jcc && v[i].src.k == Op::Imm) takenFrom.emplace(v[i].pc + v[i].size + v[i].src.imm, i);
++      if (v[i].kind == K::Jmp && v[i].src.k == Op::Imm) jumpFrom.emplace(v[i].pc + v[i].size + v[i].src.imm, i);
+     }
+   }
++  // Every instruction of the unit that can run right before ins[k]: the one before it if it falls through, and every direct jmp/jcc to it.
++  void preds(size_t k, std::vector<size_t>& out) const {
++    out.clear();
++    if (k > 0) {
++      const Ins& p = ins[k - 1];
++      if (p.pc + p.size == ins[k].pc && p.kind != K::Jmp && p.kind != K::JmpInd && p.kind != K::Ret) out.push_back(k - 1);
++    }
++    for (auto r = takenFrom.equal_range(ins[k].pc); r.first != r.second; ++r.first) out.push_back(r.first->second);
++    for (auto r = jumpFrom.equal_range(ins[k].pc); r.first != r.second; ++r.first) out.push_back(r.first->second);
++  }
+   // The instruction executed before ins[k]: the one right before it if it falls through, else the conditional jump
+   // that branches to it. -1 when there is none (or several). `taken` tells which way the jump went.
+   long prev(size_t k, bool& taken) const {
+@@ -55,6 +69,50 @@ struct Flow {
+     return (long)r.first->second;
+   }
+ };
++
++// The table base when the walks in analyze() do not find it: the definitions of register `reg` that reach ins[from], over every path of the
++// unit (fall-through and every direct jmp/jcc; the walks follow one predecessor, and the loose pass reads the code in address order). A switch
++// inside a loop keeps its base in a register set before the loop and again where the loop runs back to its head after a call; in address
++// order a cold call sits between them (DS3 +0xb8b8f0: `lea r9, [rip+T]` at +0xb8bcc9 before the loop, an assertion call at +0xb8bd1c, the
++// head at +0xb8bfa0 reached by `jmp` from the lea and by `jne` from the latch, the jump at +0xb8c0db). The base counts only when every path
++// back from ins[from] meets `lea reg, [rip+T]` with one and the same T (through register copies) before anything else writes the register:
++// another instruction, a call (it clobbers the caller-saved registers), the unit's entry or an instruction no direct path reaches (a case of a
++// table, entered by an indirect jump) end the search without a base.
++bool baseByFlow(const std::vector<Ins>& ins, const Flow& w, size_t from, uint8_t reg, uint64_t entry, uint64_t& val) {
++  constexpr size_t MaxStates = 1 << 16;
++  std::vector<std::pair<size_t, uint8_t>> work {{from, reg}};  // (k, r): the value of r right before ins[k] runs
++  std::set<std::pair<size_t, uint8_t>> seen {{from, reg}};
++  std::vector<size_t> ps;
++  bool have = false;
++  while (!work.empty()) {
++    const auto [k, r] = work.back();
++    work.pop_back();
++    if (ins[k].pc == entry) return false;
++    w.preds(k, ps);
++    if (ps.empty()) return false;
++    for (size_t p : ps) {
++      const Ins& q = ins[p];
++      uint32_t wm = writeMask(q);
++      if (q.kind == K::Call || q.kind == K::CallInd) wm = 0xfc7; // rax rcx rdx rsi rdi r8-r11 (SysV)
++      uint8_t next = r;
++      if (wm >> r & 1) {
++        if (q.kind == K::Lea && q.src.k == Op::Mem && q.src.rip && q.src.base < 0 && q.src.index < 0 && q.dst.k == Op::Reg && q.dst.reg == r) {
++          const uint64_t v = q.pc + q.size + q.src.imm;
++          if (have && v != val) return false;
++          val = v; have = true;
++          continue;
++        }
++        if (q.kind != K::Mov || q.dst.k != Op::Reg || q.dst.reg != r || q.src.k != Op::Reg) return false;
++        next = q.src.reg; // a copy: follow its source
++      }
++      if (seen.insert({p, next}).second) {
++        if (seen.size() > MaxStates) return false;
++        work.push_back({p, next});
++      }
++    }
++  }
++  return have;
++}
+ } // namespace
+ 
+ std::vector<Jump> analyze(const std::vector<Ins>& ins, const Env& env) {
+@@ -158,9 +216,15 @@ std::vector<Jump> analyze(const std::vector<Ins>& ins, const Env& env) {
+       kk = m;
+       visit(&ins[kk], kk, taken);
+     }
++    const bool strictBound = haveBound;
+     if (!broken && !done()) {
+       for (unsigned loose = 0; kk > 0 && loose < 32768 && !broken && !done(); ++loose) { --kk; visit(&ins[kk], kk, false); }
+     }
++    if (!haveBase || broken) {
++      // The base by the control flow. Only a bound the strict walk found counts with it (one from the loose pass is a guess: without a bound
++      // the table is scanned, and the function stays granular).
++      if (baseByFlow(ins, w, k, (uint8_t)load->src.base, env.lo, baseVal)) { haveBase = true; broken = false; haveBound = strictBound; }
++    }
+     if (!haveBase || broken) { j.why = Why::NoBase; out.push_back(std::move(j)); continue; }
+ 
+     j.table = baseVal + (uint64_t)disp;
+diff --git a/src/jumptable.h b/src/jumptable.h
+index 836bf64..3c17a77 100644
+--- a/src/jumptable.h
++++ b/src/jumptable.h
+@@ -58,6 +58,7 @@ enum class Why : uint8_t {
+   NoBound,        // table found, but no cmp/ja (or and mask) bounds the index
+   BadTable,       // the entries do not point into the function
+   MemTarget,      // jmp [mem]: absolute table or tail call through memory
++  OtherUnit,      // (lifter) another unit of the function resolved the table; this unit's copy of the jump lacks cases that are no unit entry
+ };
+ const char* whyName(Why w);
+ 
+diff --git a/src/lifter.cpp b/src/lifter.cpp
+index 44c313e..043611f 100644
+--- a/src/lifter.cpp
++++ b/src/lifter.cpp
+@@ -458,7 +458,8 @@ std::vector<jt::Jump> Lifter::Impl::analyseJumps(uint64_t lo, uint64_t hi, Gen*
+     auto opText = [](const jt::Op& o) { char b[96]; switch (o.k) { case jt::Op::Reg: snprintf(b, sizeof b, "r%u", o.reg); break; case jt::Op::Imm: snprintf(b, sizeof b, "#%ld", (long)o.imm); break;
+       case jt::Op::Mem: snprintf(b, sizeof b, "[%s b%d i%d*%u %+ld]", o.rip ? "rip" : "", o.base, o.index, o.scale, (long)o.imm); break; default: snprintf(b, sizeof b, "-"); } return std::string(b); };
+     for (auto& j : r) {
+-      fprintf(stderr, "jump @%#lx: %s targets=%zu\n", (unsigned long)(j.pc - img.base), jt::whyName(j.why), j.targets.size());
++      fprintf(stderr, "jump @%#lx: %s targets=%zu table=%#lx entries=%u\n", (unsigned long)(j.pc - img.base), jt::whyName(j.why), j.targets.size(),
++              (unsigned long)(j.table ? j.table - img.base : 0), j.entries);
+       auto it = std::lower_bound(ins.begin(), ins.end(), j.pc, [](const jt::Ins& a, uint64_t pc) { return a.pc < pc; });
+       for (size_t k = (size_t)(it - ins.begin()) >= 10 ? (it - ins.begin()) - 10 : 0; k <= (size_t)(it - ins.begin()); ++k) {
+         auto* d = raw[ins[k].pc];
+@@ -704,10 +705,14 @@ void Lifter::lift(const Func& f, FuncResult& r, std::vector<uint32_t>* opCounts,
+   std::vector<uint64_t> extraEntries, retSites, outTargets, leaTargets; // gap unit entries (host addresses), setjmp return sites and out-of-function branch targets (image vaddrs)
+   impl_->tables.clear();
+   std::map<uint64_t, jt::Jump> jmps; // distinct indirect jumps of the function (image vaddr -> best outcome over its units)
++  // Every unit's own copy of each register jump (image vaddrs: the jump, its switch cases in that unit), and the unit entries of the function.
++  std::vector<std::pair<uint64_t, std::vector<uint64_t>>> copies;
++  std::set<uint64_t> unitAt;
+   auto noteJumps = [&](const Impl::Gen& gu) {
+     for (auto& j : gu.jumps) {
+       jt::Jump jv = j; jv.pc -= impl_->img.base; jv.table = jv.table ? jv.table - impl_->img.base : 0;
+       for (auto& t : jv.targets) t -= impl_->img.base;
++      if (!jv.memForm) copies.push_back({jv.pc, jv.targets});
+       auto [it, fresh] = jmps.emplace(jv.pc, jv);
+       if (!fresh && it->second.targets.empty() && !jv.targets.empty()) it->second = jv;
+     }
+@@ -719,6 +724,7 @@ void Lifter::lift(const Func& f, FuncResult& r, std::vector<uint32_t>* opCounts,
+   if (sigsetjmp(jb, 1) == 0) {
+     // Adds the IR of the last generate() to the totals.
+     auto account = [&](uint64_t entry, bool extra, const Impl::Gen& gu) {
++      unitAt.insert(entry - impl_->img.base);
+       auto IR = impl_->th->OpDispatcher->ViewIR();
+       auto count = [&](const IR::IROp_Header* op) {
+         ++cnt[op->Op]; ++r.irOps;
+@@ -874,6 +880,26 @@ void Lifter::lift(const Func& f, FuncResult& r, std::vector<uint32_t>* opCounts,
+           r.jmpExamples.push_back(b);
+         }
+       }
++      // The outcome above is the best over the units, but each unit lowers its own copy of a jump: a copy without some case of the table (its unit
++      // could not resolve it, or the case lies before the unit's entry, out of its reach) sends that case through the dispatcher, which needs a unit
++      // entry there. The case is only a block of the unit that resolved the table (DS3 +0xb8b8f0 before patch 0003: its entry unit, lifted first,
++      // did not find the table base of the jump at +0xb8c0db, its secondary unit +0xb8bd2d did; the case +0xb8c26c was no entry; Bloodborne
++      // +0x67b200: the case +0x67b230 lies before the secondary unit +0x67b235). Such cases are exits of the unit to addresses inside the function:
++      // like the others (analyseJumps), discovery makes them entry units. Until they are, the jump is weak: the function gets granular entries.
++      std::set<uint64_t> weakPc, lacking, split;
++      for (auto& w : r.weakJumps) weakPc.insert(w.pc);
++      for (auto& [pc, mine] : copies) {
++        auto it = jmps.find(pc);
++        if (it == jmps.end() || it->second.targets.empty() || weakPc.count(pc)) continue; // (a weak jump makes the function granular anyway)
++        for (uint64_t t : it->second.targets)
++          if (!std::binary_search(mine.begin(), mine.end(), t) && !unitAt.count(t)) { lacking.insert(t); split.insert(pc); }
++      }
++      for (uint64_t pc : split) { const jt::Jump& j = jmps[pc]; r.weakJumps.push_back({pc, (uint8_t)jt::Why::OtherUnit, j.table, j.entries, false}); }
++      if (!lacking.empty()) {
++        r.outTargets.insert(r.outTargets.end(), lacking.begin(), lacking.end());
++        std::sort(r.outTargets.begin(), r.outTargets.end());
++        r.outTargets.erase(std::unique(r.outTargets.begin(), r.outTargets.end()), r.outTargets.end());
++      }
+     }
+     tl_jmp = nullptr;
+   } else {

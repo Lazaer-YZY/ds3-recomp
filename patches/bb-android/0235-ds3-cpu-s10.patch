@@ -1,0 +1,1175 @@
+diff --git a/gpu/shadps4/common/thread.cpp b/gpu/shadps4/common/thread.cpp
+index fd297c6..76a6516 100644
+--- a/gpu/shadps4/common/thread.cpp
++++ b/gpu/shadps4/common/thread.cpp
+@@ -15,6 +15,8 @@
+ 
+ // bbport: the frame-critical threads join the Android performance hint session (bbport_adpf.cpp).
+ extern "C" void bbgpu_adpf_thread_named(const char* name);
++// DS3 port (0235): BB_LITTLE_THREADS / BB_BIG_THREADS placement (src/runtime_thread.c; 0: this thread).
++extern "C" void runtime_thread_place(int tid, const char* name);
+ #ifdef __APPLE__
+ #include <mach/mach.h>
+ #include <mach/mach_time.h>
+@@ -205,6 +207,7 @@ void SetCurrentThreadName(const char* name) {
+         LOG_ERROR(Common, "Failed to set thread name to '{}': {}", truncated, GetLastErrorMsg());
+     } else {
+         bbgpu_adpf_thread_named(truncated.c_str());
++        runtime_thread_place(0, truncated.c_str()); // DS3 port (0235): bb:DrawRec, shadPS4:GpuComm...
+     }
+ #else
+     pthread_setname_np(pthread_self(), name);
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index 9e94c85..517e117 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -5253,9 +5253,13 @@ void BufferCache::Maintain() {
+         // DS3 port (S10 memory, step 0): what the arenas own. Without sparse binding each one is a
+         // buffer with its own memory, which the report's "arena residency" (sparse residency) does
+         // not count. Live: referenced by the address space; the rest were replaced by a merge.
++        // DS3 port (0235): the clock is read on every 16th call only: once a call it was ~0.1% of
++        // the S10's CPU profile (bb:DrawRec), for a line printed every 10 s.
+         static auto last_report = std::chrono::steady_clock::now();
+-        const auto now = std::chrono::steady_clock::now();
+-        if (now - last_report >= std::chrono::seconds(10)) {
++        static std::atomic<u32> report_calls{0};
++        const bool look = (report_calls.fetch_add(1, std::memory_order_relaxed) & 15) == 0;
++        const auto now = look ? std::chrono::steady_clock::now() : last_report;
++        if (look && now - last_report >= std::chrono::seconds(10)) {
+             last_report = now;
+             u64 owned = 0, live_bytes = 0, live = 0;
+             for (const auto& arena : arenas) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_draw_prep.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_draw_prep.cpp
+index e71cccf..5480f85 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_draw_prep.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_draw_prep.cpp
+@@ -61,6 +61,9 @@ u32 DefaultWorkerCount() {
+ struct FlatArena {
+     static constexpr size_t ChunkWords = 16 * 1024;
+     std::vector<std::unique_ptr<u32[]>> chunks;
++    /// DS3 port (0235): chunks of a recycled submission's earlier use (at least ChunkWords each),
++    /// filled before new ones are made.
++    std::vector<std::unique_ptr<u32[]>> spare;
+     size_t used = ChunkWords;
+ 
+     const u32* Append(const std::vector<u32>& data) {
+@@ -74,18 +77,142 @@ struct FlatArena {
+         const size_t words = (count * sizeof(T) + sizeof(u32) - 1) / sizeof(u32);
+         used = (used + 1) & ~size_t(1);
+         if (chunks.empty() || words > ChunkWords - std::min(used, ChunkWords)) {
+-            chunks.push_back(std::make_unique<u32[]>(std::max(ChunkWords, words)));
++            if (words <= ChunkWords && !spare.empty()) {
++                chunks.push_back(std::move(spare.back()));
++                spare.pop_back();
++            } else {
++                chunks.push_back(std::make_unique<u32[]>(std::max(ChunkWords, words)));
++            }
+             used = 0;
+         }
+         u32* dst = chunks.back().get() + used;
+         if (count) {
+             std::memcpy(dst, data, count * sizeof(T));
+         }
++        // DS3 port (0235): a reused chunk holds old data: the last word's bytes past the array
++        // are zero, as in a new chunk.
++        if (const size_t bytes = count * sizeof(T); bytes < words * sizeof(u32)) {
++            std::memset(reinterpret_cast<u8*>(dst) + bytes, 0, words * sizeof(u32) - bytes);
++        }
+         used += words;
+         return reinterpret_cast<const T*>(dst);
+     }
+ };
+ 
++/// DS3 port (0235): finished submissions are recycled, not freed. Each one owned a copy of its
++/// command buffer, its prepared draws, the workers' flattened data (64 KiB chunks) and a register
++/// delta. Freed by their last owner, mostly the GPU thread (Rasterizer::RetireSubmission), they
++/// filled scudo's per-thread cache, whose drains gave the free pages back to the kernel on the
++/// way (releaseToOSMaybe: ~15% of shadPS4:GpuComm on the S10, ~3.3 ms a frame), and the next
++/// submissions faulted them in again. A finished submission keeps its buffers for a later Build
++/// (the one closest to its command buffer's size), up to BB_PREP_POOL_MB (16; 0: every one is
++/// freed, as before) MiB of them; each keeps at most about twice what its last use needed.
++/// Reuse starts when the last shared_ptr is gone: nothing can still read it.
++struct SubmissionPool {
++    using Submission = DrawPreparation::Submission;
++    static constexpr size_t MaxFree = 16;
++    struct Entry {
++        Submission* submission;
++        u64 bytes;
++    };
++    std::mutex lock;
++    std::vector<Entry> kept; ///< free submissions
++    u64 kept_bytes = 0;
++    u64 budget = 0;
++    std::atomic<u64> reused{0}, made{0}, freed{0};
++
++    /// Never destroyed: a submission may be released after DrawPreparation is gone.
++    static SubmissionPool& Get() {
++        static SubmissionPool* const pool = new SubmissionPool();
++        return *pool;
++    }
++
++    SubmissionPool() {
++        const char* env = std::getenv("BB_PREP_POOL_MB");
++        budget = u64(env ? std::max(0, std::atoi(env)) : 16) << 20;
++        kept.reserve(MaxFree);
++    }
++
++    static u64 RetainedBytes(const Submission& s) {
++        return u64(s.commands.capacity()) * sizeof(u32) +
++               u64(s.draws_capacity) * sizeof(PreparedDraw) +
++               u64(s.flat_chunks.size()) * FlatArena::ChunkWords * sizeof(u32) +
++               u64(s.delta.blocks.capacity()) * sizeof(u16) +
++               u64(s.delta.words.capacity()) * sizeof(u32);
++    }
++
++    /// A free submission for a command buffer of `words`: the smallest that holds it, else the
++    /// largest; null when there is none. Its fields are those of a new one, its buffers kept.
++    Submission* Take(size_t words) {
++        Entry entry{};
++        {
++            std::scoped_lock lk{lock};
++            if (kept.empty()) {
++                return nullptr;
++            }
++            size_t best = 0;
++            for (size_t i = 1; i < kept.size(); ++i) {
++                const size_t have = kept[i].submission->commands.capacity();
++                const size_t best_have = kept[best].submission->commands.capacity();
++                const bool fits = have >= words, best_fits = best_have >= words;
++                if (fits != best_fits ? fits : (fits ? have < best_have : have > best_have)) {
++                    best = i;
++                }
++            }
++            entry = kept[best];
++            kept[best] = kept.back();
++            kept.pop_back();
++            kept_bytes -= entry.bytes;
++        }
++        Submission& s = *entry.submission;
++        s.seq = 0;
++        s.num_draws = 0;
++        s.flat_used = 0;
++        s.start_checksum = s.end_checksum = 0;
++        s.delta.reset = false;
++        s.delta.blocks.clear();
++        s.delta.words.clear();
++        s.scanned.store(false, std::memory_order_relaxed);
++        s.claimed.store(false, std::memory_order_relaxed);
++        s.gpu_done.store(false, std::memory_order_relaxed);
++        reused.fetch_add(1, std::memory_order_relaxed);
++        return &s;
++    }
++
++    /// The last owner let go: kept for a later Build (trimmed to about twice what this use
++    /// needed), or freed over the pool's budget.
++    void Give(Submission* s) {
++        if (s->commands.capacity() > 2 * s->commands.size() + 16 * 1024) {
++            std::vector<u32>().swap(s->commands);
++        }
++        if (s->draws_capacity > 2 * s->num_draws + 64) {
++            s->draws.reset();
++            s->draws_capacity = 0;
++        }
++        if (s->claimed.load(std::memory_order_relaxed) &&
++            s->flat_chunks.size() > 2 * size_t(s->flat_used) + 1) {
++            s->flat_chunks.resize(2 * size_t(s->flat_used) + 1);
++        }
++        const u64 bytes = RetainedBytes(*s);
++        {
++            std::scoped_lock lk{lock};
++            if (kept.size() < MaxFree && kept_bytes + bytes <= budget) {
++                kept.push_back({s, bytes});
++                kept_bytes += bytes;
++                return;
++            }
++        }
++        freed.fetch_add(1, std::memory_order_relaxed);
++        delete s;
++    }
++};
++
++struct RecycleSubmission {
++    void operator()(DrawPreparation::Submission* s) const {
++        SubmissionPool::Get().Give(s);
++    }
++};
++
+ /// Reads the stage's resource sharps from the worker's flattened user data, so the GPU thread
+ /// only binds them (the sharp fetches and texture-description hashing were ~7% of it).
+ void PrepareResources(const Shader::Info& info, PreparedStage& stage, FlatArena& arena) {
+@@ -207,6 +334,11 @@ DrawPreparation::DrawPreparation(PipelineCache& pipeline_cache_)
+     }
+     std::printf("GPU: draw preparation workers: %u (+1 scanner, %u hardware threads)\n",
+                 worker_count, BbThreads::Available());
++    if (worker_count) {
++        std::printf("GPU: draw preparation: finished submissions recycled, up to %llu MiB kept "
++                    "(BB_PREP_POOL_MB; 0: freed)\n",
++                    static_cast<unsigned long long>(SubmissionPool::Get().budget >> 20));
++    }
+ }
+ 
+ DrawPreparation::~DrawPreparation() {
+@@ -226,12 +358,29 @@ std::shared_ptr<DrawPreparation::Submission> DrawPreparation::Build(
+     if (!Enabled()) {
+         return {};
+     }
+-    auto submission = std::make_shared<Submission>();
++    // DS3 port (0235): a recycled submission when there is one (SubmissionPool), released to the
++    // pool by its last owner.
++    auto& pool = SubmissionPool::Get();
++    Submission* raw = pool.Take(commands.size());
++    if (!raw) {
++        raw = new Submission();
++        pool.made.fetch_add(1, std::memory_order_relaxed);
++    }
++    std::shared_ptr<Submission> submission(raw, RecycleSubmission{});
+     submission->commands.assign(commands.begin(), commands.end());
+     ForEachPacket(submission->commands, [&](const AmdGpu::PM4Header* header) {
+         submission->num_draws += IsDirectDraw(header->type3.opcode);
+     });
+-    submission->draws = std::make_unique<PreparedDraw[]>(submission->num_draws);
++    if (!submission->draws || submission->num_draws > submission->draws_capacity) {
++        submission->draws = std::make_unique<PreparedDraw[]>(submission->num_draws);
++        submission->draws_capacity = submission->num_draws;
++    } else {
++        // As new (value-initialized: Pending, no stages) in the kept array.
++        for (u32 i = 0; i < submission->num_draws; ++i) {
++            std::destroy_at(&submission->draws[i]);
++            std::construct_at(&submission->draws[i]);
++        }
++    }
+     return submission;
+ }
+ 
+@@ -436,6 +585,9 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
+         u64 checksum = target->start_checksum;
+         u32 ordinal = 0;
+         arena = FlatArena{};
++        // DS3 port (0235): the chunks a recycled submission kept are filled first.
++        arena.spare = std::move(target->flat_chunks);
++        target->flat_chunks.clear();
+         ForEachPacket(target->commands, [&](const AmdGpu::PM4Header* header) {
+             AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(*regs, header, checksum);
+             if (!IsDirectDraw(header->type3.opcode)) {
+@@ -477,8 +629,14 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
+             }
+             ++ordinal;
+         });
+-        // The arena's chunks live as long as the submission.
++        // The arena's chunks live as long as the submission (0235: and the unused kept ones, after
++        // them, for its next use).
++        target->flat_used = static_cast<u32>(arena.chunks.size());
+         target->flat_chunks = std::move(arena.chunks);
++        for (auto& chunk : arena.spare) {
++            target->flat_chunks.push_back(std::move(chunk));
++        }
++        arena.spare.clear();
+         position = target->seq + 1;
+     }
+ }
+@@ -496,10 +654,14 @@ void DrawPreparation::Count(bool was_used) {
+         return;
+     }
+     window = now;
++    const auto& pool = SubmissionPool::Get(); // DS3 port (0235): its counts so far
+     std::printf("Draw preparation: %llu prepared pipelines used, %llu not (%u workers, "
+-                "%llu scanner rebases)\n",
++                "%llu scanner rebases); submissions %llu recycled, %llu made, %llu freed\n",
+                 static_cast<unsigned long long>(used), static_cast<unsigned long long>(unused),
+-                worker_count, static_cast<unsigned long long>(rebases));
++                worker_count, static_cast<unsigned long long>(rebases),
++                static_cast<unsigned long long>(pool.reused.load(std::memory_order_relaxed)),
++                static_cast<unsigned long long>(pool.made.load(std::memory_order_relaxed)),
++                static_cast<unsigned long long>(pool.freed.load(std::memory_order_relaxed)));
+     used = unused = 0;
+ }
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_draw_prep.h b/gpu/shadps4/video_core/renderer_vulkan/vk_draw_prep.h
+index a872b35..44de9f2 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_draw_prep.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_draw_prep.h
+@@ -116,11 +116,16 @@ public:
+     /// GPU thread: counts whether a prepared draw was used; prints every 5 s (BB_FRAME_STATS).
+     void Count(bool used);
+ 
++    /// DS3 port (0235): submissions are recycled with their buffers (vk_draw_prep.cpp,
++    /// SubmissionPool): `draws` holds `draws_capacity` entries, the first `num_draws` in use;
++    /// `flat_chunks` may hold chunks of an earlier use after the `flat_used` this one filled.
+     struct Submission {
+         u64 seq{};
+         std::vector<u32> commands;
+         std::unique_ptr<PreparedDraw[]> draws;
+         u32 num_draws{};
++        u32 draws_capacity{};
++        u32 flat_used{};
+         std::vector<std::unique_ptr<u32[]>> flat_chunks; ///< from the claiming worker
+         u64 start_checksum{}, end_checksum{}; ///< set by the scanner
+         AmdGpu::RegDelta delta;                ///< registers written, values at the end
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+index 0348726..3546e05 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+@@ -659,8 +659,16 @@ void StagingBufferPool::TickFrame() {
+ }
+ 
+ bool StagingBufferPool::Loading() const noexcept {
++    // DS3 port (0235): LoadingAt with the clock read here, only when the test needs it (as before).
++    if (load_by_new_memory && last_load_time == Clock::time_point{}) {
++        return false;
++    }
++    return LoadingAt(load_by_new_memory ? Clock::now() : Clock::time_point{});
++}
++
++bool StagingBufferPool::LoadingAt(Clock::time_point now) const noexcept {
+     if (load_by_new_memory) { // DS3 port (0133): by new GPU memory (NoteNewMemory)
+-        return last_load_time != Clock::time_point{} && Clock::now() - last_load_time < load_hold;
++        return last_load_time != Clock::time_point{} && now - last_load_time < load_hold;
+     }
+     return last_load_frame != 0 && frame - last_load_frame < LOAD_FRAMES;
+ }
+@@ -765,7 +773,7 @@ void StagingBufferPool::MarkLoad(LoadReason reason, Clock::time_point now, u64 a
+ }
+ 
+ void StagingBufferPool::UpdateLoadState(Clock::time_point now) {
+-    const bool loading = Loading();
++    const bool loading = LoadingAt(now); // DS3 port (0235): every caller has just read the clock
+     if (loading == load_state_on) {
+         return;
+     }
+@@ -831,7 +839,13 @@ void StagingBufferPool::Pace() {
+     if (!pace_active) {
+         return;
+     }
+-    const auto now = Clock::now();
++    PaceAt(Clock::now());
++}
++
++StagingBufferPool::Clock::time_point StagingBufferPool::PaceAt(Clock::time_point now) {
++    if (!pace_active) {
++        return now;
++    }
+     NoteNewMemory(now);
+     if (pace_rate != 0 && pace_tokens < 0) {
+         // In debt: sleep until it is paid, at most 1 s a call (the next call sleeps on). Nothing
+@@ -845,9 +859,10 @@ void StagingBufferPool::Pace() {
+             std::chrono::duration_cast<std::chrono::nanoseconds>(after - now).count());
+         NoteNewMemory(after);
+         LogLoadMemory(after);
+-        return;
++        return after;
+     }
+     LogLoadMemory(now);
++    return now;
+ }
+ 
+ double StagingBufferPool::PaceAheadSeconds(u64 bytes) {
+@@ -1057,13 +1072,18 @@ u64 StagingBufferPool::TrimFreeRingBlocks(u64 target) {
+ }
+ 
+ void StagingBufferPool::Throttle(u64 upcoming) {
+-    Pace(); // DS3 port (0133): may sleep first (no GPU wait)
++    // DS3 port (0235): the clock is read once for the pacer, its load line, the staged-load signal
++    // and the load test (it was up to three reads a call, ~6% of the S10's bb:DrawRec), and only
++    // when one of them uses it. PaceAt returns the time after its sleep, when it slept.
++    const bool timed = pace_active || load_by_new_memory || load_staged_bytes != 0;
++    // DS3 port (0133): may sleep first (no GPU wait).
++    const auto now = PaceAt(timed ? Clock::now() : Clock::time_point{});
+     // DS3 port (0136): a frame that staged BB_LOAD_STAGED_MB is a load's, whatever else says so
+     // (what it staged, not what comes: an estimate ahead would take gameplay frames for loads).
+     if (load_staged_bytes != 0 && frame_staged >= load_staged_bytes) {
+-        MarkLoad(LoadReason::Staging, Clock::now(), frame_staged);
++        MarkLoad(LoadReason::Staging, now, frame_staged);
+     }
+-    const bool loading = Loading();
++    const bool loading = LoadingAt(now);
+     // 0136: checked ahead: what is staged since the last wait plus what the caller is about to
+     // stage. With nothing staged a wait would free nothing, so an upload over the budget alone
+     // goes ahead (the next one waits).
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+index 40bda2b..b04a066 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+@@ -230,6 +230,11 @@ private:
+     void NoteNewMemory(Clock::time_point now);
+     /// The "Load memory:" line, at most once a second, while a load streams or the pacer slept.
+     void LogLoadMemory(Clock::time_point now);
++    /// DS3 port (0235): Loading and Pace with the time the caller read (one clock read a Throttle
++    /// instead of three: ~1.8 ms a frame of clock_gettime on the S10's bb:DrawRec). PaceAt returns
++    /// the time after it (later than `now` when it slept).
++    [[nodiscard]] bool LoadingAt(Clock::time_point now) const noexcept;
++    Clock::time_point PaceAt(Clock::time_point now);
+     bool load_by_new_memory = false; ///< Loading: by new GPU memory (not Bloodborne)
+     bool pace_active = false;        ///< the pacer or the load test by new memory is on
+     u64 load_new_bytes = 0;          ///< new GPU memory within a second that makes a load
+diff --git a/gpu/shim/bbgpu.cpp b/gpu/shim/bbgpu.cpp
+index 53862fe..20ee07c 100644
+--- a/gpu/shim/bbgpu.cpp
++++ b/gpu/shim/bbgpu.cpp
+@@ -291,8 +291,13 @@ u64 PS4_SYSV_ABI sceKernelGetProcessTime() { return runtime_process_time_us(); }
+ u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounter() { return runtime_process_time_counter(); }
+ u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounterFrequency() { return 1'000'000'000; }
+ s32 PS4_SYSV_ABI sceKernelIsNeoMode() { // base PS4 unless BB_NEO_MODE=1 (DS3 port: an A/B, src/runtime_gaps.c)
+-    const char* e = std::getenv("BB_NEO_MODE");
+-    return e && e[0] == '1' && e[1] == 0;
++    // DS3 port (0235): read once. sceGnmDrawIndex*, sceGnmSetVgtControl and ImageInfo ask on every
++    // call: the getenv was most of the getenv time in the S10's CPU profile (GXRenderThread, bb:DrawRec).
++    static const bool neo = [] {
++        const char* e = std::getenv("BB_NEO_MODE");
++        return e && e[0] == '1' && e[1] == 0;
++    }();
++    return neo;
+ }
+ s32 PS4_SYSV_ABI sceKernelGetCompiledSdkVersion(s32* ver) {
+     if (!ver) return ORBIS_KERNEL_ERROR_EINVAL;
+diff --git a/src/probe.c b/src/probe.c
+index 599c22c..16dd2cc 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -1687,6 +1687,21 @@ int main(int argc, char **argv) {
+      * pointers to must come from low memory (runtime_low_map) when the kernel's VA is above 40
+      * bits; heap pointer tagging (top byte) would also break the guest's 40-bit packing. */
+     mallopt(M_BIONIC_SET_HEAP_TAGGING_LEVEL,M_HEAP_TAGGING_LEVEL_NONE);
++    /* DS3 port (0235): BB_MALLOC_DECAY=-1|0|1 sets Scudo's release of free memory to the kernel (M_DECAY_TIME;
++     * unset: the system's default). The S10's profile had shadPS4:GpuComm ~15% in that release on frees. Android
++     * 11-13's Scudo maps 0 to its shortest release interval and any other value to its longest, each clamped to
++     * the build's limits (Android's primary allocator may be fixed at 1 s; the cache of large blocks ranges from
++     * 0 to 1 s); 14+ also takes -1 ("never", where its limits allow). Other values are not passed on: newer Scudo
++     * aborts on them. An A/B for the device tests: what it changes depends on the phone's Android. */
++    {
++        const char *decay=getenv("BB_MALLOC_DECAY");
++        if (decay && *decay) {
++            char *end=NULL;
++            const long value=strtol(decay,&end,10);
++            if (*end || value<-1 || value>1) printf("Runtime: BB_MALLOC_DECAY=%s ignored (-1, 0 or 1)\n",decay);
++            else printf("Runtime: mallopt(M_DECAY_TIME, %ld) returned %d (BB_MALLOC_DECAY)\n",value,mallopt(M_DECAY_TIME,(int)value));
++        }
++    }
+ #else
+     mallopt(M_ARENA_MAX,1);
+     mallopt(M_MMAP_THRESHOLD,32*1024*1024);
+diff --git a/src/runtime.h b/src/runtime.h
+index b909b31..9263e35 100644
+--- a/src/runtime.h
++++ b/src/runtime.h
+@@ -252,6 +252,9 @@ void runtime_savedata_configure(const char *title);
+ uintptr_t runtime_savedata_resolve(const char *name);
+ void runtime_savedata_report(void);
+ void runtime_thread_attach_host(const char *name);
++/* DS3 port (0235): BB_LITTLE_THREADS / BB_BIG_THREADS placement of thread `tid` (0: the caller), just named `name`
++ * (runtime_thread.c); also called by the GPU library's SetCurrentThreadName. */
++void runtime_thread_place(int tid, const char *name);
+ /* DS3 port: the guest threads not finished yet (runtime_thread.c), for the frame-stall watchdog (runtime_stall.c). */
+ typedef struct { char name[32]; int tid; } RuntimeThreadInfo;
+ int runtime_thread_list(RuntimeThreadInfo *out, int max);
+diff --git a/src/runtime_gaps.c b/src/runtime_gaps.c
+index 6b93f3c..845678a 100644
+--- a/src/runtime_gaps.c
++++ b/src/runtime_gaps.c
+@@ -48,7 +48,18 @@ enum { LOW_MSPACE_MASK=0, LOW_MSTATE_TABLE=8, LOW_PROGNAME=8+64*8, LOW_PROGNAME_
+ /* Base PS4: never Neo (PS4 Pro) mode. */
+ /* DS3 port: BB_NEO_MODE=1 answers "PS4 Pro" everywhere (an A/B for the frame-rate unlock; it also switches the
+  * game's GPU mode, tile modes and GNM init, which this port has not run). Default 0: base PS4. */
+-static ABI int32_t is_neo_mode(void) { const char *e=getenv("BB_NEO_MODE"); return e && !strcmp(e,"1"); }
++/* DS3 port (0235): the answer is read once. The game asks often (the GPU library's sceGnm* builders do on every
++ * draw they write, gpu/shim/bbgpu.cpp), and getenv was ~0.3% of the S10's CPU profile; the environment is fixed. */
++static ABI int32_t is_neo_mode(void) {
++    static int neo=-1;
++    int v=__atomic_load_n(&neo,__ATOMIC_RELAXED);
++    if (v<0) {
++        const char *e=getenv("BB_NEO_MODE");
++        v=e && !strcmp(e,"1");
++        __atomic_store_n(&neo,v,__ATOMIC_RELAXED);
++    }
++    return v;
++}
+ /* shadPS4 process.cpp: from param.sfo's ATTRIBUTE (bit 15: 6 CPU mode, bit 16: 7 CPU mode). */
+ static ABI int32_t get_cpumode(void) {
+     const uint32_t attributes=runtime_game_attributes();
+diff --git a/src/runtime_sema.c b/src/runtime_sema.c
+index 345aa89..b44ab9f 100644
+--- a/src/runtime_sema.c
++++ b/src/runtime_sema.c
+@@ -9,6 +9,11 @@
+ #include <pthread.h>
+ #include <errno.h>
+ #include <time.h>
++#ifdef __linux__
++#include <linux/futex.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
+ #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
+ typedef struct Waiter {
+     int32_t need, result;
+@@ -40,10 +45,257 @@ static uint64_t now_ns(void) {
+     if (clock_gettime(CLOCK_MONOTONIC,&t)) { perror("clock_gettime"); exit(1); }
+     return (uint64_t)t.tv_sec*1000000000+(uint64_t)t.tv_nsec;
+ }
++/* DS3 port (0235): BB_TRACE_SEMA is read once; it was a getenv on every blocking wait. */
++static int trace_sema(void) {
++    static int trace=-1;
++    int v=__atomic_load_n(&trace,__ATOMIC_RELAXED);
++    if (v<0) { v=getenv("BB_TRACE_SEMA")!=NULL; __atomic_store_n(&trace,v,__ATOMIC_RELAXED); }
++    return v;
++}
++
++/* DS3 port (0235): BB_SEMA_FAST=1, a faster implementation with the same contract (default off: an A/B for the
++ * device tests). In the S10's profile the game's main thread spent ~9% in sem_signal's futex wakes: every
++ * semaphore shared one lock, each call walked a list to find its semaphore, and a waiter woken under that lock
++ * had to take it again (a second wake when the signaller let it go). Here each semaphore has its own lock and is
++ * found through a table indexed by its ID (IDs count up from 1). A blocked waiter sleeps on a futex word of its
++ * own; the signaller hands it its tokens and marks it done under the semaphore's lock, and wakes it after the
++ * unlock, only when it is asleep. The woken waiter takes no lock. Tokens, the FIFO order (a request that fits
++ * passes an earlier larger one), timeouts, poll, cancel, delete and the errors are those of the default path.
++ * A deleted semaphore's object is never freed (its ID is never given again, its table slot is cleared): a call
++ * that found it just before the delete sees it deleted under its lock instead of freed memory. DS3 makes 61
++ * semaphores a session. */
++#ifdef __linux__
++enum { FW_WAITING=0, FW_DONE=1, FW_SLEEPING=2 };
++typedef struct FastWaiter {
++    uint32_t state; /* futex word, FW_*: FW_DONE is set under the semaphore's lock, after need/result */
++    int32_t need, result;
++    struct FastWaiter *next;
++} FastWaiter;
++typedef struct FastSema {
++    pthread_mutex_t lock;
++    uint32_t id, attr;
++    int32_t count, initial, maximum;
++    int deleted;
++    FastWaiter *first;
++    size_t acquired, signaled, timed_out; /* under `lock`, summed by the report */
++    struct FastSema *all;                 /* every semaphore made, deleted ones too (the global lock) */
++} FastSema;
++#define FAST_PAGE_BITS 10
++#define FAST_PAGE_SIZE (1u<<FAST_PAGE_BITS)
++#define FAST_PAGES 4096u /* IDs below 4M */
++static FastSema **fast_pages[FAST_PAGES]; /* pages are made under the global lock, published with release */
++static FastSema *fast_all;
++static int fast_mode(void) {
++    static int mode=-1;
++    int m=__atomic_load_n(&mode,__ATOMIC_ACQUIRE);
++    if (m>=0) return m;
++    pthread_mutex_lock(&lock);
++    m=mode;
++    if (m<0) {
++        const char *e=getenv("BB_SEMA_FAST");
++        m=e && e[0]=='1';
++        if (m) printf("Runtime: semaphores: fast path (BB_SEMA_FAST=1: a lock per semaphore, found by ID; "
++                      "futex waits, woken after the unlock)\n");
++        __atomic_store_n(&mode,m,__ATOMIC_RELEASE);
++    }
++    pthread_mutex_unlock(&lock);
++    return m;
++}
++static FastSema *fast_find(uint32_t id) {
++    if ((id>>FAST_PAGE_BITS)>=FAST_PAGES) return NULL;
++    FastSema **page=__atomic_load_n(&fast_pages[id>>FAST_PAGE_BITS],__ATOMIC_ACQUIRE);
++    return page ? __atomic_load_n(&page[id&(FAST_PAGE_SIZE-1)],__ATOMIC_ACQUIRE) : NULL;
++}
++static void futex_wake_one(uint32_t *word) {
++    syscall(SYS_futex,word,FUTEX_WAKE_PRIVATE,1,NULL,NULL,0);
++}
++/* Sleeps while *word==value, until `end` (absolute CLOCK_MONOTONIC) when given: 0, or the errno. */
++static int futex_wait_until(uint32_t *word,uint32_t value,const struct timespec *end) {
++    return syscall(SYS_futex,word,FUTEX_WAIT_BITSET_PRIVATE,value,end,NULL,FUTEX_BITSET_MATCH_ANY) ? errno : 0;
++}
++/* Waiters to wake once the semaphore's lock is released. */
++typedef struct { FastWaiter *w[16]; unsigned n; } WakeList;
++/* Under the semaphore's lock: w (already off the list) is done with `result`. Its fields are not touched after
++ * the exchange: it may return at once. A sleeping one is woken after the unlock (past 16: here). The futex word
++ * is then only an address for the kernel: woken late, a later sleeper there rechecks its own word. */
++static void fast_finish(FastWaiter *w,int32_t result,WakeList *wake) {
++    w->result=result;
++    if (__atomic_exchange_n(&w->state,FW_DONE,__ATOMIC_ACQ_REL)!=FW_SLEEPING) return;
++    if (wake->n<sizeof(wake->w)/sizeof(*wake->w)) wake->w[wake->n++]=w;
++    else futex_wake_one(&w->state);
++}
++static void fast_wake(const WakeList *wake) {
++    for (unsigned i=0;i<wake->n;++i) futex_wake_one(&wake->w[i]->state);
++}
++static int32_t fast_finish_all(FastSema *s,int32_t result,WakeList *wake) {
++    int32_t n=0;
++    while (s->first) {
++        FastWaiter *w=s->first; s->first=w->next; ++n;
++        fast_finish(w,result,wake);
++    }
++    return n;
++}
++static int32_t fast_create(uint32_t *out,uint32_t attr,int32_t initial,int32_t maximum) {
++    FastSema *s=calloc(1,sizeof(*s));
++    if (!s) return ERR(12);
++    host_check(pthread_mutex_init(&s->lock,NULL));
++    s->attr=attr; s->count=s->initial=initial; s->maximum=maximum;
++    pthread_mutex_lock(&lock);
++    const uint32_t id=next_id;
++    FastSema **page=NULL;
++    int32_t result=0;
++    if (id==UINT32_MAX || (id>>FAST_PAGE_BITS)>=FAST_PAGES) result=ERR(28); /* as the default path's last ID */
++    else if (!(page=fast_pages[id>>FAST_PAGE_BITS])) {
++        page=calloc(FAST_PAGE_SIZE,sizeof(*page));
++        if (!page) result=ERR(12);
++        else __atomic_store_n(&fast_pages[id>>FAST_PAGE_BITS],page,__ATOMIC_RELEASE);
++    }
++    if (result) {
++        pthread_mutex_unlock(&lock);
++        pthread_mutex_destroy(&s->lock); free(s);
++        return result;
++    }
++    ++next_id; s->id=id;
++    s->all=fast_all; fast_all=s;
++    __atomic_store_n(&page[id&(FAST_PAGE_SIZE-1)],s,__ATOMIC_RELEASE);
++    *out=id; ++created;
++    printf("Runtime: semaphore id=%u, attr=%u, initial=%d, max=%d\n",id,attr,initial,maximum);
++    pthread_mutex_unlock(&lock);
++    return 0;
++}
++static int32_t fast_wait(uint32_t id,int32_t need,uint32_t *timeout,int block) {
++    FastSema *s=fast_find(id);
++    if (!s) return ERR(3);
++    pthread_mutex_lock(&s->lock);
++    int32_t result=0;
++    if (s->deleted) result=ERR(3);
++    else if (need<=0 || need>s->maximum) result=ERR(22);
++    else if (s->count>=need) { s->count-=need; ++s->acquired; }
++    else if (!block) result=ERR(16);
++    else if (timeout && !*timeout) { result=ERR(60); ++s->timed_out; }
++    else {
++        /* Priority-ordered semaphores (attr 2) are served FIFO, as in the default path. */
++        if (trace_sema()) fprintf(stderr,"Runtime: blocking wait on semaphore %u (need %d, count %d)\n",id,need,s->count); /* deadlock diagnosis */
++        FastWaiter w={.state=FW_WAITING,.need=need};
++        FastWaiter **tail=&s->first;
++        while (*tail) tail=&(*tail)->next;
++        *tail=&w;
++        const uint64_t deadline=timeout ? now_ns()+(uint64_t)*timeout*1000 : 0;
++        pthread_mutex_unlock(&s->lock);
++        const int profile=runtime_wait_profiling();
++        const uint64_t wait_start=profile ? runtime_wait_clock() : 0;
++        const struct timespec end={.tv_sec=(time_t)(deadline/1000000000),.tv_nsec=(long)(deadline%1000000000)};
++        for (;;) {
++            uint32_t state=__atomic_load_n(&w.state,__ATOMIC_ACQUIRE);
++            if (state==FW_DONE) break;
++            if (state==FW_WAITING) {
++                uint32_t expected=FW_WAITING;
++                if (!__atomic_compare_exchange_n(&w.state,&expected,FW_SLEEPING,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
++                    continue; /* done meanwhile */
++            }
++            const int e=futex_wait_until(&w.state,FW_SLEEPING,timeout ? &end : NULL);
++            if (e==ETIMEDOUT) {
++                /* Still listed unless a signal, cancel or delete finished it meanwhile (under the lock). */
++                pthread_mutex_lock(&s->lock);
++                if (__atomic_load_n(&w.state,__ATOMIC_ACQUIRE)!=FW_DONE) {
++                    FastWaiter **p=&s->first;
++                    while (*p!=&w) p=&(*p)->next;
++                    *p=w.next; w.result=ERR(60); ++s->timed_out;
++                    __atomic_store_n(&w.state,FW_DONE,__ATOMIC_RELEASE);
++                }
++                pthread_mutex_unlock(&s->lock);
++                break;
++            }
++            if (e && e!=EAGAIN && e!=EINTR) host_check(e);
++        }
++        if (profile) runtime_wait_note(2,runtime_wait_clock()-wait_start);
++        result=w.result;
++        if (timeout) {
++            const uint64_t now=now_ns();
++            *timeout=result ? 0 : (uint32_t)(now>=deadline ? 0 : (deadline-now)/1000);
++        }
++        return result;
++    }
++    pthread_mutex_unlock(&s->lock);
++    return result;
++}
++static int32_t fast_signal(uint32_t id,int32_t count) {
++    FastSema *s=fast_find(id);
++    if (!s) return ERR(3);
++    WakeList wake={.n=0};
++    pthread_mutex_lock(&s->lock);
++    int32_t result=0;
++    if (s->deleted) result=ERR(3);
++    else if (count<=0 || count>s->maximum-s->count) result=ERR(22);
++    else {
++        s->count+=count; ++s->signaled;
++        FastWaiter **p=&s->first;
++        while (*p) {
++            FastWaiter *w=*p;
++            if (w->need>s->count) { p=&w->next; continue; }
++            s->count-=w->need; *p=w->next; ++s->acquired;
++            fast_finish(w,0,&wake);
++        }
++    }
++    pthread_mutex_unlock(&s->lock);
++    fast_wake(&wake);
++    return result;
++}
++static int32_t fast_cancel(uint32_t id,int32_t count,int32_t *waiters) {
++    FastSema *s=fast_find(id);
++    if (!s) return ERR(3);
++    WakeList wake={.n=0};
++    int32_t result=0,n=0;
++    pthread_mutex_lock(&s->lock);
++    if (s->deleted) result=ERR(3);
++    else if (count>s->maximum) result=ERR(22);
++    else {
++        n=fast_finish_all(s,ERR(85),&wake);
++        s->count=count<0 ? s->initial : count;
++    }
++    pthread_mutex_unlock(&s->lock);
++    fast_wake(&wake);
++    if (!result && waiters) *waiters=n;
++    return result;
++}
++static int32_t fast_delete(uint32_t id) {
++    FastSema *s=fast_find(id);
++    if (!s) return ERR(3);
++    WakeList wake={.n=0};
++    pthread_mutex_lock(&s->lock);
++    if (s->deleted) { pthread_mutex_unlock(&s->lock); return ERR(3); }
++    s->deleted=1;
++    FastSema **page=__atomic_load_n(&fast_pages[id>>FAST_PAGE_BITS],__ATOMIC_ACQUIRE); /* set: s was found there */
++    __atomic_store_n(&page[id&(FAST_PAGE_SIZE-1)],NULL,__ATOMIC_RELEASE);
++    fast_finish_all(s,ERR(13),&wake);
++    pthread_mutex_unlock(&s->lock);
++    fast_wake(&wake);
++    return 0;
++}
++static unsigned fast_waiters(uint32_t id) {
++    FastSema *s=fast_find(id);
++    unsigned n=0;
++    if (!s) return 0;
++    pthread_mutex_lock(&s->lock);
++    if (!s->deleted) for (FastWaiter *w=s->first;w;w=w->next) ++n;
++    pthread_mutex_unlock(&s->lock);
++    return n;
++}
++#else
++static int fast_mode(void) { return 0; }
++static int32_t fast_create(uint32_t *o,uint32_t a,int32_t i,int32_t m) { (void)o;(void)a;(void)i;(void)m; return ERR(22); }
++static int32_t fast_wait(uint32_t i,int32_t n,uint32_t *t,int b) { (void)i;(void)n;(void)t;(void)b; return ERR(22); }
++static int32_t fast_signal(uint32_t i,int32_t c) { (void)i;(void)c; return ERR(22); }
++static int32_t fast_cancel(uint32_t i,int32_t c,int32_t *w) { (void)i;(void)c;(void)w; return ERR(22); }
++static int32_t fast_delete(uint32_t i) { (void)i; return ERR(22); }
++static unsigned fast_waiters(uint32_t i) { (void)i; return 0; }
++#endif
++
+ static ABI int32_t sem_create(uint32_t *out,const char *name,uint32_t attr,
+                               int32_t initial,int32_t maximum,const void *options) {
+     if (!out || !name || attr>2 || initial<0 || maximum<=0 || initial>maximum) return ERR(22);
+     if (options) { fputs("STOP: semaphore options are not implemented\n",stderr); exit(21); }
++    if (fast_mode()) return fast_create(out,attr,initial,maximum);
+     Sema *s=calloc(1,sizeof(*s));
+     if (!s) return ERR(12);
+     pthread_mutex_lock(&lock);
+@@ -66,7 +318,7 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block)
+     else {
+         /* Priority-ordered semaphores (attr 2) are served FIFO: there is no
+            PS4 priority scheduler, host threads run at equal priority. */
+-        if (getenv("BB_TRACE_SEMA")) fprintf(stderr,"Runtime: blocking wait on semaphore %u (need %d, count %d)\n",id,need,s->count); /* deadlock diagnosis */
++        if (trace_sema()) fprintf(stderr,"Runtime: blocking wait on semaphore %u (need %d, count %d)\n",id,need,s->count); /* deadlock diagnosis */
+         Waiter w={.need=need};
+         pthread_condattr_t attr;
+         host_check(pthread_condattr_init(&attr));
+@@ -101,9 +353,14 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block)
+     pthread_mutex_unlock(&lock);
+     return result;
+ }
+-static ABI int32_t sem_wait(uint32_t id,int32_t need,uint32_t *timeout) { return wait_count(id,need,timeout,1); }
+-static ABI int32_t sem_poll(uint32_t id,int32_t need) { return wait_count(id,need,NULL,0); }
++static ABI int32_t sem_wait(uint32_t id,int32_t need,uint32_t *timeout) {
++    return fast_mode() ? fast_wait(id,need,timeout,1) : wait_count(id,need,timeout,1);
++}
++static ABI int32_t sem_poll(uint32_t id,int32_t need) {
++    return fast_mode() ? fast_wait(id,need,NULL,0) : wait_count(id,need,NULL,0);
++}
+ static ABI int32_t sem_signal(uint32_t id,int32_t count) {
++    if (fast_mode()) return fast_signal(id,count);
+     pthread_mutex_lock(&lock);
+     Sema *s=find(id);
+     int32_t result=0;
+@@ -132,6 +389,7 @@ static int32_t wake_all(Sema *s,int32_t result) {
+     return count;
+ }
+ static ABI int32_t sem_cancel(uint32_t id,int32_t count,int32_t *waiters) {
++    if (fast_mode()) return fast_cancel(id,count,waiters);
+     pthread_mutex_lock(&lock);
+     Sema *s=find(id);
+     int32_t result=0;
+@@ -146,6 +404,7 @@ static ABI int32_t sem_cancel(uint32_t id,int32_t count,int32_t *waiters) {
+     return result;
+ }
+ static ABI int32_t sem_delete(uint32_t id) {
++    if (fast_mode()) return fast_delete(id);
+     pthread_mutex_lock(&lock);
+     Sema **p=&registry;
+     while (*p && (*p)->id!=id) p=&(*p)->next;
+@@ -158,6 +417,7 @@ static ABI int32_t sem_delete(uint32_t id) {
+ }
+ /* Read-only test/diagnostic snapshot, not exposed to guest code. */
+ unsigned runtime_sema_waiters(uint32_t id) {
++    if (fast_mode()) return fast_waiters(id);
+     pthread_mutex_lock(&lock);
+     Sema *s=find(id); unsigned n=0;
+     if (s) for (Waiter *w=s->first;w;w=w->next) ++n;
+@@ -174,7 +434,23 @@ uintptr_t runtime_sema_resolve(const char *name) {
+     return 0;
+ }
+ void runtime_sema_report(void) {
++    const int fast=fast_mode();
+     pthread_mutex_lock(&lock);
++#ifdef __linux__
++    if (fast) { /* 0235: the counts are each semaphore's (its lock), summed here */
++        size_t n_deleted=0,n_acquired=0,n_signaled=0,n_timed_out=0;
++        for (FastSema *s=fast_all;s;s=s->all) {
++            pthread_mutex_lock(&s->lock);
++            n_deleted+=s->deleted!=0; n_acquired+=s->acquired; n_signaled+=s->signaled; n_timed_out+=s->timed_out;
++            pthread_mutex_unlock(&s->lock);
++        }
++        printf("Runtime: semaphores created=%zu, deleted=%zu, acquired=%zu, signals=%zu, timeouts=%zu (fast path)\n",
++               created,n_deleted,n_acquired,n_signaled,n_timed_out);
++        pthread_mutex_unlock(&lock);
++        return;
++    }
++#endif
++    (void)fast;
+     printf("Runtime: semaphores created=%zu, deleted=%zu, acquired=%zu, signals=%zu, timeouts=%zu\n",
+            created,deleted,acquired,signaled,timed_out);
+     pthread_mutex_unlock(&lock);
+diff --git a/src/runtime_thread.c b/src/runtime_thread.c
+index 4aeca3f..be8492b 100644
+--- a/src/runtime_thread.c
++++ b/src/runtime_thread.c
+@@ -136,6 +136,7 @@ void runtime_thread_attach_host(const char *name) {
+ void runtime_thread_attach_main(void) {
+     GuestThread *t=runtime_thread_current();
+     snprintf(t->name,sizeof(t->name),"main");
++    runtime_thread_place(0,"main"); /* DS3 port (0235): the game's main thread is "main" to BB_BIG_THREADS */
+ }
+ static GuestThread *find_thread(void *handle) {
+     GuestThread *found=NULL;
+@@ -241,12 +242,184 @@ static ABI int32_t attr_set_guard(ThreadAttr **slot,uint64_t size) {
+     a->guard=size; return 0;
+ }
+ 
++/* DS3 port (0235): thread placement, default off. BB_LITTLE_THREADS and BB_BIG_THREADS list name prefixes, comma
++ * separated ("FMOD,Havok,MOMain,Nexus"; "main" is the game's main thread). A thread whose name starts with one of
++ * BB_LITTLE_THREADS runs only on the little CPUs (the lowest cpu_capacity, else cpuinfo_max_freq), else with one of
++ * BB_BIG_THREADS only on the others, from when it is named: created or renamed by the game, or named by the port
++ * (SetCurrentThreadName: bb:DrawRec, shadPS4:GpuComm). The S10's big cores were 89-93% busy and its A55s ~22%,
++ * with no thread pinned: the game's audio, physics and network threads, off the frame's critical path, can leave
++ * the big cores to the main thread and the renderer. Android gives a task its cpuset's CPUs again when it moves
++ * the app between cpusets: a watcher (bb:Placement) checks the placed threads every 200 ms and puts them back. */
++#define PLACE_MAX 64
++typedef struct { pid_t tid; int big; unsigned resets; char comm[16]; cpu_set_t got; } Placed;
++static pthread_once_t place_once=PTHREAD_ONCE_INIT;
++static pthread_mutex_t place_lock=PTHREAD_MUTEX_INITIALIZER;
++static int place_on;
++static const char *place_little_env, *place_big_env;
++static cpu_set_t place_little, place_big, place_all;
++static char place_little_list[96], place_big_list[96], place_all_list[96];
++static Placed place_list[PLACE_MAX];
++static int place_count;
++#ifndef PLACE_SYSFS_CPU
++#define PLACE_SYSFS_CPU "/sys/devices/system/cpu" /* a test may compile in a directory of its own */
++#endif
++static long cpu_value(int cpu,const char *file) {
++    char path[160];
++    snprintf(path,sizeof(path),PLACE_SYSFS_CPU "/cpu%d/%s",cpu,file);
++    FILE *f=fopen(path,"r");
++    if (!f) return -1;
++    long value=-1;
++    if (fscanf(f,"%ld",&value)!=1) value=-1;
++    fclose(f);
++    return value;
++}
++static void cpu_list(const cpu_set_t *set,char *out,size_t size) {
++    size_t n=0;
++    out[0]=0;
++    for (int c=0;c<CPU_SETSIZE;) {
++        if (!CPU_ISSET(c,set)) { ++c; continue; }
++        int e=c;
++        while (e+1<CPU_SETSIZE && CPU_ISSET(e+1,set)) ++e;
++        const int w=e>c ? snprintf(out+n,size-n,"%s%d-%d",n ? "," : "",c,e) : snprintf(out+n,size-n,"%s%d",n ? "," : "",c);
++        if (w<0 || (size_t)w>=size-n) break;
++        n+=(size_t)w; c=e+1;
++    }
++}
++/* The thread's kernel name (/proc/self/task/<tid>/comm); 0 when it is gone. */
++static int read_comm(pid_t tid,char out[16]) {
++    char path[64];
++    snprintf(path,sizeof(path),"/proc/self/task/%d/comm",(int)tid);
++    FILE *f=fopen(path,"r");
++    if (!f) return 0;
++    const int ok=fgets(out,16,f)!=NULL;
++    fclose(f);
++    if (ok) out[strcspn(out,"\n")]=0;
++    return ok;
++}
++static int prefix_listed(const char *list,const char *name) {
++    for (const char *p=list;p && *p;) {
++        const char *end=strchr(p,',');
++        const size_t n=end ? (size_t)(end-p) : strlen(p);
++        if (n && !strncmp(name,p,n)) return 1;
++        p=end ? end+1 : NULL;
++    }
++    return 0;
++}
++static void *place_watch(void *unused) {
++    (void)unused;
++    pthread_setname_np(pthread_self(),"bb:Placement");
++    sched_setaffinity(0,sizeof(place_little),&place_little);
++    for (;;) {
++        const struct timespec nap={0,200*1000*1000};
++        nanosleep(&nap,NULL);
++        pthread_mutex_lock(&place_lock);
++        for (int i=0;i<place_count;) {
++            Placed *p=&place_list[i];
++            cpu_set_t now;
++            CPU_ZERO(&now);
++            char comm[16];
++            if (sched_getaffinity(p->tid,sizeof(now),&now)) { place_list[i]=place_list[--place_count]; continue; } /* exited */
++            if (!CPU_EQUAL(&now,&p->got)) {
++                /* A thread with another name has the ID now (the placed one exited), or it was renamed by a path
++                 * this file does not see: left alone. */
++                if (!read_comm(p->tid,comm) || strcmp(comm,p->comm)) { place_list[i]=place_list[--place_count]; continue; }
++                const cpu_set_t *want=p->big ? &place_big : &place_little;
++                if (!sched_setaffinity(p->tid,sizeof(*want),want)) {
++                    sched_getaffinity(p->tid,sizeof(p->got),&p->got);
++                    if (p->resets++<4) printf("Threads: %s (tid %d) put back on the %s CPUs (Android reset them)\n",p->comm,(int)p->tid,p->big ? "big" : "little");
++                }
++            }
++            ++i;
++        }
++        pthread_mutex_unlock(&place_lock);
++    }
++    return NULL;
++}
++static void place_init(void) {
++    place_little_env=getenv("BB_LITTLE_THREADS");
++    place_big_env=getenv("BB_BIG_THREADS");
++    if (place_little_env && !*place_little_env) place_little_env=NULL;
++    if (place_big_env && !*place_big_env) place_big_env=NULL;
++    if (!place_little_env && !place_big_env) return;
++    long cpus=sysconf(_SC_NPROCESSORS_CONF);
++    if (cpus<1) cpus=1;
++    if (cpus>CPU_SETSIZE) cpus=CPU_SETSIZE;
++    /* cpu_capacity when every CPU has one, else cpuinfo_max_freq. */
++    static const char *const files[]={"cpu_capacity","cpufreq/cpuinfo_max_freq"};
++    const char *file=NULL;
++    for (size_t k=0;k<sizeof(files)/sizeof(*files) && !file;++k) {
++        int complete=1;
++        for (int c=0;c<cpus && complete;++c) complete=cpu_value(c,files[k])>0;
++        if (complete) file=files[k];
++    }
++    long lowest=-1, highest=-1;
++    CPU_ZERO(&place_little); CPU_ZERO(&place_big); CPU_ZERO(&place_all);
++    if (file) {
++        for (int c=0;c<cpus;++c) {
++            const long v=cpu_value(c,file);
++            if (lowest<0 || v<lowest) lowest=v;
++            if (v>highest) highest=v;
++        }
++        for (int c=0;c<cpus;++c) {
++            CPU_SET(c,&place_all);
++            if (cpu_value(c,file)==lowest) CPU_SET(c,&place_little); else CPU_SET(c,&place_big);
++        }
++    }
++    if (!file || lowest==highest) {
++        printf("Threads: placement off: no little and big CPUs told apart (%s)\n",file ? file : "no cpu_capacity or cpuinfo_max_freq");
++        return;
++    }
++    cpu_list(&place_little,place_little_list,sizeof(place_little_list));
++    cpu_list(&place_big,place_big_list,sizeof(place_big_list));
++    cpu_list(&place_all,place_all_list,sizeof(place_all_list));
++    printf("Threads: placement: little CPUs %s, big CPUs %s (by %s); BB_LITTLE_THREADS=%s; BB_BIG_THREADS=%s\n",
++           place_little_list,place_big_list,file,place_little_env ? place_little_env : "(unset)",place_big_env ? place_big_env : "(unset)");
++    place_on=1;
++    pthread_t watcher;
++    if (!pthread_create(&watcher,NULL,place_watch,NULL)) pthread_detach(watcher);
++}
++void runtime_thread_place(int tid,const char *name) {
++    pthread_once(&place_once,place_init);
++    if (!place_on || !name) return;
++    if (!tid) tid=(int)gettid();
++    const int little=place_little_env && prefix_listed(place_little_env,name);
++    const int big=!little && place_big_env && prefix_listed(place_big_env,name);
++    pthread_mutex_lock(&place_lock);
++    int slot=-1;
++    for (int i=0;i<place_count;++i) if (place_list[i].tid==tid) { slot=i; break; }
++    if (!little && !big) {
++        if (slot>=0) { /* placed, renamed to a name no list has: every CPU again */
++            sched_setaffinity(tid,sizeof(place_all),&place_all);
++            printf("Threads: %s (tid %d) back on CPUs %s (renamed)\n",name,tid,place_all_list);
++            place_list[slot]=place_list[--place_count];
++        }
++        pthread_mutex_unlock(&place_lock);
++        return;
++    }
++    const cpu_set_t *set=little ? &place_little : &place_big;
++    const int refused=sched_setaffinity(tid,sizeof(*set),set)!=0;
++    printf("Threads: %s (tid %d) on the %s CPUs %s (%s)%s\n",name,tid,little ? "little" : "big",little ? place_little_list : place_big_list,
++           little ? "BB_LITTLE_THREADS" : "BB_BIG_THREADS",refused ? ": refused" : "");
++    if (!refused) {
++        if (slot<0 && place_count<PLACE_MAX) slot=place_count++;
++        if (slot>=0) {
++            Placed *p=&place_list[slot];
++            p->tid=tid; p->big=big; p->resets=0;
++            if (!read_comm(tid,p->comm)) snprintf(p->comm,sizeof(p->comm),"%.15s",name);
++            CPU_ZERO(&p->got);
++            sched_getaffinity(tid,sizeof(p->got),&p->got);
++        }
++    }
++    pthread_mutex_unlock(&place_lock);
++}
++
+ /* Linux thread names hold 15 characters; longer ones would be rejected. */
+ static void set_host_name(const char *name) {
+     char host[16]={0};
+     memcpy(host,name,strnlen(name,sizeof(host)-1));
+     pthread_setname_np(pthread_self(),host);
+     bbgpu_adpf_thread_named(host);
++    runtime_thread_place(0,host); /* DS3 port (0235): BB_LITTLE_THREADS, BB_BIG_THREADS */
+ }
+ static void *host_start(void *p) {
+     GuestThread *t=p;
+@@ -365,6 +538,7 @@ static ABI int32_t thread_rename(GuestThread *t,const char *name) {
+     if (!name) return ERR(22);
+     snprintf(t->name,sizeof(t->name),"%s",name);
+     if (t==current) set_host_name(t->name);
++    else if (__atomic_load_n(&t->tid,__ATOMIC_RELAXED)) runtime_thread_place(__atomic_load_n(&t->tid,__ATOMIC_RELAXED),t->name); /* DS3 port (0235) */
+     return 0;
+ }
+ static ABI int32_t thread_equal(GuestThread *a,GuestThread *b) { return a==b; }
+@@ -450,5 +624,6 @@ uintptr_t runtime_thread_resolve(const char *name) { (void)name; return 0; }
+ int runtime_thread_list(RuntimeThreadInfo *out, int max) { (void)out; (void)max; return 0; }
+ void runtime_thread_report(void) {}
+ void runtime_thread_attach_main(void) {}
++void runtime_thread_place(int tid,const char *name) { (void)tid; (void)name; }
+ void runtime_set_main_tls(const void *d,uint64_t f,uint64_t m,uint64_t a) { (void)d;(void)f;(void)m;(void)a; }
+ #endif
+diff --git a/tests/test_gpu_runtime_stubs.cpp b/tests/test_gpu_runtime_stubs.cpp
+index fce86f6..2b9d92e 100644
+--- a/tests/test_gpu_runtime_stubs.cpp
++++ b/tests/test_gpu_runtime_stubs.cpp
+@@ -17,6 +17,7 @@ int runtime_memory_region(uintptr_t, uintptr_t*, uintptr_t*, int*) { std::abort(
+ void runtime_memory_set_gpu_hooks(void (*)(uintptr_t, uint64_t),
+     void (*)(uintptr_t, uint64_t), void (*)(uintptr_t, uint64_t)) { std::abort(); }
+ void runtime_thread_attach_host(const char*) {}
++void runtime_thread_place(int, const char*) {} // DS3 port (0235): no thread placement in renderer tests
+ void runtime_memory_gpu_protect(uintptr_t, uint64_t, int, int) { std::abort(); }
+ void runtime_restart() { std::abort(); }
+ int runtime_game() { return 1; } // Bloodborne (src/runtime_game.c)
+diff --git a/tests/test_sema.c b/tests/test_sema.c
+index d658e9a..86aa4c9 100644
+--- a/tests/test_sema.c
++++ b/tests/test_sema.c
+@@ -6,6 +6,7 @@
+ void runtime_restart(void) { abort(); }
+ #include <assert.h>
+ #include <pthread.h>
++#include <sched.h>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <string.h>
+@@ -118,8 +119,75 @@ static void cancellation(void) {
+     assert(pthread_join(second,NULL)==0 && (uint32_t)b.result==0x8002000d);
+     assert((uint32_t)poll_sem(id,1)==0x80020003);
+ }
++/* DS3 port (0235): many threads on one semaphore (both paths; BB_SEMA_FAST=1 selects the fast one): every token
++ * signalled is taken exactly once, through blocking waits, timeouts and requests of 1 or 2; then waiters racing
++ * a cancel or a delete all return, each with a result the contract allows, and none stays listed. */
++typedef struct { uint32_t id; int64_t quota, got; int64_t timeouts; } Worker;
++static void *producer(void *p) {
++    Worker *w=p;
++    for (int64_t i=0;i<w->quota;++i) {
++        while (signal_sem(w->id,1)) sched_yield(); /* at the maximum: let the consumers drain */
++        if (!(i&31)) sched_yield();
++    }
++    return NULL;
++}
++static void *consumer(void *p) {
++    Worker *w=p;
++    while (w->got<w->quota) {
++        const int32_t need=w->quota-w->got>=2 && (w->got&1) ? 2 : 1;
++        uint32_t timeout=20000;
++        const int32_t r=wait_sem(w->id,need,&timeout);
++        if (!r) w->got+=need;
++        else { assert((uint32_t)r==0x8002003c && timeout==0); ++w->timeouts; }
++    }
++    return NULL;
++}
++static void *race_waiter(void *p) {
++    Task *t=p;
++    t->result=wait_sem(t->id,t->need,&t->timeout);
++    return NULL;
++}
++static void stress(void) {
++    enum { PRODUCERS=4, CONSUMERS=4, QUOTA=20000 };
++    uint32_t id;
++    assert(create(&id,"stress",1,0,64,NULL)==0);
++    Worker producers[PRODUCERS],consumers[CONSUMERS];
++    pthread_t pt[PRODUCERS],ct[CONSUMERS];
++    for (int i=0;i<CONSUMERS;++i) { consumers[i]=(Worker){id,QUOTA,0,0}; assert(pthread_create(&ct[i],NULL,consumer,&consumers[i])==0); }
++    for (int i=0;i<PRODUCERS;++i) { producers[i]=(Worker){id,QUOTA,0,0}; assert(pthread_create(&pt[i],NULL,producer,&producers[i])==0); }
++    int64_t timeouts=0;
++    for (int i=0;i<PRODUCERS;++i) assert(pthread_join(pt[i],NULL)==0);
++    for (int i=0;i<CONSUMERS;++i) { assert(pthread_join(ct[i],NULL)==0); assert(consumers[i].got==QUOTA); timeouts+=consumers[i].timeouts; }
++    assert((uint32_t)poll_sem(id,1)==0x80020010 && runtime_sema_waiters(id)==0);
++    assert(delete_sem(id)==0);
++    printf("stress: %d tokens taken exactly once, %lld timeouts\n",PRODUCERS*QUOTA,(long long)timeouts);
++    for (int round=0;round<300;++round) {
++        assert(create(&id,"race",1,0,4,NULL)==0);
++        Task t[3]; pthread_t th[3];
++        for (int i=0;i<3;++i) { t[i]=(Task){id,1,99,(uint32_t)(round&1 ? 200000 : 300)}; assert(pthread_create(&th[i],NULL,race_waiter,&t[i])==0); }
++        const struct timespec nap={0,(long)(round%7)*20000};
++        nanosleep(&nap,NULL);
++        if (round%3==0) assert(signal_sem(id,1)==0);
++        int32_t n=-1;
++        if (round%5==0) { assert(cancel_sem(id,0,&n)==0 && n>=0 && n<=3); }
++        assert(delete_sem(id)==0);
++        int granted=0;
++        for (int i=0;i<3;++i) {
++            assert(pthread_join(th[i],NULL)==0);
++            const uint32_t r=(uint32_t)t[i].result;
++            /* granted, deleted, cancelled, timed out, or it came after the delete (a stale ID) */
++            assert(r==0 || r==0x8002000d || r==0x80020055 || r==0x8002003c || r==0x80020003);
++            granted+=r==0;
++            if (r && r!=0x80020003) assert(t[i].timeout==0); /* a stale ID returns before the wait */
++        }
++        assert(granted<=1 && runtime_sema_waiters(id)==0);
++        assert((uint32_t)signal_sem(id,1)==0x80020003 && (uint32_t)delete_sem(id)==0x80020003);
++    }
++    puts("stress: 300 cancel/delete races, every waiter returned");
++}
+ int main(int argc,char **argv) {
+     setup();
++    if (argc>1 && !strcmp(argv[1],"--stress")) { stress(); puts("PASS: semaphore stress"); return 0; }
+     if (argc>1 && !strcmp(argv[1],"--priority")) {
+         /* Priority semaphores block and are woken in FIFO order. */
+         uint32_t id; assert(create(&id,"priority",2,0,1,NULL)==0);
+diff --git a/tests/test_sema.py b/tests/test_sema.py
+index 17d5a6f..da02ef3 100644
+--- a/tests/test_sema.py
++++ b/tests/test_sema.py
+@@ -1,5 +1,6 @@
+ from paths import ROOT
+ from pathlib import Path
++import os
+ import subprocess
+ import unittest
+ 
+@@ -25,3 +26,16 @@ class SemaphoreTests(unittest.TestCase):
+     def test_priority_wait_blocks_until_signal(self):
+         r=self.run_case('--priority')
+         self.assertEqual(r.returncode,0,r.stdout+r.stderr)
++
++    def test_stress_tokens_and_delete_races(self):
++        r=self.run_case('--stress')
++        self.assertEqual(r.returncode,0,r.stdout+r.stderr)
++
++# DS3 port (0235): the same contracts on the fast path (BB_SEMA_FAST=1).
++@unittest.skipUnless(EXE.exists(),'run bash build.sh --test first')
++class FastSemaphoreTests(SemaphoreTests):
++    def run_case(self,*args):
++        env=dict(os.environ,BB_SEMA_FAST='1')
++        r=subprocess.run([str(EXE.resolve()),*args],capture_output=True,text=True,timeout=10,env=env)
++        self.assertIn('fast path (BB_SEMA_FAST=1',r.stdout)
++        return r

@@ -1,0 +1,312 @@
+Dispatch guards (BBR_DISPATCH_GUARDS=<list>; inert when unset): guarded direct calls at the game's hot indirect call sites.
+The DS3 port's docs/design/dispatch_guards.md and docs/analysis/fable_review_dispatch_sites.md (option (a)).
+- lower_llvm.cpp: Lower::emitExit tags each bbr_dispatch call with `!bbr.site !{i64 <return address - liftBase>}` (metadata only:
+  no change to the CFG, the PGO function hash or the object code).
+- codegen.cpp/.h: loadDispatchGuards() reads a list `site target count site_total` (at most two targets a site);
+  guardDispatchSites() rewrites each tagged call of a listed site, after optimizeModule() (so after PGOInstrumentationUse), into
+  `off = t - bbr_image_base; if (off == K1) bbr_K1(s) else if (off == K2) bbr_K2(s) else bbr_dispatch(s, t)` with branch weights
+  from the counts; the s->rip store before it and the rip check after it are unchanged.
+- compile.cpp: loads the list for the core compile (refused with --no-dirty-check), puts its hash in the shard keys, runs the pass
+  and the verifier on each shard, reports the counts. Variant and JIT modules are not guarded.
+- The library exports bbr_dispatch_guard_hash (the list's hash of its data lines) when guarded; BBR_PGO_GEN with guards is refused;
+  BBR_DISPATCH_GUARD_BASE=local takes the image base from a load in the call's block (or a new one) instead of any dominating one.
+- Fable code review 2026-12-06 (docs/analysis/fable_review_dispatch_guards_code.md): no defects; its minor points applied.
+Applied by tools/wsl/build_rebuild_tool_guard.sh (needs 0006-0008).
+
+--- a/src/lower_llvm.cpp
++++ b/src/lower_llvm.cpp
+@@ -554,7 +554,12 @@
+     } else {
+       ++res->dispatchCalls;
+       B.CreateAlignedStore(target, gep(ripOff), Align(8));
+-      B.CreateCall(m.helper("bbr_dispatch", m.Void, {Ptr, I64}), {S, target});
++      auto* dc = B.CreateCall(m.helper("bbr_dispatch", m.Void, {Ptr, I64}), {S, target});
++      // The call site's id for the dispatch guards (docs/design/dispatch_guards.md in the DS3 port): the image-relative return
++      // address, which is the runtime census's site key. Metadata only: the CFG, the PGO function hash and the object are unchanged.
++      uint64_t ra = 0;
++      if (addrConst(op->CallReturnAddress, ra))
++        dc->setMetadata("bbr.site", MDNode::get(C, ConstantAsMetadata::get(c64(ra - m.O.liftBase))));
+     }
+     // The callee returns to the pushed address (rip == retaddr) or somewhere else (longjmp, exception). Somewhere else: the
+     // state is all in `s`; bbr_unwound runs the unit at rip if there is one (a setjmp return site, a landing pad) from this
+--- a/src/codegen.h
++++ b/src/codegen.h
+@@ -2,8 +2,11 @@
+ // LLVM side of bb-recomp: target machines, the pass pipeline (no interprocedural passes: they make big
+ // modules superlinear, see docs/STATIC_RECOMPILE_PLAN.md) and object emission.
+ #pragma once
++#include <cstdint>
++#include <functional>
+ #include <memory>
+ #include <string>
++#include <unordered_map>
+ 
+ namespace llvm { class Module; class TargetMachine; class raw_pwrite_stream; }
+ 
+@@ -21,5 +24,22 @@
+ void setModuleTarget(llvm::Module& m, llvm::TargetMachine& tm);
+ // Per-function passes only (SROA/mem2reg, EarlyCSE, InstCombine, SimplifyCFG, GVN, DSE ...).
+ void optimizeModule(llvm::Module& m, llvm::TargetMachine& tm, int level);
++// Guarded direct calls at hot dispatch sites (BBR_DISPATCH_GUARDS=<list>; the DS3 port's docs/design/dispatch_guards.md). The list has a
++// line `site target count site_total` (hex, hex, decimal, decimal; image-relative) per guarded target, at most two a site; `#` lines are
++// comments. guardDispatchSites() runs after optimizeModule() (after PGOInstrumentationUse) and rewrites each `bbr_dispatch(s, t)` call
++// tagged `!bbr.site` with a listed site into `if (t - base == K1) bbr_K1(s) else if (t - base == K2) bbr_K2(s) else bbr_dispatch(s, t)`.
++struct DispatchGuardSite { uint64_t target[2] = {0, 0}, count[2] = {0, 0}, total = 0; unsigned n = 0; };
++struct DispatchGuards {
++  std::unordered_map<uint64_t, DispatchGuardSite> sites;
++  uint64_t hash = 0;    // FNV-1a of the data lines (not the comments)
++  size_t targets = 0;
++  bool localBase = false; // BBR_DISPATCH_GUARD_BASE=local: the image base from a load in the call's block or a new one, never a far one
++};
++struct DispatchGuardStats {
++  uint64_t tagged = 0, guardedCalls = 0, guards = 0, notUnit = 0, noBase = 0;
++  void add(const DispatchGuardStats& o) { tagged += o.tagged; guardedCalls += o.guardedCalls; guards += o.guards; notUnit += o.notUnit; noBase += o.noBase; }
++};
++bool loadDispatchGuards(const char* path, DispatchGuards& g, std::string& err);
++void guardDispatchSites(llvm::Module& m, const DispatchGuards& g, const std::function<bool(uint64_t)>& isKnownUnit, DispatchGuardStats& st);
+ // Machine code for the module as an ELF object.
+ bool emitObject(llvm::Module& m, llvm::TargetMachine& tm, std::string& out);
+--- a/src/codegen.cpp
++++ b/src/codegen.cpp
+@@ -4,6 +4,10 @@
+ 
+ #include <llvm/Analysis/CGSCCPassManager.h>
+ #include <llvm/Analysis/LoopAnalysisManager.h>
++#include <llvm/IR/Dominators.h>
++#include <llvm/IR/IRBuilder.h>
++#include <llvm/IR/Instructions.h>
++#include <llvm/IR/MDBuilder.h>
+ #include <llvm/IR/LegacyPassManager.h>
+ #include <llvm/IR/Module.h>
+ #include <llvm/IR/Verifier.h>
+@@ -22,6 +26,8 @@
+ #include <llvm/ADT/SmallVector.h>
+ #include <llvm/TargetParser/Triple.h>
+ 
++#include <algorithm>
++#include <cerrno>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -163,6 +169,154 @@
+   mpm.run(m, mam);
+ }
+ 
++// ------------------------------------------------------------------------------------ dispatch guards -----
++bool loadDispatchGuards(const char* path, DispatchGuards& g, std::string& err) {
++  FILE* f = fopen(path, "r");
++  if (!f) { err = std::string("dispatch guards ") + path + ": " + strerror(errno); return false; }
++  uint64_t h = 0xcbf29ce484222325ull;
++  std::string line;
++  unsigned ln = 0;
++  bool ok = true;
++  for (int ch = 0; ok && ch != EOF;) {
++    line.clear();
++    while ((ch = fgetc(f)) != EOF && ch != '\n') line += (char)ch;
++    if (ch == EOF && line.empty()) break;
++    ++ln;
++    // the hash is of the data lines only: the same list with other comments keeps the shard keys
++    if (line.empty() || line[0] == '#' || line[0] == '\r') continue;
++    for (unsigned char c : line) { h ^= c; h *= 0x100000001b3ull; }
++    h ^= '\n'; h *= 0x100000001b3ull;
++    unsigned long long site = 0, target = 0, count = 0, total = 0;
++    char why[96] = "";
++    char extra = 0;
++    if (sscanf(line.c_str(), "%llx %llx %llu %llu %c", &site, &target, &count, &total, &extra) != 4) snprintf(why, sizeof why, "not `site target count site_total`");
++    else if (count > total) snprintf(why, sizeof why, "count above the site total");
++    else {
++      DispatchGuardSite& s = g.sites[site];
++      if (s.n >= 2) snprintf(why, sizeof why, "a third target for site %llx", site);
++      else if (s.n && s.total != total) snprintf(why, sizeof why, "site %llx: another site total", site);
++      else if (s.n && s.target[0] == target) snprintf(why, sizeof why, "site %llx: target %llx twice", site, target);
++      else { s.target[s.n] = target; s.count[s.n] = count; s.total = total; ++s.n; ++g.targets; }
++    }
++    if (*why) { err = std::string("dispatch guards ") + path + ":" + std::to_string(ln) + ": " + why; ok = false; }
++  }
++  fclose(f);
++  g.hash = h;
++  return ok;
++}
++
++// Branch weights are 32-bit: scale a pair down together.
++static void weights32(uint64_t& a, uint64_t& b) {
++  while (a > 0x7fffffffull || b > 0x7fffffffull) { a >>= 1; b >>= 1; }
++  if (a == 0) a = 1;
++  if (b == 0) b = 1;
++}
++
++void guardDispatchSites(Module& m, const DispatchGuards& g, const std::function<bool(uint64_t)>& isKnownUnit, DispatchGuardStats& st) {
++  Function* disp = m.getFunction("bbr_dispatch");
++  if (!disp || g.sites.empty()) return;
++  LLVMContext& C = m.getContext();
++  const unsigned kSite = C.getMDKindID("bbr.site");
++  GlobalVariable* baseVar = m.getGlobalVariable("bbr_image_base");
++  Type* I64 = Type::getInt64Ty(C);
++  PointerType* Ptr = PointerType::getUnqual(C);
++  FunctionType* unitTy = FunctionType::get(Type::getVoidTy(C), {Ptr}, false);
++  // The tagged calls, by function, in a fixed order (the use list's order depends only on the module's construction).
++  std::vector<Function*> order;
++  std::unordered_map<Function*, std::vector<CallInst*>> byFn;
++  for (User* u : disp->users()) {
++    auto* c = dyn_cast<CallInst>(u);
++    if (!c || c->getCalledFunction() != disp || !c->getMetadata(kSite)) continue;
++    auto& v = byFn[c->getFunction()];
++    if (v.empty()) order.push_back(c->getFunction());
++    v.push_back(c);
++  }
++  std::sort(order.begin(), order.end(), [](Function* a, Function* b) { return a->getName() < b->getName(); });
++  // A unit function: the lowering's declaration (ModuleCtx::unitFn: hidden, nounwind, null pointers valid, noalias state).
++  auto unitFn = [&](uint64_t vaddr) -> FunctionCallee {
++    char name[32];
++    snprintf(name, sizeof name, "bbr_%llx", (unsigned long long)vaddr);
++    if (Function* f = m.getFunction(name)) return FunctionCallee(f->getFunctionType(), f);
++    Function* f = Function::Create(unitTy, GlobalValue::ExternalLinkage, name, &m);
++    f->setVisibility(GlobalValue::HiddenVisibility);
++    f->addFnAttr(Attribute::NoUnwind);
++    f->addFnAttr(Attribute::NullPointerIsValid);
++    f->addParamAttr(0, Attribute::NoAlias);
++    return f;
++  };
++  MDBuilder mdb(C);
++  for (Function* F : order) {
++    auto& calls = byFn[F];
++    auto siteOf = [kSite](CallInst* c) { return cast<ConstantInt>(cast<ConstantAsMetadata>(c->getMetadata(kSite)->getOperand(0))->getValue())->getZExtValue(); };
++    std::stable_sort(calls.begin(), calls.end(), [&](CallInst* a, CallInst* b) { return siteOf(a) < siteOf(b); });
++    // Plan first (the dominator tree of the unchanged function), then rewrite: a split keeps an existing instruction's dominance.
++    struct Plan { CallInst* call; const DispatchGuardSite* gs; uint64_t tg[2], cn[2]; unsigned n; Value* base; };
++    std::vector<Plan> plans;
++    std::vector<LoadInst*> baseLoads;
++    if (baseVar)
++      for (User* u : baseVar->users())
++        if (auto* li = dyn_cast<LoadInst>(u); li && li->getFunction() == F && li->getType() == I64 && !li->isVolatile()) baseLoads.push_back(li);
++    std::unique_ptr<DominatorTree> dt;
++    for (CallInst* c : calls) {
++      ++st.tagged;
++      auto it = g.sites.find(siteOf(c));
++      if (it == g.sites.end()) continue;
++      Plan p{c, &it->second, {0, 0}, {0, 0}, 0, nullptr};
++      for (unsigned i = 0; i < it->second.n; ++i) {
++        if (!isKnownUnit(it->second.target[i])) { ++st.notUnit; continue; }
++        p.tg[p.n] = it->second.target[i]; p.cn[p.n] = it->second.count[i]; ++p.n;
++      }
++      if (!p.n) continue;
++      if (!baseVar) { ++st.noBase; continue; }
++      // g.localBase: reuse only a load in the call's own block (a short live range); else any dominating load (fewer loads, but the
++      // image base may then stay in a callee-saved register across the function's other calls).
++      if (!baseLoads.empty()) {
++        if (g.localBase) {
++          for (LoadInst* li : baseLoads) if (li->getParent() == c->getParent() && li->comesBefore(c)) { p.base = li; break; }
++        } else {
++          if (!dt) dt = std::make_unique<DominatorTree>(*F);
++          for (LoadInst* li : baseLoads) if (dt->dominates(li, c)) { p.base = li; break; }
++        }
++      }
++      plans.push_back(p);
++    }
++    for (Plan& p : plans) {
++      CallInst* call = p.call;
++      Value* S = call->getArgOperand(0);
++      Value* target = call->getArgOperand(1);
++      if (!p.base) {
++        auto* li = new LoadInst(I64, baseVar, "imgbase", call->getIterator());
++        li->setMetadata(LLVMContext::MD_invariant_load, MDNode::get(C, {}));
++        p.base = li;
++      }
++      BasicBlock* bb = call->getParent();
++      BasicBlock* join = bb->splitBasicBlock(std::next(call->getIterator()), "gjoin");
++      BasicBlock* miss = bb->splitBasicBlock(call->getIterator(), "gmiss");
++      bb->getTerminator()->eraseFromParent();
++      IRBuilder<> B(bb);
++      Value* off = B.CreateSub(target, p.base, "goff");
++      uint64_t left = p.gs->total;
++      BasicBlock* cur = bb;
++      for (unsigned k = 0; k < p.n; ++k) {
++        BasicBlock* hit = BasicBlock::Create(C, "ghit", F, miss);
++        BasicBlock* next = k + 1 < p.n ? BasicBlock::Create(C, "gchk", F, miss) : miss;
++        B.SetInsertPoint(cur);
++        uint64_t wHit = std::min(p.cn[k], left), wMiss = left - wHit;
++        left = wMiss;
++        weights32(wHit, wMiss);
++        auto* br = B.CreateCondBr(B.CreateICmpEQ(off, ConstantInt::get(I64, p.tg[k])), hit, next);
++        br->setMetadata(LLVMContext::MD_prof, mdb.createBranchWeights((uint32_t)wHit, (uint32_t)wMiss));
++        B.SetInsertPoint(hit);
++        B.CreateCall(unitFn(p.tg[k]), {S});
++        B.CreateBr(join);
++        cur = next;
++        ++st.guards;
++      }
++      ++st.guardedCalls;
++    }
++  }
++}
++
+ bool emitObject(Module& m, TargetMachine& tm, std::string& out) {
+   out.clear();
+   SmallVector<char, 0> buf;
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -726,6 +726,24 @@
+   uint64_t catalogHashV = 0;
+   { std::string e; if (!opt.variantPaths.empty() && !catalogHash(opt.variantPaths, catalogHashV, e)) { bbrError("%s", e.c_str()); return 1; } }
+   char catalogHex[20]; snprintf(catalogHex, sizeof catalogHex, "%016" PRIx64, catalogHashV);
++  // Guarded direct calls at hot dispatch sites (BBR_DISPATCH_GUARDS=<list>, codegen.h). Only the core units: variant modules call other names.
++  // The guard's hit branch relies on the callee's own dirty test to send a patched or hooked unit to bbr_dirty_entry, as every direct call does.
++  DispatchGuards guards;
++  bool haveGuards = false;
++  DispatchGuardStats guardTot;
++  if (const char* gp = getenv("BBR_DISPATCH_GUARDS"); gp && *gp && wantCode) {
++    if (!opt.dirtyCheck) { bbrError("BBR_DISPATCH_GUARDS needs the units' dirty test (--no-dirty-check was given)"); return 1; }
++    // An instrumented build with guards would count code the profile-use build does not have in the same shape.
++    if (const char* pg = getenv("BBR_PGO_GEN"); pg && *pg && *pg != '0') { bbrError("BBR_DISPATCH_GUARDS with BBR_PGO_GEN: instrument the unguarded library"); return 1; }
++    std::string e;
++    if (!loadDispatchGuards(gp, guards, e)) { bbrError("%s", e.c_str()); return 1; }
++    const char* gb = getenv("BBR_DISPATCH_GUARD_BASE");
++    guards.localBase = gb && strcmp(gb, "local") == 0;
++    if (gb && *gb && !guards.localBase && strcmp(gb, "reuse") != 0) { bbrError("BBR_DISPATCH_GUARD_BASE=%s: reuse (default) or local", gb); return 1; }
++    haveGuards = true;
++    say("dispatch guards: %zu sites, %zu targets from %s (hash %016" PRIx64 ", image base %s)\n", guards.sites.size(), guards.targets, gp, guards.hash,
++        guards.localBase ? "local" : "reuse");
++  }
+ 
+   // Resume: what a shard's code depends on. The global part is everything that is the same for all shards (the compiler version, not the tool's; the image; the options;
+   // the unit set, the granular functions and the function list, which every shard's direct calls and units are built from). The catalog is not in it: a shard's key
+@@ -745,6 +763,9 @@
+     h.u64(funcs.size()); for (const Func& f : funcs) { h.u64(f.start); h.u64(f.end); h.u64(f.kind); }
+     h.u64(nshards); h.u64(todo.size());
+     h.u64(hookSites.empty() ? 0 : 1); // (with or without any hook site the lowering takes other paths: the catalog having hooks at all is global)
++    // (a build without guards keeps its key; the pass's own code is covered like the rest only by BBR_COMPILER_VERSION: after a change to
++    // guardDispatchSites, build without --resume)
++    if (haveGuards) { h.str("dispatch-guards"); h.u64(guards.hash); h.u64(guards.localBase); }
+   }
+   const std::string optionsKey = globalKey.hex();
+   // Per shard: the function range, the functions, and the hook sites (address, resume points) that lie in the code of the shard. That code is its functions plus
+@@ -905,6 +926,19 @@
+       if (wantCode) {
+         t = clk::now();
+         optimizeModule(*mod, *tm, opt.target.opt);
++        if (haveGuards) {
++          DispatchGuardStats gs;
++          guardDispatchSites(*mod, guards, lo.isKnownUnit, gs);
++          // The library says it is guarded (a census on it sees only the misses: tools refuse such a library; the runtime can print it).
++          if (k == 0) {
++            auto* hv = new GlobalVariable(*mod, Type::getInt64Ty(ctx), true, GlobalValue::ExternalLinkage, ConstantInt::get(Type::getInt64Ty(ctx), guards.hash), "bbr_dispatch_guard_hash");
++            hv->setVisibility(GlobalValue::DefaultVisibility);
++          }
++          std::string e; raw_string_ostream os(e);
++          if (gs.guardedCalls && verifyModule(*mod, &os)) { std::lock_guard<std::mutex> g(errMu); bbrError("shard %u: LLVM verifier after the dispatch guards: %s", k, e.substr(0, 2000).c_str()); failed = true; continue; }
++          std::lock_guard<std::mutex> g(errMu);
++          guardTot.add(gs);
++        }
+         st.opt = since(t);
+         t = clk::now();
+         std::string obj;
+@@ -1162,6 +1196,9 @@
+     }
+   }
+   say("direct calls %" PRIu64 ", dispatch calls/jumps %" PRIu64 ", relocated constants %" PRIu64 "\n", tot.directCalls, tot.dispatchCalls, tot.relocConsts);
++  if (haveGuards)
++    say("dispatch guards: %" PRIu64 " tagged dispatch calls in the shards built, %" PRIu64 " guarded with %" PRIu64 " guards; %" PRIu64 " listed targets not a unit entry, %" PRIu64 " calls without bbr_image_base\n",
++        guardTot.tagged, guardTot.guardedCalls, guardTot.guards, guardTot.notUnit, guardTot.noBase);
+   if (wantCode) {
+     say("CPU time: lift+lower %.1f s, optimise %.1f s, codegen %.1f s (sum over threads); table %.1f s, x87 helpers %.1f s, link %.1f s\n", tot.liftLower, tot.opt, tot.codegen, tableTime, helperTime, linkTime);
+     say(".text %.2f MB, objects %.2f MB%s\n", tot.textBytes / 1048576.0, tot.objBytes / 1048576.0, soBytes ? "" : "");

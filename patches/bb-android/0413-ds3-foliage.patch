@@ -1,0 +1,1196 @@
+bb-android 0413: the Foliage quality setting, Full / Reduced / Off (DS3_FOLIAGE; CTRL Image "Foliage", bbport.ini
+ctrl_foliage; issue #29).
+
+The owner (2026-12-01, issue #29): "a CTRL quality setting (for example "Foliage: Full / Reduced / Off", with Reduced
+thinning instances or distance) in the per-class Auto and the presets ... Device-generic: chosen by the game's own
+foliage shaders and draw kinds, never by phone." Measured (q243s, the S10 play setup at the vista, 640x360): leaving
+out ps cdf0da35 (bushes, ground shrubs, hanging branches; vs 83c75fb3 ~22 draws, 6d361962 ~9, b46e09eb ~2) cuts about
+3.4 ms of the 26-28 ms G-buffer; ps 5d7ff7d7 (the distant spires and pines) is not foliage here.
+- vk_ds3_foliage.h (new): the setting, its tunables and log. DS3_FOLIAGE unset/0/full: nothing (no object; the draw
+  path tests one null pointer). 1/reduced: Reduced. 2/off: Off. DS3_FOLIAGE_PS=<hex>[,...] replaces the set
+  (default cdf0da35).
+- Off: a foliage draw (direct or indirect) is not recorded, as a measurement skip: no render pass unless the pass
+  clears a target, the GPU profiler notes a skipped draw; it reaches no bounds, level or cluster-cull code.
+- Reduced: by the decoded layouts of the vertex shaders (their IR and SPIR-V): an anchor (the translation of the
+  draw's or instance's first matrix) and the camera from the shader's own constants. Kept within DS3_FOLIAGE_NEAR
+  (10 m); beyond, kept when a stable hash of the anchor (rounded to 0.5 m) is under a share that falls over
+  DS3_FOLIAGE_RAMP (15 m) to DS3_FOLIAGE_KEEP (0.5); DS3_FOLIAGE_FAR (0: none) drops everything beyond it. Hysteresis:
+  each anchor's state is remembered (at most 8192, forgotten after 600 frames unseen); a kept one goes DS3_FOLIAGE_BAND
+  / 2 (1 m) past its switch distance, a dropped one returns 1 m before it (never later than NEAR). vs 83c75fb3 (no
+  instance data): the whole draw kept or left out; vs 6d361962 (instanced): runs of its kept instances drawn in order
+  (at most 16 runs, else whole). vs b46e09eb (the 6-target pass, objects that may move) and other vertex shaders:
+  drawn whole (Off still leaves them out). Drawn whole and counted, each reason said once per vertex shader: a
+  buffer unmapped, GPU-written, special or too small (cb0 4 bytes for 6d361962, 84 for 83c75fb3; the camera buffer
+  112 words), a rows' or records' V# stride other than 16 (as 0270), a camera that Ds3ReadCamera would refuse (not
+  finite, no w row) or more than 1 m from the frame's camera (the temporal upscaler's, when known), an anchor past the
+  rows, not finite or at the origin (the review's B1: matrix base + 0 may not be the geometry's place).
+- DS3_FOLIAGE_STATS=1 (off by default, a public build prints only the start line and one line per decoded shader):
+  every 300 frames with foliage draws, draws dropped / thinned / whole by reason, instances, anchor distances, the
+  distinct anchors per frame by vertex shader; and six samples a window of the matrices a draw's vertices use
+  (base + attribute 1's w over its indices) with their translations' range and nearest / farthest distance beside
+  the anchor's, to judge on a device whether the anchor is the geometry's place.
+- vk_rasterizer: the test after the measurement skip in DrawRecord and DrawIndirectRecord; the thinned draw's runs
+  recorded beside the LOD runs; the profiler's geometry counts the instances drawn; pass statistics as for a skip.
+- run-bionic.sh: ctrl_foliage auto/full/reduced/off into DS3_FOLIAGE (1, 2; full sets nothing); Auto by GPU class:
+  reduced when the kgsl gpu_model number is under 700 (Adreno 6xx or older), full otherwise (Adreno 7xx, 8xx, other
+  GPUs, and a GPU kgsl does not name: the SoC model is not trusted); written to ctrl-defaults.state. DS3_FOLIAGE set by hand
+  (even empty) wins.
+- CtrlSettings / CtrlDialog: the Image section's "Foliage" list (Auto (its pick) / Full / Reduced / Off), next start.
+- vk_ds3_temporal.h: FrameCamera(), the frame's camera, read-only.
+Revised after the Fable review (docs/analysis/fable_review_0413_2026-12-02.md: should-fix 1, 2, 4, 5, 7, 8, B1's
+interim guard and its logging, the nits on Share, DS3_FOLIAGE words and MaxRuns).
+Applies after 0401-0412 (APK 0412's set).
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_foliage.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_foliage.h
+new file mode 100644
+index 0000000..f000fbe
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_foliage.h
+@@ -0,0 +1,429 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0413, DS3_FOLIAGE; the DS3 repo's issue #29): the Foliage quality setting, Full / Reduced / Off, for every
++// GPU (the CTRL menu's Image section, bbport.ini ctrl_foliage, run-bionic.sh: Auto is Reduced on an Adreno 6xx or
++// older, Full elsewhere). Chosen by the game's own foliage pixel shader, never by phone.
++//   DS3_FOLIAGE       unset, empty, 0 or full: Full, nothing changes (the renderer makes no Ds3Foliage: the draw path
++//                     tests one null pointer); 1 or reduced: Reduced; 2 or off: Off; another word: Full (said once).
++//   DS3_FOLIAGE_PS    <hex>[,<hex>...]: the pixel shaders whose draws are foliage (a ps: prefix is allowed); default
++//                     cdf0da35, the alpha-tested bushes, ground shrubs and hanging branches (the S10 at the vista,
++//                     q243s: about -3.4 ms of its 26-28 ms G-buffer when left out; ~34 draws a frame with vs 83c75fb3,
++//                     6d361962 and b46e09eb). ps 5d7ff7d7 (the distant scenery cards: castle spires, pines) is not
++//                     foliage here.
++//   DS3_FOLIAGE_STATS =1: diagnostics (off by default, as every statistic of a public build): a line every 300 frames
++//                     with foliage draws, and a sample of the matrices a few draws' vertices use (below).
++// Off: a foliage draw is not recorded, as a measurement skip (vk_measure_skip.h): it begins no render pass unless the
++// pass clears a target, the GPU profiler notes it as a skipped draw. Direct and indirect draws, every vertex shader.
++// Reduced: thinned, never removed near the camera. Each draw (or instance) of a decoded vertex shader has an anchor,
++// the world translation of its first 3x4 matrix (the rows' w), and the camera's position from its own constants (the
++// shaders' IR and SPIR-V in the DS3 repo's out/device/thor_shader_dumps and out/seeds/thor_owner_q206t):
++//   vs 83c75fb3  matrix base cb0 (buffer 0) word 20, rows in buffer 1 (48 bytes a matrix; the vertex adds attribute
++//                1's w), camera buffer 3 (position words 12..14, clip rows 96..111); no instance data: the whole draw
++//                is kept or left out.
++//   vs 6d361962  instanced: instance i's record r = cb0[0] + firstInstance + i (as vk_ds3_geometry_stats.h's fade
++//                record for fd44ce67), its matrix base the u32 at byte r * 272 + 80 of buffer 2, rows in buffer 4,
++//                camera buffer 5; the draw is recorded as runs of its kept instances, in order.
++//   vs b46e09eb  (cb0 word 20, rows buffer 1, camera buffer 2) draws in the 6-target pass of characters and objects,
++//                which may move: drawn whole in Reduced (left out in Off).
++// Checked at every draw: the buffers mapped and not GPU-written, the rows' (and records') V# stride 16 bytes (as
++// 0270 pins them), the camera as Ds3ReadCamera reads one (finite, a w row; 112 words) and, when the frame's camera
++// is known (the temporal upscaler's, the first G-buffer draw's), within 1 m of it; an anchor at the origin (a matrix
++// that may not be the geometry's place) or not finite: drawn whole. Each such reason is said once per vertex shader.
++// The rule, from the distance d between anchor and camera (metres in DS3's world):
++//   d <= DS3_FOLIAGE_NEAR (10)                         kept;
++//   d >= DS3_FOLIAGE_FAR (0: no limit)                 left out;
++//   otherwise kept when its share h < 1 - (1 - DS3_FOLIAGE_KEEP) * min(1, (d - NEAR) / DS3_FOLIAGE_RAMP), KEEP 0.5,
++//   RAMP 15 m: all near, half of what is beyond NEAR + RAMP.
++// h is a hash of the anchor rounded to 0.5 m, in [0, 1): a static object has the same h in every frame and from every
++// direction, so nothing flickers when the camera turns. Each object switches at its own distance D (spread over the
++// ramp), with hysteresis: a kept object goes at D + DS3_FOLIAGE_BAND / 2, a dropped one comes back at
++// max(NEAR, D - BAND / 2) (BAND 2 m), remembered per anchor (at most 8192, forgotten 600 frames after last seen), so
++// small camera moves near D do not toggle it. Another vertex shader with a foliage pixel shader, or more than 16 runs
++// of instances: drawn whole (counted).
++// None of the three is in the cluster cull or the generated levels (vs 83c75fb3: vertex animation, no bounds; the
++// DS3 repo's DECISIONS, 0269): a draw left out never reaches them, a thinned one draws its runs on the plain path.
++// Only vk_rasterizer.cpp includes this header.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <iterator>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include "common/types.h"
++
++namespace Vulkan {
++
++class Ds3Foliage {
++public:
++    enum class Mode : u8 { Full, Reduced, Off };
++    /// Why a Reduced draw was drawn whole.
++    enum Whole : u32 {
++        WholeShader,   ///< another vertex shader (b46e09eb among them)
++        WholeInputs,   ///< a buffer unmapped, GPU-written, too small or special
++        WholeLayout,   ///< a V# stride other than the decoded 16 bytes
++        WholeCamera,   ///< no camera (not finite, no w row) or not the frame's
++        WholeAnchor,   ///< the anchor at the origin, not finite, or past the rows
++        WholeRuns,     ///< more than 16 runs of instances
++        WholeIndirect, ///< an indirect draw
++        NumWhole
++    };
++
++    /// DS3_FOLIAGE, read once (the renderer makes a Ds3Foliage only when it is not Full).
++    static Mode Setting() {
++        const char* env = std::getenv("DS3_FOLIAGE");
++        if (!env) {
++            return Mode::Full;
++        }
++        const std::string v = env;
++        if (v == "1" || v == "reduced") {
++            return Mode::Reduced;
++        }
++        if (v == "2" || v == "off") {
++            return Mode::Off;
++        }
++        if (!v.empty() && v != "0" && v != "full") {
++            std::printf("Foliage: DS3_FOLIAGE=\"%s\" is not 0/full, 1/reduced or 2/off: full\n", env);
++        }
++        return Mode::Full;
++    }
++
++    explicit Ds3Foliage(Mode mode_) : mode{mode_} {
++        shaders.push_back(0xcdf0da35ull);
++        if (const char* env = std::getenv("DS3_FOLIAGE_PS"); env && env[0]) {
++            std::vector<u64> named;
++            std::string item;
++            for (const char* p = env;; ++p) {
++                if (*p == ',' || *p == ' ' || *p == '\0') {
++                    if (item.size() > 3 && item.compare(0, 3, "ps:") == 0) {
++                        item = item.substr(3);
++                    }
++                    if (!item.empty()) {
++                        char* end = nullptr;
++                        const u64 hash = std::strtoull(item.c_str(), &end, 16);
++                        if (end && *end == '\0' && hash != 0) {
++                            named.push_back(hash);
++                        } else {
++                            std::printf("Foliage: DS3_FOLIAGE_PS item \"%s\" is not a hex hash: ignored\n",
++                                        item.c_str());
++                        }
++                    }
++                    item.clear();
++                    if (*p == '\0') {
++                        break;
++                    }
++                } else {
++                    item += *p;
++                }
++            }
++            if (!named.empty()) {
++                shaders = named;
++            }
++        }
++        near_m = Number("DS3_FOLIAGE_NEAR", 10.0f, 0.0f);
++        ramp_m = Number("DS3_FOLIAGE_RAMP", 15.0f, 0.0f);
++        far_m = Number("DS3_FOLIAGE_FAR", 0.0f, 0.0f);
++        band_m = Number("DS3_FOLIAGE_BAND", 2.0f, 0.0f);
++        keep = std::min(1.0f, Number("DS3_FOLIAGE_KEEP", 0.5f, 0.0f));
++        const char* stats_env = std::getenv("DS3_FOLIAGE_STATS");
++        stats = stats_env && stats_env[0] == '1';
++        std::string list;
++        for (const u64 hash : shaders) {
++            char item[24];
++            std::snprintf(item, sizeof(item), "%s%llx", list.empty() ? "" : ",", static_cast<unsigned long long>(hash));
++            list += item;
++        }
++        if (mode == Mode::Off) {
++            std::printf("Foliage: off (DS3_FOLIAGE=2): draws of ps %s are not recorded%s\n", list.c_str(),
++                        stats ? "; statistics on (DS3_FOLIAGE_STATS=1)" : "");
++        } else {
++            char far_text[32];
++            std::snprintf(far_text, sizeof(far_text), far_m > 0.0f ? "%.1f m" : "none", double(far_m));
++            std::printf("Foliage: reduced (DS3_FOLIAGE=1): ps %s; near %.1f m (DS3_FOLIAGE_NEAR), ramp %.1f m "
++                        "(DS3_FOLIAGE_RAMP), keep %.2f beyond (DS3_FOLIAGE_KEEP), far %s (DS3_FOLIAGE_FAR), band "
++                        "%.1f m (DS3_FOLIAGE_BAND); vs 83c75fb3 by draw, 6d361962 by instance; other vertex shaders "
++                        "(b46e09eb among them) drawn whole%s\n",
++                        list.c_str(), double(near_m), double(ramp_m), double(keep), far_text, double(band_m),
++                        stats ? "; statistics on (DS3_FOLIAGE_STATS=1)" : "");
++        }
++    }
++
++    [[nodiscard]] Mode GetMode() const noexcept {
++        return mode;
++    }
++    [[nodiscard]] bool Stats() const noexcept {
++        return stats;
++    }
++
++    /// Whether `ps` is a foliage pixel shader.
++    [[nodiscard]] bool Named(u64 ps) const noexcept {
++        for (const u64 hash : shaders) {
++            if (hash == ps) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    /// Reduced: whether an anchor at world position `at` (finite), seen from `camera` (finite), is kept.
++    [[nodiscard]] bool Keep(u64 vs, const std::array<float, 3>& at, const std::array<float, 3>& camera) {
++        const double dx = double(at[0]) - camera[0], dy = double(at[1]) - camera[1], dz = double(at[2]) - camera[2];
++        const double d = std::sqrt(dx * dx + dy * dy + dz * dz);
++        if (!std::isfinite(d)) {
++            return true;
++        }
++        const u64 key = Key(at);
++        if (stats) {
++            ++w.anchors;
++            w.distance_sum += d;
++            w.distance_min = std::min(w.distance_min, d);
++            w.distance_max = std::max(w.distance_max, d);
++            NoteAnchor(vs, key);
++        }
++        // The object's switch distance: the ramp's point where its share falls to h (never with h < KEEP), or FAR.
++        const double h = double(key >> 11) * (1.0 / 9007199254740992.0);
++        double switch_d = 1e30;
++        if (h >= keep && keep < 1.0f) {
++            switch_d = near_m + (ramp_m > 0.0f ? double(ramp_m) * (1.0 - h) / (1.0 - double(keep)) : 0.0);
++        }
++        if (far_m > 0.0f) {
++            switch_d = std::min(switch_d, double(far_m));
++        }
++        // Hysteresis by the remembered state (a new anchor: the plain rule).
++        const auto it = state.find(key);
++        bool kept;
++        if (it == state.end()) {
++            kept = d <= near_m || d < switch_d;
++        } else if (it->second.kept) {
++            kept = d <= near_m || d < switch_d + 0.5 * band_m;
++        } else {
++            kept = d <= std::max(double(near_m), switch_d - 0.5 * band_m);
++        }
++        if (it == state.end()) {
++            if (state.size() >= MaxRemembered) {
++                Forget(true);
++            }
++            state.emplace(key, Remembered{last_frame, kept});
++        } else {
++            it->second = {last_frame, kept};
++        }
++        return kept;
++    }
++
++    /// Once per foliage draw: a new frame counts; every 600 frames the old remembered anchors go; with
++    /// DS3_FOLIAGE_STATS=1, every 300 frames with foliage draws the statistics line.
++    void Tick(u32 frame) {
++        if (frame == last_frame) {
++            return;
++        }
++        last_frame = frame;
++        if (++forget_frames >= 600) {
++            forget_frames = 0;
++            Forget(false);
++        }
++        if (!stats) {
++            return;
++        }
++        for (auto& v : by_vs) {
++            v.distinct_sum += v.keys.size();
++            v.frames += v.keys.empty() ? 0 : 1;
++            v.keys.clear();
++        }
++        if (++w.frames < 300) {
++            return;
++        }
++        const double f = double(w.frames);
++        std::string whole;
++        static constexpr const char* names[NumWhole] = {"other vs",  "inputs", "layout", "camera",
++                                                        "anchor", "too many runs", "indirect"};
++        for (u32 i = 0; i < NumWhole; ++i) {
++            char item[64];
++            std::snprintf(item, sizeof(item), "%s%s %.1f", i ? ", " : "", names[i], double(w.whole[i]) / f);
++            whole += item;
++        }
++        std::string anchors;
++        for (const auto& v : by_vs) {
++            char item[96];
++            std::snprintf(item, sizeof(item), "%svs %08llx %.1f", anchors.empty() ? "" : ", ",
++                          static_cast<unsigned long long>(v.vs),
++                          v.frames ? double(v.distinct_sum) / double(v.frames) : 0.0);
++            anchors += item;
++        }
++        std::printf("Foliage (per frame, last %u frames with foliage): %s; draws %.1f: dropped %.1f, thinned %.1f, "
++                    "drawn whole %.1f (the rule kept all, or: %s); instances drawn %.1f, dropped %.1f; anchors %.1f at "
++                    "%.1f..%.1f m (mean %.1f); distinct anchors a frame: %s; remembered %zu\n",
++                    w.frames, mode == Mode::Off ? "off" : "reduced", double(w.draws) / f, double(w.dropped) / f,
++                    double(w.thinned) / f, double(w.draws - w.dropped - w.thinned) / f, whole.c_str(),
++                    double(w.instances_drawn) / f, double(w.instances_dropped) / f, double(w.anchors) / f,
++                    w.anchors ? w.distance_min : 0.0, w.anchors ? w.distance_max : 0.0,
++                    w.anchors ? w.distance_sum / double(w.anchors) : 0.0, anchors.empty() ? "none" : anchors.c_str(),
++                    state.size());
++        w = {};
++        for (auto& v : by_vs) {
++            v.distinct_sum = 0;
++            v.frames = 0;
++        }
++        samples_left = 6;
++    }
++
++    /// DS3_FOLIAGE_STATS=1: whether to sample this draw's matrices (a few draws each 300-frame window).
++    [[nodiscard]] bool TakeSample() noexcept {
++        if (!stats || samples_left == 0) {
++            return false;
++        }
++        --samples_left;
++        return true;
++    }
++
++    /// A foliage draw of `instances` instances: left out whole, thinned to `kept`, or drawn whole (`why`, or
++    /// NumWhole when every instance was kept by the rule).
++    void NoteDropped(u32 instances) noexcept {
++        ++w.draws;
++        ++w.dropped;
++        w.instances_dropped += instances;
++    }
++    void NoteThinned(u32 instances, u32 kept) noexcept {
++        ++w.draws;
++        ++w.thinned;
++        w.instances_drawn += kept;
++        w.instances_dropped += instances - kept;
++    }
++    void NoteWhole(u32 instances, u32 why) noexcept {
++        ++w.draws;
++        w.instances_drawn += instances;
++        if (why < NumWhole) {
++            ++w.whole[why];
++        }
++    }
++
++    /// Once per vertex shader and reason: why its draws are drawn whole in Reduced (said once per run).
++    void SayWhole(u64 vs, u32 why, const char* detail) {
++        const u64 key = vs << 8 | why;
++        for (const u64 said : whole_said) {
++            if (said == key) {
++                return;
++            }
++        }
++        whole_said.push_back(key);
++        std::printf("Foliage: vs %08llx drawn whole (said once): %s\n", static_cast<unsigned long long>(vs), detail);
++    }
++
++    /// The first decoded draw of each vertex shader, once: its anchor and camera (to check the decode on a device).
++    void SayFirst(u64 vs, const std::array<float, 3>& at, const std::array<float, 3>& camera, u32 instances) {
++        for (const u64 said : first_said) {
++            if (said == vs) {
++                return;
++            }
++        }
++        first_said.push_back(vs);
++        const double dx = double(at[0]) - camera[0], dy = double(at[1]) - camera[1], dz = double(at[2]) - camera[2];
++        std::printf("Foliage: vs %08llx first decoded draw: anchor (%.2f, %.2f, %.2f), camera (%.2f, %.2f, %.2f), "
++                    "distance %.2f m, %u instances\n",
++                    static_cast<unsigned long long>(vs), double(at[0]), double(at[1]), double(at[2]),
++                    double(camera[0]), double(camera[1]), double(camera[2]), std::sqrt(dx * dx + dy * dy + dz * dz),
++                    instances);
++    }
++
++private:
++    static constexpr size_t MaxRemembered = 8192;
++
++    static float Number(const char* name, float fallback, float low) {
++        const char* env = std::getenv(name);
++        if (!env || !env[0]) {
++            return fallback;
++        }
++        char* end = nullptr;
++        const float v = std::strtof(env, &end);
++        if (!end || *end != '\0' || !std::isfinite(v) || v < low) {
++            std::printf("Foliage: %s=\"%s\" is not a number >= %.1f: %.2f\n", name, env, double(low), double(fallback));
++            return fallback;
++        }
++        return v;
++    }
++
++    /// The anchor's stable key (its share h is the top 53 bits): a hash of its position rounded to 0.5 m.
++    static u64 Key(const std::array<float, 3>& at) noexcept {
++        u64 h = 0x9e3779b97f4a7c15ull;
++        for (const float c : at) {
++            const double q = std::clamp(std::floor(double(c) * 2.0), -1e15, 1e15); // a defined cast
++            h ^= u64(s64(q)) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
++            h *= 0xbf58476d1ce4e5b9ull;
++            h ^= h >> 31;
++        }
++        h ^= h >> 29;
++        h *= 0x94d049bb133111ebull;
++        h ^= h >> 32;
++        return h;
++    }
++
++    /// The remembered anchors not seen for 600 frames go (`all`: every one, when the map is full).
++    void Forget(bool all) {
++        if (all) {
++            state.clear();
++            return;
++        }
++        for (auto it = state.begin(); it != state.end();) {
++            it = last_frame - it->second.frame > 600 ? state.erase(it) : std::next(it);
++        }
++    }
++
++    /// DS3_FOLIAGE_STATS=1: an anchor of vertex shader `vs` this frame (distinct ones counted, up to 512).
++    void NoteAnchor(u64 vs, u64 key) {
++        PerVs* entry = nullptr;
++        for (auto& v : by_vs) {
++            if (v.vs == vs) {
++                entry = &v;
++            }
++        }
++        if (!entry) {
++            if (by_vs.size() >= 8) {
++                return;
++            }
++            entry = &by_vs.emplace_back();
++            entry->vs = vs;
++        }
++        if (entry->keys.size() >= 512 ||
++            std::find(entry->keys.begin(), entry->keys.end(), key) != entry->keys.end()) {
++            return;
++        }
++        entry->keys.push_back(key);
++    }
++
++    struct Window {
++        u32 frames = 0;
++        u64 draws = 0, dropped = 0, thinned = 0;
++        std::array<u64, NumWhole> whole{};
++        u64 instances_drawn = 0, instances_dropped = 0;
++        u64 anchors = 0;
++        double distance_sum = 0.0, distance_min = 1e30, distance_max = 0.0;
++    };
++    struct Remembered {
++        u32 frame;
++        bool kept;
++    };
++    struct PerVs {
++        u64 vs = 0;
++        std::vector<u64> keys; ///< this frame's distinct anchors
++        u64 distinct_sum = 0;
++        u32 frames = 0;
++    };
++
++    Mode mode;
++    std::vector<u64> shaders;
++    float near_m = 10.0f, ramp_m = 15.0f, far_m = 0.0f, band_m = 2.0f, keep = 0.5f;
++    bool stats = false;
++    u32 last_frame = ~0u;
++    u32 forget_frames = 0;
++    u32 samples_left = 6;
++    Window w{};
++    std::unordered_map<u64, Remembered> state;
++    std::vector<PerVs> by_vs;
++    std::vector<u64> first_said, whole_said;
++};
++
++} // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
+index 63b583a..5818e45 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
+@@ -192,6 +192,10 @@ public:
+     [[nodiscard]] bool HasFrameCamera() const noexcept {
+         return frame.valid;
+     }
++    /// DS3 port (0413, DS3_FOLIAGE): the frame's camera (valid when HasFrameCamera()).
++    [[nodiscard]] const Ds3Camera& FrameCamera() const noexcept {
++        return frame;
++    }
+ 
+     /// This frame's motion from its camera and the previous frame's.
+     struct Reprojection {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 3cab0e1..49d176b 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -62,6 +62,7 @@
+ #include "video_core/renderer_vulkan/vk_ds3_hidden.h"
+ #include "video_core/renderer_vulkan/vk_ds3_lod_gen.h"
+ #include "video_core/renderer_vulkan/vk_ds3_fxaa.h"
++#include "video_core/renderer_vulkan/vk_ds3_foliage.h" // DS3 port (0413)
+ #include "bbport_settings.h"
+ #include "bbport_overlay.h" // 0202: the FPS counter's upscaler label (Ds3UpscaleFollow)
+ #include <sys/stat.h>
+@@ -145,6 +146,10 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
+     if (Ds3Fxaa::Wanted()) {
+         ds3_fxaa = std::make_unique<Ds3Fxaa>(instance, scheduler);
+     }
++    // DS3 port (0413): the Foliage setting (DS3_FOLIAGE=1 reduced, 2 off; vk_ds3_foliage.h); Full makes nothing.
++    if (const auto foliage = Ds3Foliage::Setting(); foliage != Ds3Foliage::Mode::Full) {
++        ds3_foliage = std::make_unique<Ds3Foliage>(foliage);
++    }
+     if (DrawPipeWanted()) {
+         constant_ring = std::make_unique<ConstantRing>(instance, scheduler);
+         draw_pipe = std::make_unique<DrawPipe>(&RunDrawPacket, this);
+@@ -4239,14 +4244,25 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     // name is not recorded either; it begins no render pass unless the pass clears a target.
+     const bool measure_skip =
+         !empty_draw && MeasureSkipDraw(pipeline, state, texture_cache, cb_descs, db_desc);
++    // DS3 port (0413, DS3_FOLIAGE=1|2; vk_ds3_foliage.h): a foliage draw left out (Off, or Reduced with every instance
++    // dropped) is not recorded either, as a measurement skip (its pass begins only when that clears a target; it
++    // reaches no cull, level or bounds code below); a thinned one keeps runs of its instances (recorded below). Full
++    // makes no ds3_foliage: this test is all of it.
++    bool foliage_skip = false;
++    if (ds3_foliage) {
++        ds3_foliage_num_runs = 0;
++        foliage_skip = !empty_draw && !measure_skip && Ds3FoliageDraw(pipeline, draw_prepared, is_indexed,
++                                                                       index_offset, instance_base);
++    }
+     // DS3 port (0212, DS3_DEPTH1080; vk_ds3_depth1080.h): the 1080p depth-only pass's draw left out (as a
+     // measurement skip: its pass begins only when that clears a target) or scaled to the view's rectangle.
+     const u8 depth1080 = Ds3Depth1080Draw(pipeline, state, false);
+-    const bool depth1080_skip = !empty_draw && !measure_skip && depth1080 == Ds3Depth1080::LeftOut;
+-    ds3_depth1080_view = !empty_draw && !measure_skip && depth1080 == Ds3Depth1080::Scaled;
+-    bool no_effect = empty_draw || measure_skip || depth1080_skip; // DS3_FRUSTUM_SKIP below may set both
++    const bool depth1080_skip =
++        !empty_draw && !measure_skip && !foliage_skip && depth1080 == Ds3Depth1080::LeftOut;
++    ds3_depth1080_view = !empty_draw && !measure_skip && !foliage_skip && depth1080 == Ds3Depth1080::Scaled;
++    bool no_effect = empty_draw || measure_skip || foliage_skip || depth1080_skip; // DS3_FRUSTUM_SKIP may set both
+     bool no_pass = (empty_draw && SkipEmptyPasses()) ||
+-                   ((measure_skip || depth1080_skip) && !StateClears(state));
++                   ((measure_skip || foliage_skip || depth1080_skip) && !StateClears(state));
+     // DS3 port (0262, DS3_AA_MODE=fxaa; vk_ds3_fxaa.h): the game's antialiasing draw (ps e16d5650) replaced by our
+     // FXAA: its pass begins as it would (label "fxaa (ours)"), and our pipeline draws in it instead of the game's,
+     // from the image the game's draw samples (its binds and barriers made above). Not an exact stand-in: as before.
+@@ -4509,7 +4525,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+         ds3_direct_armed = false;
+     }
+     if (no_pass) {
+-        if (!measure_skip && !cull.skip && !depth1080_skip) {
++        if (!measure_skip && !foliage_skip && !cull.skip && !depth1080_skip) {
+             ++pass_counts.empty_skipped;
+             pass_counts.empty_kept_open += scheduler.IsRendering() ? 1 : 0;
+         }
+@@ -4581,6 +4597,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     // original below.
+     Ds3ClusterCull::Placed cluster_draw{};
+     const bool game_draw = !no_effect && !ds3_fxaa_now; // DS3 port (0262): not when our FXAA drew in its place
++    u32 geo_instances = num_instances; // DS3 port (0413): a thinned foliage draw's kept instances (the profiler's)
+     // DS3 port (0317, DS3_LOD_CULL): a plan at generated levels is placed while its runs stay set (they draw the
+     // levels whole if it is not placed).
+     const bool cluster_culled = game_draw && is_indexed && ds3_cull && ds3_cull->Pending() &&
+@@ -4627,6 +4644,29 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+             cmdbuf.bindIndexBuffer(own.handle, own.offset, own.type);
+             occ.End(cmdbuf);
+         });
++    } else if (game_draw && ds3_foliage_num_runs != 0) {
++        // DS3 port (0413, DS3_FOLIAGE=1; vk_ds3_foliage.h): a thinned instanced foliage draw as runs of its kept
++        // instances in their order (the draw's index list, or a single generated level's when one is bound).
++        const OcclusionStatsDraw occ{state, regs}; // DS3 port: BB_OCCLUSION_STATS
++        const auto runs = ds3_foliage_runs;
++        const u32 num_runs = ds3_foliage_num_runs;
++        geo_instances = 0;
++        for (u32 r = 0; r < num_runs; ++r) {
++            geo_instances += runs[r].count;
++        }
++        scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
++            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
++            occ.Begin(cmdbuf);
++            for (u32 r = 0; r < num_runs; ++r) {
++                if (is_indexed) {
++                    cmdbuf.drawIndexed(drawn_indices, runs[r].count, 0, s32(first_vertex), first_instance + runs[r].first);
++                } else {
++                    cmdbuf.draw(num_indices, runs[r].count, first_vertex, first_instance + runs[r].first);
++                }
++            }
++            occ.End(cmdbuf);
++        });
++        ds3_foliage_num_runs = 0;
+     } else if (game_draw) {
+         const OcclusionStatsDraw occ{state, regs}; // DS3 port: BB_OCCLUSION_STATS
+         // DS3 port (0255, DS3_PUSH_COST_TEST=1-4; vk_instance.cpp PushCostTest): after the draw, one
+@@ -4672,8 +4712,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+         });
+     }
+     if (Ds3BindElide::PushCostTest() != 0 && game_draw &&
+-        (cluster_culled || (is_indexed && ds3_lod_num_runs > 1))) {
+-        Ds3BindElide::NoteCostTestDraw(false, false); // 0255: cluster-culled or LOD runs: none
++        (cluster_culled || (is_indexed && ds3_lod_num_runs > 1) || geo_instances != num_instances)) {
++        Ds3BindElide::NoteCostTestDraw(false, false); // 0255: cluster-culled, LOD or foliage (0413) runs: none
+     }
+     if (ds3_lod_swap) {
+         // 0220: the draw's own index buffer again (moved if arenas merged since).
+@@ -4684,8 +4724,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     ds3_depth1080_view = false; // 0212: its viewport and scissor are set (UpdateDynamicState above)
+     if (!empty_draw) {
+         // DS3 port: BB_GPU_PROFILE_ALL (a DS3_FRUSTUM_SKIP draw as a skipped one; 0262: one our FXAA replaced too).
+-        ProfileDraw(pipeline, measure_skip || cull.skip || depth1080_skip || ds3_fxaa_now);
+-        if (!measure_skip && !cull.skip && !depth1080_skip && !ds3_fxaa_now) {
++        // 0413: a foliage draw left out (DS3_FOLIAGE) as a skipped one too.
++        ProfileDraw(pipeline, measure_skip || foliage_skip || cull.skip || depth1080_skip || ds3_fxaa_now);
++        if (!measure_skip && !foliage_skip && !cull.skip && !depth1080_skip && !ds3_fxaa_now) {
+             u8 geo_flags = is_indexed ? GpuProfiler::GeoIndexed : 0;
+             if (LiverpoolToVK::IsPrimitiveCulled(regs.primitive_type)) {
+                 geo_flags |= regs.polygon_control.cull_front ? GpuProfiler::GeoCullFront : 0;
+@@ -4718,8 +4759,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+                     profiler->SetMeshPending(ds3_mesh_pending);
+                 }
+             }
+-            ProfileGeometry(pipeline, u64(num_indices) * std::max<u32>(num_instances, 1),
+-                            num_indices, std::max<u32>(num_instances, 1), geo_flags);
++            ProfileGeometry(pipeline, u64(num_indices) * std::max<u32>(geo_instances, 1),
++                            num_indices, std::max<u32>(geo_instances, 1), geo_flags);
+             // BB_GEOMETRY_STATS=2: the index buffer of a large draw, from the game's memory.
+             if (auto* profiler = GpuProfiler::Get();
+                 profiler && profiler->GeometryDeep() && is_indexed && num_indices >= 30000) {
+@@ -4888,8 +4929,10 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
+     // DS3 port (DS3_SKIP_EMPTY_PASS; measurement only: DS3_SKIP_SHADERS / DS3_SKIP_PASS): as in
+     // DrawRecord.
+     const bool empty_draw = DrawHasNoEffect(pipeline, state);
++    // DS3 port (0413, DS3_FOLIAGE=2; vk_ds3_foliage.h): a foliage draw left out as a measurement skip (Off only).
+     const bool measure_skip =
+-        !empty_draw && MeasureSkipDraw(pipeline, state, texture_cache, cb_descs, db_desc);
++        !empty_draw && (MeasureSkipDraw(pipeline, state, texture_cache, cb_descs, db_desc) ||
++                        (ds3_foliage && Ds3FoliageIndirect(pipeline)));
+     // DS3 port (0212, DS3_DEPTH1080_LOG; vk_ds3_depth1080.h): noted only (an indirect draw is never changed).
+     ds3_depth1080_view = false;
+     (void)Ds3Depth1080Draw(pipeline, state, true);
+@@ -11301,6 +11344,317 @@ bool Rasterizer::Ds3HiddenDraw(const GraphicsPipeline* pipeline, const PreparedD
+     return verdict == Verdict::Hidden && hidden.GetMode() == Ds3HiddenSkip::Mode::Skip;
+ }
+ 
++bool Rasterizer::Ds3FoliageDraw(const GraphicsPipeline* pipeline, const PreparedDraw* prepared, bool is_indexed,
++                                u32 index_offset, u32 instance_base) {
++    // DS3 port (0413, DS3_FOLIAGE=1|2; vk_ds3_foliage.h, which has the decoded layouts and the rule).
++    auto& foliage = *ds3_foliage;
++    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++    if (!ps || !foliage.Named(ps->pgm_hash)) {
++        return false;
++    }
++    foliage.Tick(BbStats::frame_number.load(std::memory_order_relaxed));
++    const auto& regs = Regs();
++    const u32 instances = std::max<u32>(regs.num_instances.NumInstances(), 1);
++    if (foliage.GetMode() == Ds3Foliage::Mode::Off) {
++        foliage.NoteDropped(instances);
++        return true;
++    }
++    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
++    // The buffers each decoded shader reads (vs.buffers order): the matrix base's (cb0), the rows', the camera's and
++    // (6d361962) the instance records'. b46e09eb (the 6-target pass: objects that may move) stays whole in Reduced.
++    u32 rows = 0, camera = 0, records = 0;
++    bool per_instance = false;
++    switch (vs.pgm_hash) {
++    case 0x83c75fb3ull:
++        rows = 1;
++        camera = 3;
++        break;
++    case 0x6d361962ull:
++        rows = 4;
++        camera = 5;
++        records = 2;
++        per_instance = true;
++        break;
++    default:
++        foliage.NoteWhole(instances, Ds3Foliage::WholeShader);
++        return false;
++    }
++    const auto whole = [&](u32 why, const char* detail) {
++        foliage.SayWhole(vs.pgm_hash, why, detail);
++        foliage.NoteWhole(instances, why);
++        return false;
++    };
++    if (vs.buffers.size() <= camera) {
++        return whole(Ds3Foliage::WholeInputs, "fewer buffers than decoded");
++    }
++    // The constant buffers as the draw binds them (BindBuffers: the prepared sharps if any), as EvaluateCull.
++    const PreparedStage* prepared_vs = nullptr;
++    if (prepared && !BbToggle::Disabled(BbToggle::PreparedResources)) {
++        for (u32 i = 0; i < prepared->num_stages; ++i) {
++            const auto& candidate = prepared->stages[i];
++            if (&candidate.program->info == &vs && candidate.num_images == vs.images.size() &&
++                candidate.num_samplers == vs.samplers.size() && candidate.num_buffers == vs.buffers.size()) {
++                prepared_vs = &candidate;
++            }
++        }
++    }
++    std::array<AmdGpu::Buffer, 6> b{};
++    for (const u32 i : {0u, rows, camera, records}) {
++        if (vs.buffers[i].IsSpecial()) {
++            return whole(Ds3Foliage::WholeInputs, "a decoded buffer is a special binding");
++        }
++        b[i] = prepared_vs ? prepared_vs->buffer_sharps[i] : vs.buffers[i].GetSharp(vs);
++        const VAddr address = b[i].base_address;
++        const u64 size = b[i].GetSize();
++        if (address == 0 || size == 0 || !memory->IsValidGpuMapping(address, 0) ||
++            memory->ClampRangeSize(address, size) != size) {
++            return whole(Ds3Foliage::WholeInputs, "a decoded buffer is not mapped");
++        }
++        if (buffer_cache.IsRegionGpuModified(address, size)) {
++            return whole(Ds3Foliage::WholeInputs, "a decoded buffer is written by the GPU");
++        }
++    }
++    // cb0: word 20 (the matrix base) for 83c75fb3, word 0 (the record base) for 6d361962 (as Ds3InstanceInputs).
++    if (b[0].GetSize() < (per_instance ? 4u : 21u * 4) || b[rows].GetSize() < 48 || b[camera].GetSize() < 112 * 4 ||
++        (per_instance && b[records].GetSize() < 272)) {
++        return whole(Ds3Foliage::WholeInputs, "a decoded buffer is smaller than decoded");
++    }
++    // The layout as decoded (0270 pins the same): rows 48 and records 272 bytes apart in 16-byte V#s.
++    if (b[rows].GetStride() != 16 || (per_instance && b[records].GetStride() != 16)) {
++        return whole(Ds3Foliage::WholeLayout, "the rows' or records' V# stride is not 16 bytes");
++    }
++    const auto word = [](const AmdGpu::Buffer& buffer, u64 byte) {
++        u32 value = 0;
++        std::memcpy(&value, reinterpret_cast<const u8*>(buffer.base_address) + byte, 4);
++        return value;
++    };
++    // The camera as Ds3ReadCamera reads one: position words 12..14, clip rows 96..111, finite, a w row; and the
++    // frame's camera (the first G-buffer draw's) when known: another view's or a wrong buffer is drawn whole.
++    std::array<float, 3> eye{};
++    std::array<float, 16> clip{};
++    std::memcpy(eye.data(), reinterpret_cast<const float*>(b[camera].base_address) + 12, sizeof(eye));
++    std::memcpy(clip.data(), reinterpret_cast<const float*>(b[camera].base_address) + 96, sizeof(clip));
++    bool finite = true;
++    for (const float v : eye) {
++        finite &= std::isfinite(v);
++    }
++    for (const float v : clip) {
++        finite &= std::isfinite(v);
++    }
++    if (!finite || (clip[12] == 0.0f && clip[13] == 0.0f && clip[14] == 0.0f)) {
++        return whole(Ds3Foliage::WholeCamera, "its camera words are not finite or have no w row");
++    }
++    if (ds3_temporal && ds3_temporal->HasFrameCamera()) {
++        const auto& frame = ds3_temporal->FrameCamera().position;
++        const double dx = double(eye[0]) - frame[0], dy = double(eye[1]) - frame[1], dz = double(eye[2]) - frame[2];
++        if (!(dx * dx + dy * dy + dz * dz <= 1.0)) {
++            return whole(Ds3Foliage::WholeCamera, "its camera is more than 1 m from the frame's");
++        }
++    }
++    const u64 matrices = b[rows].GetSize() / 48;
++    const auto* row_words = reinterpret_cast<const float*>(b[rows].base_address);
++    // The anchor: the translation (the rows' w) of matrix `base`; past the rows, not finite or at the origin (a
++    // matrix that may not be the geometry's place): none.
++    const auto anchor = [&](u32 base, std::array<float, 3>& at) {
++        if (base >= matrices) {
++            return false;
++        }
++        const float* m = row_words + u64(base) * 12;
++        at = {m[3], m[7], m[11]};
++        return std::isfinite(at[0]) && std::isfinite(at[1]) && std::isfinite(at[2]) &&
++               std::max({std::abs(at[0]), std::abs(at[1]), std::abs(at[2])}) > 1e-4f;
++    };
++    std::array<float, 3> at{};
++    if (!per_instance) {
++        // One place a draw (the shader reads no instance data): kept or left out whole.
++        const u32 base = word(b[0], 20 * 4);
++        if (!anchor(base, at)) {
++            return whole(Ds3Foliage::WholeAnchor, "its anchor is past the rows, not finite or at the origin");
++        }
++        foliage.SayFirst(vs.pgm_hash, at, eye, instances);
++        if (foliage.TakeSample()) {
++            Ds3FoliageSample(pipeline, is_indexed, index_offset, base, row_words, matrices, at, eye);
++        }
++        if (foliage.Keep(vs.pgm_hash, at, eye)) {
++            foliage.NoteWhole(instances, Ds3Foliage::NumWhole);
++            return false;
++        }
++        foliage.NoteDropped(instances);
++        return true;
++    }
++    // 6d361962: instance i's record cb0[0] + firstInstance + i; its matrix base at byte 80 of the 272-byte record.
++    const u64 first = u64(word(b[0], 0)) + GetDrawOffsets(regs, vs, pipeline->GetFetchShader()).second + instance_base;
++    const u64 record_bytes = b[records].GetSize();
++    if ((first + instances) * 272 > record_bytes) {
++        return whole(Ds3Foliage::WholeInputs, "its instance records go past the records' buffer");
++    }
++    std::array<Ds3FoliageRun, std::tuple_size_v<decltype(ds3_foliage_runs)>> runs{};
++    u32 num_runs = 0, kept = 0;
++    bool too_many = false;
++    for (u32 i = 0; i < instances; ++i) {
++        const u32 base = word(b[records], (first + i) * 272 + 80);
++        if (!anchor(base, at)) {
++            return whole(Ds3Foliage::WholeAnchor, "an instance's anchor is past the rows, not finite or at the origin");
++        }
++        if (i == 0) {
++            foliage.SayFirst(vs.pgm_hash, at, eye, instances);
++            if (foliage.TakeSample()) {
++                Ds3FoliageSample(pipeline, is_indexed, index_offset, base, row_words, matrices, at, eye);
++            }
++        }
++        if (!foliage.Keep(vs.pgm_hash, at, eye)) {
++            continue;
++        }
++        ++kept;
++        if (num_runs && runs[num_runs - 1].first + runs[num_runs - 1].count == i) {
++            ++runs[num_runs - 1].count;
++        } else if (num_runs < runs.size()) {
++            runs[num_runs++] = {i, 1};
++        } else {
++            too_many = true;
++        }
++    }
++    if (kept == 0) {
++        foliage.NoteDropped(instances);
++        return true;
++    }
++    if (kept == instances) {
++        foliage.NoteWhole(instances, Ds3Foliage::NumWhole);
++        return false;
++    }
++    if (too_many) {
++        foliage.NoteWhole(instances, Ds3Foliage::WholeRuns);
++        return false;
++    }
++    ds3_foliage_runs = runs;
++    ds3_foliage_num_runs = num_runs;
++    foliage.NoteThinned(instances, kept);
++    return false;
++}
++
++void Rasterizer::Ds3FoliageSample(const GraphicsPipeline* pipeline, bool is_indexed, u32 index_offset, u32 base,
++                                  const float* rows, u64 matrices, const std::array<float, 3>& at,
++                                  const std::array<float, 3>& eye) {
++    // DS3 port (0413, DS3_FOLIAGE_STATS=1; the review's B1): a vertex's matrix is base + attribute 1's w (8_8_8_8 uint:
++    // byte 3), so the anchor (matrix base + 0) is the draw's place only if its vertices use that matrix, or ones near
++    // it. Here: every matrix the draw's indices reach (at most 65,536 indices read), their translations' range and the
++    // nearest and farthest from the camera, beside the anchor's distance. Diagnostics only.
++    const auto& regs = Regs();
++    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
++    const auto& fetch = pipeline->GetFetchShader();
++    const auto distance = [&](const float* t) {
++        const double dx = double(t[0]) - eye[0], dy = double(t[1]) - eye[1], dz = double(t[2]) - eye[2];
++        return std::sqrt(dx * dx + dy * dy + dz * dz);
++    };
++    const double anchor_d = distance(at.data());
++    const auto say = [&](const char* text) {
++        std::printf("Foliage sample: vs %08llx base %u anchor (%.1f, %.1f, %.1f) at %.1f m: %s\n",
++                    static_cast<unsigned long long>(vs.pgm_hash), base, double(at[0]), double(at[1]), double(at[2]),
++                    anchor_d, text);
++    };
++    if (!fetch) {
++        return say("no fetch shader");
++    }
++    const Shader::Gcn::VertexAttribute* attribute = nullptr;
++    for (const auto& a : fetch->attributes) {
++        if (a.semantic == 1) {
++            attribute = &a;
++        }
++    }
++    if (!attribute) {
++        return say("no attribute 1");
++    }
++    const auto sharp = attribute->GetSharp(vs);
++    const u32 stride = sharp.GetStride();
++    if (sharp.GetDataFmt() != AmdGpu::DataFormat::Format8_8_8_8 || sharp.GetNumberFmt() != AmdGpu::NumberFormat::Uint ||
++        sharp.dst_sel_w != 7 || stride < 4) {
++        char text[96];
++        std::snprintf(text, sizeof(text), "attribute 1 is format %u/%u, selects %u%u%u%u (not decoded)",
++                      u32(sharp.GetDataFmt()), u32(sharp.GetNumberFmt()), u32(sharp.dst_sel_x), u32(sharp.dst_sel_y),
++                      u32(sharp.dst_sel_z), u32(sharp.dst_sel_w));
++        return say(text);
++    }
++    const auto readable = [&](VAddr address, u64 bytes) {
++        return address != 0 && bytes != 0 && memory->IsValidGpuMapping(address, 0) &&
++               memory->ClampRangeSize(address, bytes) == bytes;
++    };
++    if (!readable(sharp.base_address, sharp.GetSize())) {
++        return say("attribute 1 is not readable");
++    }
++    const u64 vertices = sharp.GetSize() / stride;
++    const u32 vertex_offset = GetDrawOffsets(regs, vs, fetch).first;
++    const u32 count = std::min<u32>(regs.num_indices, 65536);
++    const u32 index_size = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16 ? 2u : 4u;
++    const VAddr index_address = regs.index_base_address.Address<VAddr>() + u64(index_offset) * index_size;
++    if (is_indexed && !readable(index_address, u64(count) * index_size)) {
++        return say("its indices are not readable");
++    }
++    std::array<bool, 256> used{};
++    for (u32 k = 0; k < count; ++k) {
++        u32 index = k;
++        if (is_indexed) {
++            if (index_size == 2) {
++                u16 v = 0;
++                std::memcpy(&v, reinterpret_cast<const u8*>(index_address) + u64(k) * 2, 2);
++                index = v;
++            } else {
++                std::memcpy(&index, reinterpret_cast<const u8*>(index_address) + u64(k) * 4, 4);
++            }
++        }
++        const u64 vertex = u64(index) + vertex_offset;
++        if (vertex < vertices) {
++            used[*(reinterpret_cast<const u8*>(sharp.base_address) + vertex * stride + 3)] = true;
++        }
++    }
++    u32 distinct = 0, low = 255, high = 0;
++    std::array<float, 3> t_min{1e30f, 1e30f, 1e30f}, t_max{-1e30f, -1e30f, -1e30f};
++    double nearest = 1e30, farthest = 0.0;
++    for (u32 k = 0; k < 256; ++k) {
++        if (!used[k] || u64(base) + k >= matrices) {
++            continue;
++        }
++        const float* m = rows + (u64(base) + k) * 12;
++        const float t[3] = {m[3], m[7], m[11]};
++        ++distinct;
++        low = std::min(low, k);
++        high = std::max(high, k);
++        for (u32 a = 0; a < 3; ++a) {
++            t_min[a] = std::min(t_min[a], t[a]);
++            t_max[a] = std::max(t_max[a], t[a]);
++        }
++        nearest = std::min(nearest, distance(t));
++        farthest = std::max(farthest, distance(t));
++    }
++    char text[256];
++    if (distinct == 0) {
++        std::snprintf(text, sizeof(text), "no matrix in range among %u indices", count);
++    } else {
++        std::snprintf(text, sizeof(text),
++                      "%u matrices used (index %u..%u) by %u indices: translations x %.1f..%.1f, y %.1f..%.1f, "
++                      "z %.1f..%.1f; nearest %.1f m, farthest %.1f m",
++                      distinct, low, high, count, double(t_min[0]), double(t_max[0]), double(t_min[1]),
++                      double(t_max[1]), double(t_min[2]), double(t_max[2]), nearest, farthest);
++    }
++    say(text);
++}
++
++bool Rasterizer::Ds3FoliageIndirect(const GraphicsPipeline* pipeline) {
++    // DS3 port (0413, DS3_FOLIAGE=1|2; vk_ds3_foliage.h): an indirect draw has no instance count or constants to
++    // decide by here: Off leaves it out, Reduced draws it whole (counted).
++    auto& foliage = *ds3_foliage;
++    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++    if (!ps || !foliage.Named(ps->pgm_hash)) {
++        return false;
++    }
++    foliage.Tick(BbStats::frame_number.load(std::memory_order_relaxed));
++    if (foliage.GetMode() == Ds3Foliage::Mode::Off) {
++        foliage.NoteDropped(1);
++        return true;
++    }
++    foliage.NoteWhole(1, Ds3Foliage::WholeIndirect);
++    return false;
++}
++
+ bool Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw* prepared, u32 index_offset,
+                             u32 instance_base, const CullDraw& cull) {
+     // DS3 port (0220, DS3_LOD_GEN; vk_ds3_lod_gen.h): world G-buffer draws (5 colour targets and a depth) of the
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 201bed1..e16a6a8 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -769,6 +769,25 @@ private:
+                     u32 instance_base, const CullDraw& cull);
+     /// 0270: whether vs 816dc7d0's validated boxes (ds3_lod_corners) lie wholly behind one of its own clip planes.
+     bool Ds3MoreClipped(const GraphicsPipeline* pipeline, const CullBounds::ViewInputs& view) const;
++    /// DS3 port (0413, DS3_FOLIAGE=1|2; vk_ds3_foliage.h): the Foliage setting (null when Full: nothing else of it
++    /// runs). A Reduced draw's plan: runs of its kept instances in order (none: drawn whole, or left out).
++    std::unique_ptr<class Ds3Foliage> ds3_foliage;
++    struct Ds3FoliageRun {
++        u32 first;
++        u32 count;
++    };
++    std::array<Ds3FoliageRun, 16> ds3_foliage_runs{};
++    u32 ds3_foliage_num_runs = 0;
++    /// A direct draw (before the merge check: it reads the game's memory): true when it is left out; a thinned draw's
++    /// runs into ds3_foliage_runs.
++    bool Ds3FoliageDraw(const GraphicsPipeline* pipeline, const PreparedDraw* prepared, bool is_indexed,
++                        u32 index_offset, u32 instance_base);
++    /// DS3_FOLIAGE_STATS=1: the matrices a draw's vertices use (base + attribute 1's w) against its anchor, said.
++    void Ds3FoliageSample(const GraphicsPipeline* pipeline, bool is_indexed, u32 index_offset, u32 base,
++                          const float* rows, u64 matrices, const std::array<float, 3>& at,
++                          const std::array<float, 3>& eye);
++    /// An indirect draw: true when it is left out (Off only; Reduced draws it whole).
++    bool Ds3FoliageIndirect(const GraphicsPipeline* pipeline);
+     /// 0221 (DS3_LOD_GEN_CHARACTERS): a skinned draw of vs 77b72e89; why another is not simplified (said once).
+     void Ds3LodSkinned(const GraphicsPipeline* pipeline, const PreparedDraw* prepared, u32 index_offset, float px);
+     std::string Ds3LodLayoutText(const GraphicsPipeline* pipeline, const char* why) const;
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java b/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
+index 86c5665..dcc0cd2 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
+@@ -36,7 +36,7 @@ import java.util.Map;
+  *   Frame rate and performance: the recommendation for this GPU, the FPS (the frame-rate unlock follows it), the FPS
+  *     counter, Lossless Scaling frame generation (0281);
+  *   Image: resolution, upscaler (below 1920x1080), sharpness, GSR 2's options, anti-aliasing, level of detail, the
+- *     game's quality levels, motion blur, mesh simplification, cluster culling;
++ *     game's quality levels, foliage (0413), motion blur, mesh simplification, cluster culling;
+  *   Game: game folder, save backups, restart;
+  *   Troubleshooting: GPU driver, save logs, debug options; Advanced: memory profile, CPU tuning, the mesh
+  *     simplification's error, characters and budget.
+@@ -391,7 +391,7 @@ final class CtrlDialog {
+         dllShow.run();
+ 
+         // --- Image (ds3_scene_res, ds3_upscaler, sharpness, ctrl_gsr2_res, ctrl_temporal_dynmask, ctrl_aa_mode, ctrl_lod,
+-        // ctrl_q_*, ctrl_motion_blur, ctrl_object_blur, ctrl_lod_gen, ctrl_cluster_cull).
++        // ctrl_q_*, ctrl_foliage, ctrl_motion_blur, ctrl_object_blur, ctrl_lod_gen, ctrl_cluster_cull).
+         Spinner scene = spinner(image, "Resolution", indexOf(CtrlSettings.SCENE_VALUES, start.scene), CtrlSettings.SCENE_NAMES);
+         final LinearLayout upscaleGroup = group(image); // only below 1920x1080
+         Spinner upscale = spinner(upscaleGroup, "Upscaler", indexOf(CtrlSettings.UPSCALER_VALUES, start.upscaler),
+@@ -419,6 +419,13 @@ final class CtrlDialog {
+             for (int j = 0; j < names.length; ++j) names[j] = item.names[j].replace(" (PS4)", "").replace(" (default)", "");
+             quality[i] = spinner(image, item.label, at, names);
+         }
++        // DS3 port (0413): Foliage, the game's bushes and shrubs (DS3_FOLIAGE); Auto names what it picked at the last start.
++        int foliageAuto = indexOf(CtrlSettings.FOLIAGE_VALUES, defaults.foliage == null ? "" : defaults.foliage);
++        String[] foliageNames = CtrlSettings.FOLIAGE_NAMES.clone();
++        if (foliageAuto > 0) foliageNames[0] += " (" + CtrlSettings.FOLIAGE_NAMES[foliageAuto] + ")";
++        Spinner foliage = spinner(image, "Foliage", Math.max(0, indexOf(CtrlSettings.FOLIAGE_VALUES, start.foliage)),
++            foliageNames);
++        hint(image, "Reduced thins bushes and shrubs beyond a few metres, Off removes them: faster on older phones.");
+         CheckBox fullBlur = option(image, "Motion blur", start.motionBlur);
+         CheckBox blur = option(image, "Object motion blur", start.objectBlur);
+         Spinner lodGen = spinner(image, "Mesh simplification", start.lodGen, CtrlSettings.LOD_GEN_NAMES); // 0221
+@@ -529,6 +536,8 @@ final class CtrlDialog {
+             s.capLean = storedOnOff(capLean, start.capLean, defaults.capLean); // 0410
+             int mp = choice(memory, CtrlSettings.MEMORY_VALUES.length); // 0250: Auto is a choice of its own, kept as auto
+             if (mp >= 0) s.memoryProfile = CtrlSettings.MEMORY_VALUES[mp];
++            int fo = choice(foliage, CtrlSettings.FOLIAGE_VALUES.length); // 0413: Auto is a choice of its own
++            if (fo >= 0) s.foliage = CtrlSettings.FOLIAGE_VALUES[fo];
+             for (int i = 0; i < quality.length; ++i) {
+                 CtrlSettings.QualityItem item = CtrlSettings.Q_MENU[i];
+                 int q = choice(quality[i], item.levels.length);
+@@ -556,7 +565,7 @@ final class CtrlDialog {
+         RadioGroup.OnCheckedChangeListener radioChanged = (group, id) -> refresh[0].run();
+         cap.setOnCheckedChangeListener(radioChanged);
+         AdapterView.OnItemSelectedListener listChanged = onSelect(() -> refresh[0].run());
+-        for (Spinner s : new Spinner[] {scene, upscale, gsr2Res, aa, lod, memory, lodMb, lsfg}) s.setOnItemSelectedListener(listChanged);
++        for (Spinner s : new Spinner[] {scene, upscale, gsr2Res, aa, lod, memory, lodMb, lsfg, foliage}) s.setOnItemSelectedListener(listChanged);
+         for (Spinner s : quality) s.setOnItemSelectedListener(listChanged);
+         // 0221: a level sets the max error to its own; the slider fine-tunes it.
+         lodGen.setOnItemSelectedListener(onSelect(() -> {
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java b/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
+index 235dc72..d95423b 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
+@@ -52,6 +52,9 @@ import java.util.Map;
+  *                       (missing) into its default for this phone (Defaults); a variable a test sets wins there.
+  *   ctrl_cap_lean       auto / 1 / 0 (0410): Power saving at 30 fps cap, the lean set at a cap of 30 or lower
+  *                       (BB_CAP_LEAN=auto; run-bionic.sh: on by default); next start
++ *   ctrl_foliage        auto / full / reduced / off (0413): the Image section's Foliage, the game's alpha-tested bushes
++ *                       and shrubs thinned beyond 10 m or left out (run-bionic.sh: DS3_FOLIAGE=1 / 2; auto is reduced
++ *                       on an Adreno 6xx or older, full elsewhere, shown from ctrl-defaults.state); next start
+  *   ctrl_memory_profile auto / low / standard / high (0250): the Advanced section's Memory profile, how much memory
+  *                       loads and streaming may use (run-bionic.sh: BB_LOAD_STAGED_MB, more may join); auto is chosen
+  *                       by the phone's RAM there (MemTotal) and shown from ctrl-defaults.state; next start
+@@ -109,6 +112,10 @@ final class CtrlSettings {
+         "The balance for phones with 8 GB of RAM.",
+         "Loads and streaming may use more memory before they are held back, so busy places stutter less: for phones "
+             + "with 12 GB of RAM or more."};
++    // DS3 port (0413): the Image section's Foliage (ctrl_foliage). Auto is a choice of its own, as the Memory profile's:
++    // run-bionic.sh picks full or reduced by the GPU class (shown from ctrl-defaults.state).
++    static final String[] FOLIAGE_VALUES = {"auto", "full", "reduced", "off"};
++    static final String[] FOLIAGE_NAMES = {"Auto", "Full", "Reduced", "Off"};
+     static final String[] LOD_NAMES = {"High", "Medium", "Low", "Lowest"}; // 0276: High is the game's own
+     // DS3 port (0370): the owner removed Medium (ctrl_lod=1, DS3_LOD_DIST_BIAS=-25) from the menu: it drew walls across
+     // an arch and a window (issue #19). ctrl_lod keeps its values (a saved 2 is still Low); the menu lists these,
+@@ -196,6 +203,7 @@ final class CtrlSettings {
+     String gsr2Res = "auto";     // auto / one of GSR2_RES_VALUES
+     String cpuTuning = "auto";   // auto / 1 / 0
+     String capLean = "auto";     // DS3 port (0410): auto / 1 / 0
++    String foliage = "auto";     // DS3 port (0413): one of FOLIAGE_VALUES
+     String memoryProfile = "auto"; // DS3 port (0250): one of MEMORY_VALUES
+     String aaMode = "game";        // DS3 port (0262): one of AA_VALUES; quality[1] (the game's level) follows it
+     // DS3 port (0281): Lossless Scaling frame generation (lsfg_*; live through lsfg.state, writeLsfgState).
+@@ -240,6 +248,8 @@ final class CtrlSettings {
+         s.gsr2Res = gsr2 != null && indexOfValue(GSR2_RES_VALUES, gsr2) >= 0 ? gsr2 : "auto";
+         s.cpuTuning = onOff(value(ini, "ctrl_cpu_tuning"));
+         s.capLean = onOff(value(ini, "ctrl_cap_lean")); // 0410
++        String foliage = value(ini, "ctrl_foliage"); // 0413: anything else is auto, as run-bionic.sh reads it
++        s.foliage = foliage != null && indexOfValue(FOLIAGE_VALUES, foliage) >= 0 ? foliage : "auto";
+         String memory = value(ini, "ctrl_memory_profile"); // 0250: anything else is auto, as run-bionic.sh reads it
+         s.memoryProfile = memory != null && indexOfValue(MEMORY_VALUES, memory) >= 0 ? memory : "auto";
+         for (int k = 0; k < Q_ENV.length; ++k) {
+@@ -295,6 +305,7 @@ final class CtrlSettings {
+         s.lodGen = lodGen; s.lodGenPx = lodGenPx; s.lodGenChars = lodGenChars; s.lodGenMb = lodGenMb; // 0221
+         s.clusterCull = clusterCull; s.dynmask = dynmask; s.gsr2Res = gsr2Res; s.cpuTuning = cpuTuning; // 0239
+         s.capLean = capLean; // 0410
++        s.foliage = foliage; // 0413
+         s.memoryProfile = memoryProfile; // 0250
+         s.aaMode = aaMode; // 0262
+         s.lsfg = lsfg; s.lsfgFlow = lsfgFlow; s.lsfgPerf = lsfgPerf; s.lsfgFp16 = lsfgFp16; // 0281
+@@ -323,6 +334,7 @@ final class CtrlSettings {
+         m.put("ctrl_gsr2_res", gsr2Res);
+         m.put("ctrl_cpu_tuning", cpuTuning);
+         m.put("ctrl_cap_lean", capLean); // 0410
++        m.put("ctrl_foliage", foliage); // 0413
+         m.put("ctrl_memory_profile", memoryProfile); // 0250
+         m.put("ctrl_aa_mode", aaMode); // 0262
+         m.put("lsfg_multiplier", lsfg); // 0281
+@@ -364,6 +376,7 @@ final class CtrlSettings {
+             || !clusterCull.equals(other.clusterCull) || !dynmask.equals(other.dynmask) // 0239
+             || !gsr2Res.equals(other.gsr2Res) || !cpuTuning.equals(other.cpuTuning)
+             || !capLean.equals(other.capLean) // 0410
++            || !foliage.equals(other.foliage) // 0413
+             || !memoryProfile.equals(other.memoryProfile); // 0250
+     }
+ 
+@@ -462,6 +475,8 @@ final class CtrlSettings {
+         String gsr2Res = "full";
+         boolean cpuTuning = false;
+         boolean capLean = true; // 0410
++        // DS3 port (0413): what the Foliage's Auto is on this phone (full / reduced); null before the first start.
++        String foliage;
+         // DS3 port (0250): what the Memory profile's Auto picked at the last start (low / standard / high); null
+         // before the first start (the menu then says only that it follows the RAM).
+         String memoryProfile;
+@@ -482,6 +497,7 @@ final class CtrlSettings {
+                 else if (key.equals("ctrl_gsr2_res") && indexOfValue(GSR2_RES_VALUES, v) >= 0) d.gsr2Res = v;
+                 else if (key.equals("ctrl_cpu_tuning")) d.cpuTuning = "1".equals(v);
+                 else if (key.equals("ctrl_cap_lean")) d.capLean = "1".equals(v); // 0410
++                else if (key.equals("ctrl_foliage") && indexOfValue(FOLIAGE_VALUES, v) > 0) d.foliage = v; // 0413
+                 else if (key.equals("ctrl_memory_profile") && indexOfValue(MEMORY_VALUES, v) > 0) d.memoryProfile = v; // 0250
+             }
+         } catch (Exception ignored) {} // not written yet: the values above
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 967090a..0c13195 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -757,6 +757,8 @@ if [ "$game_kind" = ds3 ]; then
+     #                          BB_BIG_THREADS=main,bb:DrawRec,shadPS4:GpuComm,GXRender,GXWorker.
+     #   ctrl_cap_lean          Power saving at 30 fps cap (0410): BB_CAP_LEAN=auto (0401/0404's lean set while the
+     #                          frame limit is 30 or lower); 0 leaves BB_CAP_LEAN unset (off).
++    #   ctrl_foliage           Foliage (0413): full (nothing), reduced (DS3_FOLIAGE=1) or off (DS3_FOLIAGE=2); auto by
++    #                          GPU class: reduced on an Adreno 6xx or older, full elsewhere.
+     # A variable already set, even empty (bionic-local.sh or the environment), wins over the key and the default, each
+     # on its own (DS3_CLUSTER_CULL=0 turns the cull off; DS3_CLUSTER_CULL_GAP=8 changes only the gap).
+     # Measured 2026-11-28 (the DS3 repo's DECISIONS.md, q69-q74): the cull with these settings, the Thor at 720p G-buffer
+@@ -772,6 +774,21 @@ if [ "$game_kind" = ds3 ]; then
+         # GPU-bound one; stable over ten runs); the Thor keeps it off until measured there.
+         *) ds3_def_cull=1 ds3_def_dynmask=1 ds3_def_gsr2=full ds3_def_cpu=1 ds3_def_lean=1 ;;
+     esac
++    # DS3 port (0413; the owner, issue #29): the Foliage setting's Auto by GPU class, not ds3_family (an Adreno 8xx is
++    # "other" there): reduced on an Adreno 6xx or older (the kgsl gpu_model's number under 700), full on anything else
++    # (Adreno 7xx and 8xx, other GPUs, and a GPU kgsl does not name: the SoC model is not trusted for this, as SoC
++    # numbers do not follow the GPU's generation).
++    ds3_gpu_num=
++    case $ds3_gpu in
++        Adreno[0-9][0-9][0-9]*) ds3_gpu_num=${ds3_gpu#Adreno}; ds3_gpu_num=${ds3_gpu_num%%[!0-9]*} ;;
++    esac
++    if [ -n "$ds3_gpu_num" ] && [ "$ds3_gpu_num" -lt 700 ]; then
++        ds3_def_foliage=reduced; ds3_foliage_how="kgsl gpu_model $ds3_gpu"
++    elif [ -n "$ds3_gpu_num" ]; then
++        ds3_def_foliage=full; ds3_foliage_how="kgsl gpu_model $ds3_gpu"
++    else
++        ds3_def_foliage=full; ds3_foliage_how="kgsl gpu_model not an Adreno number: '$ds3_gpu'"
++    fi
+     # DS3 port (0250): what the Memory profile's Auto is on this phone (the CTRL menu's Advanced section, below), by
+     # its RAM, not its GPU: the settings it holds protect memory. MemTotal from 11000 MB high (a 12 GB phone reports
+     # ~11.2 GB), from 7000 MB standard (8 GB phones), else low (6 GB and less); standard when /proc/meminfo cannot be
+@@ -788,9 +805,9 @@ if [ "$game_kind" = ds3 ]; then
+     else
+         ds3_def_memory=standard; ds3_mem_how="MemTotal not readable"
+     fi
+-    printf 'ctrl_cluster_cull=%s\nctrl_temporal_dynmask=%s\nctrl_gsr2_res=%s\nctrl_cpu_tuning=%s\nctrl_memory_profile=%s\nctrl_cap_lean=%s\n' \
++    printf 'ctrl_cluster_cull=%s\nctrl_temporal_dynmask=%s\nctrl_gsr2_res=%s\nctrl_cpu_tuning=%s\nctrl_memory_profile=%s\nctrl_cap_lean=%s\nctrl_foliage=%s\n' \
+         "$ds3_def_cull" "$ds3_def_dynmask" "$ds3_def_gsr2" "$ds3_def_cpu" "$ds3_def_memory" "$ds3_def_lean" \
+-        > "$base/ctrl-defaults.state" 2>/dev/null || true
++        "$ds3_def_foliage" > "$base/ctrl-defaults.state" 2>/dev/null || true
+     # ds3_choice KEY DEFAULT VALUES...: ds3_on = the key's value when it is one of VALUES (ds3_from "CTRL menu"), else
+     # DEFAULT (ds3_from "default").
+     ds3_choice() {
+@@ -890,6 +907,24 @@ if [ "$game_kind" = ds3 ]; then
+     else
+         ds3_ctrl_line="$ds3_ctrl_line; power saving at 30 fps cap off ($ds3_from)"
+     fi
++    # DS3 port (0413; the owner, issue #29: "Foliage: Full / Reduced / Off" for every class, in the per-class Auto):
++    # the Image section's Foliage, the game's alpha-tested bushes and shrubs (ps cdf0da35; vk_ds3_foliage.h). Reduced
++    # (DS3_FOLIAGE=1) thins them beyond 10 m, Off (2) leaves them out; full exports nothing. Its statistics:
++    # DS3_FOLIAGE_STATS=1 (off). The S10 at the vista
++    # (the DS3 repo's q243s): about -3.4 ms of G-buffer with them left out. DS3_FOLIAGE set by hand (even empty) wins.
++    ds3_choice ctrl_foliage "$ds3_def_foliage" full reduced off
++    if [ -n "${DS3_FOLIAGE+x}" ]; then
++        export DS3_FOLIAGE
++        ds3_ctrl_line="$ds3_ctrl_line; foliage: DS3_FOLIAGE=$DS3_FOLIAGE (set by hand)"
++    elif [ "$ds3_on" = reduced ]; then
++        export DS3_FOLIAGE=1
++        ds3_ctrl_line="$ds3_ctrl_line; foliage reduced ($ds3_from, $ds3_foliage_how; DS3_FOLIAGE=1)"
++    elif [ "$ds3_on" = off ]; then
++        export DS3_FOLIAGE=2
++        ds3_ctrl_line="$ds3_ctrl_line; foliage off ($ds3_from; DS3_FOLIAGE=2)"
++    else
++        ds3_ctrl_line="$ds3_ctrl_line; foliage full ($ds3_from, $ds3_foliage_how)"
++    fi
+     echo "CTRL options: $ds3_ctrl_line"
+     # DS3 port (0401, 0404; heat lane, issue #20; the DS3 repo's Fable heat review b2 / R1, without its idle-share rule):
+     # BB_CAP_LEAN, the lean set at a frame cap, as defaults (a value set by hand wins).

@@ -1,0 +1,119 @@
+From 074258a098ccc104f62ec7552b8acfe04f4083b7 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Tue, 1 Dec 2026 01:17:46 +0800
+Subject: [PATCH] DS3 port (0324, 0323 v2): DS3_GBUF_PRIME_TEST=1 primes
+ alternate frames, =3 three frames of four: priming every frame gave a black
+ scene on the Thor (q181t: nothing reset depth nearer than the new scene). A
+ first G-buffer segment loads depth only after a cleared one of the same depth
+ view (at most 1 or 3 in a row), so the game's clear resets stale depth; the
+ saving is the difference of the means times 2 (or 4/3). The stats line also
+ gives cleared and primed first segments per window
+
+---
+ .../renderer_vulkan/vk_rasterizer.cpp          |  5 +++++
+ .../renderer_vulkan/vk_scheduler.cpp           | 13 ++++++++++++-
+ gpu/shim/ds3_gbuf_prime.h                      | 18 +++++++++++++-----
+ 3 files changed, 30 insertions(+), 6 deletions(-)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 379ac2a..1867237 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -5864,6 +5864,11 @@ void Rasterizer::PrintPassStats() {
+             P::other_clears.load(std::memory_order_relaxed),   P::depth_changes.load(std::memory_order_relaxed),
+         };
+         const auto d = [&](u32 i) { return per(now[i] - last[i]); };
++        const u64 firsts = now[0] - last[0], primed = now[1] - last[1];
++        std::printf("  DS3_GBUF_PRIME_TEST=%u: first G-buffer segments in the window: %llu cleared, %llu primed "
++                    "(%.0f%% primed)\n",
++                    prime, static_cast<unsigned long long>(firsts - primed), static_cast<unsigned long long>(primed),
++                    firsts ? 100.0 * double(primed) / double(firsts) : 0.0);
+         std::printf("  DS3_GBUF_PRIME_TEST=%u: %.2f G-buffer first segments, %.2f with depth loaded (not cleared); "
+                     "G-buffer draws relaxed %.1f LESS->LEQUAL, %.1f GREATER->GEQUAL, %.1f op kept; outside the "
+                     "G-buffer %.2f draws wrote its depth, %.2f passes cleared it; depth image changed %llu times\n",
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+index a4a13cb..568199c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -243,6 +243,8 @@ static u32 GbufClearMode() {
+ namespace {
+ /// DS3 port (0323, DS3_GBUF_PRIME_TEST): the depth view of the last G-buffer first segment.
+ vk::ImageView ds3_prime_view{};
++/// DS3 port (0324): primed first segments since the last cleared one with that view (~0u: none cleared yet).
++u32 ds3_prime_run = ~0u;
+ } // namespace
+ 
+ bool Scheduler::BeginRendering(const RenderState& new_state, bool allow_prepass_segment) {
+@@ -373,10 +375,19 @@ bool Scheduler::BeginRendering(const RenderState& new_state, bool allow_prepass_
+         const bool gbuffer = colors == 5 && db.has_depth && db.image_view;
+         if (gbuffer && db.depth_clear) {
+             Ds3GbufPrime::first_segments.fetch_add(1, std::memory_order_relaxed);
++            // DS3 port (0324): prime only after a cleared first segment of the same view, at most 1 (mode 1) or 3
++            // (mode 3) times in a row; otherwise the game's clear stands and resets any stale depth.
++            const u32 limit = prime == 1 ? 1u : prime == 3 ? 3u : 0u;
++            if (db.image_view != ds3_prime_view) {
++                ds3_prime_run = ~0u;
++            }
+             ds3_prime_view = db.image_view;
+-            if (prime == 1) {
++            if (ds3_prime_run < limit) {
+                 prime_depth = true;
++                ++ds3_prime_run;
+                 Ds3GbufPrime::depth_loads.fetch_add(1, std::memory_order_relaxed);
++            } else {
++                ds3_prime_run = 0;
+             }
+         } else if (!gbuffer && db.has_depth && db.depth_clear && db.image_view &&
+                    db.image_view == ds3_prime_view) {
+diff --git a/gpu/shim/ds3_gbuf_prime.h b/gpu/shim/ds3_gbuf_prime.h
+index 69b1211..983a8d5 100644
+--- a/gpu/shim/ds3_gbuf_prime.h
++++ b/gpu/shim/ds3_gbuf_prime.h
+@@ -1,4 +1,4 @@
+-// DS3 port (0323, measurement only): DS3_GBUF_PRIME_TEST=1|2, a ceiling test of the G-buffer's hidden-surface
++// DS3 port (0323, measurement only): DS3_GBUF_PRIME_TEST=1|2|3, a ceiling test of the G-buffer's hidden-surface
+ // shading (overdraw) at a standing view. The game's draw order shades 4.3-5.8 times the screen; an ideal
+ // front-to-back order would shade each pixel about once.
+ //   1: the frame's first G-buffer segment (5 colour targets + depth, the one that clears depth) loads the depth
+@@ -8,6 +8,12 @@
+ //      compare op is dynamic state, so no pipeline changes). Early-Z then rejects every fragment behind last
+ //      frame's final surface, as an ideal order would.
+ //   2: the control arm: only the relaxed compare op, depth cleared as before.
++//   3: as 1, but three frames of every four are primed (clear, prime, prime, prime): a linearity cross-check.
++// 0324: priming every frame gave a black scene on the Thor (q181t): with the depth never cleared, nothing resets
++// depth that is nearer than the new scene. Now a frame is primed only when the previous G-buffer first segment
++// used the same depth view and fewer than N primed ones followed its last clear (1: N = 1, clear and prime
++// alternate; 3: N = 3). The profile averages both kinds of frame: the saving of priming is the difference of the
++// means times 2 (mode 1) or times 4/3 (mode 3).
+ // NOT exact, never a default: anything that moved since the last frame leaves stale depth (holes behind the idle
+ // character, wrong surfaces where the camera moved). Valid only with a static camera and no jitter (upscaler
+ // off: our jitter is on only with the temporal upscaler). Arm 1 also drops the depth plane's load-op clear
+@@ -27,11 +33,13 @@ inline unsigned Mode() {
+     static const unsigned mode = [] {
+         const char* env = std::getenv("DS3_GBUF_PRIME_TEST");
+         const int value = env ? std::atoi(env) : 0;
+-        const unsigned m = value == 1 || value == 2 ? unsigned(value) : 0u;
++        const unsigned m = value >= 1 && value <= 3 ? unsigned(value) : 0u;
+         std::printf("Rendering: DS3_GBUF_PRIME_TEST=%u (0323, measurement only, not exact: %s)\n", m,
+-                    m == 1   ? "the G-buffer starts from the previous frame's depth, G-buffer depth compares "
+-                               "relaxed to include equality"
++                    m == 1   ? "every other frame the G-buffer starts from the previous frame's depth, "
++                               "G-buffer depth compares relaxed to include equality"
+                     : m == 2 ? "control arm, G-buffer depth compares relaxed to include equality, depth cleared"
++                    : m == 3 ? "3 frames of 4 the G-buffer starts from the previous frame's depth, G-buffer depth "
++                               "compares relaxed to include equality"
+                              : "off");
+         return m;
+     }();
+@@ -40,7 +48,7 @@ inline unsigned Mode() {
+ 
+ /// Counters, read by Rasterizer::PrintPassStats (cumulative; the print takes differences).
+ inline std::atomic<uint64_t> first_segments{0}; ///< G-buffer segments that clear depth (the frame's first)
+-inline std::atomic<uint64_t> depth_loads{0};    ///< of those, depth loaded instead (mode 1)
++inline std::atomic<uint64_t> depth_loads{0};    ///< of those, depth loaded instead (modes 1 and 3)
+ inline std::atomic<uint64_t> relaxed_less{0};    ///< G-buffer draws LESS -> LESS_OR_EQUAL
+ inline std::atomic<uint64_t> relaxed_greater{0}; ///< G-buffer draws GREATER -> GREATER_OR_EQUAL
+ inline std::atomic<uint64_t> kept{0};            ///< G-buffer draws with depth test whose op stayed (LEQUAL, EQUAL...)
+-- 
+2.43.0
+

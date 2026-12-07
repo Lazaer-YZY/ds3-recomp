@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Wed, 02 Dec 2026 12:00:00 +0800
+Subject: [PATCH] DS3 port (0404, heat lane, issue #20): BB_CAP_LEAN applies the np set only (on top of 0401): lazy draw
+ pipe, cull memo, fast semaphores, copy-filter batch, notify-if-waiter, vblank and window idle, no statistics, pacer
+ and spin naps. Placement, prime, little threads, prep workers and recorder threads are out (q209t/q212t/q215t: the
+ placement deepened the streaming stall; q216t/q217t: the np set, -2.5 C / -0.4 W, lows unchanged). auto no longer
+ needs 3 CPU tiers; the start line drops "tiers".
+
+---
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 849d461..3b4766c 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -856,7 +856,7 @@ if [ "$game_kind" = ds3 ]; then
+     # DS3 port (0401): the cap lean set (BB_CAP_LEAN, after the "CTRL options:" line below). Which of its variables were
+     # set by hand (bionic-local.sh, the environment; even empty) is noted here, before CPU tuning sets its defaults: a
+     # value set by hand always wins over the set, CPU tuning's default does not.
+-    ds3_lean_vars="BB_CPU_PLACEMENT=cluster BB_CPU_PRIME=0 BB_LITTLE_THREADS=Nexus BB_PREP_WORKERS=0 BB_VK_RECORD_THREADS=1 BB_DRAWPIPE_LAZY=1 DS3_CULL_MEMO=1 BB_SEMA_FAST=1 BB_COPYFILTER_BATCH=1 BB_NOTIFY_IF_WAITER=1 BB_VBLANK_IDLE=1 BB_WINDOW_IDLE=1 BB_NOSTATS_ALL=1 BB_PACER_NAP=1 BB_SPIN_NAP=1"
++    ds3_lean_vars="BB_DRAWPIPE_LAZY=1 DS3_CULL_MEMO=1 BB_SEMA_FAST=1 BB_COPYFILTER_BATCH=1 BB_NOTIFY_IF_WAITER=1 BB_VBLANK_IDLE=1 BB_WINDOW_IDLE=1 BB_NOSTATS_ALL=1 BB_PACER_NAP=1 BB_SPIN_NAP=1"
+     ds3_lean_hand=" "
+     for ds3_pair in $ds3_lean_vars; do
+         if eval "[ -n \"\${${ds3_pair%%=*}+x}\" ]"; then ds3_lean_hand="$ds3_lean_hand${ds3_pair%%=*} "; fi
+@@ -874,23 +874,26 @@ if [ "$game_kind" = ds3 ]; then
+         ds3_ctrl_line="$ds3_ctrl_line; CPU tuning off ($ds3_from${ds3_set_text:+;$ds3_set_text})"
+     fi
+     echo "CTRL options: $ds3_ctrl_line"
+-    # DS3 port (0401, heat lane, issue #20; the DS3 repo's Fable heat review b2 / R1, without its idle-share rule):
+-    # BB_CAP_LEAN, the lean set at a frame cap, as defaults (a value set by hand wins; CPU tuning's thread lists do not):
+-    # every game thread on the middle CPU tier and never the prime one (0367: BB_CPU_PLACEMENT=cluster BB_CPU_PRIME=0,
+-    # BB_LITTLE_THREADS=Nexus), no draw prep workers, one Vulkan recorder, lazy draw-pipe wakes, the cull memo, the fast
++    # DS3 port (0401, 0404; heat lane, issue #20; the DS3 repo's Fable heat review b2 / R1, without its idle-share rule):
++    # BB_CAP_LEAN, the lean set at a frame cap, as defaults (a value set by hand wins).
++    # 0404 narrowed the set to the "np" set, the one measured safe: lazy draw-pipe wakes, the cull memo, the fast
+     # semaphores, the copy filter's batch, notifies only with a waiter, the vblank and window threads idle, no lock
+-    # statistics, the pacer and spin naps. The DS3 repo's q207t (a 30 cap, cool starts): about -4 C and -0.6 W, game
+-    # threads 2.3 -> 2.06 cores, the same frame rate at the vista.
++    # statistics, the pacer and spin naps. Dropped from 0401's set: BB_CPU_PLACEMENT=cluster, BB_CPU_PRIME=0,
++    # BB_LITTLE_THREADS=Nexus, BB_PREP_WORKERS=0 and BB_VK_RECORD_THREADS=1. Why (the DS3 repo's q209t, q212t, q215t):
++    # the placement deepened the largest streaming stall 2-4x, and the prep-worker and recorder cuts cost 1% lows.
++    # q216t/q217t: the np set gives -2.5 C / -0.4 W in the stand with the walk's lows unchanged (worst 5-s p99 131-149 ms
++    # against 106-159 ms without it; with the placement 156-440 ms). q207t's full set was about -4 C / -0.6 W.
++    # The placement is still there through its own switches (BB_CPU_PLACEMENT, BB_CPU_PRIME), set by hand.
+     #   unset, empty or 0  off: nothing is set (the same program as before 0401)
+     #   1                  on
+-    #   auto               on when the frame limit at start is 30 or lower and the CPU has 3 or more tiers
++    #   auto               on when the frame limit at start is 30 or lower (0404: no CPU tier condition; it only
++    #                      existed for the placement)
+     # The frame limit: with DS3_FPS_UNLOCK=1, the present thread's BB_FPS_LIMIT (fps_limit; 0: none); without the unlock,
+-    # the game's own frame pacer, 30 (the base PS4 mode), whatever fps_limit is. Tiers as 0367 counts them: the distinct
+-    # cpuinfo_max_freq of the cpufreq policies, else of each CPU (0: not readable, so auto stays off).
++    # the game's own frame pacer, 30 (the base PS4 mode), whatever fps_limit is.
+     # Decided once, at start. fps_limit and ctrl_fps_unlock change only at the next start (the CTRL menu says so; the
+     # present thread reads BB_FPS_LIMIT once, the unlock is a data write at load), so the limit cannot change during a
+     # session and the set stays right for the session. What it does not follow: frames that fall under the cap in
+-    # heavy views, where one recorder and no prep workers may cost the 1% low; review b2's live rule (GPU-thread idle
++    # heavy views, where the lean set may cost the 1% low; review b2's live rule (GPU-thread idle
+     # share with hysteresis) is not built.
+     if [ "${DS3_FPS_UNLOCK:-}" = 1 ]; then
+         case ${BB_FPS_LIMIT:-0} in
+@@ -901,29 +904,14 @@ if [ "$game_kind" = ds3 ]; then
+     else
+         ds3_lean_limit=30; ds3_lean_from="the game's own pacer: DS3_FPS_UNLOCK off"
+     fi
+-    ds3_lean_freqs=" "
+-    for ds3_f in /sys/devices/system/cpu/cpufreq/policy*/cpuinfo_max_freq; do
+-        ds3_v=$(cat "$ds3_f" 2>/dev/null || true)
+-        case $ds3_v in ''|*[!0-9]*) continue ;; esac
+-        case $ds3_lean_freqs in *" $ds3_v "*) ;; *) ds3_lean_freqs="$ds3_lean_freqs$ds3_v " ;; esac
+-    done
+-    if [ "$ds3_lean_freqs" = " " ]; then
+-        for ds3_f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq; do
+-            ds3_v=$(cat "$ds3_f" 2>/dev/null || true)
+-            case $ds3_v in ''|*[!0-9]*) continue ;; esac
+-            case $ds3_lean_freqs in *" $ds3_v "*) ;; *) ds3_lean_freqs="$ds3_lean_freqs$ds3_v " ;; esac
+-        done
+-    fi
+-    ds3_lean_tiers=0
+-    for ds3_v in $ds3_lean_freqs; do ds3_lean_tiers=$((ds3_lean_tiers + 1)); done
+     ds3_lean_on=0; ds3_lean_why=
+     case ${BB_CAP_LEAN:-} in
+         1) ds3_lean_on=1 ;;
+         auto)
+-            if [ "$ds3_lean_limit" != none ] && [ "$ds3_lean_limit" -le 30 ] && [ "$ds3_lean_tiers" -ge 3 ]; then
++            if [ "$ds3_lean_limit" != none ] && [ "$ds3_lean_limit" -le 30 ]; then
+                 ds3_lean_on=1
+             else
+-                ds3_lean_why="auto needs a frame limit of 30 or lower and 3 or more CPU tiers"
++                ds3_lean_why="auto needs a frame limit of 30 or lower"
+             fi ;;
+         ''|0) ds3_lean_why="the default" ;;
+         *) ds3_lean_why="BB_CAP_LEAN=$BB_CAP_LEAN is not 1, auto or 0" ;;
+@@ -950,7 +938,7 @@ if [ "$game_kind" = ds3 ]; then
+     else
+         ds3_lean_text=" nothing set ($ds3_lean_why)"; ds3_lean_state=off
+     fi
+-    echo "Cap lean: $ds3_lean_state (BB_CAP_LEAN=${BB_CAP_LEAN:-unset}, frame limit $ds3_lean_limit, tiers $ds3_lean_tiers):$ds3_lean_text; the limit from $ds3_lean_from; for the session (the limit changes only at a start)"
++    echo "Cap lean: $ds3_lean_state (BB_CAP_LEAN=${BB_CAP_LEAN:-unset}, frame limit $ds3_lean_limit):$ds3_lean_text; the limit from $ds3_lean_from; for the session (the limit changes only at a start)"
+     # DS3 port (0250): Memory profile, the CTRL menu's Advanced section (ctrl_memory_profile: auto, low, standard, high;
+     # missing: auto, which is $ds3_def_memory above, by the phone's RAM). How much memory loads and streaming may use
+     # before the port holds them back. One case per profile, so more memory settings can join; a variable set by hand
+-- 
+2.43.0

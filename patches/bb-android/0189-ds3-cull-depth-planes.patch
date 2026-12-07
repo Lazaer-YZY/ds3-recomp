@@ -1,0 +1,597 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
+index ea82f59..88ad190 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
+@@ -51,6 +51,14 @@ void CullBounds::Init() {
+     if (const char* ki = std::getenv("DS3_CULL_ANALYSIS_KI")) {
+         bounds->analysis_budget = std::clamp<u64>(std::strtoull(ki, nullptr, 10), 10, 100'000) * 1000;
+     }
++    // 0189: the near and far planes where the pipeline clips depth; =0 the side planes only.
++    const char* planes = std::getenv("DS3_CULL_DEPTH_PLANES");
++    bounds->depth_planes = !(planes && planes[0] == '0');
++    std::printf("Cull bounds: clip planes tested: %s (DS3_CULL_DEPTH_PLANES); write notes merged "
++                "per frame, %u frames kept\n",
++                bounds->depth_planes ? "the side planes, near and far where the pipeline clips depth"
++                                     : "the side planes only",
++                KeptWriteFrames);
+     if (oracle) {
+         std::printf("Cull bounds: BB_CULL_ORACLE=1 (measurement only: nothing is culled by it): "
+                     "bounds of the draws of vs 612549bc from their own vertex data and matrices, "
+@@ -62,8 +70,8 @@ void CullBounds::Init() {
+     }
+     if (skip) {
+         std::printf("Frustum skip: DS3_FRUSTUM_SKIP=%u: draws of vs 612549bc whose bounds (their "
+-                    "own vertices through their own matrices) lie wholly outside a side plane of "
+-                    "the view volume, and that write no memory, %s; on the CPU only (no indirect "
++                    "own vertices through their own matrices) lie wholly outside a plane their "
++                    "pipeline clips at, and that write no memory, %s; on the CPU only (no indirect "
+                     "draws, queries or passes): the same on every GPU; meshes analysed while drawn "
+                     "(%llu indices a frame at most); a \"Frustum skip:\" line every 5 s\n",
+                     skip,
+@@ -95,14 +103,16 @@ void CullBounds::NoteFrustum(const CullResult& bounds, bool blocked, u64 vertice
+         return;
+     }
+     const double frames = double(std::max<u32>(frame - f.first_frame, 1));
+-    const auto [evaluations, evaluation_ns] = [&] {
++    const Stats window = [&] {
+         std::scoped_lock lock{mutex};
+-        return std::pair{stats.evaluations, stats.evaluation_ns};
++        const Stats since = stats.Since(printed);
++        printed = stats;
++        return since;
+     }();
+     std::printf("Frustum skip: per frame %.1f draws (%.0f vertices) %s, of %.1f draws (%.0f "
+                 "vertices) of vs 612549bc; bounded %.1f, outside but writing memory %.1f, mesh "
+                 "analysis pending %.1f, GPU-written inputs %.1f, mesh changed %.1f, unusable %.1f, "
+-                "not decoded %.1f; %.2f us a draw for its bounds\n",
++                "not decoded %.1f; %s\n",
+                 double(f.skipped) / frames, double(f.skipped_vertices) / frames,
+                 frustum_skip == 1 ? "left out" : "would be left out (=2: counted only)",
+                 double(f.draws) / frames, double(f.vertices) / frames,
+@@ -111,8 +121,7 @@ void CullBounds::NoteFrustum(const CullResult& bounds, bool blocked, u64 vertice
+                 double(f.status[CullResult::GpuWritten]) / frames,
+                 double(f.status[CullResult::Changed]) / frames,
+                 double(f.status[CullResult::Unusable]) / frames,
+-                double(f.status[CullResult::NotDecoded]) / frames,
+-                evaluations ? double(evaluation_ns) / 1e3 / double(evaluations) : 0.0);
++                double(f.status[CullResult::NotDecoded]) / frames, SplitText(window).c_str());
+     std::fflush(stdout);
+     f = {};
+     f.first_frame = frame;
+@@ -132,36 +141,127 @@ void CullBounds::NoteWrite(VAddr address, u64 size) noexcept {
+     note.seq.store(n + 1, std::memory_order_release);
+ }
+ 
+-bool CullBounds::WrittenSince(u64& checked,
+-                              std::span<const std::pair<VAddr, VAddr>> ranges) const {
++void CullBounds::DrainNotes(u32 frame) {
++    if (write_frames.empty() || frame != drain_frame) {
++        drain_frame = frame;
++        if (write_frames.size() >= KeptWriteFrames) {
++            write_frames.erase(write_frames.begin());
++        }
++        write_frames.push_back({drained, drained, {}});
++    }
+     const u64 head = ring_head.load(std::memory_order_acquire);
+-    if (head - checked > RingSize) {
+-        checked = head; // notes were overwritten before they were looked at
+-        return true;
+-    }
+-    for (u64 n = checked; n < head; ++n) {
+-        const auto& note = ring[n % RingSize];
+-        if (note.seq.load(std::memory_order_acquire) != n + 1) {
+-            checked = head; // being written (or already overwritten): as a write
+-            return true;
++    if (head == drained) {
++        return;
++    }
++    constexpr VAddr Everything = ~VAddr(0);
++    std::vector<WriteRange> fresh;
++    fresh.reserve(size_t(std::min<u64>(head - drained, RingSize)));
++    if (head - drained > RingSize) {
++        // Notes overwritten before they were drained: anything may have been written.
++        fresh.push_back({0, Everything, head - 1});
++        drained = head;
++    }
++    for (; drained < head; ++drained) {
++        const auto& note = ring[drained % RingSize];
++        // A writer between taking its number and storing its note takes nanoseconds.
++        u64 seq = note.seq.load(std::memory_order_acquire);
++        for (u32 spin = 0; seq < drained + 1 && spin < 100'000; ++spin) {
++            seq = note.seq.load(std::memory_order_acquire);
++        }
++        bool read = seq == drained + 1;
++        VAddr address = 0;
++        u64 size = 0;
++        if (read) {
++            address = note.address.load(std::memory_order_relaxed);
++            size = note.size.load(std::memory_order_relaxed);
++            read = note.seq.load(std::memory_order_acquire) == drained + 1;
++        }
++        if (read) {
++            fresh.push_back({address, address + std::max<u64>(size, 1), drained});
++        } else {
++            fresh.push_back({0, Everything, drained}); // overwritten or never finished: as anything
++        }
++    }
++    stats.notes += fresh.size();
++    // Merged into the frame's sorted disjoint ranges (touching ones join).
++    auto& ranges = write_frames.back().ranges;
++    std::ranges::sort(fresh, {}, &WriteRange::begin);
++    const size_t old_size = ranges.size();
++    ranges.insert(ranges.end(), fresh.begin(), fresh.end());
++    std::inplace_merge(ranges.begin(), ranges.begin() + old_size, ranges.end(),
++                       [](const WriteRange& a, const WriteRange& b) { return a.begin < b.begin; });
++    size_t out = 0;
++    for (size_t i = 1; i < ranges.size(); ++i) {
++        auto& last = ranges[out];
++        if (ranges[i].begin <= last.end) {
++            last.end = std::max(last.end, ranges[i].end);
++            last.last = std::max(last.last, ranges[i].last);
++        } else {
++            ranges[++out] = ranges[i];
+         }
+-        const VAddr address = note.address.load(std::memory_order_relaxed);
+-        const u64 size = note.size.load(std::memory_order_relaxed);
+-        if (note.seq.load(std::memory_order_acquire) != n + 1) {
+-            checked = head;
+-            return true;
++    }
++    ranges.resize(ranges.empty() ? 0 : out + 1);
++    write_frames.back().last = drained;
++}
++
++bool CullBounds::WrittenSince(u64 checked,
++                              std::span<const std::pair<VAddr, VAddr>> ranges) const {
++    if (write_frames.empty() || checked < write_frames.front().first) {
++        return true; // its notes are no longer kept
++    }
++    for (auto frame = write_frames.rbegin(); frame != write_frames.rend(); ++frame) {
++        if (frame->last <= checked) {
++            break; // this frame's notes and every older one's were looked at
+         }
++        const auto& list = frame->ranges;
+         for (const auto& [begin, end] : ranges) {
+-            if (address < end && begin < address + std::max<u64>(size, 1)) {
+-                checked = head;
+-                return true;
++            // Disjoint and sorted by begin, so by end too: the ones overlapping are a run.
++            auto it = std::ranges::upper_bound(list, begin, {}, &WriteRange::end);
++            for (; it != list.end() && it->begin < end; ++it) {
++                if (it->last >= checked) {
++                    return true;
++                }
+             }
+         }
+     }
+-    checked = head;
+     return false;
+ }
+ 
++CullBounds::Stats CullBounds::Stats::Since(const Stats& before) const {
++    Stats d = *this;
++    d.evaluations -= before.evaluations;
++    d.evaluation_ns -= before.evaluation_ns;
++    d.analysed_indices -= before.analysed_indices;
++    d.analysis_ns -= before.analysis_ns;
++    d.meshes_done -= before.meshes_done;
++    d.meshes_unusable -= before.meshes_unusable;
++    d.changed_by_write -= before.changed_by_write;
++    d.changed_by_hash -= before.changed_by_hash;
++    d.lookup_ns -= before.lookup_ns;
++    d.writes_ns -= before.writes_ns;
++    d.gpu_ns -= before.gpu_ns;
++    d.sample_ns -= before.sample_ns;
++    d.transform_ns -= before.transform_ns;
++    d.bounded -= before.bounded;
++    d.boxes -= before.boxes;
++    d.notes -= before.notes;
++    return d;
++}
++
++std::string CullBounds::SplitText(const Stats& s) {
++    const double n = double(std::max<u64>(s.evaluations, 1));
++    const auto us = [&](u64 ns) { return double(ns) / 1e3 / n; };
++    char text[256];
++    std::snprintf(text, sizeof(text),
++                  "%.2f us a draw for its bounds (lock and cache %.2f, write notes %.2f, "
++                  "GPU-written checks %.2f, sample %.2f, corners %.2f; %.1f boxes a bounded draw; "
++                  "%.0f write notes)",
++                  us(s.evaluation_ns), us(s.lookup_ns), us(s.writes_ns), us(s.gpu_ns),
++                  us(s.sample_ns), us(s.transform_ns),
++                  s.bounded ? double(s.boxes) / double(s.bounded) : 0.0, double(s.notes));
++    return text;
++}
++
+ u64 CullBounds::Sample(const Key& key, u32 vmin, u32 vmax) {
+     u64 hash = 0x9e3779b97f4a7c15ull;
+     const u64 bytes = u64(key.count) * key.index_size;
+@@ -268,11 +368,20 @@ CullResult CullBounds::Evaluate(const MeshInputs& in, const ViewInputs& view, u3
+     CullResult result{};
+     std::scoped_lock lock{mutex};
+     ++stats.evaluations;
++    u64 mark = NowNs(); // 0189: the time split (stats.*_ns)
++    const auto lap = [&](u64& into) {
++        const u64 now = NowNs();
++        into += now - mark;
++        mark = now;
++    };
+     const auto done = [&](CullResult::Status status) {
+         result.status = status;
+         stats.evaluation_ns += NowNs() - begin;
+         return result;
+     };
++    stats.lookup_ns += mark - begin;
++    DrainNotes(frame);
++    lap(stats.writes_ns);
+     if (frame != budget_frame) {
+         budget_frame = frame;
+         budget_left = analysis_budget;
+@@ -287,7 +396,9 @@ CullResult CullBounds::Evaluate(const MeshInputs& in, const ViewInputs& view, u3
+                   in.matrix_index_stride,
+                   u32(in.restart)};
+     const u64 index_bytes = u64(in.count) * in.index_size;
+-    if (gpu_written(in.index_address, index_bytes)) {
++    const bool index_written = gpu_written(in.index_address, index_bytes);
++    lap(stats.gpu_ns);
++    if (index_written) {
+         return done(CullResult::GpuWritten);
+     }
+     auto it = meshes.find(key);
+@@ -296,25 +407,26 @@ CullResult CullBounds::Evaluate(const MeshInputs& in, const ViewInputs& view, u3
+             meshes.clear();
+         }
+         auto mesh = std::make_unique<Mesh>();
+-        mesh->checked = ring_head.load(std::memory_order_acquire);
++        mesh->checked = drained; // notes before it were drained before its analysis began
+         it = meshes.emplace(key, std::move(mesh)).first;
+     }
+     Mesh& mesh = *it->second;
++    lap(stats.lookup_ns);
+     if (mesh.state == Mesh::State::Analysing) {
+         if (budget_left == 0) {
+             return done(CullResult::Pending);
+         }
+-        const u64 analysis_begin = NowNs();
+         // Its vertex streams as a whole: the vertices it uses are not known yet.
+         const bool streams_written =
+             gpu_written(in.position_address,
+                         u64(in.vertex_limit) * in.position_stride) ||
+             gpu_written(in.matrix_index_address, u64(in.vertex_limit) * in.matrix_index_stride);
++        lap(stats.gpu_ns);
+         if (streams_written) {
+             return done(CullResult::GpuWritten);
+         }
+         const bool usable = Analyse(key, in, mesh, budget_left);
+-        stats.analysis_ns += NowNs() - analysis_begin;
++        lap(stats.analysis_ns);
+         if (!usable) {
+             mesh.state = Mesh::State::Unusable;
+             mesh.seen = {};
+@@ -334,29 +446,48 @@ CullResult CullBounds::Evaluate(const MeshInputs& in, const ViewInputs& view, u3
+         {in.matrix_index_address + u64(mesh.vmin) * in.matrix_index_stride,
+          in.matrix_index_address + u64(mesh.vmax) * in.matrix_index_stride + 1},
+     }};
+-    if (WrittenSince(mesh.checked, ranges)) {
++    const bool written = WrittenSince(mesh.checked, ranges);
++    mesh.checked = drained;
++    lap(stats.writes_ns);
++    if (written) {
+         meshes.erase(it);
+         ++stats.changed_by_write;
+         return done(CullResult::Changed);
+     }
+-    if (gpu_written(ranges[1].first, ranges[1].second - ranges[1].first) ||
+-        gpu_written(ranges[2].first, ranges[2].second - ranges[2].first)) {
++    // The vertex streams in one check when they interleave (one buffer): a wider range only
++    // finds more GPU-written.
++    const VAddr streams_begin = std::min(ranges[1].first, ranges[2].first);
++    const VAddr streams_end = std::max(ranges[1].second, ranges[2].second);
++    const bool interleaved = streams_end - streams_begin <=
++                             (ranges[1].second - ranges[1].first) +
++                                 (ranges[2].second - ranges[2].first) + 4096;
++    const bool streams_written =
++        interleaved ? gpu_written(streams_begin, streams_end - streams_begin)
++                    : gpu_written(ranges[1].first, ranges[1].second - ranges[1].first) ||
++                          gpu_written(ranges[2].first, ranges[2].second - ranges[2].first);
++    lap(stats.gpu_ns);
++    if (streams_written) {
+         return done(CullResult::GpuWritten);
+     }
+-    if (Sample(key, mesh.vmin, mesh.vmax) != mesh.hash) {
++    const bool same = Sample(key, mesh.vmin, mesh.vmax) == mesh.hash;
++    lap(stats.sample_ns);
++    if (!same) {
+         meshes.erase(it);
+         ++stats.changed_by_hash;
+         return done(CullResult::Changed);
+     }
+ 
+     // The corners through the draw's matrices (double: the margins cover the shader's float).
++    // Out-code bits: x < -w, x > w, y < -w, y > w, and (0189, when the pipeline clips depth) the
++    // near plane (z < 0, or z < -w for a -w..w clip space) and the far plane (z > w).
+     const auto& p = view.projection;
+-    u32 outside = 0xf;
++    u32 outside = view.clips_depth ? 0x3fu : 0xfu;
+     bool near = false;
+     double x0 = 1e30, y0 = 1e30, x1 = -1e30, y1 = -1e30, d0 = 1e30, d1 = -1e30;
+     for (const Box& box : mesh.boxes) {
+         const u64 index = u64(view.matrix_base) + box.matrix;
+         if (index >= view.matrix_count) {
++            lap(stats.transform_ns);
+             return done(CullResult::Unusable);
+         }
+         const float* m = view.matrices + index * 12;
+@@ -373,8 +504,11 @@ CullResult CullBounds::Evaluate(const MeshInputs& in, const ViewInputs& view, u3
+             const double cw = p[12] * wx + p[13] * wy + p[14] * wz + p[15];
+             const double tx = 1e-5 * (std::abs(cx) + std::abs(cw)) + 1e-7;
+             const double ty = 1e-5 * (std::abs(cy) + std::abs(cw)) + 1e-7;
++            const double tz = 1e-5 * (std::abs(cz) + std::abs(cw)) + 1e-7;
++            const double near_plane = view.minus_w_to_w ? -cw : 0.0;
+             outside &= u32(cx < -cw - tx) | u32(cx > cw + tx) << 1 | u32(cy < -cw - ty) << 2 |
+-                       u32(cy > cw + ty) << 3;
++                       u32(cy > cw + ty) << 3 | u32(cz < near_plane - tz) << 4 |
++                       u32(cz > cw + tz) << 5;
+             if (!(cw > 1e-3)) {
+                 near = true;
+                 continue;
+@@ -397,15 +531,18 @@ CullResult CullBounds::Evaluate(const MeshInputs& in, const ViewInputs& view, u3
+         result.depth_min = float(std::clamp(d0, -1.0, 2.0));
+         result.depth_max = float(std::clamp(d1, -1.0, 2.0));
+     }
++    ++stats.bounded;
++    stats.boxes += mesh.boxes.size();
++    lap(stats.transform_ns);
+     return done(CullResult::Ok);
+ }
+ 
+ CullBounds::Stats CullBounds::TakeStats() {
+     std::scoped_lock lock{mutex};
+-    Stats taken = stats;
+-    taken.meshes = meshes.size();
+-    stats = {};
+-    return taken;
++    Stats window = stats.Since(taken);
++    taken = stats;
++    window.meshes = meshes.size();
++    return window;
+ }
+ 
+ // ---- BB_CULL_ORACLE: proxy rectangle pipelines ----
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
+index 4e11397..b24c3ec 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
+@@ -7,8 +7,12 @@
+ // default 400): a box in the mesh's own space per matrix index its vertices use. Per draw: each
+ // box's corners through the draw's own matrices, read from its constant buffers as its vertex
+ // shader reads them (world = 3x4 matrix * position - camera, then the projection's four rows):
+-//   - whether all of it lies outside one side plane of the clip volume (x or y beyond +-w): the
+-//     clipper drops every primitive of such a draw;
++//   - whether all of it lies outside one plane of the clip volume the pipeline clips at: the
++//     clipper drops every primitive of such a draw. The side planes (x or y beyond +-w) always;
++//     0189: the near and far planes too when the pipeline clips depth (GCN's ZCLIP, chained as
++//     VK_EXT_depth_clip_enable even with depth clamp; without the extension, no clamp), which is
++//     where the geometry behind the camera is (its corners on both sides of x = 0 share no side
++//     plane). DS3_CULL_DEPTH_PLANES=0: the side planes only, as 0188;
+ //   - when every corner has w > 0, its rectangle in normalized device coordinates and its depth
+ //     range (z / w; (z / w + 1) / 2 for a -w..w clip space). Corners are extremes of both: they are
+ //     linear-fractional over the box while w stays positive.
+@@ -20,16 +24,20 @@
+ // A mesh's boxes are used only while they provably describe its memory:
+ //   - its index and vertex ranges are not GPU-written (BufferCache::IsRegionGpuModified, each use);
+ //   - no write the renderer heard of (invalidations, write faults, command writes, unmaps; NoteWrite)
+-//     touched them since its analysis began;
++//     touched them since its analysis began. 0189: the notes are drained once into sorted merged
++//     ranges per frame (the last KeptWriteFrames frames); a check is a few binary searches. A mesh
++//     not checked within them counts as changed;
+ //   - a sample of its bytes (both ends of the index range, 8 windows in it, 8 vertices) hashes as
+-//     when it was analysed.
+-// Otherwise it is analysed again. Boxes are grown by 1e-4 of their size (and 1e-4 units), the side
+-// plane tests by 1e-5 of |x| + |w|: float rounding of the shader's own arithmetic.
++//     when it was analysed: with the game's memory bound in place there is no write tracking, and
++//     a plain guest store reaches no note.
++// Otherwise it is analysed again. Boxes are grown by 1e-4 of their size (and 1e-4 units), the plane
++// tests by 1e-5 of |x| + |w|: float rounding of the shader's own arithmetic. The "Frustum skip:"
++// line and BB_CULL_ORACLE's CPU line split an evaluation's time (0189).
+ //
+ // Switches, read once: BB_CULL_ORACLE=1 (measurement only, vk_gpu_profiler.h: with
+ // BB_GPU_PROFILE_ALL=1 and BB_OCCLUSION_STATS=1|2, two proxy rectangles before each G-buffer draw).
+-// DS3_FRUSTUM_SKIP=1 (bb-android 0188, off by default): a draw whose bounds lie wholly outside a side
+-// plane of the view volume, and that writes no memory, is not recorded (Rasterizer::DrawRecord):
++// DS3_FRUSTUM_SKIP=1 (bb-android 0188, off by default): a draw whose bounds lie wholly outside a plane
++// its pipeline clips at, and that writes no memory, is not recorded (Rasterizer::DrawRecord):
+ // the clipper would drop all of it, so the frame is the same. On the CPU only (no indirect draws,
+ // queries or passes), the same on every GPU. =2 decides and counts but draws (with BB_CULL_ORACLE
+ // its decisions are checked against the draws' own queries). Every 5 s a "Frustum skip:" line.
+@@ -42,6 +50,7 @@
+ #include <memory>
+ #include <mutex>
+ #include <span>
++#include <string>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -90,7 +99,7 @@ struct CullResult {
+         NumStatus,
+     };
+     Status status = NotDecoded;
+-    bool outside = false; ///< wholly outside a side plane of the clip volume
++    bool outside = false; ///< wholly outside a plane of the clip volume (0189: near, far too)
+     bool near = false;    ///< a corner with w <= 1e-3: no rectangle or depth range
+     std::array<float, 4> ndc{}; ///< x0, y0, x1, y1
+     float depth_min = 0.f, depth_max = 0.f; ///< before the viewport's depth range
+@@ -126,6 +135,11 @@ public:
+     [[nodiscard]] u32 FrustumSkip() const noexcept {
+         return frustum_skip;
+     }
++    /// 0189: whether the near and far planes are tested where a pipeline clips depth
++    /// (DS3_CULL_DEPTH_PLANES=0: no, the side planes only, as 0188).
++    [[nodiscard]] bool DepthPlanes() const noexcept {
++        return depth_planes;
++    }
+     /// DS3_FRUSTUM_SKIP: a decoded draw's bounds and the decision (counted, printed every 5 s).
+     void NoteFrustum(const CullResult& bounds, bool blocked, u64 vertices, u32 frame);
+ 
+@@ -150,6 +164,9 @@ public:
+         std::array<float, 3> camera;
+         std::array<float, 16> projection; ///< rows x, y, z, w
+         bool minus_w_to_w;                ///< clip space z from -w to w
++        /// 0189: the pipeline clips at the near and far planes (and DS3_CULL_DEPTH_PLANES is not 0):
++        /// they may cull too (near: z < 0, or z < -w for a -w..w clip space; far: z > w).
++        bool clips_depth;
+     };
+     /// `gpu_written(address, size)`: whether the GPU writes the range (BufferCache).
+     CullResult Evaluate(const MeshInputs& mesh, const ViewInputs& view, u32 frame,
+@@ -162,10 +179,21 @@ public:
+         u64 evaluations = 0, evaluation_ns = 0;
+         u64 analysed_indices = 0, analysis_ns = 0, meshes_done = 0, meshes_unusable = 0;
+         u64 changed_by_write = 0, changed_by_hash = 0;
+-        u64 meshes = 0; ///< in the cache now
++        // 0189: where an evaluation's time goes (ns), and the boxes of the bounded draws.
++        u64 lookup_ns = 0;    ///< the lock and the mesh cache
++        u64 writes_ns = 0;    ///< noted writes: drained from the ring, checked
++        u64 gpu_ns = 0;       ///< GPU-written range checks
++        u64 sample_ns = 0;    ///< the sampled hash
++        u64 transform_ns = 0; ///< the corners through the matrices
++        u64 bounded = 0, boxes = 0;
++        u64 notes = 0;        ///< write notes drained
++        u64 meshes = 0;       ///< in the cache now (not a count)
++        Stats Since(const Stats& before) const;
+     };
+-    /// The counts since the last call.
++    /// The counts since the last call (BB_CULL_ORACLE's window).
+     Stats TakeStats();
++    /// One line of the time split (vk_gpu_profiler.cpp and the "Frustum skip:" line).
++    static std::string SplitText(const Stats& stats);
+ 
+ private:
+     CullBounds() = default;
+@@ -186,7 +214,7 @@ private:
+         enum class State : u8 { Analysing, Ready, Unusable };
+         State state = State::Analysing;
+         u32 next = 0;              ///< analysis: the next index
+-        u64 checked = 0;           ///< write notes looked at (from the analysis' start)
++        u64 checked = 0;           ///< write notes before it looked at (from the analysis' start)
+         std::vector<u64> seen;     ///< analysis: vertices read (bits from the vertex offset)
+         std::array<s16, 256> slot; ///< analysis: box of each matrix index, -1 none
+         std::vector<Box> boxes;
+@@ -196,13 +224,19 @@ private:
+     /// Analyses up to `budget` more indices; false: the mesh is unusable.
+     bool Analyse(const Key& key, const MeshInputs& in, Mesh& mesh, u64& budget);
+     static u64 Sample(const Key& key, u32 vmin, u32 vmax);
+-    /// Whether a noted write since `checked` may touch the ranges (moves `checked` on).
+-    bool WrittenSince(u64& checked, std::span<const std::pair<VAddr, VAddr>> ranges) const;
++    /// 0189: moves the notes written since the last call from the ring into the frame's merged
++    /// ranges (a new frame starts a new list; the oldest go after KeptWriteFrames).
++    void DrainNotes(u32 frame);
++    /// Whether a noted write from note `checked` on may touch the ranges.
++    bool WrittenSince(u64 checked, std::span<const std::pair<VAddr, VAddr>> ranges) const;
+ 
+     static inline CullBounds* instance_ptr = nullptr;
+     bool oracle = false;
+     u32 frustum_skip = 0;
++    bool depth_planes = true;      ///< DS3_CULL_DEPTH_PLANES
+     u64 analysis_budget = 400'000; ///< indices a frame (DS3_CULL_ANALYSIS_KI)
++    Stats printed{};               ///< DS3_FRUSTUM_SKIP: the stats at its last line
++    Stats taken{};                 ///< BB_CULL_ORACLE: the stats at its last window
+ 
+     // DS3_FRUSTUM_SKIP: counts since the last line (recording thread).
+     struct FrustumCounts {
+@@ -220,13 +254,28 @@ private:
+     u64 budget_left = 0;
+     Stats stats{};
+ 
+-    static constexpr u32 RingSize = 8192;
++    static constexpr u32 RingSize = 32768;
+     struct WriteNote {
+         std::atomic<u64> seq{0}; ///< note number + 1 once written
+         std::atomic<u64> address{0}, size{0};
+     };
+     std::array<WriteNote, RingSize> ring{};
+     std::atomic<u64> ring_head{0};
++
++    // 0189: the notes drained, per frame as sorted disjoint ranges (each with the newest note in
++    // it), so that a mesh's check is a few binary searches instead of a walk over every note.
++    struct WriteRange {
++        VAddr begin, end;
++        u64 last; ///< the newest note merged into it
++    };
++    struct WriteFrame {
++        u64 first = 0, last = 0; ///< notes [first, last)
++        std::vector<WriteRange> ranges;
++    };
++    static constexpr u32 KeptWriteFrames = 240;
++    std::vector<WriteFrame> write_frames; ///< oldest first; the newest still fills
++    u64 drained = 0;                      ///< notes moved out of the ring
++    u32 drain_frame = ~0u;
+ };
+ 
+ /// BB_CULL_ORACLE: the proxy rectangle pipelines, one per set of render target formats.
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
+index 2c270ee..34ee15e 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
+@@ -582,7 +582,7 @@ void GpuProfiler::PrintCull(FILE* out) {
+     std::fprintf(out, "  bounds: %s; of the bounded, a corner at or before the near plane %s\n",
+                  statuses.c_str(), per(w.near).c_str());
+     std::fprintf(out,
+-                 "  view volume: bounded draws wholly outside a side plane %s; checked clean %s; "
++                 "  view volume: bounded draws wholly outside a clip plane %s; checked clean %s; "
+                  "VIOLATIONS %s with clipper primitives, %s with samples%s\n",
+                  per(w.outside).c_str(), per(w.outside_clean).c_str(),
+                  per(w.outside_bad_clip).c_str(), per(w.outside_bad_samples).c_str(),
+@@ -610,11 +610,10 @@ void GpuProfiler::PrintCull(FILE* out) {
+     if (auto* bounds = CullBounds::Get()) {
+         const auto s = bounds->TakeStats();
+         std::fprintf(out,
+-                     "  CPU: %.1f evaluations a frame, %.2f us each; analysis %.0f indices a frame "
++                     "  CPU: %.1f evaluations a frame, %s; analysis %.0f indices a frame "
+                      "in %.2f ms a frame, %llu meshes done, %llu unusable, %llu cached; analysed "
+                      "again after a write %llu, after a changed sample %llu\n",
+-                     double(s.evaluations) / n,
+-                     s.evaluations ? double(s.evaluation_ns) / 1e3 / double(s.evaluations) : 0.0,
++                     double(s.evaluations) / n, CullBounds::SplitText(s).c_str(),
+                      double(s.analysed_indices) / n, double(s.analysis_ns) / 1e6 / n,
+                      static_cast<unsigned long long>(s.meshes_done),
+                      static_cast<unsigned long long>(s.meshes_unusable),
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
+index 0effbba..60907be 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
+@@ -117,7 +117,7 @@ public:
+ 
+     /// DS3 port (measurement only): BB_CULL_ORACLE=1 with BB_OCCLUSION_STATS=1|2 (vk_cull_bounds.h;
+     /// nothing is culled). Every G-buffer draw notes what its state lets a cull do (the census)
+-    /// and, where its bounds are known, what they say: wholly outside a side plane of the view
++    /// and, where its bounds are known, what they say: wholly outside a clip plane of the view
+     /// volume (checked against its clipper query with =2, and against its own occlusion query:
+     /// such a draw must have neither primitives nor samples), or a screen rectangle and depth
+     /// range. Then, in its pass just before it, that rectangle is drawn at its nearest depth
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 4779e3b..8400835 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -2529,6 +2529,13 @@ CullDraw Rasterizer::EvaluateCull(const GraphicsPipeline* pipeline, const Render
+     view.camera = {view_words[12], view_words[13], view_words[14]};
+     std::memcpy(view.projection.data(), view_words + 96, sizeof(view.projection));
+     view.minus_w_to_w = pipeline->GetGraphicsKey().clip_space == AmdGpu::ClipSpace::MinusWToW;
++    // DS3 port (0189): whether its pipeline clips at the near and far planes, as made in
++    // GraphicsPipeline: VK_EXT_depth_clip_enable chains key.depth_clip_enable (GCN's ZCLIP) even
++    // with depth clamp; without it the pipeline clamps only when the key clamps and does not clip.
++    const auto& graphics_key = pipeline->GetGraphicsKey();
++    view.clips_depth = bounds->DepthPlanes() &&
++                       (graphics_key.depth_clip_enable ||
++                        (!instance.IsDepthClipEnableSupported() && !graphics_key.depth_clamp_enable));
+     cull.bounds = bounds->Evaluate(mesh, view,
+                                    BbStats::frame_number.load(std::memory_order_relaxed),
+                                    gpu_written);
+@@ -2713,7 +2720,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     CullDraw cull{};
+     if (auto* cull_bounds = CullBounds::Get(); cull_bounds && !no_effect) {
+         cull = EvaluateCull(pipeline, state, draw_prepared, is_indexed, index_offset);
+-        // DS3 port (DS3_FRUSTUM_SKIP=1): a draw whose bounds lie wholly outside a side plane of
++        // DS3 port (DS3_FRUSTUM_SKIP=1): a draw whose bounds lie wholly outside a clip plane of
+         // the view volume has no primitive past the clipper; unless it writes memory it changes
+         // nothing and is not recorded, as a measurement skip (its pass begins only when that
+         // clears a target). =2 decides and counts only.

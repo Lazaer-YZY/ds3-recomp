@@ -1,0 +1,92 @@
+From ad8fb0ca74fd0c2cf4f5de0dcdc3d63f32cf4c93 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Sun, 29 Nov 2026 22:21:28 +0800
+Subject: [PATCH] DS3 port (0294): page generation counters: GPU-write bumps
+ skipped without readers (DS3_COPY_HLE2 below 2), both tables indexed by the
+ page low bits (neighbouring pages share cache lines)
+
+---
+ .../video_core/buffer_cache/page_generation.h | 20 ++++++++++++++-----
+ .../renderer_vulkan/vk_rasterizer.cpp         | 10 +++++++---
+ 2 files changed, 22 insertions(+), 8 deletions(-)
+
+diff --git a/gpu/shadps4/video_core/buffer_cache/page_generation.h b/gpu/shadps4/video_core/buffer_cache/page_generation.h
+index 9d51ce8..bfe43be 100644
+--- a/gpu/shadps4/video_core/buffer_cache/page_generation.h
++++ b/gpu/shadps4/video_core/buffer_cache/page_generation.h
+@@ -39,9 +39,12 @@ public:
+ 
+ private:
+     static constexpr u64 SlotBits = 18;
++    // DS3 port (0294): the page's low bits (neighbouring pages share a cache line; a multiplicative hash gave each
++    // page its own line: ~3% of the draw recorder in cache misses). Pages 2^18 apart share a counter, as two pages
++    // could before: a reader only sees a change that did not happen.
+     static std::atomic<u32>& Slot(u64 page) noexcept {
+         static std::array<std::atomic<u32>, 1ull << SlotBits> table{};
+-        return table[(page * 0x9E3779B97F4A7C15ull) >> (64 - SlotBits)];
++        return table[page & ((1ull << SlotBits) - 1)];
+     }
+ };
+ 
+@@ -53,8 +56,13 @@ private:
+ /// may have written it since.
+ class GpuWriteGeneration {
+ public:
++    /// DS3 port (0294): whether anything reads the counters (DS3_COPY_HLE2=2); set by the rasterizer at start.
++    static std::atomic<bool>& On() noexcept {
++        static std::atomic<bool> on{true};
++        return on;
++    }
+     static void Bump(VAddr address, u64 size) noexcept {
+-        if (size == 0) {
++        if (size == 0 || !On().load(std::memory_order_relaxed)) {
+             return;
+         }
+         if (size > (4ull << 20)) {
+@@ -67,7 +75,9 @@ public:
+         }
+     }
+     static void BumpAll() noexcept {
+-        All().fetch_add(1, std::memory_order_acq_rel);
++        if (On().load(std::memory_order_relaxed)) {
++            All().fetch_add(1, std::memory_order_acq_rel);
++        }
+     }
+     [[nodiscard]] static u64 Signature(VAddr address, u64 size) noexcept {
+         u64 signature = All().load(std::memory_order_acquire) * 0xD6E8FEB86659FD93ull;
+@@ -84,9 +94,9 @@ public:
+ 
+ private:
+     static constexpr u64 SlotBits = 18;
+-    static std::atomic<u32>& Slot(u64 page) noexcept {
++    static std::atomic<u32>& Slot(u64 page) noexcept { // DS3 port (0294): low bits, as PageGeneration's
+         static std::array<std::atomic<u32>, 1ull << SlotBits> table{};
+-        return table[(page * 0x9E3779B97F4A7C15ull) >> (64 - SlotBits)];
++        return table[page & ((1ull << SlotBits) - 1)];
+     }
+     static std::atomic<u64>& All() noexcept {
+         static std::atomic<u64> all{0};
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 081798b..4fcc3f3 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -402,9 +402,13 @@ void Ds3RecordPlan(vk::CommandBuffer cmdbuf, const Ds3CopyPlan& plan) {
+ int Ds3CopyHle2Level() {
+     static const int level = [] {
+         const char* env = std::getenv("DS3_COPY_HLE2");
+-        return env && (env[0] == '1' || env[0] == '2') && Game::BufferCopyShader() == 0x1550f894
+-                   ? env[0] - '0'
+-                   : 0;
++        const int l = env && (env[0] == '1' || env[0] == '2') && Game::BufferCopyShader() == 0x1550f894
++                          ? env[0] - '0'
++                          : 0;
++        // DS3 port (0294): the GPU-write page counters have readers only at level 2 (until this first call they
++        // count, as before).
++        VideoCore::GpuWriteGeneration::On().store(l == 2, std::memory_order_relaxed);
++        return l;
+     }();
+     return level;
+ }
+-- 
+2.43.0
+

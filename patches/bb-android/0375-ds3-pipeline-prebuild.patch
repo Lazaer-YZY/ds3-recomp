@@ -1,0 +1,977 @@
+From 6e269094fe3181e34f5b36a25079f1924d151256 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Tue, 1 Dec 2026 18:44:53 +0800
+Subject: [PATCH] DS3 port (0375): pipeline pre-build (issue #10), all off by
+ default: DS3_PIPELINE_PREBUILD=1 (the shader cache's preload on the compile
+ threads, which matters with a cold driver cache; a draw that needs a queued
+ pipeline builds it at once), DS3_PIPELINE_SEED=1 (a seed shader cache of the
+ same translator and GPU profile in <cache>/pipeline-seed added once per
+ stamp, permutations renumbered, compiled in the background into the shader
+ and driver caches), DS3_ASYNC_FULLSCREEN=1 (blended full-screen passes go
+ without their pipeline while it compiles)
+
+---
+ .../renderer_vulkan/vk_pipeline_cache.cpp     | 401 ++++++++++++++++--
+ .../renderer_vulkan/vk_pipeline_cache.h       |  39 +-
+ .../renderer_vulkan/vk_pipeline_common.h      |   8 +
+ .../vk_pipeline_serialization.cpp             | 327 +++++++++++++-
+ 4 files changed, 718 insertions(+), 57 deletions(-)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index e4a068f..54699cf 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -314,10 +314,16 @@ public:
+             worker.join();
+         }
+     }
+-    void Submit(std::function<void()> job) {
++    /// DS3 port (0375): `front`: ahead of the queue (a pass that went without its pipeline; the pre-build's
++    /// hundreds of jobs wait behind it).
++    void Submit(std::function<void()> job, bool front = false) {
+         {
+             std::scoped_lock lk{mutex};
+-            jobs.push_back(std::move(job));
++            if (front) {
++                jobs.push_front(std::move(job));
++            } else {
++                jobs.push_back(std::move(job));
++            }
+         }
+         cv.notify_one();
+     }
+@@ -345,6 +351,28 @@ private:
+     bool stop = false;
+ };
+ 
++namespace {
++/// DS3 port (0375): the pre-build's switches (vk_pipeline_cache.h, PipelineCache::JobKind), read once.
++bool EnvOn(const char* name) {
++    const char* v = std::getenv(name);
++    return v != nullptr && v[0] == '1';
++}
++bool PrebuildOn() {
++    static const bool on = EnvOn("DS3_PIPELINE_PREBUILD");
++    return on;
++}
++bool SeedOn() {
++    static const bool on = EnvOn("DS3_PIPELINE_SEED");
++    return on;
++}
++bool FullScreenAsyncOn() {
++    static const bool on = EnvOn("DS3_ASYNC_FULLSCREEN");
++    return on;
++}
++/// Set while the pipeline cache goes away (or a damaged cache is rebuilt): queued background jobs build nothing.
++std::atomic<bool> g_background_cancel{false};
++} // namespace
++
+ struct PipelineCache::PendingPipeline {
+     std::mutex mutex;
+     std::condition_variable cv;
+@@ -352,6 +380,51 @@ struct PipelineCache::PendingPipeline {
+     std::unique_ptr<GraphicsPipeline> pipeline;
+     GraphicsPipeline::SerializationSupport sdata{};
+     std::array<vk::ShaderModule, MaxShaderStages> modules{};
++    // DS3 port (0375): the job itself, run once by whichever thread claims it first (a compile thread, or the GPU
++    // thread for a draw that needs it now), so a needed pipeline never waits behind the queue.
++    std::atomic<u32> state{0}; ///< 0 queued, 1 building, 2 done
++    std::function<std::unique_ptr<GraphicsPipeline>(GraphicsPipeline::SerializationSupport&)> make;
++    JobKind kind = JobKind::Async;
++    GraphicsPipelineKey key{};
++    PipelineCache* owner = nullptr;
++    bool promoted = false; ///< moved to the queue's front once (GPU thread only)
++    /// Background jobs build from copies of the stages' Info (the GPU thread rewrites the live ones' user data on
++    /// every draw); the pipeline is pointed back at the live Info before it is used (FinishPipeline).
++    std::array<std::unique_ptr<Shader::Info>, MaxShaderStages> info_copies{};
++    std::array<const Shader::Info*, MaxShaderStages> live_infos{};
++
++    /// Builds the pipeline unless another thread claimed the job; false when it was claimed.
++    bool Run() {
++        u32 expected = 0;
++        if (!state.compare_exchange_strong(expected, 1u)) {
++            return false;
++        }
++        std::unique_ptr<GraphicsPipeline> made;
++        if (!(kind != JobKind::Async && g_background_cancel.load())) {
++            try {
++                made = make(sdata);
++            } catch (const std::exception& e) {
++                // A pipeline the driver rejects (a damaged entry): left out; a draw that needs it compiles it anew.
++                static std::atomic<u32> told{0};
++                if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
++                    std::printf("Pipeline pre-build: a %s pipeline was rejected (%s): left to its first draw\n",
++                                kind == JobKind::Seed ? "seed" : "cached", e.what());
++                }
++            }
++        }
++        make = nullptr;
++        {
++            std::scoped_lock lk{mutex};
++            pipeline = std::move(made);
++            done = true;
++            state.store(2u);
++            if (kind != JobKind::Async && owner) {
++                owner->NoteBackgroundDone(key, this); // under the job's lock: whoever sees `done` sees the note too
++            }
++        }
++        cv.notify_all();
++        return true;
++    }
+ };
+ 
+ // ---- DS3 port (0290): the driver's pipeline cache, kept between starts ----
+@@ -630,22 +703,41 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+         pipeline_cache = std::move(cache);
+     }
+     Ds3DriverCache::Attach(instance.GetDevice(), *pipeline_cache);
++    // DS3 port (0375): the preload's driver compiles (~15 ms each with a cold driver cache: first start, another
++    // driver or GPU) go to the compile threads instead of holding the start (DS3_PIPELINE_PREBUILD=1).
++    g_background_cancel = false;
++    // Always in the background when on (Fable review: a driver cache saved part-way through an earlier pre-build
++    // would otherwise make this start compile the rest synchronously); with a warm driver cache each is ~0.6 ms.
++    background_build = PrebuildOn();
++    background_start = std::chrono::steady_clock::now();
+     const auto warm_start = std::chrono::steady_clock::now();
+     WarmUp();
+     const double warm_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - warm_start).count();
+     std::printf("Driver pipeline cache: %s (%.1f MiB; DS3_DRIVER_CACHE=0: off); the preload of %zu graphics and %zu "
+-                "compute pipelines took %.0f ms\n",
+-                why, double(saved.size()) / (1024.0 * 1024.0), graphics_pipelines.size(), compute_pipelines.size(),
+-                warm_ms);
++                "compute pipelines took %.0f ms%s\n",
++                why, double(saved.size()) / (1024.0 * 1024.0), graphics_pipelines.size() + background_preload,
++                compute_pipelines.size(), warm_ms,
++                background_preload ? " (graphics pipelines queued for the compile threads: DS3_PIPELINE_PREBUILD=1)"
++                                   : "");
++    std::printf("Pipeline pre-build: DS3_PIPELINE_PREBUILD=%d (the preload in the background; a needed queued "
++                "pipeline built at once), DS3_PIPELINE_SEED=%d (a seed in <cache>/pipeline-seed), "
++                "DS3_ASYNC_FULLSCREEN=%d (additive full-screen passes without their pipeline while it compiles)\n",
++                int(PrebuildOn()), int(SeedOn()), int(FullScreenAsyncOn()));
+     std::fflush(stdout);
+     if (saved.empty() && !graphics_pipelines.empty()) {
+         Ds3DriverCache::MaybeSave(true); // the preload's work, for the next start
+     }
++    if (SeedOn() && EmulatorSettings.IsPipelineCacheEnabled() && Storage::DataBase::Instance().IsOpened()) {
++        ImportSeed(); // DS3 port (0375)
++    }
+     Ds3ShaderTests::LogWaveSummary("the pipelines of the pipeline cache preload; then every 100 more");
+ }
+ 
+ 
+ PipelineCache::~PipelineCache() {
++    // DS3 port (0375): queued background jobs build nothing more (the compile threads are joined first, as the
++    // last member; each still runs its queue, which is then quick).
++    g_background_cancel = true;
+     Ds3DriverCache::Finish(); // DS3 port (0290)
+ }
+ 
+@@ -899,6 +991,9 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
+                                                            bool indirect) {
+     used_prepared = nullptr;
+     NoteDrawTarget(liverpool->regs);
++    if (background_drained < background_total) {
++        DrainBackground(); // DS3 port (0375): background pipelines into the cache, once a frame
++    }
+     if (prepared) {
+         if (const auto* pipeline = TryPreparedPipeline(*prepared)) {
+             used_prepared = prepared;
+@@ -916,53 +1011,78 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
+     const bool skippable = AsyncSkippable(sel, indirect);
+     if (const auto pending = pending_graphics.find(sel.graphics_key); pending != pending_graphics.end()) {
+         const std::shared_ptr<PendingPipeline> job = pending->second;
++        bool ready;
+         {
+-            std::unique_lock lk{job->mutex};
+-            if (!job->done) {
+-                if (skippable) {
+-                    ++async_skipped;
+-                    return nullptr; // drawn from the frame its pipeline is ready
++            std::scoped_lock lk{job->mutex};
++            ready = job->done;
++        }
++        if (!ready) {
++            if (skippable) {
++                ++async_skipped;
++                if (job->kind != JobKind::Async) {
++                    ++background_skipped;
++                    // 0375: a pass that waits for a queued background job moves it to the front (once; the
++                    // copy left in the queue finds it claimed).
++                    if (!job->promoted && job->state.load() == 0u && compiler) {
++                        job->promoted = true;
++                        compiler->Submit([job] { job->Run(); }, true);
++                    }
+                 }
+-                // A pass that is not drawn every frame needs it now: the wait is compile time.
+-                const auto start = std::chrono::steady_clock::now();
++                return nullptr; // drawn from the frame its pipeline is ready
++            }
++            // A pass that is not drawn every frame needs it now: the wait is compile time.
++            const auto start = std::chrono::steady_clock::now();
++            // DS3 port (0375): a job no compile thread has started yet is built here at once, rather than after
++            // every job queued before it (the pre-build queues hundreds).
++            const bool ran_here = (job->kind != JobKind::Async || PrebuildOn()) && job->Run();
++            {
++                std::unique_lock lk{job->mutex};
+                 job->cv.wait(lk, [&] { return job->done; });
+-                g_bb_compile_ns += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+-                                           std::chrono::steady_clock::now() - start)
+-                                           .count());
+-                ++async_waited;
++            }
++            const u64 ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                   std::chrono::steady_clock::now() - start)
++                                   .count());
++            g_bb_compile_ns += ns;
++            ++async_waited;
++            if (job->kind != JobKind::Async) {
++                background_inline += ran_here ? 1 : 0;
++                background_wait_ms += double(ns) / 1e6;
++            }
++            if (CompileLogOn()) {
++                // 0375: what the background had not finished when a draw needed it (the pre-build's misses).
++                std::printf("Compile: graphics %016llx %s %.3f\n",
++                            (unsigned long long)std::hash<GraphicsPipelineKey>{}(sel.graphics_key),
++                            job->kind == JobKind::Seed      ? (ran_here ? "seed-built-here" : "seed-waited")
++                            : job->kind == JobKind::Preload ? (ran_here ? "preload-built-here" : "preload-waited")
++                                                            : (ran_here ? "async-built-here" : "async-waited"),
++                            double(ns) / 1e6);
+             }
+         }
+         pending_graphics.erase(sel.graphics_key);
+-        return FinishPipeline(sel.graphics_key, *job);
++        if (job->pipeline) {
++            return FinishPipeline(sel.graphics_key, *job, job->kind != JobKind::Preload);
++        }
++        // 0375: rejected by the driver in the background: compiled anew below, as a pipeline never seen.
+     }
+     if (skippable) {
+-        if (!compiler) {
+-            const char* env = std::getenv("BB_ASYNC_PIPELINE_THREADS");
+-            const u32 threads = env && *env ? u32(std::strtoul(env, nullptr, 10))
+-                                            : std::clamp(std::thread::hardware_concurrency() / 4, 1u, 4u);
+-            compiler = std::make_unique<PipelineCompiler>(std::max(threads, 1u));
+-            std::printf("GPU: new pipelines of passes drawn every frame compile on %u threads "
+-                        "(BB_ASYNC_PIPELINES=0: on the GPU thread, the game waits)\n",
+-                        std::max(threads, 1u));
+-        }
++        EnsureCompiler();
+         auto job = std::make_shared<PendingPipeline>();
+         job->modules = sel.modules;
++        job->kind = JobKind::Async;
++        job->key = sel.graphics_key;
++        job->owner = this;
++        job->make = [this, key = sel.graphics_key, infos = sel.infos, runtime_infos = sel.runtime_infos,
++                     fetch = sel.fetch_shader,
++                     modules = sel.modules](GraphicsPipeline::SerializationSupport& sdata) mutable {
++            return std::make_unique<GraphicsPipeline>(instance, scheduler, desc_heap, profile, key,
++                                                      *pipeline_cache, infos, runtime_infos, fetch, modules,
++                                                      sdata, false);
++        };
+         pending_graphics.emplace(sel.graphics_key, job);
+         ++async_started;
+         ++g_bb_compiles;
+-        compiler->Submit([this, job, key = sel.graphics_key, infos = sel.infos,
+-                          runtime_infos = sel.runtime_infos, fetch = sel.fetch_shader,
+-                          modules = sel.modules]() mutable {
+-            GraphicsPipeline::SerializationSupport sdata{};
+-            auto pipeline = std::make_unique<GraphicsPipeline>(
+-                instance, scheduler, desc_heap, profile, key, *pipeline_cache, infos,
+-                runtime_infos, fetch, modules, sdata, false);
+-            std::scoped_lock lk{job->mutex};
+-            job->pipeline = std::move(pipeline);
+-            job->sdata = std::move(sdata);
+-            job->done = true;
+-            job->cv.notify_all();
+-        });
++        // 0375: ahead of any background pre-build jobs (no change without them: the queue is otherwise in order).
++        compiler->Submit([job] { job->Run(); }, background_drained < background_total);
+         sel.fetch_shader.reset();
+         return nullptr;
+     }
+@@ -994,6 +1114,146 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
+     return it->second.get();
+ }
+ 
++// ---- DS3 port (0375): the background pre-build (vk_pipeline_cache.h) ----
++
++void PipelineCache::EnsureCompiler() {
++    if (compiler) {
++        return;
++    }
++    // DS3_PREBUILD_THREADS (when the pre-build makes the threads) or BB_ASYNC_PIPELINE_THREADS; else a quarter of the
++    // cores, 1-4 (2 on an eight-core phone).
++    const char* env = std::getenv("BB_ASYNC_PIPELINE_THREADS");
++    if (const char* pre = std::getenv("DS3_PREBUILD_THREADS"); pre && *pre && (background_build || SeedOn())) {
++        env = pre;
++    }
++    const u32 threads = std::max(env && *env ? u32(std::strtoul(env, nullptr, 10))
++                                             : std::clamp(std::thread::hardware_concurrency() / 4, 1u, 4u),
++                                 1u);
++    compiler = std::make_unique<PipelineCompiler>(threads);
++    std::printf("GPU: new pipelines of passes drawn every frame compile on %u threads "
++                "(BB_ASYNC_PIPELINES=0: on the GPU thread, the game waits)\n",
++                threads);
++}
++
++void PipelineCache::SubmitBackground(const GraphicsPipelineKey& key, JobKind kind,
++                                     const GraphicsPipeline::SerializationSupport& sdata) {
++    EnsureCompiler();
++    auto job = std::make_shared<PendingPipeline>();
++    job->modules = sel.modules;
++    job->sdata = sdata;
++    job->kind = kind;
++    job->key = key;
++    job->owner = this;
++    // Built from copies of the stages' Info, taken here on the GPU thread (Fable review of 0375: the live Info's
++    // user data and flattened buffer change with every draw that uses the program); FinishPipeline points the
++    // pipeline back at the live Info.
++    std::array<const Shader::Info*, MaxShaderStages> infos{};
++    for (size_t i = 0; i < MaxShaderStages; ++i) {
++        job->live_infos[i] = sel.infos[i];
++        if (sel.infos[i]) {
++            job->info_copies[i] = std::make_unique<Shader::Info>(*sel.infos[i]);
++            infos[i] = job->info_copies[i].get();
++        }
++    }
++    // As LoadGraphicsPipeline builds it (`preloading`: the vertex input and the rest from the stored key and sdata).
++    job->make = [this, key, infos, runtime_infos = sel.runtime_infos, fetch = sel.fetch_shader,
++                 modules = sel.modules](GraphicsPipeline::SerializationSupport& sd) mutable {
++        return std::make_unique<GraphicsPipeline>(instance, scheduler, desc_heap, profile, key, *pipeline_cache,
++                                                  infos, runtime_infos, fetch, modules, sd, true);
++    };
++    pending_graphics.emplace(key, job);
++    ++background_total;
++    ++(kind == JobKind::Seed ? background_seed : background_preload);
++    compiler->Submit([job] { job->Run(); });
++}
++
++void PipelineCache::NoteBackgroundDone(const GraphicsPipelineKey& key, const PendingPipeline* job) {
++    std::scoped_lock lk{background_mutex};
++    background_done.emplace_back(key, job);
++}
++
++void PipelineCache::DrainBackground() {
++    const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
++    if (frame == background_frame) {
++        return;
++    }
++    background_frame = frame;
++    std::vector<std::pair<GraphicsPipelineKey, const PendingPipeline*>> done;
++    {
++        std::scoped_lock lk{background_mutex};
++        done.swap(background_done);
++    }
++    for (const auto& [key, finished_job] : done) {
++        ++background_drained;
++        const auto it = pending_graphics.find(key);
++        if (it == pending_graphics.end() || it->second.get() != finished_job) {
++            continue; // a draw took it (GetGraphicsPipeline), maybe queueing another job under the key
++        }
++        const std::shared_ptr<PendingPipeline> job = it->second;
++        pending_graphics.erase(it);
++        if (!job->pipeline) {
++            ++background_failed;
++            continue;
++        }
++        if (!graphics_pipelines.contains(key)) {
++            FinishPipeline(key, *job, job->kind == JobKind::Seed);
++        }
++    }
++    const bool finished = background_drained >= background_total;
++    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - background_start).count();
++    const u32 second = u32(s);
++    if (!finished && second - background_printed < 5) {
++        return;
++    }
++    background_printed = second;
++    std::printf("Pipeline pre-build: %u of %u pipelines built in the background (%u from the shader cache, %u from "
++                "the seed), %u rejected; draws meanwhile: %u went without theirs, %u built theirs on the GPU thread, "
++                "%.0f ms waited; %.1f s%s\n",
++                background_drained, background_total, background_preload, background_seed, background_failed,
++                background_skipped, background_inline, background_wait_ms, s, finished ? ": done" : "");
++    std::fflush(stdout);
++    // The progress for anyone watching (the app, a test): "<done> <total> <seconds> <running|done>".
++    if (std::FILE* f = std::fopen(
++            (Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / "pipeline-prebuild.txt").string().c_str(),
++            "w")) {
++        std::fprintf(f, "%u %u %.1f %s\n", background_drained, background_total, s, finished ? "done" : "running");
++        std::fclose(f);
++    }
++    if (finished) {
++        Ds3DriverCache::MaybeSave(true); // the work, for the next start
++        if (!seed_stamp.empty()) {
++            // After the keys' saves queued above (the cache's IO thread writes in order; a kill before they land
++            // loses those seed pipelines until the next seed: accepted).
++            if (std::FILE* f = std::fopen(SeedStampPath().string().c_str(), "w")) {
++                std::fprintf(f, "%s\n", seed_stamp.c_str());
++                std::fclose(f);
++            }
++            seed_stamp.clear();
++        }
++    }
++}
++
++void PipelineCache::CancelBackground() {
++    if (background_total == 0) {
++        return;
++    }
++    g_background_cancel = true;
++    for (auto it = pending_graphics.begin(); it != pending_graphics.end(); ++it) {
++        const std::shared_ptr<PendingPipeline> job = it->second;
++        job->Run(); // a queued job ends at once (cancelled); one being built is waited for
++        std::unique_lock lk{job->mutex};
++        job->cv.wait(lk, [&] { return job->done; });
++    }
++    pending_graphics.clear();
++    {
++        std::scoped_lock lk{background_mutex};
++        background_done.clear();
++    }
++    background_total = background_preload = background_seed = background_drained = 0;
++    seed_stamp.clear();
++    g_background_cancel = false;
++}
++
+ const GraphicsPipeline* PipelineCache::GetDs3SwapRbVariant() {
+     // DS3 port (0264): the regular selection with the twin's key (RefreshGraphicsKey, sel.ds3_swap_rb), never
+     // left to a background compile (`indirect`: the draw waits for it, once; the shader cache keeps it after).
+@@ -1007,10 +1267,17 @@ const GraphicsPipeline* PipelineCache::GetDs3SwapRbVariant() {
+ }
+ 
+ const GraphicsPipeline* PipelineCache::FinishPipeline(const GraphicsPipelineKey& key,
+-                                                      PendingPipeline& job) {
+-    const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(key);
+-    RegisterPipelineData(key, pipeline_hash, job.sdata);
+-    ++num_new_pipelines;
++                                                      PendingPipeline& job, bool register_data) {
++    // DS3 port (0375): a background job was built from copies of its stages' Info: the live ones from here on.
++    if (job.pipeline && job.kind != JobKind::Async) {
++        job.pipeline->Ds3RebindStages(job.live_infos);
++    }
++    // DS3 port (0375): a pipeline the preload built in the background is in the shader cache already.
++    if (register_data) {
++        const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(key);
++        RegisterPipelineData(key, pipeline_hash, job.sdata);
++        ++num_new_pipelines;
++    }
+     Ds3DriverCache::NoteNew(); // DS3 port (0290)
+     if (EmulatorSettings.IsShaderCollect()) {
+         for (const vk::ShaderModule module : job.modules) {
+@@ -1085,8 +1352,52 @@ bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indi
+     // (its size unknown here). What may go without is geometry, which shows a frame later.
+     constexpr u32 FullScreenIndices = 12;
+     if (indirect || selection.regs->num_indices <= FullScreenIndices) {
+-        g_last_reason = indirect ? SyncReason::Indirect : SyncReason::FullScreen;
+-        return false;
++        // DS3 port (0375, DS3_ASYNC_FULLSCREEN=1, off): a full-screen pass that only adds to what its targets
++        // hold (every written colour target blended, keeping the destination; no depth or stencil writes) may go
++        // without its pipeline for the frames it compiles: that frame lacks one effect (fog, a light, a glow)
++        // instead of standing still 15-25 ms. A pass that overwrites (lighting resolve, tone mapping) still waits.
++        // Only a purely additive pass (dst * One, Add, also for a separate alpha), in the normal colour mode with
++        // the Copy logic op, whose pixel shader writes no storage buffer or image: its absence for a frame only
++        // leaves out light, never darkens or replaces (Fable review of 0375: lerp and multiply composites flash).
++        const auto keeps_destination = [&selection](const AmdGpu::Regs& regs) {
++            if (regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Normal ||
++                regs.color_control.rop3 != AmdGpu::ColorControl::LogicOp::Copy ||
++                regs.depth_control.depth_write_enable || regs.depth_control.stencil_enable) {
++                return false;
++            }
++            if (const auto* ps = selection.infos[u32(SwStage::Fragment)]) {
++                for (const auto& buffer : ps->buffers) {
++                    if (buffer.is_written) {
++                        return false;
++                    }
++                }
++                for (const auto& image : ps->images) {
++                    if (image.is_written) {
++                        return false;
++                    }
++                }
++            }
++            u32 written = 0;
++            for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
++                if (!regs.color_buffers[cb] || !regs.color_target_mask.GetMask(cb)) {
++                    continue;
++                }
++                const auto& blend = regs.blend_control[cb];
++                using Factor = AmdGpu::BlendControl::BlendFactor;
++                using Func = AmdGpu::BlendControl::BlendFunc;
++                if (!blend.enable || blend.color_dst_factor != Factor::One || blend.color_func != Func::Add ||
++                    (blend.separate_alpha_blend &&
++                     (blend.alpha_dst_factor != Factor::One || blend.alpha_func != Func::Add))) {
++                    return false;
++                }
++                ++written;
++            }
++            return written != 0;
++        };
++        if (indirect || !FullScreenAsyncOn() || !keeps_destination(*selection.regs)) {
++            g_last_reason = indirect ? SyncReason::Indirect : SyncReason::FullScreen;
++            return false;
++        }
+     }
+     // A pass drawn every frame: its render target drawn to in each of the last 8 frames (the
+     // scene, the output, shadow maps, half-size and depth-only passes alike). A one-time render
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.h b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.h
+index ca4e963..857aebe 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.h
+@@ -4,10 +4,15 @@
+ #pragma once
+ 
+ #include <chrono>
++#include <filesystem>
+ #include <functional>
+ #include <memory>
++#include <mutex>
++#include <string>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <shared_mutex>
++#include <vector>
+ #include <variant>
+ #include <boost/container/static_vector.hpp>
+ #include <tsl/robin_map.h>
+@@ -239,9 +244,41 @@ private:
+     /// hitches on a first session). Other passes (one-time renders) compile at once, as before.
+     struct PendingPipeline;
+     bool AsyncSkippable(const PipelineSelection& sel, bool indirect);
+-    const GraphicsPipeline* FinishPipeline(const GraphicsPipelineKey& key, PendingPipeline& job);
++    const GraphicsPipeline* FinishPipeline(const GraphicsPipelineKey& key, PendingPipeline& job,
++                                           bool register_data = true);
+     tsl::robin_map<GraphicsPipelineKey, std::shared_ptr<PendingPipeline>> pending_graphics;
+     u64 async_started = 0, async_skipped = 0, async_waited = 0; ///< statistics
++
++    /// DS3 port (0375, issue #10): the pipeline pre-build. DS3_PIPELINE_PREBUILD=1: the shader cache's preload creates its
++    /// graphics pipelines on the compile threads instead of at the start (most of the time with a cold driver cache), and a
++    /// draw that needs one still queued builds it at once instead of waiting behind the queue. DS3_PIPELINE_SEED=1:
++    /// the pipelines of a seed (another install's shader cache of the same translator and GPU profile, in
++    /// <cache>/pipeline-seed/) are added to this cache once per seed (a stamp), their permutations renumbered to
++    /// this cache's, and compiled on the compile threads. Pipelines built in the background enter the cache from
++    /// the GPU thread (DrainBackground); finished, the driver cache is saved, so later starts only load them.
++    enum class JobKind : u8 { Async, Preload, Seed };
++    void EnsureCompiler();
++    void SubmitBackground(const GraphicsPipelineKey& key, JobKind kind,
++                          const GraphicsPipeline::SerializationSupport& sdata);
++    void NoteBackgroundDone(const GraphicsPipelineKey& key, const PendingPipeline* job);
++    void DrainBackground();
++    void CancelBackground();
++    void ImportSeed();
++    bool SeedPipelineStage(std::vector<u8>&& meta_blob, size_t stage, const std::filesystem::path& seed_dir,
++                           u64& perm_hash);
++    [[nodiscard]] std::vector<u8> ProfileBlob() const;
++    static std::filesystem::path SeedStampPath();
++    std::unordered_set<u64> seed_programs; ///< programs the running seed import brought (ImportSeed only)
++    bool background_build = false; ///< DS3_PIPELINE_PREBUILD=1 (WarmUp)
++    /// Finished background jobs (guarded by background_mutex); the job identifies it (a key may get a new job).
++    std::vector<std::pair<GraphicsPipelineKey, const PendingPipeline*>> background_done;
++    std::mutex background_mutex;
++    u32 background_total = 0, background_preload = 0, background_seed = 0, background_drained = 0;
++    u32 background_failed = 0, background_inline = 0, background_skipped = 0;
++    double background_wait_ms = 0;
++    std::chrono::steady_clock::time_point background_start{};
++    u32 background_frame = ~0u, background_printed = 0;
++    std::string seed_stamp; ///< written when every seed job is drained
+     std::unique_ptr<PipelineCompiler> compiler; ///< last: its threads are joined first
+ };
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_common.h b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_common.h
+index 3ef6f30..db600fc 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_common.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_common.h
+@@ -69,6 +69,14 @@ public:
+                        std::span<const vk::DescriptorImageInfo> image_infos = {},
+                        std::span<const vk::DescriptorBufferInfo> buffer_infos = {}) const;
+ 
++    /// DS3 port (0375): a pipeline the pre-build made from copies of its stages' Info, pointed at the live ones
++    /// (the GPU command thread, before its first use).
++    void Ds3RebindStages(std::span<const Shader::Info* const> infos) {
++        for (size_t i = 0; i < infos.size() && i < stages.size(); ++i) {
++            stages[i] = infos[i];
++        }
++    }
++
+ protected:
+     [[nodiscard]] std::string GetDebugString() const;
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+index cc53303..4ed939d 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+@@ -1,10 +1,18 @@
+ // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <algorithm>
+ #include <array>
++#include <chrono>
+ #include <cstdio>
++#include <cstring>
++#include <filesystem>
+ #include <span>
++#include <string>
+ #include <unordered_set>
++#include "common/elf_info.h"
++#include "common/hash.h"
++#include "common/path_util.h"
+ #include "common/serdes.h"
+ #include "core/emulator_settings.h"
+ #include "shader_recompiler/frontend/fetch_shader.h"
+@@ -28,6 +36,11 @@ static constexpr u32 PipelineKeyVersion = 6u; // bbport: Info layout (ImageResou
+ 
+ namespace Vulkan {
+ 
++// DS3 port (0290; vk_pipeline_cache.cpp): the driver cache's save, for the pipelines the seed adds (0375).
++namespace Ds3DriverCache {
++void NoteNew();
++}
++
+ void RegisterPipelineData(const ComputePipelineKey& key,
+                           ComputePipeline::SerializationSupport& sdata) {
+     if (!Storage::DataBase::Instance().IsOpened()) {
+@@ -260,12 +273,19 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
+         }
+     }
+ 
+-    auto pipeline = std::make_unique<GraphicsPipeline>(
+-        instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
+-        sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, true);
+-    const auto [it, is_new] = graphics_pipelines.try_emplace(sel.graphics_key);
+-    ASSERT(is_new);
+-    it.value() = std::move(pipeline);
++    if (background_build) {
++        // DS3 port (0375): a cold driver cache: the driver's compile on the compile threads (DS3_PIPELINE_PREBUILD).
++        if (!graphics_pipelines.contains(sel.graphics_key) && !pending_graphics.contains(sel.graphics_key)) {
++            SubmitBackground(sel.graphics_key, JobKind::Preload, sdata);
++        }
++    } else {
++        auto pipeline = std::make_unique<GraphicsPipeline>(
++            instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
++            sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, true);
++        const auto [it, is_new] = graphics_pipelines.try_emplace(sel.graphics_key);
++        ASSERT(is_new);
++        it.value() = std::move(pipeline);
++    }
+ 
+     sel.infos.fill(nullptr);
+     sel.modules.fill(nullptr);
+@@ -395,6 +415,294 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage)
+     return true;
+ }
+ 
++std::vector<u8> PipelineCache::ProfileBlob() const {
++    // The cache's "profile" blob: the cache versions, then the device's Shader::Profile (checked in WarmUp).
++    constexpr std::array<u32, 4> cache_versions{0x42425043u, Serialization::ShaderBinaryVersion,
++                                               Serialization::ShaderMetaVersion,
++                                               Serialization::PipelineKeyVersion};
++    std::vector<u8> current(sizeof(cache_versions) + sizeof(profile));
++    std::memcpy(current.data(), cache_versions.data(), sizeof(cache_versions));
++    std::memcpy(current.data() + sizeof(cache_versions), &profile, sizeof(profile));
++    return current;
++}
++
++// ---- DS3 port (0375, DS3_PIPELINE_SEED=1): another install's shader cache added to this one ----
++namespace {
++std::vector<u8> ReadWholeFile(const std::filesystem::path& path) {
++    std::vector<u8> data;
++    std::FILE* f = std::fopen(path.string().c_str(), "rb");
++    if (!f) {
++        return data;
++    }
++    std::fseek(f, 0, SEEK_END);
++    const long size = std::ftell(f);
++    std::fseek(f, 0, SEEK_SET);
++    if (size > 0) {
++        data.resize(size_t(size));
++        if (std::fread(data.data(), 1, data.size(), f) != data.size()) {
++            data.clear();
++        }
++    }
++    std::fclose(f);
++    return data;
++}
++// The meta blob starts with two u32 versions, then the permutation's hash and index (RegisterShaderMeta).
++constexpr size_t MetaPermHashOffset = 2 * sizeof(u32);
++constexpr size_t MetaPermIdxOffset = MetaPermHashOffset + sizeof(size_t);
++} // namespace
++
++bool PipelineCache::SeedPipelineStage(std::vector<u8>&& meta_blob, size_t stage,
++                                      const std::filesystem::path& seed_dir, u64& perm_hash) {
++    if (meta_blob.size() < MetaPermIdxOffset + sizeof(size_t)) {
++        return false;
++    }
++    std::vector<u8> stored = meta_blob; // written again below under this cache's permutation index
++    Serialization::Archive ar{std::move(meta_blob)};
++    auto program = std::make_unique<Program>();
++    Shader::StageSpecialization spec{};
++    spec.info = &program->info;
++    size_t seed_perm{};
++    if (!LoadShaderMeta(ar, program->info, sel.fetch_shader, spec, seed_perm)) {
++        return false;
++    }
++    const u64 pgm_hash = program->info.pgm_hash;
++    // This cache's permutation with the same specialization, else a new one at the end of its list.
++    const auto it_pgm = program_cache.find(pgm_hash);
++    size_t idx = 0;
++    if (it_pgm != program_cache.end()) {
++        auto& modules = it_pgm.value()->modules;
++        const auto found = std::ranges::find(modules, spec, &Program::Module::spec);
++        if (found != modules.end() && found->module) {
++            idx = size_t(std::distance(modules.begin(), found));
++            sel.infos[stage] = &it_pgm.value()->info;
++            sel.modules[stage] = found->module;
++            perm_hash = HashCombine(pgm_hash, u64(idx));
++            spec.info = &it_pgm.value()->info;
++            return true;
++        }
++        // A program this install translated itself, without the seed's permutation: its Info was made by its own
++        // first permutation and may differ from the seed's (uniform blocks, sizes), so the seed's SPIR-V would not
++        // fit its bindings (Fable review of 0375): left to the game. Programs the seed brought keep its Info.
++        if (!seed_programs.contains(pgm_hash)) {
++            return false;
++        }
++        idx = modules.size();
++    }
++    std::vector<u8> spv_bytes = ReadWholeFile(seed_dir / fmt::format("{:#018x}_{}.spv", pgm_hash, seed_perm));
++    if (spv_bytes.size() < 20 || (spv_bytes.size() % 4) != 0) {
++        return false;
++    }
++    std::vector<u32> spv(spv_bytes.size() / 4);
++    std::memcpy(spv.data(), spv_bytes.data(), spv_bytes.size());
++    if (spv[0] != 0x07230203u) {
++        return false;
++    }
++    std::vector<u32> edited;
++    const std::span<const u32> code = Ds3ShaderTests::ApplyGeometryTest(spv, pgm_hash, edited)
++                                          ? std::span<const u32>{edited}
++                                          : std::span<const u32>{spv};
++    auto [result, module] = instance.GetDevice().createShaderModule(
++        {.codeSize = code.size() * sizeof(u32), .pCode = code.data()});
++    if (result != vk::Result::eSuccess) {
++        return false;
++    }
++    Vulkan::RegisterModuleSpirv(module, code, fmt::format("seed shader {:#x} perm {}", pgm_hash, idx));
++    Ds3ShaderTests::NoteModule(reinterpret_cast<u64>(static_cast<VkShaderModule>(module)), code);
++    const Ds3SpirvFacts facts = Ds3ScanSpirv(spv);
++    // Into this cache, under this cache's index: the meta as stored with the hash and index rewritten, the SPIR-V.
++    perm_hash = HashCombine(pgm_hash, u64(idx));
++    const size_t perm_hash_sz = size_t(perm_hash), idx_sz = idx;
++    std::memcpy(stored.data() + MetaPermHashOffset, &perm_hash_sz, sizeof(size_t));
++    std::memcpy(stored.data() + MetaPermIdxOffset, &idx_sz, sizeof(size_t));
++    Storage::DataBase::Instance().Save(Storage::BlobType::ShaderMeta, fmt::format("{:#018x}", perm_hash),
++                                       std::move(stored));
++    Storage::DataBase::Instance().Save(Storage::BlobType::ShaderBinary, fmt::format("{:#018x}_{}", pgm_hash, idx),
++                                       std::move(spv));
++    Program* target = nullptr;
++    {
++        std::unique_lock lk{programs_mutex};
++        if (it_pgm == program_cache.end()) {
++            target = program.get();
++            program_cache.emplace(pgm_hash, std::move(program));
++            seed_programs.insert(pgm_hash);
++        } else {
++            target = it_pgm.value().get();
++        }
++        target->InsertPermut(module, std::move(spec), idx);
++    }
++    if (target->info.hw_stage == Shader::HwStage::Fragment) {
++        if (facts.discards) {
++            target->info.has_discard = true;
++        }
++        if (facts.depth_replacing) {
++            target->info.stores.Set(Shader::IR::Attribute::Depth);
++        }
++    }
++    sel.infos[stage] = &target->info;
++    sel.modules[stage] = module;
++    return true;
++}
++
++std::filesystem::path PipelineCache::SeedStampPath() {
++    // Inside the shader cache's own folder, so a cleared or rebuilt cache (DataBase::Clear) takes the stamp along
++    // and the seed is added again (Fable review of 0375). The folder name as cache_storage.cpp makes it.
++    const std::string name = std::string{Common::ElfInfo::Instance().GameSerial()} + "-arm64";
++    return Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / name / "pipeline-seed-imported.txt";
++}
++
++void PipelineCache::ImportSeed() {
++    using namespace std::chrono;
++    const auto t0 = steady_clock::now();
++    const auto cache_dir = Common::FS::GetUserPath(Common::FS::PathType::CacheDir);
++    const auto seed_dir = cache_dir / "pipeline-seed";
++    seed_programs.clear();
++    std::error_code ec;
++    if (!std::filesystem::is_directory(seed_dir, ec)) {
++        std::printf("Pipeline seed: none (%s)\n", seed_dir.string().c_str());
++        return;
++    }
++    // Only a seed made with this translator and this GPU profile: its shaders are what this device would make.
++    if (ReadWholeFile(seed_dir / "profile.bin") != ProfileBlob()) {
++        std::printf("Pipeline seed: made with another shader translator version or GPU profile: not used\n");
++        return;
++    }
++    // Once per seed and profile: the stamp names the seed (seed.id, else its file count and size).
++    std::string id;
++    {
++        const std::vector<u8> raw = ReadWholeFile(seed_dir / "seed.id");
++        id.assign(raw.begin(), raw.end());
++        while (!id.empty() && (id.back() == '\n' || id.back() == '\r' || id.back() == ' ')) {
++            id.pop_back();
++        }
++    }
++    std::vector<std::filesystem::path> keys;
++    u64 seed_bytes = 0;
++    for (const auto& entry : std::filesystem::directory_iterator(seed_dir, ec)) {
++        if (entry.is_regular_file(ec)) {
++            seed_bytes += entry.file_size(ec);
++            if (entry.path().extension() == ".key") {
++                keys.push_back(entry.path());
++            }
++        }
++    }
++    std::sort(keys.begin(), keys.end());
++    if (id.empty()) {
++        id = fmt::format("files-{}-bytes-{}", keys.size(), seed_bytes);
++    }
++    const std::vector<u8> profile_blob = ProfileBlob();
++    u64 profile_hash = 1469598103934665603ull; // FNV-1a
++    for (const u8 b : profile_blob) {
++        profile_hash = (profile_hash ^ b) * 1099511628211ull;
++    }
++    const std::string stamp = fmt::format("{} profile {:016x}", id, profile_hash);
++    {
++        const std::vector<u8> raw = ReadWholeFile(SeedStampPath());
++        std::string done(raw.begin(), raw.end());
++        while (!done.empty() && (done.back() == '\n' || done.back() == '\r')) {
++            done.pop_back();
++        }
++        if (done == stamp) {
++            std::printf("Pipeline seed: %s already added to this cache\n", id.c_str());
++            return;
++        }
++    }
++    u32 queued = 0, present = 0, unusable = 0, computes = 0, damaged = 0;
++    for (const auto& path : keys) {
++        sel.infos.fill(nullptr);
++        sel.modules.fill(nullptr);
++        sel.fetch_shader.reset();
++        try {
++            std::vector<u8> blob = ReadWholeFile(path);
++            if (blob.size() < 2 * sizeof(u32)) {
++                ++unusable;
++                continue;
++            }
++            Serialization::Archive ar{std::move(blob)};
++            Serialization::Reader pldata{ar};
++            u32 version{};
++            pldata.Read(version);
++            if (version != Serialization::PipelineKeyVersion) {
++                ++unusable;
++                continue;
++            }
++            u32 is_compute{};
++            pldata.Read(is_compute);
++            if (is_compute) {
++                ComputePipelineKey key{};
++                key.Deserialize(ar);
++                ComputePipeline::SerializationSupport sdata{};
++                sdata.Deserialize(ar);
++                u64 perm_hash = 0;
++                if (!SeedPipelineStage(ReadWholeFile(seed_dir / fmt::format("{:#018x}.meta", key.value)), 0,
++                                       seed_dir, perm_hash)) {
++                    ++unusable;
++                    continue;
++                }
++                key.value = perm_hash;
++                if (compute_pipelines.contains(key)) {
++                    ++present;
++                    continue;
++                }
++                // Few (tens), built here at the start: compute dispatches never go without their pipeline.
++                auto pipeline = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
++                                                                  *pipeline_cache, key, *sel.infos[0],
++                                                                  sel.modules[0], sdata, true);
++                compute_pipelines[key] = std::move(pipeline);
++                RegisterPipelineData(key, sdata);
++                ++num_new_pipelines;
++                Ds3DriverCache::NoteNew();
++                ++computes;
++                continue;
++            }
++            sel.graphics_key.Deserialize(ar);
++            GraphicsPipeline::SerializationSupport sdata{};
++            sdata.Deserialize(ar);
++            bool ok = true;
++            for (size_t stage = 0; stage < MaxShaderStages && ok; ++stage) {
++                const u64 hash = sel.graphics_key.stage_hashes[stage];
++                if (!hash) {
++                    continue;
++                }
++                u64 perm_hash = 0;
++                ok = SeedPipelineStage(ReadWholeFile(seed_dir / fmt::format("{:#018x}.meta", hash)), stage, seed_dir,
++                                       perm_hash);
++                sel.graphics_key.stage_hashes[stage] = perm_hash;
++            }
++            if (!ok) {
++                ++unusable;
++                continue;
++            }
++            if (graphics_pipelines.contains(sel.graphics_key) || pending_graphics.contains(sel.graphics_key)) {
++                ++present;
++                continue;
++            }
++            SubmitBackground(sel.graphics_key, JobKind::Seed, sdata);
++            ++queued;
++        } catch (const std::exception& e) {
++            if (damaged++ == 0) {
++                std::printf("Pipeline seed: a damaged entry (%s): skipped\n", e.what());
++            }
++        }
++    }
++    sel.infos.fill(nullptr);
++    sel.modules.fill(nullptr);
++    sel.fetch_shader.reset();
++    seed_programs.clear();
++    std::printf("Pipeline seed: %s: %zu pipelines; %u new graphics pipelines queued for the compile threads, %u "
++                "compute built, %u already in this cache, %u not usable, %u damaged (%.0f ms)\n",
++                id.c_str(), keys.size(), queued, computes, present, unusable, damaged,
++                duration<double, std::milli>(steady_clock::now() - t0).count());
++    std::fflush(stdout);
++    if (queued == 0) {
++        if (std::FILE* f = std::fopen(SeedStampPath().string().c_str(), "w")) {
++            std::fprintf(f, "%s\n", stamp.c_str());
++            std::fclose(f);
++        }
++    } else {
++        seed_stamp = stamp; // DrainBackground writes it when every job is in
++    }
++}
++
+ void PipelineCache::WarmUp() {
+     if (!EmulatorSettings.IsPipelineCacheEnabled()) {
+         return;
+@@ -410,11 +718,7 @@ void PipelineCache::WarmUp() {
+                                                Serialization::PipelineKeyVersion};
+     constexpr size_t header_size = sizeof(cache_versions);
+     const auto save_profile = [&] {
+-        std::vector<u8> current(header_size + sizeof(profile));
+-        std::memcpy(current.data(), cache_versions.data(), header_size);
+-        std::memcpy(current.data() + header_size, &profile, sizeof(profile));
+-        Storage::DataBase::Instance().Save(Storage::BlobType::ShaderProfile, "profile",
+-                                           std::move(current));
++        Storage::DataBase::Instance().Save(Storage::BlobType::ShaderProfile, "profile", ProfileBlob());
+     };
+     // Check both compiler/cache versions and the device profile.
+     std::vector<u8> profile_data{};
+@@ -491,6 +795,7 @@ void PipelineCache::WarmUp() {
+         // Nothing preloaded is trusted: modules of a damaged entry may sit in programs that later
+         // lookups would reuse. Start as with no cache and write a fresh one.
+         LOG_WARNING(Render, "Pipeline cache: {} damaged entries, rebuilding it", num_damaged);
++        CancelBackground(); // DS3 port (0375): no background job may still use the modules destroyed below
+         graphics_pipelines.clear();
+         compute_pipelines.clear();
+         std::unordered_set<VkShaderModule> modules;
+-- 
+2.43.0
+

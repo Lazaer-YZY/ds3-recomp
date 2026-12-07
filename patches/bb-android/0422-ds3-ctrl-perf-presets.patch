@@ -1,0 +1,954 @@
+From 198ae40a0f870bddc1d5bd3df2430a2c68532cec Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Sat, 5 Dec 2026 09:25:17 +0700
+Subject: [PATCH] DS3 port (0422): CTRL performance presets
+
+The owner (2026-12-05): every renderer trade-off selectable in CTRL, grouped into a
+performance preset (Low = Adreno 6xx, Medium = Adreno 7xx, High = Adreno 8xx and newer),
+Auto by the GPU, any single setting winning over the preset; exact fixes the same on
+every device.
+
+run-bionic.sh:
+- ctrl_perf_preset (auto/low/medium/high) in the GPU class block; Auto: class 6 low,
+  7 medium, 8 high, any other GPU "other" (the values those GPUs had before: native
+  scene, 30 FPS pacing, no levels).
+- ds3_preset_values, the one table: scene and upscaler Autos, GSR 2 resolution,
+  mesh simplification (levels, px, characters), LOD cull, frame-rate unlock, foliage.
+  High is unmeasured (medium's values).
+- ds3_scene_res=auto / ds3_upscaler=auto are the preset's (as missing); the unlock's
+  Auto is the preset's, and ctrl_fps_unlock=1/0 is read directly too.
+- Shared block (cluster cull, dynmask, cap lean); CPU tuning, cull more, copy dest,
+  image format list, pre-rotation listed as pending per-family verification and
+  left as they were.
+- ctrl-defaults.state: ctrl_perf_preset_auto/_active and a ctrl_preset_<name> line per
+  preset; the "CTRL options:" line starts with the preset and why.
+- Behaviour at Auto unchanged on every class except an Adreno 8xx (high: unlock on).
+
+App (CtrlSettings, CtrlDialog): Performance preset row at the top of Frame rate and
+performance; Frame-rate unlock row (Auto/On/Off, any GPU, the cap still sets it);
+Resolution, Upscaler and GSR 2 quality list Auto first; every Auto (also Foliage and
+Mesh simplification) names the picked preset's value from ctrl-defaults.state.
+
+Host test: class_defaults_test.sh (DS3 repo) 38/38 in dash and bash, with and
+without the 0413b base. Java: javac --release 8 against android-35 passes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../src/com/lazaer/ds3/CtrlDialog.java        | 179 ++++++++++++----
+ .../src/com/lazaer/ds3/CtrlSettings.java      | 192 ++++++++++++++++--
+ tools/android/run-bionic.sh                   | 165 ++++++++++++---
+ 3 files changed, 439 insertions(+), 97 deletions(-)
+
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java b/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
+index 71195e6..4843a34 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
+@@ -34,7 +34,9 @@ import java.util.Map;
+  *   Controls: the on-screen controller, its layout, size and opacity, the CTRL button; the physical controller's
+  *     remapping, face buttons and vibration;
+  *   Frame rate and performance: the recommendation for this GPU, the FPS (the frame-rate unlock follows it), the FPS
+- *     counter, Lossless Scaling frame generation (0281);
++ *     counter, Lossless Scaling frame generation (0281); 0422: the Performance preset first (Auto: this GPU's) and the
++ *     Frame-rate unlock as a row of its own; Resolution, Upscaler, GSR 2 quality, Foliage and Mesh simplification list
++ *     Auto first, which follows the preset picked here (named from ctrl-defaults.state's line for that preset);
+  *   Image: resolution, upscaler (below 1920x1080), sharpness, GSR 2's options, anti-aliasing, level of detail, the
+  *     game's quality levels, foliage (0413), motion blur, mesh simplification, cluster culling;
+  *   Game: game folder, save backups, restart;
+@@ -249,6 +251,7 @@ final class CtrlDialog {
+         ArrayAdapter<String> adapter = new ArrayAdapter<>(activity, android.R.layout.simple_spinner_item, items);
+         adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+         spinner.setAdapter(adapter);
++        spinner.setTag(items); // 0422: the adapter's own array (relabelFirst changes an entry in place)
+         spinner.setSelection(Math.max(0, Math.min(selected, items.length - 1)));
+         content.addView(spinner);
+         return spinner;
+@@ -289,11 +292,42 @@ final class CtrlDialog {
+         return on == def ? "auto" : on ? "1" : "0";
+     }
+ 
+-    /** DS3 port (0239): the same for a choice list whose default is index {@code def}. */
+-    private static String stored(Spinner spinner, int count, int shown, int def, String was, String... values) {
+-        int c = choice(spinner, count);
+-        if (c < 0 || c == shown) return was;
+-        return c == def ? "auto" : values[c];
++    // ---- DS3 port (0422): lists with Auto (the performance preset's) first ----
++
++    private static final String[] GSR2_NAMES = {"Full (1080p)", "Fast (720p)", "Fastest (540p)"}; // 0243
++
++    /** {@code names} after an "Auto" entry. */
++    private static String[] withAuto(String[] names) {
++        String[] items = new String[names.length + 1];
++        items[0] = "Auto";
++        System.arraycopy(names, 0, items, 1, names.length);
++        return items;
++    }
++
++    /** The row of {@code value} in a list of Auto then {@code values}: 0 for auto, -1 (Custom) for a value not listed. */
++    private static int autoFirst(String[] values, String value) {
++        if ("auto".equals(value)) return 0;
++        int i = indexOf(values, value);
++        return i < 0 ? -1 : i + 1;
++    }
++
++    /** The value chosen in a list of Auto then {@code values}: auto, one of them, or {@code was} for "Custom". */
++    private static String autoChoice(Spinner spinner, String[] values, String was) {
++        int c = choice(spinner, values.length + 1);
++        return c < 0 ? was : c == 0 ? "auto" : values[c - 1];
++    }
++
++    /** Names the list's first entry (Auto) {@code text} in place: the adapter's array (the spinner's tag, set by
++     *  {@link #spinner}) is changed and the adapter told, so the selection stays and no selection event fires (a new
++     *  adapter would re-select, and the Mesh simplification listener would reset the error slider). */
++    private static void relabelFirst(Spinner spinner, String text) {
++        Object tag = spinner.getTag();
++        android.widget.SpinnerAdapter adapter = spinner.getAdapter();
++        if (!(tag instanceof String[]) || !(adapter instanceof ArrayAdapter)) return;
++        String[] items = (String[]) tag;
++        if (items.length == 0 || text.equals(items[0])) return;
++        items[0] = text;
++        ((ArrayAdapter<?>) adapter).notifyDataSetChanged();
+     }
+ 
+     private static SeekBar.OnSeekBarChangeListener onSeek(Runnable changed) {
+@@ -362,13 +396,26 @@ final class CtrlDialog {
+         Button faces = button(controls, "Face buttons: " + host.faceButtons() + " (check again)");
+         CheckBox vibration = option(controls, "Vibration", host.vibrationOn());
+ 
+-        // --- Frame rate and performance (fps_limit, ctrl_fps_unlock, show_fps, lsfg_*).
++        // --- Frame rate and performance (ctrl_perf_preset, fps_limit, ctrl_fps_unlock, show_fps, lsfg_*).
++        // DS3 port (0422): the Performance preset first: the values of the Autos below and in Image (scene size, upscaler,
++        // GSR 2 quality, mesh simplification, foliage) and of the frame-rate unlock's. Auto names this GPU's preset.
++        String[] presetNames = CtrlSettings.PRESET_NAMES.clone();
++        presetNames[0] += " (" + CtrlSettings.presetName(CtrlSettings.presetAuto()) + ")";
++        Spinner preset = spinner(rate, "Performance preset", Math.max(0, indexOf(CtrlSettings.PRESET_VALUES, start.perfPreset)),
++            presetNames);
++        hint(rate, CtrlSettings.PRESET_HELP);
+         hint(rate, "Recommended for " + device.gpu + ": " + CtrlSettings.sceneName(device.scene()) + ", " + device.fps() + " FPS.")
+             .setPadding(0, 0, 0, dp(2));
+         Button recommended = button(rate, "Use the recommended settings");
+         // 30 / 40 / 60 / Uncapped; the frame-rate unlock follows it (0276). A cap set by hand (45) shows nothing checked.
+         RadioGroup cap = radio(rate, "Frame rate", indexOf(CtrlSettings.FPS_VALUES, start.fps),
+             "30 FPS", "40 FPS", "60 FPS", "Uncapped");
++        // DS3 port (0422): the frame-rate unlock as a row of its own, on any GPU (Auto: the preset's). A new cap sets it
++        // as 0276 did (the game's 30 FPS pacing at 30, unlocked above); it can then be changed here.
++        Spinner unlock = spinner(rate, "Frame-rate unlock", Math.max(0, indexOf(CtrlSettings.UNLOCK_VALUES, start.unlock)),
++            CtrlSettings.UNLOCK_NAMES.clone());
++        final int unlockStart = unlock.getSelectedItemPosition(); // what "not touched" means at Apply (chosen)
++        hint(rate, "On: the game's own frame pacing is unlocked, so it can run above 30 FPS. Off: 30 FPS at most.");
+         CheckBox overlay = option(rate, "FPS counter", start.overlay);
+         // Lossless Scaling frame generation (0281: lsfg_*; at once through lsfg.state). Needs the player's own DLL.
+         Spinner lsfg = spinner(rate, "Frame generation (Lossless Scaling)", indexOf(CtrlSettings.LSFG_VALUES, start.lsfg),
+@@ -392,10 +439,12 @@ final class CtrlDialog {
+ 
+         // --- Image (ds3_scene_res, ds3_upscaler, sharpness, ctrl_gsr2_res, ctrl_temporal_dynmask, ctrl_aa_mode, ctrl_lod,
+         // ctrl_q_*, ctrl_foliage, ctrl_motion_blur, ctrl_object_blur, ctrl_lod_gen, ctrl_cluster_cull).
+-        Spinner scene = spinner(image, "Resolution", indexOf(CtrlSettings.SCENE_VALUES, start.scene), CtrlSettings.SCENE_NAMES);
++        // 0422: Resolution, Upscaler and GSR 2 quality list Auto first (the preset's; autoShow names it), then the values.
++        Spinner scene = spinner(image, "Resolution", autoFirst(CtrlSettings.SCENE_VALUES, start.scene),
++            withAuto(CtrlSettings.SCENE_NAMES));
+         final LinearLayout upscaleGroup = group(image); // only below 1920x1080
+-        Spinner upscale = spinner(upscaleGroup, "Upscaler", indexOf(CtrlSettings.UPSCALER_VALUES, start.upscaler),
+-            CtrlSettings.UPSCALER_NAMES);
++        Spinner upscale = spinner(upscaleGroup, "Upscaler", autoFirst(CtrlSettings.UPSCALER_VALUES, start.upscaler),
++            withAuto(CtrlSettings.UPSCALER_NAMES));
+         final LinearLayout sharpGroup = group(upscaleGroup); // only with an upscaler
+         final TextView sharpLabel = hint(sharpGroup, "");
+         final SeekBar sharp = slider(sharpGroup, 20, Math.round(Math.min(1f, start.sharpness) * 20f)); // steps of 5%
+@@ -404,9 +453,8 @@ final class CtrlDialog {
+         sharpShow.run();
+         sharp.setOnSeekBarChangeListener(onSeek(sharpShow));
+         final LinearLayout gsr2Group = group(upscaleGroup); // only with GSR 2
+-        int gsr2Default = Math.max(0, indexOf(CtrlSettings.GSR2_RES_VALUES, defaults.gsr2Res));
+-        final int gsr2Shown = indexOf(CtrlSettings.GSR2_RES_VALUES, "auto".equals(start.gsr2Res) ? defaults.gsr2Res : start.gsr2Res);
+-        Spinner gsr2Res = spinner(gsr2Group, "GSR 2 quality", gsr2Shown, "Full (1080p)", "Fast (720p)", "Fastest (540p)"); // 0243
++        Spinner gsr2Res = spinner(gsr2Group, "GSR 2 quality", autoFirst(CtrlSettings.GSR2_RES_VALUES, start.gsr2Res),
++            withAuto(GSR2_NAMES)); // 0243; 0422: Auto first
+         CheckBox dynmask = option(gsr2Group, "GSR 2: sharp moving objects", CtrlSettings.on(start.dynmask, defaults.dynmask));
+         Spinner aa = spinner(image, "Anti-aliasing", indexOf(CtrlSettings.AA_VALUES, start.aaMode), CtrlSettings.AA_NAMES); // 0262
+         Spinner lod = spinner(image, "Level of detail", CtrlSettings.lodMenuIndex(start.lod), CtrlSettings.LOD_MENU_NAMES); // 0370
+@@ -420,20 +468,15 @@ final class CtrlDialog {
+             quality[i] = spinner(image, item.label, at, names);
+         }
+         // DS3 port (0413): Foliage, the game's bushes and shrubs (DS3_FOLIAGE); Auto names what it picked at the last start.
+-        int foliageAuto = indexOf(CtrlSettings.FOLIAGE_VALUES, defaults.foliage == null ? "" : defaults.foliage);
+-        String[] foliageNames = CtrlSettings.FOLIAGE_NAMES.clone();
+-        if (foliageAuto > 0) foliageNames[0] += " (" + CtrlSettings.FOLIAGE_NAMES[foliageAuto] + ")";
++        // 0422: the preset's (autoShow).
+         Spinner foliage = spinner(image, "Foliage", Math.max(0, indexOf(CtrlSettings.FOLIAGE_VALUES, start.foliage)),
+-            foliageNames);
++            CtrlSettings.FOLIAGE_NAMES.clone());
+         hint(image, "Reduced thins bushes and shrubs beyond a few metres, Off removes them: faster on older phones.");
+         CheckBox fullBlur = option(image, "Motion blur", start.motionBlur);
+         CheckBox blur = option(image, "Object motion blur", start.objectBlur);
+-        // 0221; 0416: Auto first (the GPU class's default), naming what it did at the last start.
+-        String[] lodGenNames = CtrlSettings.LOD_GEN_MENU_NAMES.clone();
+-        if (defaults.lodGenAutoKnown)
+-            lodGenNames[0] += defaults.lodGenAuto ? " (On, " + defaults.lodGenAutoPx + " px" + (defaults.lodGenAutoChars ? ", characters)" : ")")
+-                : " (Off)";
+-        Spinner lodGen = spinner(image, "Mesh simplification", start.lodGen + 1, lodGenNames);
++        // 0221; 0416: Auto first (the GPU class's default), naming what it did at the last start. 0422: the preset's
++        // (autoShow): simpler meshes on Low.
++        Spinner lodGen = spinner(image, "Mesh simplification", start.lodGen + 1, CtrlSettings.LOD_GEN_MENU_NAMES.clone());
+         CheckBox cull = option(image, "Cluster culling", CtrlSettings.on(start.clusterCull, defaults.clusterCull)); // 0239
+ 
+         // --- Game.
+@@ -508,23 +551,25 @@ final class CtrlDialog {
+         final Runnable[] refresh = new Runnable[1];
+         final java.util.concurrent.Callable<CtrlSettings> chosen = () -> {
+             CtrlSettings s = start.copy();
++            int pp = choice(preset, CtrlSettings.PRESET_VALUES.length); // 0422
++            if (pp >= 0) s.perfPreset = CtrlSettings.PRESET_VALUES[pp];
+             int c = choice(cap);
+             if (c >= 0) s.fps = CtrlSettings.FPS_VALUES[c];
+-            // 0276: the frame-rate unlock follows the cap: the game's 30 FPS pacing at 30, its unlocked pacing above.
+-            // Automatic stays automatic where it already means the same, so an unchanged menu restarts nothing.
+-            if (indexOf(CtrlSettings.FPS_VALUES, s.fps) >= 0) {
+-                boolean on = !"30".equals(s.fps);
+-                s.unlock = "auto".equals(start.unlock) && device.unlockAuto == on ? "auto" : on ? "1" : "0";
+-            }
+-            int sc = choice(scene, CtrlSettings.SCENE_VALUES.length);
+-            if (sc >= 0) s.scene = CtrlSettings.SCENE_VALUES[sc];
++            // 0276: the frame-rate unlock follows the cap (0422: the cap's listener sets the Frame-rate unlock row, which
++            // says it).
++            int u = choice(unlock, CtrlSettings.UNLOCK_VALUES.length);
++            if (u >= 0) s.unlock = CtrlSettings.UNLOCK_VALUES[u];
++            // As before 0422: at a cap of 30 an unlock row left at Auto, whose preset would unlock (Medium, High), is
++            // saved Off, so the game keeps its own 30 FPS pacer (ctrl_fps_unlock=0); an explicit On stays On.
++            if ("30".equals(s.fps) && "auto".equals(s.unlock) && u == unlockStart
++                && CtrlSettings.Preset.builtin(s.presetInEffect()).unlock) s.unlock = "0";
++            s.scene = autoChoice(scene, CtrlSettings.SCENE_VALUES, start.scene); // 0422: Auto first
+             s.overlay = overlay.isChecked();
+             int l = choice(lod, CtrlSettings.LOD_MENU_VALUES.length);
+             if (l >= 0) s.lod = CtrlSettings.LOD_MENU_VALUES[l]; // 0370
+             s.objectBlur = blur.isChecked();
+             s.motionBlur = fullBlur.isChecked();
+-            int up = choice(upscale, CtrlSettings.UPSCALER_VALUES.length);
+-            if (up >= 0) s.upscaler = CtrlSettings.UPSCALER_VALUES[up];
++            s.upscaler = autoChoice(upscale, CtrlSettings.UPSCALER_VALUES, start.upscaler); // 0422: Auto first
+             if (sharp.getProgress() != sharpStart) s.sharpness = sharp.getProgress() / 20f; // untouched: as it was
+             int lg = choice(lodGen, CtrlSettings.LOD_GEN_MENU_NAMES.length); // 0221; 0416: row 0 is Auto
+             if (lg >= 0) s.lodGen = lg - 1;
+@@ -537,8 +582,7 @@ final class CtrlDialog {
+             // 0239: auto stays auto unless another choice is picked; the default's choice is auto again.
+             s.clusterCull = storedOnOff(cull, start.clusterCull, defaults.clusterCull);
+             s.dynmask = storedOnOff(dynmask, start.dynmask, defaults.dynmask);
+-            s.gsr2Res = stored(gsr2Res, CtrlSettings.GSR2_RES_VALUES.length, gsr2Shown, gsr2Default, start.gsr2Res,
+-                CtrlSettings.GSR2_RES_VALUES);
++            s.gsr2Res = autoChoice(gsr2Res, CtrlSettings.GSR2_RES_VALUES, start.gsr2Res); // 0422: Auto first
+             s.cpuTuning = storedOnOff(cpu, start.cpuTuning, defaults.cpuTuning);
+             s.capLean = storedOnOff(capLean, start.capLean, defaults.capLean); // 0410
+             int mp = choice(memory, CtrlSettings.MEMORY_VALUES.length); // 0250: Auto is a choice of its own, kept as auto
+@@ -562,17 +606,52 @@ final class CtrlDialog {
+         refresh[0] = () -> {
+             CtrlSettings s;
+             try { s = chosen.call(); } catch (Exception e) { return; }
+-            upscaleGroup.setVisibility("native".equals(s.scene) ? View.GONE : View.VISIBLE);
+-            sharpGroup.setVisibility("off".equals(s.upscaler) ? View.GONE : View.VISIBLE);
++            upscaleGroup.setVisibility("native".equals(s.sceneInEffect()) ? View.GONE : View.VISIBLE); // 0422: Auto's
++            sharpGroup.setVisibility("off".equals(s.upscalerInEffect()) ? View.GONE : View.VISIBLE);
+             gsr2Group.setVisibility(s.temporal() ? View.VISIBLE : View.GONE);
+             lsfgGroup.setVisibility("0".equals(s.lsfg) ? View.GONE : View.VISIBLE);
+             Button apply = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+             if (apply != null) apply.setText(running && s.restartDiffers(start) ? "Apply and restart game" : "Apply");
+         };
+-        RadioGroup.OnCheckedChangeListener radioChanged = (group, id) -> refresh[0].run();
+-        cap.setOnCheckedChangeListener(radioChanged);
++        // DS3 port (0422): the preset picked in the menu (Auto: this GPU's), and what its Autos are (ctrl-defaults.state's
++        // line for it, written by run-bionic.sh; before the first start the app's copy of its table).
++        final java.util.concurrent.Callable<String> presetPicked = () -> {
++            int pp = choice(preset, CtrlSettings.PRESET_VALUES.length);
++            String p = pp > 0 ? CtrlSettings.PRESET_VALUES[pp] : pp == 0 ? "auto" : start.perfPreset;
++            return "auto".equals(p) ? CtrlSettings.presetAuto() : p;
++        };
++        final Runnable[] lodAuto = new Runnable[1];
++        // Every Auto entry names the picked preset's value.
++        final Runnable autoShow = () -> {
++            String p;
++            try { p = presetPicked.call(); } catch (Exception e) { return; }
++            CtrlSettings.Preset v = defaults.shown(p);
++            relabelFirst(scene, "Auto (" + CtrlSettings.sceneName(v.scene) + ")");
++            relabelFirst(upscale, "Auto (" + CtrlSettings.UPSCALER_NAMES[Math.max(0, indexOf(CtrlSettings.UPSCALER_VALUES, v.upscaler))] + ")");
++            relabelFirst(gsr2Res, "Auto (" + GSR2_NAMES[Math.max(0, indexOf(CtrlSettings.GSR2_RES_VALUES, v.gsr2Res))] + ")");
++            relabelFirst(unlock, "Auto (" + (v.unlock ? "On" : "Off") + ")");
++            relabelFirst(foliage, "Auto (" + CtrlSettings.FOLIAGE_NAMES[Math.max(1, indexOf(CtrlSettings.FOLIAGE_VALUES, v.foliage))] + ")");
++            relabelFirst(lodGen, v.lodGen ? "Auto (On, " + v.lodGenPx + " px" + (v.lodGenChars ? ", characters)" : ")") : "Auto (Off)");
++            if (lodAuto[0] != null) lodAuto[0].run();
++        };
++        autoShow.run();
++        // 0276: a new cap sets the frame-rate unlock (the game's 30 FPS pacing at 30, unlocked above); 0422: on its own
++        // row, Auto where the preset's Auto already means the same, so an unchanged menu restarts nothing.
++        cap.setOnCheckedChangeListener((group, id) -> {
++            int c = choice(cap);
++            if (c >= 0) {
++                boolean on = !"30".equals(CtrlSettings.FPS_VALUES[c]);
++                boolean presetOn;
++                try { presetOn = defaults.shown(presetPicked.call()).unlock; } catch (Exception e) { presetOn = on; }
++                int u = choice(unlock, CtrlSettings.UNLOCK_VALUES.length);
++                boolean now = u == 0 ? presetOn : u == 1;
++                if (now != on || u < 0) unlock.setSelection(presetOn == on ? 0 : on ? 1 : 2);
++            }
++            refresh[0].run();
++        });
++        preset.setOnItemSelectedListener(onSelect(() -> { autoShow.run(); refresh[0].run(); }));
+         AdapterView.OnItemSelectedListener listChanged = onSelect(() -> refresh[0].run());
+-        for (Spinner s : new Spinner[] {scene, upscale, gsr2Res, aa, lod, memory, lodMb, lsfg, foliage}) s.setOnItemSelectedListener(listChanged);
++        for (Spinner s : new Spinner[] {scene, upscale, gsr2Res, aa, lod, memory, lodMb, lsfg, foliage, unlock}) s.setOnItemSelectedListener(listChanged);
+         for (Spinner s : quality) s.setOnItemSelectedListener(listChanged);
+         // 0221: a level sets the max error to its own; the slider fine-tunes it.
+         // 0416b (the 0416 review's S4): while Mesh simplification is Auto, the error slider and "Simplify characters too"
+@@ -585,9 +664,11 @@ final class CtrlDialog {
+             if (auto) {
+                 float px = start.lodGenPx;
+                 boolean chars = start.lodGenChars;
+-                if (defaults.lodGenAutoKnown && defaults.lodGenAuto) {
+-                    try { px = Float.parseFloat(defaults.lodGenAutoPx); } catch (NumberFormatException ignored) {}
+-                    chars = defaults.lodGenAutoChars;
++                CtrlSettings.Preset v = null; // 0422: the picked preset's Auto
++                try { v = defaults.shown(presetPicked.call()); } catch (Exception ignored) {}
++                if (v != null && v.lodGen) {
++                    try { px = Float.parseFloat(v.lodGenPx); } catch (NumberFormatException ignored) {}
++                    chars = v.lodGenChars;
+                 }
+                 lodPx.setProgress(Math.max(0, Math.min(15, Math.round(px * 4f) - 1)));
+                 lodChars.setChecked(chars);
+@@ -598,7 +679,14 @@ final class CtrlDialog {
+             lodWasAuto[0] = auto;
+         };
+         lodAutoShow.run();
++        lodAuto[0] = lodAutoShow; // 0422: a preset picked shows its Auto's values
++        // 0422: only a real change of the row (a selection event for the same row, as from the list's first layout, must
++        // not put a level's own error back over the slider).
++        final int[] lodGenRow = {lodGen.getSelectedItemPosition()};
+         lodGen.setOnItemSelectedListener(onSelect(() -> {
++            int row = lodGen.getSelectedItemPosition();
++            if (row == lodGenRow[0]) { refresh[0].run(); return; }
++            lodGenRow[0] = row;
+             lodAutoShow.run();
+             int lg = choice(lodGen, CtrlSettings.LOD_GEN_MENU_NAMES.length) - 1; // 0416: row 0 is Auto
+             if (lg > 0 && lg != start.lodGen) lodPx.setProgress(Math.round(CtrlSettings.LOD_GEN_PX[lg] * 4f) - 1);
+@@ -609,8 +697,11 @@ final class CtrlDialog {
+             box.setOnCheckedChangeListener((b, on) -> refresh[0].run());
+ 
+         recommended.setOnClickListener(v -> {
++            preset.setSelection(0); // 0422: the preset's Auto (this GPU's)
+             select(cap, indexOf(CtrlSettings.FPS_VALUES, device.fps()));
+-            scene.setSelection(Math.max(0, indexOf(CtrlSettings.SCENE_VALUES, device.scene())));
++            scene.setSelection(Math.max(0, indexOf(CtrlSettings.SCENE_VALUES, device.scene())) + 1); // 0422: after Auto
++            upscale.setSelection(0); // 0422: the preset's upscaler
++            unlock.setSelection(0);  // 0422: the preset's unlock (after the cap, whose listener may have set it)
+             Toast.makeText(activity, "Selected: press Apply to keep.", Toast.LENGTH_SHORT).show();
+         });
+         layout.setOnClickListener(v -> { // as DS2: the controller's look applied first, so the editor shows it
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java b/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
+index 8c344e1..833213c 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
+@@ -24,6 +24,8 @@ import java.util.Map;
+  *                       0206: also the RCAS after GSR 2; 0215: and Sharpen's (0: the plain stretch)
+  *   show_fps            0 / 1: the renderer's frame rate counter (libbbgpu reads bbport.ini at start)
+  *   ctrl_fps_unlock     auto / 1 / 0: DS3_FPS_UNLOCK (auto: run-bionic.sh's default, on for an Adreno 7xx); next start
++ *                       0422: its own row (Frame-rate unlock), on any GPU; auto is the performance preset's (on for
++ *                       Medium and High)
+  *   ctrl_lod            0, 2, 3: Normal, Lower (DS3_LOD_BIAS=1),
+  *                       Lowest (DS3_LOD_OVERRIDE=2): the game's own LOD statics (src/probe.c); at once
+  *   ctrl_object_blur    1 / 0: 0 is DS3_MOTION_BLUR_DIST_BIAS=-10000 (no per-object motion blur); at once
+@@ -68,6 +70,14 @@ import java.util.Map;
+  *   ds3_scene_res, ds3_upscaler: DS3 port (0416b, issue #8): missing on an Adreno 6xx (Device.class6, as run-bionic.sh
+  *                       names the class) read as 640x360 and temporal (GSR 2), run-bionic.sh's Auto for the class; a
+  *                       saved value always wins, and the menu shows and saves what is in effect
++ *                       0422: missing or auto is the performance preset's Auto (640x360 and GSR 2 on Low, the native
++ *                       scene and no upscaler on the others), saved as auto
++ *   ctrl_perf_preset    auto / low / medium / high (0422; the owner, 2026-12-05): the Frame rate and performance section's
++ *                       Performance preset, the values of the trade-off settings' Autos (scene size, upscaler, GSR 2
++ *                       resolution, mesh simplification, frame-rate unlock, foliage): run-bionic.sh's ds3_preset_values,
++ *                       its one table. Auto by the GPU (Device.presetAuto): an Adreno 6xx Low, 7xx Medium, 8xx High, any
++ *                       other GPU "other" (the safe values: the game's own scene, 30 FPS pacing, no generated levels). A
++ *                       single setting not at Auto wins over the preset; next start
+  * Before each start the app writes files/bbport/ctrl-settings.sh from them (run-bionic.sh sources it before
+  * bionic-local.sh, so a test's own value there wins) and ctrl-live.state, the detail choices, which the game
+  * process follows while it runs (DS3_CTRL_LIVE in probe.c; the renderer follows DS3_UPSCALER and DS3_SHARPNESS in
+@@ -99,6 +109,83 @@ final class CtrlSettings {
+             + "Fast (about half) or Fastest (about a third)."}; // 0239, 0243
+     static final float SHARPNESS_DEFAULT = 0.3f; // the renderer's when bbport.ini has none (bbport_settings.h)
+     static final String[] UNLOCK_VALUES = {"auto", "1", "0"};
++    static final String[] UNLOCK_NAMES = {"Auto", "On", "Off"}; // 0422: the Frame-rate unlock row
++    // DS3 port (0422): the Performance preset (ctrl_perf_preset). "other" is never saved: it is Auto's preset on a GPU
++    // outside the three classes (run-bionic.sh), shown as Safe.
++    static final String[] PRESET_VALUES = {"auto", "low", "medium", "high"};
++    static final String[] PRESET_NAMES = {"Auto", "Low", "Medium", "High"};
++    static final String PRESET_HELP = "Low (Adreno 6xx, e.g. Galaxy S10): 640×360 with GSR 2, simpler meshes, 30 FPS "
++        + "pacing. Medium (Adreno 7xx, e.g. AYN Thor): full resolution, unlocked frame rate. High (Adreno 8xx): as Medium "
++        + "for now. Auto (Safe), on any other GPU: the game's own resolution and 30 FPS pacing, nothing simplified. "
++        + "Settings below left at Auto follow the preset; any other choice there wins.";
++
++    /** 0422: ctrl-defaults.state's ctrl_perf_preset_auto (run-bionic.sh's detection), read by {@link #defaults}. */
++    private static volatile String statePresetAuto;
++
++    /** 0422: the preset's Auto on this phone: as run-bionic.sh named it at the last start, else the app's own detection
++     *  (Device.presetAuto, before the first start). */
++    static String presetAuto() {
++        String p = statePresetAuto;
++        return p != null ? p : device().presetAuto;
++    }
++
++    /** 0422: a preset's name for the menu ("other": Safe). */
++    static String presetName(String preset) {
++        int i = indexOfValue(PRESET_VALUES, preset);
++        return i > 0 ? PRESET_NAMES[i] : "Safe";
++    }
++
++    /** DS3 port (0422): one performance preset's Autos, as run-bionic.sh's ds3_preset_values (its one table) gives them. */
++    static final class Preset {
++        String scene = "native";   // one of SCENE_VALUES
++        String upscaler = "off";   // one of UPSCALER_VALUES
++        String gsr2Res = "full";   // one of GSR2_RES_VALUES
++        String foliage = "full";   // full / reduced / off
++        boolean unlock;            // DS3_FPS_UNLOCK=1
++        boolean lodGen;            // generated levels drawn
++        String lodGenPx = "3.00";  // their pixels of error (when lodGen)
++        boolean lodGenChars;       // characters too (when lodGen)
++
++        /** The app's copy of run-bionic.sh's table: for the scene, upscaler and unlock columns, which the app resolves
++         *  itself (it exports the upscaler, couples the unlock to the frame cap), and for the menu before the first
++         *  start wrote ctrl-defaults.state. Keep it in step with ds3_preset_values. */
++        static Preset builtin(String preset) {
++            Preset p = new Preset();
++            if ("low".equals(preset)) {
++                p.scene = "640x360"; p.upscaler = "temporal"; p.gsr2Res = "fast";
++                p.lodGen = true; p.lodGenPx = "3.00"; p.lodGenChars = true;
++            } else if ("medium".equals(preset) || "high".equals(preset)) {
++                p.unlock = true; // high: unmeasured (no Adreno 8xx device yet), medium's values
++            } // other: the safe values (the game's own scene, 30 FPS pacing, no levels)
++            return p;
++        }
++
++        /** A ctrl_preset_&lt;name&gt; line of ctrl-defaults.state: field:value pairs separated by commas. */
++        static Preset parse(String text) {
++            Preset p = new Preset();
++            for (String pair : text.split(",")) {
++                int colon = pair.indexOf(':');
++                if (colon <= 0) continue;
++                String k = pair.substring(0, colon), v = pair.substring(colon + 1);
++                if (k.equals("scene") && (v.equals("native") || indexOfValue(SCENE_VALUES, v) >= 0)) p.scene = v;
++                else if (k.equals("upscaler") && indexOfValue(UPSCALER_VALUES, v) >= 0) p.upscaler = v;
++                else if (k.equals("gsr2_res") && indexOfValue(GSR2_RES_VALUES, v) >= 0) p.gsr2Res = v;
++                else if (k.equals("foliage") && indexOfValue(FOLIAGE_VALUES, v) > 0) p.foliage = v;
++                else if (k.equals("unlock")) p.unlock = "1".equals(v);
++                else if (k.equals("lod_gen")) p.lodGen = "on".equals(v);
++                else if (k.equals("lod_gen_px") && v.matches("[0-9]+(\\.[0-9]+)?")) p.lodGenPx = v;
++                else if (k.equals("lod_gen_chars")) p.lodGenChars = "1".equals(v);
++            }
++            return p;
++        }
++
++        Preset copy() {
++            Preset p = new Preset();
++            p.scene = scene; p.upscaler = upscaler; p.gsr2Res = gsr2Res; p.foliage = foliage; p.unlock = unlock;
++            p.lodGen = lodGen; p.lodGenPx = lodGenPx; p.lodGenChars = lodGenChars;
++            return p;
++        }
++    }
+     // DS3 port (0221): generated levels of detail (Mesh simplification): the levels' pixels of error, the budgets.
+     static final float[] LOD_GEN_PX = {0f, 0.5f, 1f, 2f};
+     // DS3 port (0416): Mesh simplification's Auto (ctrl_lod_gen=auto or missing): run-bionic.sh's default for the GPU
+@@ -192,14 +279,15 @@ final class CtrlSettings {
+     };
+ 
+     String fps;          // one of FPS_VALUES, or what bbport.ini had (another menu's 40, 0)
+-    String scene;        // one of SCENE_VALUES
++    String scene;        // one of SCENE_VALUES; 0422: or auto (the preset's)
+     String unlock;       // one of UNLOCK_VALUES
++    String perfPreset = "auto"; // DS3 port (0422): one of PRESET_VALUES
+     boolean overlay;
+     int lod;             // 0, 2 or 3 (0370: 1 is no longer a choice)
+     boolean lodRemoved;  // 0370: bbport.ini held ctrl_lod=1, read as 0
+     boolean objectBlur;
+     boolean motionBlur;  // 0197: the full-screen motion blur
+-    String upscaler;     // 0200: one of UPSCALER_VALUES
++    String upscaler;     // 0200: one of UPSCALER_VALUES; 0422: or auto (the preset's)
+     float sharpness;     // 0200: bbport.ini's sharpness (0..2 there; 0..1 matters)
+     int[] quality = Q_DEFAULT.clone(); // 0201: a level 0..4 per Q_ENV setting (0202: the port's defaults)
+     int lodGen;          // 0221: 0..3; 0416: LOD_GEN_AUTO
+@@ -228,10 +316,12 @@ final class CtrlSettings {
+         s.fps = fps == null ? "30" : fps; // run-bionic.sh: missing is 30
+         String scene = value(ini, "ds3_scene_res");
+         // DS3 port (0416b): the Adreno 6xx class's Auto when bbport.ini has no scene size or upscaler (run-bionic.sh).
++        // 0422: missing or auto is Auto, the performance preset's (sceneInEffect, upscalerInEffect), kept as auto.
+         String upscalerKey = value(ini, "ds3_upscaler");
+-        final boolean class6 = (scene == null || upscalerKey == null) && device().class6;
+         s.scene = "1280x720".equals(scene) || "960x540".equals(scene) || "640x360".equals(scene) ? scene
+-            : scene == null && class6 ? "640x360" : "native";
++            : scene == null || "auto".equals(scene) ? "auto" : "native";
++        String preset = value(ini, "ctrl_perf_preset"); // 0422: anything else is auto, as run-bionic.sh reads it
++        s.perfPreset = preset != null && indexOfValue(PRESET_VALUES, preset) >= 0 ? preset : "auto";
+         String unlock = value(ini, "ctrl_fps_unlock");
+         s.unlock = "1".equals(unlock) || "0".equals(unlock) ? unlock : "auto";
+         s.overlay = "1".equals(value(ini, "show_fps"));
+@@ -243,7 +333,7 @@ final class CtrlSettings {
+         s.motionBlur = "1".equals(value(ini, "ctrl_motion_blur")); // 0199: off unless chosen
+         String upscaler = upscalerKey;
+         s.upscaler = "spatial".equals(upscaler) || "temporal".equals(upscaler) || "sharpen".equals(upscaler) ? upscaler
+-            : upscaler == null && class6 ? "temporal" : "off"; // 0206, 0215; 0416b: the 6xx class's Auto
++            : upscaler == null || "auto".equals(upscaler) ? "auto" : "off"; // 0206, 0215; 0416b, 0422: Auto
+         s.sharpness = SHARPNESS_DEFAULT;
+         try { s.sharpness = Math.max(0f, Math.min(2f, Float.parseFloat(String.valueOf(value(ini, "sharpness"))))); }
+         catch (NumberFormatException ignored) {}
+@@ -313,6 +403,7 @@ final class CtrlSettings {
+     CtrlSettings copy() {
+         CtrlSettings s = new CtrlSettings();
+         s.fps = fps; s.scene = scene; s.unlock = unlock; s.overlay = overlay; s.lod = lod; s.objectBlur = objectBlur;
++        s.perfPreset = perfPreset; // 0422
+         s.motionBlur = motionBlur;
+         s.upscaler = upscaler; s.sharpness = sharpness;
+         s.quality = quality.clone();
+@@ -333,6 +424,7 @@ final class CtrlSettings {
+         m.put("ds3_scene_res", scene);
+         m.put("show_fps", overlay ? "1" : "0");
+         m.put("ctrl_fps_unlock", unlock);
++        m.put("ctrl_perf_preset", perfPreset); // 0422
+         m.put("ctrl_lod", String.valueOf(lod));
+         m.put("ctrl_object_blur", objectBlur ? "1" : "0");
+         m.put("ctrl_motion_blur", motionBlur ? "1" : "0");
+@@ -377,15 +469,30 @@ final class CtrlSettings {
+ 
+     String sharpnessText() { return String.format(Locale.ROOT, "%.2f", sharpness); }
+ 
+-    boolean spatial() { return "spatial".equals(upscaler); }
++    // 0422: the upscaler in effect (Auto: the preset's).
++    boolean spatial() { return "spatial".equals(upscalerInEffect()); }
++
++    boolean temporal() { return "temporal".equals(upscalerInEffect()); } // 0206
++
++    boolean sharpen() { return "sharpen".equals(upscalerInEffect()); } // 0215
++
++    /** DS3 port (0422): the performance preset in effect: the one chosen, or Auto's for this phone's GPU (low, medium,
++     *  high or other; run-bionic.sh picks the same). */
++    String presetInEffect() { return "auto".equals(perfPreset) ? presetAuto() : perfPreset; }
++
++    /** 0422: the scene size in effect (one of SCENE_VALUES): Auto is the preset's (Preset.builtin, as run-bionic.sh). */
++    String sceneInEffect() { return "auto".equals(scene) ? Preset.builtin(presetInEffect()).scene : scene; }
+ 
+-    boolean temporal() { return "temporal".equals(upscaler); } // 0206
++    /** 0422: the upscaler in effect (one of UPSCALER_VALUES): Auto is the preset's. */
++    String upscalerInEffect() { return "auto".equals(upscaler) ? Preset.builtin(presetInEffect()).upscaler : upscaler; }
+ 
+-    boolean sharpen() { return "sharpen".equals(upscaler); } // 0215
++    /** 0422: whether the frame-rate unlock is on: Auto is the preset's. */
++    boolean unlockInEffect() { return "auto".equals(unlock) ? Preset.builtin(presetInEffect()).unlock : "1".equals(unlock); }
+ 
+     /** What takes a restart of the game: everything but the detail choices. */
+     boolean restartDiffers(CtrlSettings other) {
+         return !fps.equals(other.fps) || !scene.equals(other.scene) || !unlock.equals(other.unlock) || overlay != other.overlay
++            || !perfPreset.equals(other.perfPreset) // 0422
+             || (lodGen > 0 && other.lodGen == 0) // 0221: the generated LODs start with the game
+             || (lodGen != other.lodGen && (lodGen == LOD_GEN_AUTO || other.lodGen == LOD_GEN_AUTO)) // 0416: Auto's
+             || !clusterCull.equals(other.clusterCull) || !dynmask.equals(other.dynmask) // 0239
+@@ -413,7 +520,7 @@ final class CtrlSettings {
+         v.add(new String[] {"DS3_MOTION_BLUR", motionBlur ? "1" : "0"});
+         // 0200: the upscaler (the renderer reads these; a missing DS3_UPSCALER is off). 0206: temporal too.
+         if (spatial() || temporal() || sharpen()) { // 0215: sharpen too
+-            v.add(new String[] {"DS3_UPSCALER", upscaler});
++            v.add(new String[] {"DS3_UPSCALER", upscalerInEffect()}); // 0422: Auto's resolved (the preset's)
+             v.add(new String[] {"DS3_SHARPNESS", sharpnessText()});
+         }
+         // 0221: generated levels of detail (vk_ds3_lod_gen.h reads them at the start and from ctrl-live.state); none
+@@ -449,6 +556,7 @@ final class CtrlSettings {
+ 
+     /** ctrl-settings.sh and ctrl-live.state from bbport.ini, before a start (blocks: file writes). */
+     static void writeLaunchFiles(File base, Map<String, String> ini) throws java.io.IOException {
++        defaults(base); // 0422: presetAuto() as the last start's run-bionic.sh named it
+         CtrlSettings s = from(ini);
+         writeLive(base, s);
+         StringBuilder sh = new StringBuilder();
+@@ -466,7 +574,8 @@ final class CtrlSettings {
+                 + "(issue #19): High, the game's own, is used instead")).append('\n');
+         sh.append("echo ").append(quote("CTRL: " + (set.length() > 0 ? set.toString() : "the game's own detail")
+             + "; frame rate unlock " + ("auto".equals(s.unlock) ? "automatic" : "1".equals(s.unlock) ? "on" : "off")
+-            + "; cap " + s.fps + "; scene " + s.scene)).append('\n');
++            + "; cap " + s.fps + "; scene " + s.scene
++            + "; performance preset " + s.perfPreset + " (" + s.presetInEffect() + ")")).append('\n'); // 0422
+         SafeWrite.write(launchFile(base), sh.toString());
+     }
+ 
+@@ -477,12 +586,14 @@ final class CtrlSettings {
+         // DS3 port (0416): Mesh simplification's Auto, as the last start resolved it (ctrl-defaults.state), so that an
+         // Apply while the game runs keeps the levels Auto turned on (a missing DS3_LOD_GEN here draws the originals).
+         // Not in ctrl-settings.sh: run-bionic.sh resolves Auto itself at the start, and logs why.
++        // 0422: the Auto of the preset in effect, from that preset's line (a preset picked in the menu since the last start
++        // has its own); nothing when ctrl-defaults.state does not say (before the first start), as before.
+         if (s.lodGen == LOD_GEN_AUTO) {
+-            Defaults d = defaults(base);
+-            if (d.lodGenAuto) {
++            Preset p = defaults(base).written(s.presetInEffect());
++            if (p != null && p.lodGen) {
+                 text.append("DS3_LOD_GEN=1\n");
+-                text.append("DS3_LOD_GEN_PX=").append(d.lodGenAutoPx).append('\n');
+-                text.append("DS3_LOD_GEN_CHARACTERS=").append(d.lodGenAutoChars ? "1" : "0").append('\n');
++                text.append("DS3_LOD_GEN_PX=").append(p.lodGenPx).append('\n');
++                text.append("DS3_LOD_GEN_CHARACTERS=").append(p.lodGenChars ? "1" : "0").append('\n');
+                 if (!"auto".equals(s.lodGenMb)) text.append("DS3_LOD_GEN_MB=").append(s.lodGenMb).append('\n');
+             }
+         }
+@@ -511,6 +622,33 @@ final class CtrlSettings {
+         // first start), its pixels of error and characters.
+         boolean lodGenAutoKnown, lodGenAuto, lodGenAutoChars;
+         String lodGenAutoPx = "3.00";
++        // DS3 port (0422): the performance preset's Auto on this phone and the preset in effect at the last start (null in
++        // a ctrl-defaults.state from before 0422), and every preset's Autos (ctrl_preset_<name> lines). The lines above
++        // are the preset then in effect's.
++        String presetAuto, presetActive;
++        final Map<String, Preset> presets = new LinkedHashMap<>();
++
++        /** 0422: the Autos of {@code preset} as the last start wrote them (the preset then in effect with its values set
++         *  by hand), or null when ctrl-defaults.state does not say. */
++        Preset written(String preset) {
++            Preset p = presets.get(preset);
++            boolean active = preset.equals(presetActive)
++                // a ctrl-defaults.state from before 0422: its lines are the GPU class's Autos, which Auto's preset keeps
++                || (presetActive == null && preset.equals(presetAuto()));
++            if (active && lodGenAutoKnown) {
++                p = p == null ? Preset.builtin(preset) : p.copy();
++                p.lodGen = lodGenAuto; p.lodGenPx = lodGenAutoPx; p.lodGenChars = lodGenAutoChars;
++                p.gsr2Res = gsr2Res;
++                if (foliage != null) p.foliage = foliage;
++            }
++            return p;
++        }
++
++        /** 0422: what the Autos of {@code preset} are, for the menu: as written, else the app's copy of the table. */
++        Preset shown(String preset) {
++            Preset p = written(preset);
++            return p != null ? p : Preset.builtin(preset);
++        }
+     }
+ 
+     static File defaultsFile(File base) { return new File(base, "ctrl-defaults.state"); }
+@@ -533,6 +671,9 @@ final class CtrlSettings {
+                 else if (key.equals("ctrl_lod_gen_auto")) { d.lodGenAutoKnown = true; d.lodGenAuto = "on".equals(v); } // 0416
+                 else if (key.equals("ctrl_lod_gen_auto_px") && v.matches("[0-9]+(\\.[0-9]+)?")) d.lodGenAutoPx = v;
+                 else if (key.equals("ctrl_lod_gen_auto_chars")) d.lodGenAutoChars = "1".equals(v);
++                else if (key.equals("ctrl_perf_preset_auto") && v.matches("low|medium|high|other")) statePresetAuto = d.presetAuto = v; // 0422
++                else if (key.equals("ctrl_perf_preset_active")) d.presetActive = v;
++                else if (key.startsWith("ctrl_preset_")) d.presets.put(key.substring("ctrl_preset_".length()), Preset.parse(v));
+             }
+         } catch (Exception ignored) {} // not written yet: the values above
+         return d;
+@@ -544,16 +685,21 @@ final class CtrlSettings {
+     static final class Device {
+         final String gpu;     // "Adreno 740", "SoC SM8550", or "this GPU"
+         final int adreno;     // the Adreno series (6, 7, 8), 0 when not known
+-        final boolean unlockAuto; // what Automatic resolves to (run-bionic.sh: an Adreno 7xx)
++        final boolean unlockAuto; // what Automatic resolves to (run-bionic.sh: an Adreno 7xx; 0422: Auto's preset's)
+         /** DS3 port (0416b): run-bionic.sh's GPU class 6: a kgsl gpu_model of Adreno 600-699 (not the SoC). */
+         final boolean class6;
+-        Device(String gpu, int adreno, boolean unlockAuto, boolean class6) {
+-            this.gpu = gpu; this.adreno = adreno; this.unlockAuto = unlockAuto; this.class6 = class6;
++        /** DS3 port (0422): the performance preset's Auto, as run-bionic.sh picks it: low for class 6, medium for an
++         *  Adreno 7xx (the kgsl model, else the SoC), high for class 8 (a kgsl gpu_model of Adreno 800-899, not the
++         *  SoC), other for any other GPU. */
++        final String presetAuto;
++        Device(String gpu, int adreno, boolean class6, String presetAuto) {
++            this.gpu = gpu; this.adreno = adreno; this.class6 = class6; this.presetAuto = presetAuto;
++            this.unlockAuto = Preset.builtin(presetAuto).unlock;
+         }
+ 
+-        /** 1280x720 with a 60 FPS cap where the unlock is automatic (Adreno 7xx: the AYN Thor runs 24-36 FPS there);
+-         *  1280x720 at 30 on an Adreno 8xx (no unlock by default yet); 0416b: 640x360 at 30 on an Adreno 6xx (the
+-         *  class's Auto, with GSR 2); 960x540 at 30 elsewhere. */
++        /** 1280x720 with a 60 FPS cap where the unlock is automatic (Adreno 7xx: the AYN Thor runs 24-36 FPS there;
++         *  0422: and an Adreno 8xx, the high preset); 0416b: 640x360 at 30 on an Adreno 6xx (the class's Auto, with
++         *  GSR 2); 960x540 at 30 elsewhere. */
+         String scene() { return class6 ? "640x360" : adreno >= 7 ? "1280x720" : "960x540"; }
+         String fps() { return unlockAuto ? "60" : "30"; }
+     }
+@@ -585,7 +731,10 @@ final class CtrlSettings {
+         } else {
+             name = soc.isEmpty() ? "this GPU" : "SoC " + soc;
+         }
+-        d = new Device(name, series, series == 7, model.matches("Adreno6\\d\\d(\\D.*)?")); // 0416b
++        boolean class6 = model.matches("Adreno6\\d\\d(\\D.*)?"); // 0416b
++        String presetAuto = class6 ? "low" : series == 7 ? "medium" // 0422: run-bionic.sh's ds3_preset_auto
++            : model.matches("Adreno8\\d\\d(\\D.*)?") ? "high" : "other";
++        d = new Device(name, series, class6, presetAuto);
+         device = d;
+         return d;
+     }
+@@ -597,6 +746,7 @@ final class CtrlSettings {
+ 
+     /** One line for the app menu's CTRL row. */
+     String summary() {
++        String scene = sceneInEffect(); // 0422: Auto's resolved
+         return String.format(Locale.ROOT, "%s%s · %s FPS cap · %s detail", "native".equals(scene) ? "1920×1080" : scene.replace('x', '×'),
+             "native".equals(scene) ? "" : spatial() ? " FSR 1" : temporal() ? " GSR 2" : sharpen() ? " RCAS" : "",
+             "0".equals(fps) ? "no" : fps, LOD_NAMES[lod].toLowerCase(Locale.ROOT));
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 806dd5e..d450e13 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -533,6 +533,55 @@ if [ "$game_kind" = ds3 ]; then
+         ds3_class=other; ds3_class_how="${ds3_how:-GPU not identified: no kgsl gpu_model, ro.soc.model '$ds3_soc'}"
+     fi
+     ds3_scene_auto= # 0416b: what the scene-size and upscaler Autos below chose, for the "CTRL options:" line
++    # DS3 port (0422; the owner, 2026-12-05): the performance preset, the CTRL menu's ctrl_perf_preset (auto, low, medium,
++    # high; missing or anything else: auto). It holds the settings that trade picture for frame time; exact fixes (no
++    # visual cost) are not in it and stay the same on every GPU (the DS3 defaults below). Auto picks it by the GPU class:
++    # an Adreno 6xx (the Galaxy S10) low, an Adreno 7xx (the AYN Thor) medium, an Adreno 8xx high. Any other or
++    # unidentified GPU (Mali, PowerVR, Adreno 5xx, no kgsl gpu_model) gets "other", the safe choice: the game's own
++    # scene size and 30 FPS pacing, no generated levels, nothing that needs a measured GPU class (the defaults those
++    # GPUs had before 0422, unchanged; low is not used for them, since its 640x360 scene, levels and LOD budget were
++    # measured on an Adreno 640 only). The player may pick low, medium or high on any GPU; a single setting chosen in
++    # the menu (not Auto) wins over the preset, and a variable set by hand (bionic-local.sh, the environment) wins over
++    # both. The app's CTRL menu mirrors the choice of Auto (CtrlSettings.Device.presetAuto) and the scene, upscaler and
++    # unlock columns (CtrlSettings.Preset.builtin; it resolves them for ctrl-settings.sh): keep them in step.
++    # ds3_preset_values PRESET: the one table of the preset's values (ds3_p_*):
++    #   scene     the game's own scene size when bbport.ini's ds3_scene_res is missing or auto (native: 1920x1080)
++    #   upscaler  the view upscaler when ds3_upscaler is missing or auto (DS3_UPSCALER unset)
++    #   gsr2      GSR 2 resolution's Auto (ctrl_gsr2_res): full, fast (720 lines) or fastest (540)
++    #   lod_gen   Mesh simplification's Auto (ctrl_lod_gen): on (DS3_LOD_GEN=1 at lod_gen_px, characters lod_gen_chars;
++    #             on only with the memory profile standard or high, below) or off
++    #   lod_cull  DS3_LOD_CULL=1 (0317) while levels are drawn (by Auto, the menu or by hand) under the cluster cull
++    #   unlock    the frame-rate unlock's Auto (ctrl_fps_unlock): 1 on (DS3_FPS_UNLOCK=1), 0 the game's 30 FPS pacing
++    #   foliage   Foliage's Auto (ctrl_foliage): full, reduced or off
++    # low: the Adreno 6xx class's values of 0416/0416b (the DS3 repo's DECISIONS, q165s, q170, q251s, q263s): 640x360 with
++    # GSR 2 at 720 lines, levels at 3 px with characters under the cluster cull, the game's 30 FPS pacing.
++    # medium: the Adreno 7xx's: the native scene (the Thor's goal is native 720p, set by its output), GSR 2 full, no
++    # levels (q166t: ~0 on the Thor), the unlock (0156). high: unmeasured (no Adreno 8xx device yet): medium's values.
++    # Foliage is full in every preset (0416b: the 2026-12-02 decision; q246s: Off saves nothing with the levels on).
++    ds3_preset_values() {
++        case $1 in
++            low)    ds3_p_scene=640x360 ds3_p_upscaler=temporal ds3_p_gsr2=fast ds3_p_lod_gen=on ds3_p_lod_gen_px=3.00
++                    ds3_p_lod_gen_chars=1 ds3_p_lod_cull=1 ds3_p_unlock=0 ds3_p_foliage=full ;;
++            medium) ds3_p_scene=native ds3_p_upscaler=off ds3_p_gsr2=full ds3_p_lod_gen=off ds3_p_lod_gen_px=
++                    ds3_p_lod_gen_chars= ds3_p_lod_cull=0 ds3_p_unlock=1 ds3_p_foliage=full ;;
++            high)   ds3_p_scene=native ds3_p_upscaler=off ds3_p_gsr2=full ds3_p_lod_gen=off ds3_p_lod_gen_px=
++                    ds3_p_lod_gen_chars= ds3_p_lod_cull=0 ds3_p_unlock=1 ds3_p_foliage=full ;;
++            *)      ds3_p_scene=native ds3_p_upscaler=off ds3_p_gsr2=full ds3_p_lod_gen=off ds3_p_lod_gen_px=
++                    ds3_p_lod_gen_chars= ds3_p_lod_cull=0 ds3_p_unlock=0 ds3_p_foliage=full ;;
++        esac
++    }
++    case $ds3_class in
++        6) ds3_preset_auto=low ;;
++        7) ds3_preset_auto=medium ;;
++        8) ds3_preset_auto=high ;;
++        *) ds3_preset_auto=other ;;
++    esac
++    ds3_preset=$(setting ctrl_perf_preset)
++    case $ds3_preset in
++        low|medium|high) ds3_preset_how="CTRL menu" ;;
++        *) ds3_preset=$ds3_preset_auto; ds3_preset_how="auto: $ds3_class_how" ;;
++    esac
++    ds3_preset_values "$ds3_preset"
+ fi
+ unset DS3_SCENE_RES DS3_VIEW_STRETCH
+ if [ "$game_kind" = ds3 ] && [ "${1:-game}" = game ]; then
+@@ -541,7 +590,11 @@ if [ "$game_kind" = ds3 ] && [ "${1:-game}" = game ]; then
+     # or a player who never saved the CTRL menu; the app's defaults file has none): 640x360, with the temporal
+     # upscaler below (GSR 2, at 720 lines by the class table's GSR 2 resolution). A saved value always wins (native
+     # included); the app shows and saves the same Auto (CtrlSettings.from). Other classes: as before.
+-    if [ -z "$ds3_scene" ] && [ "$ds3_class" = 6 ]; then ds3_scene=640x360; ds3_scene_auto="scene 640x360"; fi
++    # 0422: the Auto is the performance preset's (ds3_p_scene: 640x360 on low, native on the others), for a missing
++    # ds3_scene_res or ds3_scene_res=auto (the menu's Auto).
++    case $ds3_scene in
++        ''|auto) ds3_scene=$ds3_p_scene; [ "$ds3_scene" = native ] || ds3_scene_auto="scene $ds3_scene" ;;
++    esac
+     case $ds3_scene in
+         ''|native|1920x1080) ;;
+         1280x720|960x540|640x360)
+@@ -554,7 +607,7 @@ if [ "$game_kind" = ds3 ] && [ "${1:-game}" = game ]; then
+             else
+                 export DS3_SCENE_RES=$ds3_scene BB_SCENE_RES=1920x1080
+                 [ "$(setting ds3_view_stretch)" = 0 ] || export DS3_VIEW_STRETCH=$ds3_scene
+-                echo "Scene: the game's own scene size $ds3_scene ($([ -n "$ds3_scene_auto" ] && echo "Auto for GPU class $ds3_class: no ds3_scene_res in bbport.ini" || echo ds3_scene_res)); scene_res is off; view stretch ${DS3_VIEW_STRETCH:-off}"
++                echo "Scene: the game's own scene size $ds3_scene ($([ -n "$ds3_scene_auto" ] && echo "Auto of the performance preset $ds3_preset: ds3_scene_res missing or auto" || echo ds3_scene_res)); scene_res is off; view stretch ${DS3_VIEW_STRETCH:-off}"
+             fi ;;
+         *) echo "Scene: ds3_scene_res=$ds3_scene is not 1280x720, 960x540 or 640x360: the game's 1920x1080" ;;
+     esac
+@@ -568,14 +621,22 @@ if [ "$game_kind" = ds3 ] && [ "${1:-game}" = game ]; then
+     # runs (src/probe.c; DS3_TEMPORAL_AA=keep: the game's own); FSR 1 for a frame it cannot do (no camera, ...).
+     # 0215: ds3_upscaler=sharpen: the linear stretch and RCAS at the sharpness in one pass (0: the plain stretch),
+     # the cheapest after off, for slower GPUs.
+-    ds3_upscaler=${DS3_UPSCALER:-$(setting ds3_upscaler)}
++    ds3_upscaler_key=$(setting ds3_upscaler)
++    ds3_upscaler=${DS3_UPSCALER:-$ds3_upscaler_key}
+     # DS3 port (0416b): the upscaler's Auto on the Adreno 6xx class, as the scene size's above: temporal when neither
+     # DS3_UPSCALER (the app's ctrl-settings.sh, bionic-local.sh; even empty) nor bbport.ini's ds3_upscaler says.
+-    if [ -z "${DS3_UPSCALER+x}" ] && [ -z "$(setting ds3_upscaler)" ] && [ "$ds3_class" = 6 ]; then
+-        ds3_upscaler=temporal; ds3_scene_auto="${ds3_scene_auto:+$ds3_scene_auto, }upscaler temporal (GSR 2)"
++    # 0422: the performance preset's (ds3_p_upscaler: temporal on low, off on the others); ds3_upscaler=auto (the menu's
++    # Auto) counts as not saying.
++    if [ -z "${DS3_UPSCALER+x}" ] && { [ -z "$ds3_upscaler_key" ] || [ "$ds3_upscaler_key" = auto ]; }; then
++        ds3_upscaler=$ds3_p_upscaler
++        if [ "$ds3_upscaler" = temporal ]; then
++            ds3_scene_auto="${ds3_scene_auto:+$ds3_scene_auto, }upscaler temporal (GSR 2)"
++        elif [ "$ds3_upscaler" != off ]; then
++            ds3_scene_auto="${ds3_scene_auto:+$ds3_scene_auto, }upscaler $ds3_upscaler"
++        fi
+     fi
+     case $ds3_upscaler in
+-        ''|off) ds3_upscaler=off ;;
++        ''|off|auto) ds3_upscaler=off ;;
+         spatial|temporal|sharpen) ;;
+         *) echo "Upscaler: ds3_upscaler=$ds3_upscaler is not off, sharpen, spatial or temporal: off"; ds3_upscaler=off ;;
+     esac
+@@ -757,18 +818,28 @@ if [ "$game_kind" = ds3 ]; then
+     # written as a colour attachment, which keeps the back buffer's compression. q38 at the heavy view, 640x360: the Thor
+     # FSR 1 1.175 -> 0.805 ms; the S10 FSR 1 5.95 -> 3.13 ms, Sharpen 1.65 -> 0.85 ms. DS3_UPSCALE_FRAG=0: the compute path.
+     ds3_default DS3_UPSCALE_FRAG 1
++    # DS3 port (0422): the frame-rate unlock's Auto is the performance preset's (ds3_p_unlock: on for medium and high,
++    # off for low and other; before 0422, on an Adreno 7xx only, which Auto still gives). The menu's ctrl_fps_unlock (1 or
++    # 0, on any GPU) is read here too, for a start without the app's ctrl-settings.sh (which exports it).
++    ds3_unlock_key=$(setting ctrl_fps_unlock)
+     if [ -n "${DS3_FPS_UNLOCK:-}" ]; then
+         case " ${DS3_CTRL_SET:-} " in
+             *" DS3_FPS_UNLOCK=$DS3_FPS_UNLOCK "*) ds3_defaults="$ds3_defaults DS3_FPS_UNLOCK=$DS3_FPS_UNLOCK (CTRL menu);" ;;
+             *) ds3_defaults="$ds3_defaults DS3_FPS_UNLOCK=$DS3_FPS_UNLOCK (set by hand);" ;;
+         esac
+-    elif [ "$ds3_family" = 7 ]; then
++    elif [ -n "${DS3_FPS_UNLOCK+x}" ]; then
++        # 0422: set by hand but empty (bionic-local.sh, the environment): off, over the menu's key and the preset.
++        ds3_defaults="$ds3_defaults DS3_FPS_UNLOCK off (set by hand, empty);"
++    elif [ "$ds3_unlock_key" = 1 ]; then
+         export DS3_FPS_UNLOCK=1
+-        ds3_defaults="$ds3_defaults DS3_FPS_UNLOCK=1 (Adreno 7xx: $ds3_how);"
+-    elif [ -n "$ds3_family" ]; then
+-        ds3_defaults="$ds3_defaults DS3_FPS_UNLOCK off (not an Adreno 7xx: $ds3_how);"
++        ds3_defaults="$ds3_defaults DS3_FPS_UNLOCK=1 (CTRL menu: ctrl_fps_unlock=1);"
++    elif [ "$ds3_unlock_key" = 0 ]; then
++        ds3_defaults="$ds3_defaults DS3_FPS_UNLOCK off (CTRL menu: ctrl_fps_unlock=0);"
++    elif [ "$ds3_p_unlock" = 1 ]; then
++        export DS3_FPS_UNLOCK=1
++        ds3_defaults="$ds3_defaults DS3_FPS_UNLOCK=1 (performance preset $ds3_preset: $ds3_preset_how);"
+     else
+-        ds3_defaults="$ds3_defaults DS3_FPS_UNLOCK off (the GPU was not identified: no kgsl gpu_model, ro.soc.model '$ds3_soc');"
++        ds3_defaults="$ds3_defaults DS3_FPS_UNLOCK off (performance preset $ds3_preset: $ds3_preset_how);"
+     fi
+     # DS3 port (0416): the generated LODs' memory budget (0221, 0318) moved below the Mesh simplification Auto, which
+     # may turn the levels on.
+@@ -788,6 +859,9 @@ if [ "$game_kind" = ds3 ]; then
+     #                          frame limit is 30 or lower); 0 leaves BB_CAP_LEAN unset (off).
+     #   ctrl_foliage           Foliage (0413): full (nothing), reduced (DS3_FOLIAGE=1) or off (DS3_FOLIAGE=2); auto by
+     #                          GPU class: reduced on an Adreno 6xx or older, full elsewhere.
++    #   ctrl_perf_preset       Performance preset (0422): auto, low, medium or high (the GPU class block above); the Autos
++    #                          of ctrl_gsr2_res, ctrl_lod_gen, ctrl_foliage, ctrl_fps_unlock, ds3_scene_res and ds3_upscaler
++    #                          are its values.
+     # A variable already set, even empty (bionic-local.sh or the environment), wins over the key and the default, each
+     # on its own (DS3_CLUSTER_CULL=0 turns the cull off; DS3_CLUSTER_CULL_GAP=8 changes only the gap).
+     # Measured 2026-11-28 (the DS3 repo's DECISIONS.md, q69-q74): the cull with these settings, the Thor at 720p G-buffer
+@@ -807,21 +881,29 @@ if [ "$game_kind" = ds3 ]; then
+     #   ds3_def_lod_cull   DS3_LOD_CULL=1 (0317): levels drawn (by Auto, the menu or by hand) go under the cluster cull
+     #   ds3_def_foliage    Foliage's Auto (0413's ctrl_foliage): full on every class (0416b: the 2026-12-02 decision;
+     #                      q246s: Off saves 3.25 ms of G-buffer with the levels off, nothing with them on)
++    # DS3 port (0422): the GSR 2 resolution, Mesh simplification (levels, px, characters), LOD cull and Foliage columns
++    # moved to the performance preset (ds3_preset_values, the GPU class block above); what is left here is not a
++    # trade-off of picture for frame time.
++    # Exact fixes and switches that are the same on every GPU (no visual cost): the cluster cull, GSR 2's sharp moving
++    # objects, power saving at a 30 fps cap.
++    ds3_def_cull=1 ds3_def_dynmask=1 ds3_def_lean=1
++    # Pending per-family verification (no visual cost either, but measured on some GPU families only; each joins the
++    # shared line above once its other families are verified, never the preset): CPU tuning (0240: on outside Adreno 7xx,
++    # the S10 is CPU-bound, +5.5% at a CPU-bound view, +3% at a GPU-bound one; the Thor keeps it off until measured
++    # there), the cull on more shaders (0272: Adreno 6xx and 7xx; unmeasured on any other GPU), and outside this table:
++    # the copy destinations as shadows (0419, DS3_COPY_DEST_IMAGE=1 on an Adreno 7xx only, below, until the S10's verify
++    # run), the image format list (the renderer's BB_IMAGE_FORMAT_LIST, BB_DS3_DEVICE_DEFAULTS: Adreno 7xx) and the
++    # pre-rotation (BB_PRESENT_PREROTATE: off; an S10 candidate).
+     case $ds3_class in
+-        7) ds3_def_cull=1 ds3_def_dynmask=1 ds3_def_gsr2=full ds3_def_cpu=0 ds3_def_lean=1
+-           ds3_def_cull_more=1 ds3_def_lod_gen=off ds3_def_lod_cull=0 ds3_def_foliage=full ;;
+-        # DS3 port (0416): the Adreno 6xx class. GSR 2 resolution fast (720 lines; the goal is upscaled 720p): q251s, the
+-        # S10 at the vista, ordered pairs: GSR 2's upscale 7.56 -> 4.24 ms, net GPU -3.5 ms, 16.9 -> 18.1 fps.
+-        6) ds3_def_cull=1 ds3_def_dynmask=1 ds3_def_cpu=1 ds3_def_lean=1
+-           ds3_def_gsr2=fast
+-           ds3_def_cull_more=1 ds3_def_lod_gen=on ds3_def_lod_gen_px=3.00 ds3_def_lod_gen_chars=1 ds3_def_lod_cull=1
+-           ds3_def_foliage=full ;;
+-        # DS3 port (0240): CPU tuning on outside Adreno 7xx (the S10 is CPU-bound: +5.5% at a CPU-bound view, +3% at a
+-        # GPU-bound one; stable over ten runs); the Thor keeps it off until measured there.
+-        *) ds3_def_cull=1 ds3_def_dynmask=1 ds3_def_gsr2=full ds3_def_cpu=1 ds3_def_lean=1
+-           ds3_def_cull_more=0 ds3_def_lod_gen=off ds3_def_lod_cull=0 ds3_def_foliage=full ;;
++        7) ds3_def_cpu=0 ds3_def_cull_more=1 ;;
++        6) ds3_def_cpu=1 ds3_def_cull_more=1 ;;
++        *) ds3_def_cpu=1 ds3_def_cull_more=0 ;;
+     esac
+-    ds3_foliage_how="GPU class $ds3_class"
++    # The performance preset's trade-offs (0422; GSR 2 fast on low: q251s, the S10 at the vista, ordered pairs: GSR 2's
++    # upscale 7.56 -> 4.24 ms, net GPU -3.5 ms, 16.9 -> 18.1 fps).
++    ds3_def_gsr2=$ds3_p_gsr2 ds3_def_lod_gen=$ds3_p_lod_gen ds3_def_lod_gen_px=$ds3_p_lod_gen_px
++    ds3_def_lod_gen_chars=$ds3_p_lod_gen_chars ds3_def_lod_cull=$ds3_p_lod_cull ds3_def_foliage=$ds3_p_foliage
++    ds3_foliage_how="performance preset $ds3_preset"
+     # DS3 port (0250): what the Memory profile's Auto is on this phone (the CTRL menu's Advanced section, below), by
+     # its RAM, not its GPU: the settings it holds protect memory. MemTotal from 11000 MB high (a 12 GB phone reports
+     # ~11.2 GB), from 7000 MB standard (8 GB phones), else low (6 GB and less); standard when /proc/meminfo cannot be
+@@ -852,6 +934,17 @@ if [ "$game_kind" = ds3 ]; then
+         ds3_lod_gen_why="memory profile low ($ds3_mem_eff_from): the levels' 128 MB were measured on 8 GB only"
+     fi
+     [ "$ds3_def_lod_gen" = on ] || { ds3_def_lod_gen_px=; ds3_def_lod_gen_chars=; }
++    # DS3 port (0422): every preset's Autos for ctrl-defaults.state (a line each, ctrl_preset_<name>=field:value,...), so
++    # the menu shows what each Auto means for the preset picked in it before the next start; the levels with the same
++    # memory rule as above. The active preset's values are put back after the loop.
++    ds3_preset_rows=
++    for ds3_p in low medium high other; do
++        ds3_preset_values "$ds3_p"
++        if [ "$ds3_p_lod_gen" = on ] && [ "$ds3_mem_eff" = low ]; then ds3_p_lod_gen=off; fi
++        [ "$ds3_p_lod_gen" = on ] || { ds3_p_lod_gen_px=; ds3_p_lod_gen_chars=; }
++        ds3_preset_rows="$ds3_preset_rows ctrl_preset_$ds3_p=scene:$ds3_p_scene,upscaler:$ds3_p_upscaler,gsr2_res:$ds3_p_gsr2,unlock:$ds3_p_unlock,lod_gen:$ds3_p_lod_gen,lod_gen_px:$ds3_p_lod_gen_px,lod_gen_chars:$ds3_p_lod_gen_chars,foliage:$ds3_p_foliage"
++    done
++    ds3_preset_values "$ds3_preset"
+     # 0416b: ctrl-defaults.state is written after Mesh simplification's Auto below (its resolved values).
+     # ds3_choice KEY DEFAULT VALUES...: ds3_on = the key's value when it is one of VALUES (ds3_from "CTRL menu"), else
+     # DEFAULT (ds3_from "default").
+@@ -919,9 +1012,9 @@ if [ "$game_kind" = ds3 ]; then
+                    # What this start's Auto drew, for ctrl-defaults.state (values set by hand included).
+                    ds3_def_lod_gen_px=${DS3_LOD_GEN_PX:-$ds3_def_lod_gen_px}
+                    ds3_def_lod_gen_chars=${DS3_LOD_GEN_CHARACTERS:-$ds3_def_lod_gen_chars}
+-                   ds3_ctrl_line="$ds3_ctrl_line; mesh simplification on (default, GPU class $ds3_class: $ds3_class_how;$ds3_set_text)"
++                   ds3_ctrl_line="$ds3_ctrl_line; mesh simplification on (default, performance preset $ds3_preset;$ds3_set_text)"
+                else
+-                   ds3_ctrl_line="$ds3_ctrl_line; mesh simplification off (default, GPU class $ds3_class${ds3_lod_gen_why:+: $ds3_lod_gen_why})"
++                   ds3_ctrl_line="$ds3_ctrl_line; mesh simplification off (default, performance preset $ds3_preset${ds3_lod_gen_why:+: $ds3_lod_gen_why})"
+                fi ;;
+         esac
+     fi
+@@ -944,10 +1037,16 @@ if [ "$game_kind" = ds3 ]; then
+     # The defaults for the app's CTRL menu (CtrlSettings.defaults): 0416's ctrl_lod_gen_auto (on / off), _px and _chars,
+     # what Mesh simplification's Auto does here (the app's live file follows it, CtrlSettings.writeLive); 0416b: after
+     # the Auto, with its resolved values; a failed write is said (the menu would show the last start's).
+-    if ! printf 'ctrl_cluster_cull=%s\nctrl_temporal_dynmask=%s\nctrl_gsr2_res=%s\nctrl_cpu_tuning=%s\nctrl_memory_profile=%s\nctrl_cap_lean=%s\nctrl_foliage=%s\nctrl_lod_gen_auto=%s\nctrl_lod_gen_auto_px=%s\nctrl_lod_gen_auto_chars=%s\n' \
+-        "$ds3_def_cull" "$ds3_def_dynmask" "$ds3_def_gsr2" "$ds3_def_cpu" "$ds3_def_memory" "$ds3_def_lean" \
+-        "$ds3_def_foliage" "$ds3_def_lod_gen" "$ds3_def_lod_gen_px" "$ds3_def_lod_gen_chars" \
+-        2>/dev/null > "$base/ctrl-defaults.state"; then
++    # 0422: first the performance preset's Auto for this GPU (ctrl_perf_preset_auto: low, medium, high or other), the
++    # preset in effect (ctrl_perf_preset_active) and every preset's Autos (ctrl_preset_<name>); the lines after them are
++    # the preset in effect's, as before.
++    # shellcheck disable=SC2086
++    if ! { printf 'ctrl_perf_preset_auto=%s\nctrl_perf_preset_active=%s\n' "$ds3_preset_auto" "$ds3_preset"
++           printf '%s\n' $ds3_preset_rows
++           printf 'ctrl_cluster_cull=%s\nctrl_temporal_dynmask=%s\nctrl_gsr2_res=%s\nctrl_cpu_tuning=%s\nctrl_memory_profile=%s\nctrl_cap_lean=%s\nctrl_foliage=%s\nctrl_lod_gen_auto=%s\nctrl_lod_gen_auto_px=%s\nctrl_lod_gen_auto_chars=%s\n' \
++               "$ds3_def_cull" "$ds3_def_dynmask" "$ds3_def_gsr2" "$ds3_def_cpu" "$ds3_def_memory" "$ds3_def_lean" \
++               "$ds3_def_foliage" "$ds3_def_lod_gen" "$ds3_def_lod_gen_px" "$ds3_def_lod_gen_chars"
++         } 2>/dev/null > "$base/ctrl-defaults.state"; then
+         echo "CTRL: ctrl-defaults.state could not be written: the menu shows the defaults of an earlier start"
+     fi
+     ds3_choice ctrl_temporal_dynmask "$ds3_def_dynmask" 1 0
+@@ -964,7 +1063,7 @@ if [ "$game_kind" = ds3 ]; then
+     # DS3 port (0243): fastest, GSR 2 at 540 lines then the stretch: the S10 3.0-3.3 ms a frame against 4.2-4.6 at
+     # 720 lines and 7.9 at full size; softer still.
+     ds3_choice ctrl_gsr2_res "$ds3_def_gsr2" full fast fastest
+-    if [ "$ds3_from" = default ]; then ds3_from="default, GPU class $ds3_class"; fi # 0416
++    if [ "$ds3_from" = default ]; then ds3_from="default, performance preset $ds3_preset"; fi # 0416, 0422
+     if [ -n "${DS3_GSR2_SCALE+x}" ]; then
+         export DS3_GSR2_SCALE
+         ds3_ctrl_line="$ds3_ctrl_line; GSR 2 resolution DS3_GSR2_SCALE=$DS3_GSR2_SCALE (set by hand)"
+@@ -1041,8 +1140,10 @@ if [ "$game_kind" = ds3 ]; then
+     fi
+     # 0416b: the scene size and upscaler Autos (Dark Souls III's own scene size, above).
+     if [ -n "$ds3_scene_auto" ]; then
+-        ds3_ctrl_line="$ds3_ctrl_line; $ds3_scene_auto (default, GPU class $ds3_class: $ds3_class_how; not in bbport.ini)"
++        ds3_ctrl_line="$ds3_ctrl_line; $ds3_scene_auto (default, performance preset $ds3_preset; missing or auto in bbport.ini)"
+     fi
++    # 0422: which performance preset is in effect, and why, first.
++    ds3_ctrl_line="performance preset $ds3_preset ($ds3_preset_how); $ds3_ctrl_line"
+     echo "CTRL options: $ds3_ctrl_line"
+     # DS3 port (0401, 0404; heat lane, issue #20; the DS3 repo's Fable heat review b2 / R1, without its idle-share rule):
+     # BB_CAP_LEAN, the lean set at a frame cap, as defaults (a value set by hand wins).
+-- 
+2.43.0
+

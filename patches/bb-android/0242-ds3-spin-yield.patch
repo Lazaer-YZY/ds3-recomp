@@ -1,0 +1,85 @@
+diff --git a/src/probe.c b/src/probe.c
+index 16dd2cc..2fa1795 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -31,6 +31,7 @@
+ #include <execinfo.h>
+ #endif
+ #include <pthread.h>
++#include <sched.h>
+ #include <time.h>
+ #include <sys/syscall.h>
+ #include <sys/uio.h>
+@@ -1643,6 +1644,64 @@ static void ds3_fps_unlock(uint64_t image_size) {
+     printf("Frame rate: DS3 unlock on: the frame pacer takes its PS4 Pro mode (60 FPS target, measured frame time); "
+            "the rest of the game stays base PS4 (cache +%#x/+%#x)\n",DS3_FLIPPER_NEO_GUARD,DS3_FLIPPER_NEO_FLAG);
+ }
++#ifndef _WIN32
++/* DS3 port (0242): BB_SPIN_YIELD=1 (default off: an A/B for the device tests). The game's spin barrier (image +0x2133070)
++ * holds ~20% of the S10's main thread in two loops with no pause: the check-in loop until the shared count reaches N-1
++ * (its back edge `cmp r12d,[r15]; jg` at +0x21331cd) and the wait for each GX worker's record to reach state 2
++ * (`mov edi,[rsi]; cmp edi,2; jne` at +0x2133200). With the big cores oversubscribed, the spinning thread can keep the
++ * workers it waits for off a core. The native library has a hook slot at both instructions (the DS3 repo's
++ * data/ds3_patches/hooks-ds3-spin.txt): the callback counts the thread's hits and calls sched_yield() at every
++ * BB_SPIN_YIELD_EVERY-th (default 64). It changes no register; the instruction then runs as compiled and reads the shared
++ * word again, so the barrier's semantics stay the game's. Off, the slots stay empty (a relaxed load and a branch per
++ * iteration). A line every 10 s while it yields gives the count. */
++static const struct { uint32_t at, len; unsigned char code[9]; uint32_t code_len; const char *what; } ds3_spin_sites[] = {
++    {0x21331cdu, 3, {0x45,0x3b,0x27,0x0f,0x8f,0xfa,0xfe,0xff,0xff}, 9, "check-in loop"},  /* cmp r12d,[r15]; jg 0x21330d0 */
++    {0x2133200u, 2, {0x8b,0x3e,0x83,0xff,0x02,0x75,0xf9}, 7, "worker wait"},              /* mov edi,[rsi]; cmp edi,2; jne */
++};
++static unsigned ds3_spin_every = 64;
++static __thread unsigned ds3_spin_hits;
++static uint64_t ds3_spin_yields, ds3_spin_next_report, ds3_spin_reported;
++static uint32_t ds3_spin_hook(void *context, GuestRegsEx *regs) {
++    (void)context;
++    if (++ds3_spin_hits < ds3_spin_every) return GUEST_HOOK_CONTINUE;
++    ds3_spin_hits = 0;
++    sched_yield();
++    const uint64_t n = __atomic_add_fetch(&ds3_spin_yields, 1, __ATOMIC_RELAXED);
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    const uint64_t now = (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
++    uint64_t next = __atomic_load_n(&ds3_spin_next_report, __ATOMIC_RELAXED);
++    if (now >= next && __atomic_compare_exchange_n(&ds3_spin_next_report, &next, now + 10000000000u, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++        char name[32] = "?";
++        pthread_getname_np(pthread_self(), name, sizeof(name));
++        printf("CPU: spin yield: %" PRIu64 " sched_yield calls in the barrier, %" PRIu64 " since the last line (this one on %s at +%#" PRIx64 ")\n",
++               n, n - ds3_spin_reported, name, (uint64_t)(regs->rip - (uintptr_t)image));
++        ds3_spin_reported = n;
++    }
++    return GUEST_HOOK_CONTINUE;
++}
++static void ds3_spin_yield(uint64_t image_size) {
++    const char *env = getenv("BB_SPIN_YIELD");
++    if (!env || strcmp(env, "1")) return;
++    const char *every = getenv("BB_SPIN_YIELD_EVERY");
++    if (every && *every) {
++        char *end = NULL;
++        const long value = strtol(every, &end, 10);
++        if (*end || value < 1 || value > 1048576) printf("CPU: BB_SPIN_YIELD_EVERY=%s ignored (1..1048576)\n", every);
++        else ds3_spin_every = (unsigned)value;
++    }
++    int set = 0;
++    for (size_t i = 0; i < sizeof(ds3_spin_sites) / sizeof(*ds3_spin_sites); ++i) {
++        const uint32_t at = ds3_spin_sites[i].at;
++        if (image_size < (uint64_t)at + ds3_spin_sites[i].code_len || memcmp(image + at, ds3_spin_sites[i].code, ds3_spin_sites[i].code_len))
++            printf("CPU: BB_SPIN_YIELD=1: the barrier's %s at +%#x is not the expected code (another build of the game?): not hooked\n", ds3_spin_sites[i].what, at);
++        else if (guest_cpu_hook_slot((uintptr_t)image + at, ds3_spin_sites[i].len, ds3_spin_hook, NULL)) ++set;
++        else printf("CPU: BB_SPIN_YIELD=1: no native hook slot at +%#x (the library was built without data/ds3_patches/hooks-ds3-spin.txt): not hooked\n", at);
++    }
++    printf("CPU: spin barrier yield %s (BB_SPIN_YIELD=1: sched_yield every %u spins of a thread in the barrier at +0x2133070; %d of 2 sites hooked)\n",
++           set ? "on" : "off", ds3_spin_every, set);
++}
++#endif
+ /* Restarts the game through run.sh (the settings menu: a new render resolution is a patch
+  * applied at start). Descriptors are closed first so the old GPU device and its memory are
+  * released before the new process opens its own. */
+@@ -2007,6 +2066,7 @@ int main(int argc, char **argv) {
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_motion_blur(size); /* DS3 port (0197): DS3_MOTION_BLUR */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_quality(size); /* DS3 port (0201): DS3_Q_* and DS3_DOF_BYTE */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_ctrl_live(size); /* DS3 port (0190): the CTRL menu's detail choices, live */
++    if (runtime_game() == RUNTIME_GAME_DS3) ds3_spin_yield(size); /* DS3 port (0242): BB_SPIN_YIELD */
+ #endif
+     if (!cpu_only) {
+         bbgpu_patch_image(image, size); /* Bloodborne's hooks and patches only (bbgpu.cpp) */

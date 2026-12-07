@@ -1,0 +1,317 @@
+diff --git a/README.md b/README.md
+index bf8de24..3be7e32 100644
+--- a/README.md
++++ b/README.md
+@@ -206,11 +206,12 @@ build: run `./fetch-ndk.sh` once (it unpacks into `.local-deps/android/ndk/andro
+ Tests (the assembly tests need nasm, see [below](#nasm-for-the-assembly-tests)):
+ 
+ ```
+-out/recomp-build/bb-recomp-asmtest --fex out/recomp-fex   # about 1755/1760 pass (the rest are x87 corner cases of the reduced-precision mode)
++out/recomp-build/bb-recomp-asmtest --fex out/recomp-fex   # about 1790/1795 pass (the rest are x87 corner cases of the reduced-precision mode)
+ out/recomp-build/bb-recomp-asmtest --hook-selftest
+ out/recomp-build/bb-recomp-asmtest --variant-selftest
+ out/recomp-build/bb-recomp-asmtest --resume-selftest
+ tests/recomp-pkgs/run.sh out/recomp-build/bb-recomp       # the PKG step on synthetic PKGs and a stand-in PKG tool
++tests/pcmpstr/run.sh out/recomp-build/bb-recomp-asmtest   # 2048 SSE4.2 string compare tests, the host CPU as the oracle
+ ```
+ 
+ The self-contained release, the AppImage (static LLVM and LLD, SDL3 and Dear ImGui, built against an
+@@ -297,6 +298,7 @@ variants/gen_bbsc.py        --main-repo ../Bloodborne-Android --eboot <eboot.elf
+ | `shared/pkg-tool/` | the build script and the patches for `ps4-pkg-tool`, and the script that fetches its source |
+ | `third_party/FEX` | the pin of FEX-Emu 2609.1 (a submodule; `fetch-fex.sh` fetches it) |
+ | `tests/recomp-pkgs/` | synthetic PKGs and a stand-in PKG tool for the PKG step |
++| `tests/pcmpstr/` | the generator of the SSE4.2 string compare assembly tests (expected values from the host CPU) |
+ | `docs/` | the guide for players ([NATIVE_CPU.md](docs/NATIVE_CPU.md)), the compiler reference ([COMPILER.md](docs/COMPILER.md)) and the design documents ([RECOMP_ABI.md](docs/RECOMP_ABI.md), [RECOMP_HOOKS.md](docs/RECOMP_HOOKS.md), [STATIC_RECOMPILE_PLAN.md](docs/STATIC_RECOMPILE_PLAN.md)) |
+ | `NOTICES`, `ADDITIONAL_TERMS.md`, `LICENSE` | third-party notices, the additional terms, the license |
+ 
+diff --git a/docs/COMPILER.md b/docs/COMPILER.md
+index 0d43312..a88cbd2 100644
+--- a/docs/COMPILER.md
++++ b/docs/COMPILER.md
+@@ -246,8 +246,9 @@ and `so <size> <sha256>`. Function indices, counts, keys and hashes only: no cod
+   X87_F64 suite above. The eboot, re-run with `--every 8` (20,370 functions) after the change: 7,490 ok, 3 mismatch (xmm, the known `rcpps`/NaN
+   classes), the harness no longer reports "not liftable" for functions that an earlier call had already compiled (`liftfail`: duplicate symbol).
+ - The lowering follows the Arm64 JIT op by op. Lowered: every op the census lists (204 of 424), the scalar and vector ops FEX's tests use,
+-  and the x87 ops of the reduced mode. Not lowered: the 80-bit F80 arithmetic ops (`X87ReducedPrecision=0`: the game does not use it), AES/SHA/PCLMUL,
+-  `VPCMP*STRX`, FMA (`VFMLA*`), masked loads/stores and gathers.
++  the x87 ops of the reduced mode, and the SSE4.2 string compares (`VPCMPISTRX`/`VPCMPESTRX`: inline vector IR specialised on the
++  control byte, giving the value FEX's fallback handler returns; Dark Souls III's libc.prx uses them in `strncmp`/`strncpy`). Not lowered: the 80-bit F80
++  arithmetic ops (`X87ReducedPrecision=0`: the game does not use it), AES/SHA/PCLMUL, FMA (`VFMLA*`), masked loads/stores and gathers.
+ 
+ ## What the census found at step 1 (CUSA03173 eboot, armv8.4 profile, Multiblock=1, TSO off; before jump table resolution: see above for the current numbers)
+ 
+diff --git a/src/lower_vector.cpp b/src/lower_vector.cpp
+index 463c77d..8cf63a8 100644
+--- a/src/lower_vector.cpp
++++ b/src/lower_vector.cpp
+@@ -809,6 +809,100 @@ bool Lower::emitVectorOp(Ref node, IR::IROp_Header* op) {
+     return true;
+   }
+ 
++  // ---- SSE4.2 string compare: PCMPESTRI/PCMPESTRM (VPCMPESTRX) and PCMPISTRI/PCMPISTRM (VPCMPISTRX), also the VEX forms. The JIT
++  // calls FEX's fallback handler (Interpreter/Fallbacks/VectorFallbacks.h, StringCompareFallbacks.cpp); this is the same function
++  // inline, specialised on the immediate control byte. The value is what the handler returns: IntRes2 in bits 0..N-1 and SF ZF CF OF
++  // in bits 31..28 (the NZCV positions); the dispatcher derives ECX or XMM0 and the flags from it. Control: [1:0] element type (u8
++  // u16 s8 s16), [3:2] aggregation, [5:4] polarity, bit 8 (explicit form, set by the dispatcher for REX.W / VEX.W): RAX/RDX are
++  // 64-bit. LHS is the instruction's first operand (the set, the ranges, the needle), RHS the second (the string the result indexes).
++  case OP_VPCMPESTRX: case OP_VPCMPISTRX: {
++    const bool expl = op->Op == OP_VPCMPESTRX;
++    W wl, wr, wa {}, wd {};
++    unsigned ctl;
++    if (expl) { auto* o = op->C<IROp_VPCMPESTRX>(); wl = o->LHS; wr = o->RHS; wa = o->RAX; wd = o->RDX; ctl = o->Control; }
++    else { auto* o = op->C<IROp_VPCMPISTRX>(); wl = o->LHS; wr = o->RHS; ctl = o->Control; }
++    const bool sgn = ctl & 2;
++    const unsigned eb = ctl & 1 ? 2 : 1, N = 16 / eb, agg = ctl >> 2 & 3, pol = ctl >> 4 & 3;
++    const uint32_t full = (1u << N) - 1;
++    Type* VTy = VT(I(eb), N);
++    Type* MTy = VT(Type::getInt1Ty(C), N);
++    Value* a = B.CreateBitCast(A(wl), VTy);
++    Value* b = B.CreateBitCast(A(wr), VTy);
++    auto bits = [&](Value* m) { return B.CreateZExt(B.CreateBitCast(m, iN(N)), I32); }; // <N x i1> -> bit mask (i32)
++    auto laneConst = [&](auto f) { std::vector<Constant*> c; for (unsigned j = 0; j < N; ++j) c.push_back(ConstantInt::get(I(eb), f(j))); return ConstantVector::get(c); };
++    auto boolConst = [&](auto f) { std::vector<Constant*> c; for (unsigned j = 0; j < N; ++j) c.push_back(ConstantInt::get(Type::getInt1Ty(C), f(j) ? 1 : 0)); return ConstantVector::get(c); };
++    auto splatLane = [&](Value* v, unsigned i) { return B.CreateShuffleVector(v, SmallVector<int, 16>(N, (int)i)); };
++    auto splatLen = [&](Value* len) { return B.CreateVectorSplat(N, B.CreateTrunc(len, I(eb))); };
++    // The string lengths, 0..N (i32). Implicit: the index of the first zero element (N if none). Explicit: |EAX| / |EDX| (|RAX| / |RDX|
++    // with control bit 8, else the low 32 bits sign-extended), saturated to N.
++    auto implicitLen = [&](Value* v) -> Value* {
++      Value* z = B.CreateOr(bits(B.CreateICmpEQ(v, Constant::getNullValue(VTy))), c32(1u << N));
++      return B.CreateBinaryIntrinsic(Intrinsic::cttz, z, B.getTrue());
++    };
++    auto explicitLen = [&](Value* r) -> Value* {
++      Value* x = (ctl & 0x100) ? r : B.CreateSExt(B.CreateTrunc(r, I32), I64);
++      x = B.CreateBinaryIntrinsic(Intrinsic::abs, x, B.getFalse()); // abs(INT64_MIN) stays INT64_MIN, which is above N unsigned
++      return B.CreateTrunc(B.CreateBinaryIntrinsic(Intrinsic::umin, x, c64(N)), I32);
++    };
++    Value* lenA = expl ? explicitLen(A(wa)) : implicitLen(a);
++    Value* lenB = expl ? explicitLen(A(wd)) : implicitLen(b);
++    Value* vA = B.CreateSub(B.CreateShl(c32(1), lenA), c32(1)); // bits 0..lenA-1: the valid elements of LHS
++    Value* vB = B.CreateSub(B.CreateShl(c32(1), lenB), c32(1));
++    Value* res; // IntRes1
++    switch (agg) {
++    case 0: { // equal any: b[j] valid and equal to one of the valid a[i]
++      // The invalid elements of a become a[0] (the same set); with lenA = 0 nothing matches.
++      Value* a2 = B.CreateSelect(B.CreateICmpULT(laneConst([](unsigned j) { return j; }), splatLen(lenA)), a, splatLane(a, 0));
++      Value* acc = nullptr;
++      for (unsigned i = 0; i < N; ++i) { Value* eq = B.CreateICmpEQ(b, splatLane(a2, i)); acc = acc ? B.CreateOr(acc, eq) : eq; }
++      res = B.CreateSelect(B.CreateICmpEQ(lenA, c32(0)), c32(0), B.CreateAnd(bits(acc), vB));
++      break;
++    }
++    case 1: { // ranges: b[j] valid and a[2k] <= b[j] <= a[2k+1] for a pair with 2k+1 < lenA (the compares signed with control bit 1)
++      // The incomplete or invalid pairs become pair 0; with lenA < 2 there is no pair.
++      SmallVector<int, 16> p0; for (unsigned j = 0; j < N; ++j) p0.push_back(j & 1);
++      Value* a2 = B.CreateSelect(B.CreateICmpULT(laneConst([](unsigned j) { return j | 1; }), splatLen(lenA)), a, B.CreateShuffleVector(a, p0));
++      Value* acc = nullptr;
++      for (unsigned k = 0; k < N / 2; ++k) {
++        Value *lo = splatLane(a2, 2 * k), *hi = splatLane(a2, 2 * k + 1);
++        Value* in = B.CreateAnd(sgn ? B.CreateICmpSLE(lo, b) : B.CreateICmpULE(lo, b), sgn ? B.CreateICmpSLE(b, hi) : B.CreateICmpULE(b, hi));
++        acc = acc ? B.CreateOr(acc, in) : in;
++      }
++      res = B.CreateSelect(B.CreateICmpULT(lenA, c32(2)), c32(0), B.CreateAnd(bits(acc), vB));
++      break;
++    }
++    case 2: { // equal each: a[j] == b[j] where both are valid, true where neither is, false where only one is
++      Value* eq = bits(B.CreateICmpEQ(a, b));
++      res = B.CreateOr(B.CreateAnd(eq, B.CreateAnd(vA, vB)), B.CreateAnd(B.CreateNot(B.CreateOr(vA, vB)), c32(full)));
++      break;
++    }
++    default: { // equal ordered: the needle a[0..lenA-1] starts at b[j]. Lane j ANDs a[i] == b[i+j] over the valid a[i]; an invalid
++               // b[i+j] fails, a position past the register (i+j >= N) matches (a needle running off the end is a partial match).
++      Value* acc = nullptr;
++      for (unsigned i = 0; i < N; ++i) {
++        SmallVector<int, 16> sh; for (unsigned j = 0; j < N; ++j) sh.push_back(i + j < N ? (int)(i + j) : (int)N); // b[i+j], else 0
++        Value* bs = B.CreateShuffleVector(b, Constant::getNullValue(VTy), sh);
++        Value* t = B.CreateAnd(B.CreateICmpEQ(bs, splatLane(a, i)), B.CreateICmpULT(laneConst([&](unsigned j) { return i + j; }), splatLen(lenB)));
++        t = B.CreateOr(t, boolConst([&](unsigned j) { return i + j >= N; }));
++        t = B.CreateSelect(B.CreateICmpULT(c32(i), lenA), t, Constant::getAllOnesValue(MTy)); // a[i] invalid: true
++        acc = acc ? B.CreateAnd(acc, t) : t;
++      }
++      res = bits(acc); // lenA = 0: all N bits
++      break;
++    }
++    }
++    if (pol == 1) res = B.CreateXor(res, c32(full)); // negative
++    else if (pol == 3) res = B.CreateXor(res, vB);   // negative masked: the valid elements of b only
++    auto at = [&](Value* f, unsigned sh) { return B.CreateShl(B.CreateZExt(f, I32), sh); };
++    Value* sf = B.CreateICmpULT(lenA, c32(N));
++    Value* zf = B.CreateICmpULT(lenB, c32(N));
++    Value* cf = B.CreateICmpNE(res, c32(0));
++    Value* of = B.CreateTrunc(res, Type::getInt1Ty(C));
++    res = B.CreateOr(res, B.CreateOr(B.CreateOr(at(sf, 31), at(zf, 30)), B.CreateOr(at(cf, 29), at(of, 28))));
++    def(node, zx(res));
++    return true;
++  }
++
+   // ---- x87 (X87ReducedPrecision=1: F64 ops, 80-bit values only in memory conversions). The JIT calls FEX's fallback handlers for
+   // these (F80Fallbacks.h, InterpreterFallbacks.cpp); the calls go to the bbr_x87_* helpers (helpers/bbr_x87.c: the
+   // same handlers over the same SoftFloat), linked into the generated .so. An 80-bit value is a V128 whose low 10 bytes are the
+diff --git a/tests/pcmpstr/gen_pcmpstr_tests.py b/tests/pcmpstr/gen_pcmpstr_tests.py
+new file mode 100644
+index 0000000..9b8eed8
+--- /dev/null
++++ b/tests/pcmpstr/gen_pcmpstr_tests.py
+@@ -0,0 +1,144 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-3.0-or-later
++# Assembly tests for the SSE4.2 string compares (the VPCMPISTRX / VPCMPESTRX lowering): PCMPISTRI, PCMPISTRM, PCMPESTRI and
++# PCMPESTRM in their legacy, REX.W, VEX and VEX.W forms, register and memory operands, one test per form and control byte
++# (2048 tests). Each test runs the instruction on K string-like inputs (short alphabets, shared prefixes, terminators anywhere,
++# needles running off the end, range pairs, values around the sign boundary, explicit lengths with garbage in the upper bits,
++# 64-bit lengths) and folds RCX, XMM0 and the flags (lahf, seto) of every run into R10 and R11. The expected R10/R11 come from
++# running the same code natively, so the host CPU (x86-64 with SSE4.2 and AVX) is the oracle.
++# The output is a FEX-style tree for bb-recomp-asmtest --fex <dir> (tests/pcmpstr/run.sh does both steps).
++# usage: gen_pcmpstr_tests.py <out dir> [K=48] [seed=1]     needs nasm on PATH
++import ctypes, os, random, shutil, struct, subprocess, sys, tempfile
++
++out = sys.argv[1]
++K = int(sys.argv[2]) if len(sys.argv) > 2 else 48
++seed = int(sys.argv[3]) if len(sys.argv) > 3 else 1
++asmdir = os.path.join(out, "unittests", "ASM")
++tdir = os.path.join(asmdir, "PCMPSTR")
++os.makedirs(tdir, exist_ok=True)
++os.makedirs(os.path.join(asmdir, "Includes"), exist_ok=True)
++
++OPC = {"estrm": 0x60, "estri": 0x61, "istrm": 0x62, "istri": 0x63}
++
++def encode(kind, vex, w, mem, ctl):
++    # LHS = xmm1 (ModRM.reg), RHS = xmm2 or [rsi+16] (ModRM.rm)
++    modrm = [0x4E, 0x10] if mem else [0xCA]
++    if vex:
++        return [0xC4, 0xE3, 0xF9 if w else 0x79, OPC[kind]] + modrm + [ctl]
++    return [0x66] + ([0x48] if w else []) + [0x0F, 0x3A, OPC[kind]] + modrm + [ctl]
++
++def gen_pair(rng, words):
++    n = 8 if words else 16
++    rnd = lambda: rng.randrange(1 << 16) if words else rng.randrange(256)
++    def maybe_zero(el, prob):
++        if rng.random() < prob:
++            p = rng.randrange(n + 1)
++            if p < n: el[p] = 0
++        return el
++    mode = rng.randrange(7)
++    if mode == 0:   # small alphabet with zeros: every length, many equal elements
++        alpha = [0x41, 0x42, 0x43] if not words else [0x41, 0x42, 0x4142]
++        pick = lambda w0: rng.choice([0] + alpha * w0)
++        w0 = rng.choice([1, 2, 6, 12])
++        a = [pick(w0) for _ in range(n)]; b = [pick(w0) for _ in range(n)]
++    elif mode == 1: # b = a with a few changes, terminators anywhere (strcmp-like)
++        a = [rng.randrange(1, 0x7F) if not words else rng.randrange(1, 0x10000) for _ in range(n)]
++        b = list(a)
++        for _ in range(rng.randrange(3)): b[rng.randrange(n)] = rnd()
++        a = maybe_zero(a, 0.6); b = maybe_zero(b, 0.6)
++        if rng.random() < 0.3:
++            p = rng.randrange(n); a[p] = 0; b[p] = 0
++    elif mode == 2: # uniform random (zeros rare: mostly full length)
++        a = [rnd() for _ in range(n)]; b = [rnd() for _ in range(n)]
++    elif mode == 3: # range pairs (some reversed or across the sign boundary) and text
++        pairs = [(0x61, 0x7A), (0x41, 0x5A), (0x30, 0x39), (0x7F, 0x81), (0x01, 0x20), (0xF0, 0x10)]
++        if words: pairs += [(0x7FF0, 0x8010), (0x8000, 0xFFFF), (0x0100, 0x7FFF)]
++        a = []
++        for _ in range(n // 2): a += list(rng.choice(pairs))
++        a = maybe_zero(a, 0.7)
++        b = [rng.choice([rng.randrange(0x20, 0x80), rnd(), 0x7F, 0x80, 0x81, 0xFF, 0x01]) for _ in range(n)]
++        b = maybe_zero(b, 0.5)
++    elif mode == 4: # values around the sign boundary
++        vals = [0x7E, 0x7F, 0x80, 0x81, 0xFE, 0xFF, 0x01, 0x00] if not words else [0x7FFE, 0x7FFF, 0x8000, 0x8001, 0xFFFF, 0x0001, 0x00FF, 0xFF00, 0x0000]
++        a = [rng.choice(vals) for _ in range(n)]; b = [rng.choice(vals) for _ in range(n)]
++    elif mode == 5: # needle a: a piece of b, sometimes running off the end of b; empty needles
++        b = maybe_zero([rng.choice([0x61, 0x62, 0x63]) for _ in range(n)], 0.5)
++        st = rng.randrange(n); ln = rng.randrange(0, 7)
++        a = [b[st + i] if st + i < n else rng.choice([0x61, 0x62]) for i in range(ln)]
++        a = [x if x else 0x61 for x in a] + [0] * (n - ln)
++        if rng.random() < 0.3: a = [x if x else rnd() for x in a]  # no terminator: garbage after the needle
++    else:           # constant strings, empty strings
++        a = maybe_zero([rng.choice([0, 0x41])] * n, 0.5); b = maybe_zero([rng.choice([0, 0x41])] * n, 0.5)
++    pack = (lambda el: b"".join(struct.pack("<H", e & 0xFFFF) for e in el)) if words else (lambda el: bytes(e & 0xFF for e in el))
++    return pack(a), pack(b)
++
++def gen_len(rng, n):
++    lo = rng.choice([rng.randrange(-20, 21), 0, n, n + 1, -n, -n - 1, n - 1, -(n - 1), 1, -1,
++                     0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x80000001, rng.randrange(1 << 32)])
++    hi = rng.choice([0, 0, 0xFFFFFFFF, 0xFFFFFFFF, 1, 0x80000000, rng.randrange(1 << 32)])
++    v = (hi << 32) | (lo & 0xFFFFFFFF)
++    if rng.random() < 0.15: v = rng.choice([1 << 63, (1 << 64) - 1, (1 << 63) - 1, (1 << 64) - n, (1 << 64) - n - 1])
++    return v
++
++def body(kind, vex, w, mem, ctl, data, native):
++    lines = [
++        "lea rsi, [rel data]", "mov r9d, %d" % K, "xor r10d, r10d", "xor r11d, r11d",
++        "top:",
++        "movdqu xmm1, [rsi]", "movdqu xmm2, [rsi + 16]", "mov rax, [rsi + 32]", "mov rdx, [rsi + 40]",
++        "movdqu xmm0, [rsi + 48]", "mov rcx, 0x5555aaaa5555aaaa",
++        "db " + ", ".join("0x%02x" % x for x in encode(kind, vex, w, mem, ctl)),
++        "lahf", "seto r8b", "movzx r8d, r8b", "shl r8d, 16", "movzx eax, ah", "or r8, rax",
++        "movq rdi, xmm0", "pextrq rax, xmm0, 1",
++        "rol r10, 5", "xor r10, rcx", "imul r10, r10, 0x3b9aca07",
++        "rol r10, 5", "xor r10, r8", "imul r10, r10, 0x2545f491",
++        "rol r11, 7", "xor r11, rdi", "imul r11, r11, 0x3b9aca07",
++        "rol r11, 7", "xor r11, rax", "imul r11, r11, 0x2545f491",
++        "add rsi, 64", "dec r9", "jnz top",
++        # natively: store the result and return (only caller-saved registers are used); in the test: hlt
++        "mov [rel result], r10\nmov [rel result + 8], r11\nret" if native else "hlt",
++        "align 16", "result: dq 0, 0", "data:"]
++    lines += ["db " + ", ".join("0x%02x" % x for x in data[i:i + 16]) for i in range(0, len(data), 16)]
++    return "\n".join(lines) + "\n"
++
++libc = ctypes.CDLL(None, use_errno=True)
++libc.mmap.restype = ctypes.c_void_p
++libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
++libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
++tmp = tempfile.mkdtemp(prefix="pcmpstr-")
++
++def run_native(text):
++    src, binf, lst = (os.path.join(tmp, "t" + e) for e in (".asm", ".bin", ".lst"))
++    with open(src, "w", newline="") as f: f.write("BITS 64\n" + text)
++    subprocess.run(["nasm", "-f", "bin", src, "-o", binf, "-l", lst], check=True)
++    code = open(binf, "rb").read()
++    roff = next(int(l.split()[1], 16) for l in open(lst) if "result: dq" in l)
++    size = (len(code) + 4095) & ~4095
++    addr = libc.mmap(None, size, 7, 0x22, -1, 0)  # PROT_READ|WRITE|EXEC, MAP_PRIVATE|MAP_ANONYMOUS
++    if addr in (None, ctypes.c_void_p(-1).value): raise OSError(ctypes.get_errno(), "mmap")
++    ctypes.memmove(addr, code, len(code))
++    ctypes.CFUNCTYPE(None)(addr)()
++    r10, r11 = struct.unpack("<QQ", ctypes.string_at(addr + roff, 16))
++    libc.munmap(addr, size)
++    return r10, r11
++
++forms = []
++for kind in ("istri", "istrm", "estri", "estrm"):  # legacy SSE: every control byte (bit 7 is ignored)
++    forms += [(kind, False, False, ctl % 3 == 0, ctl) for ctl in range(256)]
++forms += [(kind, False, True, ctl % 2 == 0, ctl) for kind in ("estri", "estrm") for ctl in range(128)]  # REX.W: 64-bit lengths
++forms += [(kind, True, False, ctl % 2 == 1, ctl) for kind in ("istri", "istrm", "estri", "estrm") for ctl in range(128)]
++forms += [(kind, True, True, ctl % 3 == 1, ctl) for kind in ("estri", "estrm") for ctl in range(128)]  # VEX.W
++
++for (kind, vex, w, mem, ctl) in forms:
++    rng = random.Random("%d-%s-%d-%d-%d" % (seed, kind, vex, w, ctl))
++    n = 8 if ctl & 1 else 16
++    data = b""
++    for _ in range(K):
++        a, b = gen_pair(rng, ctl & 1)
++        data += a + b + struct.pack("<QQ", gen_len(rng, n), gen_len(rng, n)) + bytes(rng.randrange(256) for _ in range(16))
++    r10, r11 = run_native(body(kind, vex, w, mem, ctl, data, True))
++    name = "%spcmp%s%s%s_%02x" % ("v" if vex else "", kind, "64" if w else "", "_mem" if mem else "", ctl)
++    cfg = '%%ifdef CONFIG\n{\n  "RegData": {\n    "R10": "0x%016x",\n    "R11": "0x%016x"\n  }\n}\n%%endif\n\n' % (r10, r11)
++    with open(os.path.join(tdir, name + ".asm"), "w", newline="") as f:
++        f.write(cfg + body(kind, vex, w, mem, ctl, data, False))
++shutil.rmtree(tmp)
++print("%d tests in %s (%d inputs each)" % (len(forms), tdir, K))
+diff --git a/tests/pcmpstr/run.sh b/tests/pcmpstr/run.sh
+new file mode 100755
+index 0000000..6e99f87
+--- /dev/null
++++ b/tests/pcmpstr/run.sh
+@@ -0,0 +1,14 @@
++#!/usr/bin/env bash
++# SPDX-License-Identifier: GPL-3.0-or-later
++# The SSE4.2 string compare tests: generates them (gen_pcmpstr_tests.py, the host CPU computes the expected values) and runs them
++# through bb-recomp-asmtest. Needs an x86-64 host with SSE4.2 and AVX, python3 and nasm. About 30 s.
++# usage: tests/pcmpstr/run.sh [bb-recomp-asmtest] [inputs per test (48)] [seed (1)]
++set -euo pipefail
++cd -- "$(dirname -- "$0")/../.."
++asmtest=${1:-out/recomp-build/bb-recomp-asmtest}
++[[ -x $asmtest ]] || { echo "pcmpstr tests: skipped (no $asmtest)"; exit 0; }
++grep -qw sse4_2 /proc/cpuinfo && grep -qw avx /proc/cpuinfo || { echo "pcmpstr tests: skipped (the host has no SSE4.2/AVX)"; exit 0; }
++tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
++python3 -I tests/pcmpstr/gen_pcmpstr_tests.py "$tmp" "${2:-48}" "${3:-1}"
++"$asmtest" --fex "$tmp" --out "$tmp/asmtest.txt" | grep -E '^(PCMPSTR|TOTAL) |^(FAIL|CRASH|LIFT) '
++grep -qE '^TOTAL +2048 +0 +0 +0 +0 ' "$tmp/asmtest.txt"

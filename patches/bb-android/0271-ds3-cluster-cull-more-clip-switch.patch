@@ -1,0 +1,422 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
+index c3d846b..a06c8ce 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
+@@ -478,13 +478,14 @@ bool CullBounds::Analyse(const Key& key, const MeshInputs& in, Mesh& mesh, u64&
+         }
+         u32 matrix = 0;
+         if (in.matrix_index_kind == MatrixIndexHalf) {
+-            // DS3 port (0270): vs 816dc7d0's V_CVT_U32_F32 of a 16-bit float attribute (exact in float).
++            // DS3 port (0270): vs 816dc7d0's V_CVT_U32_F32 of a 16-bit float attribute (exact in float). 0271: the
++            // host draws through SPIR-V's OpConvertFToU, undefined for NaN and for -1 and below: such a mesh is
++            // drawn whole, as one past the boxes' table (256 and above, infinity). In (-1, 256) both truncate alike.
+             const float value = HalfToFloat(Load<u16>(in.matrix_index_address + vertex * in.matrix_index_stride));
+-            const double index = std::isnan(value) || !(value > 0.0f) ? 0.0 : std::trunc(double(value));
+-            if (index > 255.0) {
+-                return false; // past the boxes' table: drawn whole
++            if (std::isnan(value) || value <= -1.0f || value >= 256.0f) {
++                return false;
+             }
+-            matrix = u32(index);
++            matrix = value > 0.0f ? u32(std::trunc(value)) : 0u;
+         } else {
+             matrix = Load<u8>(in.matrix_index_address + vertex * in.matrix_index_stride);
+         }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
+index 5fe6c61..0774572 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
+@@ -227,8 +227,9 @@ public:
+         u32 matrix_index_stride;
+         u32 vertex_limit; ///< vertices readable in every stream
+         /// DS3 port (0270): what is at matrix_index_address: MatrixIndexByte (a byte, the shaders of before) or
+-        /// MatrixIndexHalf (a 16-bit float the shader turns into an integer as V_CVT_U32_F32 does: NaN and below 0 give
+-        /// 0, the rest truncated; vs 816dc7d0). An index past 255 makes the mesh unusable (drawn whole).
++        /// MatrixIndexHalf (a 16-bit float the shader turns into an integer, truncated; vs 816dc7d0). An index past 255
++        /// makes the mesh unusable (drawn whole); 0271: so does NaN or -1 and below (the host's OpConvertFToU leaves
++        /// them undefined); (-1, 0] gives 0.
+         u32 matrix_index_kind = 0;
+     };
+     static constexpr u32 MatrixIndexByte = 0, MatrixIndexHalf = 1;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp
+index cbd0392..f69cc11 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp
+@@ -163,6 +163,16 @@ const Ds3ClusterCull::Settings& Ds3ClusterCull::Read() {
+         // 0234: fewer indirect commands (each costs the command processor ~2 us on the Thor).
+         s.gap = EnvU32("DS3_CLUSTER_CULL_GAP", 0, 0, 30);
+         s.props_whole = EnvBool("DS3_CLUSTER_CULL_PROPS_WHOLE", false);
++        // 0271: vs 816dc7d0's whole-draw clip-plane test: 0/off, count (the default), 1/on.
++        if (const char* env = std::getenv("DS3_CLUSTER_CULL_MORE_CLIP"); env && env[0]) {
++            std::string word = env;
++            for (char& ch : word) {
++                ch = char(std::tolower(static_cast<unsigned char>(ch)));
++            }
++            s.more_clip = word == "0" || word == "off"    ? MoreClipOff
++                          : word == "1" || word == "on"   ? MoreClipOn
++                                                          : MoreClipCount;
++        }
+         // 0269: the newly covered shaders: 0 (or unset) none, 1 all, else the hashes named (hex, any separator).
+         // 0270: words, case aside: 1, on, all, yes, true all; 0, off, none, no, false none; else each word a shader's
+         // hash (an optional 0x); a word that is neither is said in the start line (it covers nothing).
+@@ -301,11 +311,18 @@ Ds3ClusterCull::Ds3ClusterCull(const Instance& instance_, Scheduler& scheduler_,
+         std::printf("Cluster cull: DS3_CLUSTER_CULL_MORE (0269/0270): also %s, decoded from the game's shader binaries "
+                     "and checked at every draw (the fetch shader's registers, every buffer by its user-data or table "
+                     "dwords, the exact buffer count, 16-byte rows; a line per shader with what it saw), clusters only "
+-                    "(no generated LOD levels); vs 816dc7d0 also left out whole when its own clip planes hide all of "
+-                    "it; not covered: vs 83c75fb3 (vertex animation: no bounds), vs 612549bc with ps 5d7ff7d7 (no rule "
+-                    "of state excludes it; where it falls back, on bounds not validated, counted by the line); the "
+-                    "600-frame line adds them and the bounds' statuses by shader pair\n",
+-                    list.c_str());
++                    "(no generated LOD levels); vs 816dc7d0's draws wholly behind its own clip planes %s "
++                    "(DS3_CLUSTER_CULL_MORE_CLIP=%s); not covered: vs 83c75fb3 (vertex animation: no bounds), vs "
++                    "612549bc with ps 5d7ff7d7 (no rule of state excludes it; where it falls back, on bounds not "
++                    "validated, counted by the line); the 600-frame line adds them and the bounds' statuses by shader "
++                    "pair\n",
++                    list.c_str(),
++                    settings.more_clip == MoreClipOn      ? "left out"
++                    : settings.more_clip == MoreClipCount ? "counted, drawn"
++                                                          : "not tested",
++                    settings.more_clip == MoreClipOn      ? "1"
++                    : settings.more_clip == MoreClipCount ? "count"
++                                                          : "0");
+     }
+ }
+ 
+@@ -1165,14 +1182,16 @@ void Ds3ClusterCull::PrintLine(u32 at) {
+             char text[512];
+             std::snprintf(text, sizeof(text),
+                           "%s vs %08llx (%s) draws culled %.1f (%.1f %s), clusters tested %.0f, kept %.1f%%, vertices "
+-                          "by estimate %.3f M -> %.3f M (%.3f M saved), left out whole by its own clip planes %.1f "
++                          "by estimate %.3f M -> %.3f M (%.3f M saved), %s whole by its own clip planes %.1f "
+                           "(%.3f M indices), drawn whole %s",
+                           i ? ";" : "", static_cast<unsigned long long>(MoreShaders[i]),
+                           MoreInstancedShader[i] ? "instanced" : "map pieces", per_read(w.draws[kind]),
+                           per_read(MoreInstancedShader[i] ? w.records[kind] : w.jobs[kind]),
+                           MoreInstancedShader[i] ? "instances" : "jobs", per_stat(k[Ds3Cull::CountElements]),
+                           pct(k[Ds3Cull::CountKept], k[Ds3Cull::CountElements]), kind_before, kept_after,
+-                          kind_before - kept_after, per(w.more_clipped[i]), per(w.more_clipped_indices[i]) / Mega,
++                          kind_before - kept_after,
++                          settings.more_clip == MoreClipOn ? "left out" : "would be left out (count only)",
++                          per(w.more_clipped[i]), per(w.more_clipped_indices[i]) / Mega,
+                           whole.empty() ? "none" : whole.c_str());
+             more += text;
+         }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h
+index b4791ca..339beb6 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h
+@@ -103,7 +103,8 @@
+ //     position), y = dot(cb0 words 16..19, clip position)): where the pipeline maps them to clip or cull distances
+ //     (VS output control: no misc vector, ccdist0 on, the bit set; the compiled shader stores them) and every corner
+ //     of the draw's validated boxes is behind one plane by a wide margin, the whole draw is left out, as a frustum
+-//     skip (no primitive survives the clipper), counted as "clipped by its own planes";
++//     skip (no primitive survives the clipper), counted as "clipped by its own planes"; 0271: behind its own switch,
++//     DS3_CLUSTER_CULL_MORE_CLIP=0|count|1, count by default (tested and counted as "would be left out", drawn);
+ //   - a newly covered shader's mesh is made with clusters only (Ds3LodGen::Source::clusters_only: no levels), so its
+ //     binding never holds levels made for another shader's borders or attributes; a mesh refused for room (over the
+ //     memory cap) is not read and built again while the budget still has no room for it.
+@@ -147,6 +148,10 @@ public:
+         bool props_whole = false; ///< DS3_CLUSTER_CULL_PROPS_WHOLE: instanced objects culled per instance (0234)
+         u32 more = 0; ///< 0269: DS3_CLUSTER_CULL_MORE, bit n - 1 covers newly covered shader n (MoreShaders)
+         std::string more_ignored; ///< 0270: words of DS3_CLUSTER_CULL_MORE that named no shader (said at start)
++        /// 0271: DS3_CLUSTER_CULL_MORE_CLIP, vs 816dc7d0's whole-draw test against its own clip planes: 0 off, 1 count
++        /// only (the default: tested and counted as "would be left out", the draw drawn), 2 left out (the switch's
++        /// value 1, on).
++        u32 more_clip = 1;
+     };
+     /// The switches (read once).
+     [[nodiscard]] static const Settings& Read();
+@@ -161,14 +166,15 @@ public:
+     static constexpr std::array<bool, 4> MoreInstancedShader{true, false, false, false};
+     static_assert(MoreShaders.size() + 2 == Ds3Cull::Kinds, "a statistics kind per newly covered shader");
+     static_assert(MoreShaders.size() <= Ds3Cull::MoreMask, "the shader numbers fit the job flags' bits");
+-    /// 0270: the switch's shaders while the GPU cull runs (DS3_CLUSTER_CULL=1|3), else 0; read once.
+-    [[nodiscard]] static u32 MoreMask() noexcept {
++    /// 0270: the switch's shaders while the GPU cull runs (DS3_CLUSTER_CULL=1|3), else 0; read once (0271: renamed
++    /// from MoreMask, apart from Ds3Cull::MoreMask, the job flags' bits).
++    [[nodiscard]] static u32 MoreCovered() noexcept {
+         static const u32 mask = Wanted() ? Read().more : 0u;
+         return mask;
+     }
+     /// 0269: the number (1..4) of a newly covered vertex shader the switch covers (the GPU cull on), else 0.
+     [[nodiscard]] static u32 MoreShader(u64 vs) noexcept {
+-        const u32 mask = MoreMask();
++        const u32 mask = MoreCovered();
+         if (mask == 0) {
+             return 0;
+         }
+@@ -222,7 +228,9 @@ public:
+     /// 0269 (DS3_CLUSTER_CULL_MORE on; counted only): a candidate's bounds not validated, its status (CullResult) and
+     /// shader pair, for the line.
+     void NoteBounds(u32 status, u64 vs, u64 ps, u64 indices);
+-    /// 0270: a newly covered shader's draw left out whole, every box corner behind one of its own clip planes.
++    /// 0270: a newly covered shader's draw left out whole, every box corner behind one of its own clip planes (0271:
++    /// or that would be, DS3_CLUSTER_CULL_MORE_CLIP=count).
++    static constexpr u32 MoreClipOff = 0, MoreClipCount = 1, MoreClipOn = 2;
+     void NoteClipped(u32 more, u64 indices) noexcept {
+         if (more != 0 && more <= MoreShaders.size()) {
+             ++window.more_clipped[more - 1];
+@@ -274,7 +282,8 @@ private:
+     static constexpr u32 MaxBatches = 32;
+     static constexpr u32 BatchJobs = 1024;
+     static constexpr u32 BatchChunks = 16384;
+-    /// The statistics sets at the start of the outputs (StatSets x Kinds x Counters words; 0269: 5 kinds, 2 before).
++    /// The statistics sets at the start of the outputs (StatSets x Kinds x Counters words; 2 kinds before 0269, 5 in
++    /// 0269, 6 since 0270).
+     static constexpr u64 StatsBytes = Ds3Cull::StatSets * Ds3Cull::Kinds * Ds3Cull::Counters * 4;
+     struct Batch {
+         u64 tick = 0;        ///< 0227: the submission it belongs to (its dispatch goes out with it)
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
+index 04c21e7..fe61aaa 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
+@@ -227,6 +227,12 @@ Ds3LodGen::Ds3LodGen(const Instance& instance_, Scheduler& scheduler_, Mode mode
+     cluster = ClusterSetting();
+     cluster_gpu = (ClusterMode() == 1 || ClusterMode() == 3) && instance.IsBufferDeviceAddressSupported();
+     make_levels = Setting() != Mode::Off;
++    // 0271: DS3_LOD_EVICT_PROTECT=1 (off by default; it changes every shader's eviction: its own A/B).
++    if (const char* env = std::getenv("DS3_LOD_EVICT_PROTECT"); env && env[0] == '1') {
++        evict_protect = true;
++        std::printf("LOD gen: DS3_LOD_EVICT_PROTECT=1 (0271): a mesh drawn this frame or the one before is never evicted "
++                    "for room (a new mesh that finds none is refused and waits)\n");
++    }
+     if (cluster && ClusterMode() != 2) {
+         std::printf("Cluster cull: DS3_CLUSTER_CULL=%u: the LOD-gen worker makes meshoptimizer v1.3 meshlets (at most "
+                     "%u vertices, %u triangles, cone weight %.2f) of the meshes above%s, their triangles in cluster "
+@@ -302,6 +308,7 @@ void Ds3LodGen::Worker() {
+         Result result{};
+         result.key = job.key;
+         result.vs = job.source.vs;
++        result.clusters_only = job.source.clusters_only; // 0271
+         result.generation = job.generation;
+         const u64 begin = NowNs();
+         Work work{};
+@@ -734,7 +741,8 @@ bool Ds3LodGen::MakeRoom(u64 bytes, u32 at) {
+     while (used_bytes + bytes > cap_bytes) {
+         auto victim = meshes.end();
+         for (auto it = meshes.begin(); it != meshes.end(); ++it) {
+-            if (it->second.last_used != at &&
++            // 0271: DS3_LOD_EVICT_PROTECT=1, nor one drawn the frame before.
++            if (it->second.last_used != at && !(evict_protect && it->second.last_used + 1 == at) &&
+                 (victim == meshes.end() || it->second.last_used < victim->second.last_used)) {
+                 victim = it;
+             }
+@@ -933,6 +941,7 @@ void Ds3LodGen::Install(Result& r, u32 at) {
+     MeshEntry& e = meshes[r.content];
+     e.allocation = allocation;
+     e.bytes = bytes + cluster_size;
++    e.clusters_only = r.clusters_only; // 0271
+     e.gpu_cluster_bytes = gpu_cluster_size;
+     cluster_gpu_bytes += gpu_cluster_size;
+     e.mesh.cluster_index_offset = order_offset;
+@@ -1057,7 +1066,8 @@ const Ds3LodGen::Mesh* Ds3LodGen::Find(const Source& s, u32 at, const std::funct
+             ++counts.lod_miss_other;
+         } else if (slot->generation != memo_generation) {
+             ++counts.lod_miss_stale;
+-        } else if (slot->binding->state != Binding::State::Bound || slot->binding->content != slot->content) {
++        } else if (slot->binding->state != Binding::State::Bound || slot->binding->content != slot->content ||
++                   (make_levels && !s.clusters_only && slot->entry->clusters_only)) { // 0271: the full path
+             ++counts.lod_miss_state;
+         } else if (at - slot->binding->checked >= CheckFrames) {
+             ++counts.lod_miss_check;
+@@ -1082,7 +1092,7 @@ const Ds3LodGen::Mesh* Ds3LodGen::Find(const Source& s, u32 at, const std::funct
+             // budget would refuse it again after a worker read and build, once every RetryAfter frames).
+             if (b.over_cap_bytes != 0 && !RoomFor(b.over_cap_bytes, at)) {
+                 b.last_used = at;
+-                b.retry_frame = at + RetryAfter;
++                b.retry_frame = std::max<u32>(at + RetryAfter, 1); // 0271: 0 means never, as in Reject
+                 ++totals.over_cap_waits;
+                 return nullptr;
+             }
+@@ -1097,6 +1107,14 @@ const Ds3LodGen::Mesh* Ds3LodGen::Find(const Source& s, u32 at, const std::funct
+                 bindings.erase(it); // its levels made room: queued again below (the worker rebuilds them)
+                 break;
+             }
++            // DS3 port (0271): a mesh a clusters-only source made first has no levels; a source that wants them (LOD
++            // gen on, a shader of before) queues the binding again, with levels (the content key apart).
++            if (make_levels && !s.clusters_only && m->second.clusters_only) {
++                ++totals.levels_requeued;
++                MemoForget(it->first);
++                bindings.erase(it);
++                break;
++            }
+             if (at - b.checked >= CheckFrames) {
+                 b.checked = at;
+                 if (!readable(b.index_begin, b.index_end - b.index_begin) ||
+@@ -1299,6 +1317,11 @@ void Ds3LodGen::PrintLine(u32 at) {
+                                      static_cast<unsigned long long>(totals.rejected_by[r]));
+         }
+     }
++    if (totals.levels_requeued && at_char < int(sizeof(reasons))) { // 0271
++        at_char += std::snprintf(reasons + at_char, sizeof(reasons) - size_t(at_char),
++                                 "%slevels asked again for a clusters-only binding %llu", at_char ? ", " : "",
++                                 static_cast<unsigned long long>(totals.levels_requeued));
++    }
+     if (totals.over_cap_waits && at_char < int(sizeof(reasons))) { // 0270
+         at_char += std::snprintf(reasons + at_char, sizeof(reasons) - size_t(at_char),
+                                  "%sover the cap, retries put off with no room %llu", at_char ? ", " : "",
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
+index ede8f8a..b77e128 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
+@@ -84,6 +84,13 @@
+ // for room ("over the memory cap") remembers the bytes it needed; its retry reads and builds it again only when the
+ // budget could make that room without evicting a mesh drawn this frame or the one before (else the retry moves on
+ // RetryAfter frames, counted as "over the cap, retries put off with no room").
++//
++// 0271: a binding a clusters-only source made first holds no levels; a source that wants them (DS3_LOD_GEN on, a
++// shader of before) queues it again with levels (counted in the line as "levels asked again"); the clusters-only
++// shader then binds the mesh with levels, at level 0 as always. DS3_LOD_EVICT_PROTECT=1 (off by default, every shader):
++// MakeRoom never evicts a mesh drawn this frame or the one before (it runs at a frame's first draw, when none has
++// this frame's mark yet, so without it a mesh still in view can be evicted and rebuilt); a mesh that then finds no
++// room is refused and waits as 0270 has it.
+ #pragma once
+ 
+ #include <array>
+@@ -342,6 +349,7 @@ private:
+         u64 bytes = 0;
+         u32 last_used = 0;
+         u64 gpu_cluster_bytes = 0; ///< 0226: of `bytes`
++        bool clusters_only = false; ///< 0271: made for a clusters-only source (no levels)
+     };
+     /// DS3 port (0265, DS3_CULL_MEMO=1; CullMemo in vk_cull_bounds.h): Find's memo of bound bindings. A binding lives
+     /// in its key's slot only: its erase clears that slot (MemoForget). A mesh entry may serve several bindings: its
+@@ -387,6 +395,7 @@ private:
+         u32 generation = 0;
+         u64 content = 0;
+         bool reuse = false; ///< 0222: its content was known: no levels made
++        bool clusters_only = false; ///< 0271: its source's (MeshEntry::clusters_only)
+         u32 vertices = 0;
+         u32 distinct = 0;
+         std::array<float, 3> extent{};
+@@ -426,6 +435,7 @@ private:
+     void Reject(Binding& binding, u32 frame, u32 retry_after, u32 reason);
+     void PollLive();
+     bool MakeRoom(u64 bytes, u32 frame);
++    bool evict_protect = false; ///< 0271: DS3_LOD_EVICT_PROTECT=1, MakeRoom keeps meshes drawn the frame before too
+     /// 0270: whether MakeRoom could find `bytes` now without evicting a mesh drawn this frame or the one before.
+     [[nodiscard]] bool RoomFor(u64 bytes, u32 frame) const;
+ 
+@@ -503,6 +513,7 @@ private:
+     struct Totals {
+         u64 meshes = 0, levels = 0, rejected = 0, evicted = 0, invalidated = 0, unmapped = 0, over_cap = 0;
+         u64 over_cap_waits = 0; ///< 0270: retries of an over-cap mesh put off without a read (no room yet)
++        u64 levels_requeued = 0; ///< 0271: bindings a clusters-only source made first, queued again with levels
+         u64 reused = 0;
+         u64 worker_ns = 0, worker_max_ns = 0, worker_meshes = 0;
+         u64 read_ns = 0, read_bytes = 0, reads = 0;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 63f94c0..6ba8787 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -3251,7 +3251,7 @@ struct Ds3MoreDecode {
+     u32 index_semantic;        ///< and its semantic (fetch order)
+ };
+ constexpr std::array<Ds3MoreDecode, 4> Ds3MoreDecodes{{
+-    {5, {20, 24, 16, 4, 8}, 8, 1}, // 99bab602: cb0 (table dword 4), its UVs (8), camera (0), records s[4:7], rows s[8:11]
++    {5, {20, 24, 16, 4, 8}, 8, 1}, // 99bab602: the record base's (table 4), UVs (8), camera (0), records s[4:7], rows s[8:11]
+     {4, {4, 8, 16, 20, 0}, 8, 1},  // bd219c2f: cb0 s[4:7], rows s[8:11], camera (table dword 0), its UVs (table 4)
+     {4, {4, 8, 16, 20, 0}, 8, 1},  // b4e3f294: as bd219c2f
+     {3, {8, 16, 12, 0, 0}, 12, 2}, // 816dc7d0: cb0 s[8:11], camera (its table at s[6:7], dword 0), rows s[12:15]
+@@ -11109,7 +11109,7 @@ bool Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+     }
+     // 0270: with DS3_CLUSTER_CULL_MORE on, the shaders of before say their buffers once too (for information: the rule
+     // Ds3MoreLayout pins the new shaders by).
+-    if (Ds3ClusterCull::MoreMask() != 0 && targets == 5 &&
++    if (Ds3ClusterCull::MoreCovered() != 0 && targets == 5 &&
+         (vs.pgm_hash == 0x612549bcull || vs.pgm_hash == 0xfd44ce67ull)) {
+         static std::array<bool, 2> said_old{};
+         const auto& fetch = pipeline->GetFetchShader();
+@@ -11123,7 +11123,7 @@ bool Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+     if (!map_piece && vs.pgm_hash != 0xfd44ce67ull && more == 0 && !skinned) {
+         // 0269: with DS3_CLUSTER_CULL_MORE on, the world G-buffer's vs 816dc7d0 and 83c75fb3 when not covered say their
+         // vertex layout once (0270: 816dc7d0 is covered when the switch names it).
+-        if (Ds3ClusterCull::MoreMask() != 0 && ds3_cull && targets == 5 && !character &&
++        if (Ds3ClusterCull::MoreCovered() != 0 && ds3_cull && targets == 5 && !character &&
+             (vs.pgm_hash == 0x816dc7d0ull || vs.pgm_hash == 0x83c75fb3ull)) {
+             static std::array<bool, 2> said{};
+             const auto& fetch = pipeline->GetFetchShader();
+@@ -11231,7 +11231,8 @@ bool Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+     source.position_address = mesh.position_address;
+     source.position_stride = mesh.position_stride;
+     const auto& fetch = pipeline->GetFetchShader();
+-    for (u32 i = 0; fetch && i < fetch->attributes.size() && i < cull_vsharps.size(); ++i) {
++    // 0271: none for a clusters-only source (the worker reads them for the levels only).
++    for (u32 i = 0; fetch && !source.clusters_only && i < fetch->attributes.size() && i < cull_vsharps.size(); ++i) {
+         const auto& sharp = cull_vsharps[i];
+         const u32 semantic = fetch->attributes[i].semantic;
+         if (semantic == 1 && sharp.GetDataFmt() == AmdGpu::DataFormat::Format8_8_8_8 && sharp.GetStride() >= 4) {
+@@ -11391,11 +11392,18 @@ bool Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+         } else if (cull.blockers & (CullFrustumBlockers | CullBlend)) {
+             ds3_cull->NoteFallback(CullFallback::State, indices, vs.pgm_hash);
+         } else if (more != 0 && ds3_more_planes_valid && vs.pgm_hash == 0x816dc7d0ull &&
+-                   Ds3MoreClipped(pipeline, view)) {
+-            // 0270: vs 816dc7d0 wholly behind one of its own clip planes (validated boxes): left out whole.
++                   Ds3ClusterCull::Read().more_clip == Ds3ClusterCull::MoreClipOn && Ds3MoreClipped(pipeline, view)) {
++            // 0270: vs 816dc7d0 wholly behind one of its own clip planes (validated boxes): left out whole (0271: with
++            // DS3_CLUSTER_CULL_MORE_CLIP=1 only).
+             ds3_cull->NoteClipped(more, indices);
+             return true;
+         } else {
++            // 0271: DS3_CLUSTER_CULL_MORE_CLIP=count (the default): the same test, counted as "would be left out",
++            // and the draw goes on to the cluster cull as any other.
++            if (more != 0 && ds3_more_planes_valid && vs.pgm_hash == 0x816dc7d0ull &&
++                Ds3ClusterCull::Read().more_clip == Ds3ClusterCull::MoreClipCount && Ds3MoreClipped(pipeline, view)) {
++                ds3_cull->NoteClipped(more, indices);
++            }
+             Ds3Cull::View cv{};
+             cv.camera = view.camera;
+             cv.clip = view.projection;
+@@ -11423,11 +11431,16 @@ bool Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+ bool Rasterizer::Ds3MoreClipped(const GraphicsPipeline* pipeline, const CullBounds::ViewInputs& view) const {
+     // DS3 port (0270, DS3_CLUSTER_CULL_MORE; vk_ds3_cluster_cull.h): vs 816dc7d0 exports two distances in POS1 (x, y:
+     // ds3_more_planes applied to the clip position). They clip only where the pipeline makes them clip or cull
+-    // distances: no misc vector (POS1 is then ccdist0), ccdist0 on, the component's clip or cull bit set, and the
+-    // compiled shader storing it. A primitive whose vertices all lie below 0 on one of them leaves no fragment (a clip
++    // distances: no misc vector (POS1 is then ccdist0), ccdist0 on, the component's clip or cull bit set (the pipeline
++    // is specialised on these registers: its runtime info's outputs come from them). 0271: the compiled shader's stores
++    // are asked too, but GetStage() gives the program's first permutation's Info, not necessarily this pipeline's: that
++    // test can only refuse a skip that was right, never allow a wrong one. A primitive whose vertices all lie below 0
++    // on one of them leaves no fragment (a clip
+     // distance clips it away, a cull distance culls it). The draw's validated boxes (ds3_lod_corners, world space)
+     // bound every vertex; the distance is affine in the corner, so its largest value is at a corner: all corners below
+     // a margin of 1e-4 of the terms' sizes (the shader's float arithmetic) leave the whole draw without a fragment.
++    // 0271: the clip rows' terms are sized by |row| (|corner| + |camera|), so the margin also covers the rounding of
++    // the object-to-world transform at any distance from the world's origin.
+     const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
+     const auto& ctl = Regs().vs_output_control;
+     if (ctl.vs_out_misc_enable || !ctl.vs_out_ccdist0_enable || ds3_lod_corners.empty()) {
+@@ -11451,7 +11464,7 @@ bool Rasterizer::Ds3MoreClipped(const GraphicsPipeline* pipeline, const CullBoun
+                 double clip = double(row[3]), clip_scale = std::abs(double(row[3]));
+                 for (u32 i = 0; i < 3; ++i) {
+                     clip += double(row[i]) * rel[i];
+-                    clip_scale += std::abs(double(row[i]) * rel[i]);
++                    clip_scale += std::abs(double(row[i])) * (std::abs(c[i]) + std::abs(double(view.camera[i])));
+                 }
+                 d += double(plane[j]) * clip;
+                 scale += std::abs(double(plane[j])) * clip_scale;
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 50251b0..fd32e4a 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -1078,7 +1078,9 @@ fi
+ # DS3 port (0269): DS3_CLUSTER_CULL_MORE=0|1|list (off by default; vk_ds3_cluster_cull.h): the cull on more static
+ # world shaders, vs 99bab602 (as fd44ce67), bd219c2f and b4e3f294 (as 612549bc); 0270: and 816dc7d0 (its own layout).
+ # 1 (or on, all) all four, a list the hashes named ("99bab602,816dc7d0"). Its default flips only after a device A/B and
+-# a review.
++# a review. 0271: DS3_CLUSTER_CULL_MORE_CLIP=0|count|1 (count by default): vs 816dc7d0's whole-draw test against its
++# own clip planes, counted only, or (1) the draw left out; DS3_LOD_EVICT_PROTECT=1 (off by default, every shader): the
++# LOD-gen budget never evicts a mesh drawn this frame or the one before.
+ if [ -n "${DS3_CLUSTER_CULL:-}" ] && [ "${DS3_CLUSTER_CULL}" != 0 ]; then
+     case "$DS3_CLUSTER_CULL" in
+         1) ds3_cluster_what="GPU cull of the G-buffer" ;;
+@@ -1086,7 +1088,7 @@ if [ -n "${DS3_CLUSTER_CULL:-}" ] && [ "${DS3_CLUSTER_CULL}" != 0 ]; then
+         2) ds3_cluster_what="CPU measurement only" ;;
+         *) ds3_cluster_what="unknown value: off" ;;
+     esac
+-    echo "Cluster cull: DS3_CLUSTER_CULL=$DS3_CLUSTER_CULL ($ds3_cluster_what), occlusion ${DS3_CLUSTER_CULL_OCCLUSION:-1}, back-face ${DS3_CLUSTER_CULL_BACKFACE:-1}, instanced objects ${DS3_CLUSTER_CULL_PROPS:-1}, whole instances merged ${DS3_CLUSTER_CULL_MERGE:-1}, prepass segments ${DS3_CLUSTER_CULL_SEGMENT:-1}, split ${DS3_CLUSTER_CULL_SPLIT:-256}, arena ${DS3_CLUSTER_CULL_ARENA_MB:-8} MB, gap ${DS3_CLUSTER_CULL_GAP:-0}, instanced objects whole ${DS3_CLUSTER_CULL_PROPS_WHOLE:-0}, more shaders ${DS3_CLUSTER_CULL_MORE:-0}"
++    echo "Cluster cull: DS3_CLUSTER_CULL=$DS3_CLUSTER_CULL ($ds3_cluster_what), occlusion ${DS3_CLUSTER_CULL_OCCLUSION:-1}, back-face ${DS3_CLUSTER_CULL_BACKFACE:-1}, instanced objects ${DS3_CLUSTER_CULL_PROPS:-1}, whole instances merged ${DS3_CLUSTER_CULL_MERGE:-1}, prepass segments ${DS3_CLUSTER_CULL_SEGMENT:-1}, split ${DS3_CLUSTER_CULL_SPLIT:-256}, arena ${DS3_CLUSTER_CULL_ARENA_MB:-8} MB, gap ${DS3_CLUSTER_CULL_GAP:-0}, instanced objects whole ${DS3_CLUSTER_CULL_PROPS_WHOLE:-0}, more shaders ${DS3_CLUSTER_CULL_MORE:-0} (their clip test ${DS3_CLUSTER_CULL_MORE_CLIP:-count}), eviction protect ${DS3_LOD_EVICT_PROTECT:-0}"
+ fi
+ # DS3 port (0249): BB_PRESENT_PREROTATE=1 (bionic-local.sh or the environment; off by default; bb_present_client.h,
+ # vk_ds3_prerotate.h): the frames are rendered turned by the display's rotation into buffers in the panel's

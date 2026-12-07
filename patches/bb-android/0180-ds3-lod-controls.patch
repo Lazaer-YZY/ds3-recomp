@@ -1,0 +1,149 @@
+diff --git a/src/probe.c b/src/probe.c
+index 5def414..22f0275 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -841,6 +841,136 @@ static void ds3_lod_level(uint64_t image_size) {
+     }
+ }
+ #endif
++#ifndef _WIN32
++/* DS3 port (measurements for the owner's detail decision; nothing without the variables): the game's own LOD
++ * controls, the statics its debug menu "LOD and draw distance" edits (registered at +0x1707f7b). The LOD of a
++ * model instance (+0x15e79ad) is 0 below the Lv0<->Lv1 switch distance, 1 below the Lv1<->Lv2 one, else 2; each
++ * distance is the model's LOD parameter times a category scale plus a global bias in metres. Then a level
++ * override of 0 or more replaces it, else a level bias is added (clamped to 0..2). Data writes at load, like
++ * DS3_FPS_UNLOCK: only readers of these statics were found in the game's code.
++ *   DS3_LOD_OVERRIDE=0|1|2        every model at that level (+0x4a16424, -1 in the image)
++ *   DS3_LOD_BIAS=-2..2            added to each model's level (+0x4adf3cc)
++ *   DS3_LOD_DIST_BIAS=m[,m]       metres added to the Lv0<->Lv1 and Lv1<->Lv2 switch distances (+0x4adf3b0,
++ *                                 +0x4adf3b4; one value: both); negative: lower detail from nearer
++ *   DS3_DRAW_DIST_BIAS=m          metres added to the normal draw distance (+0x4adf3c0)
++ *   DS3_SHADOW_DIST_BIAS=m        metres added to the shadow draw distance (+0x4adf3c4)
++ * A value in the image other than the expected one (another build of the game) is left alone. A watcher
++ * reads the written values back once a minute and says if the game changed one. */
++typedef struct {
++    uint32_t at;
++    int is_float;
++    uint32_t bits;
++    const char *name;
++} Ds3LodWrite;
++static Ds3LodWrite ds3_lod_writes[6];
++static int ds3_lod_write_count;
++static void ds3_lod_print(const Ds3LodWrite *w, uint32_t bits, char *out, size_t size) {
++    if (w->is_float) {
++        float value;
++        memcpy(&value, &bits, 4);
++        snprintf(out, size, "%g m", (double)value);
++    } else {
++        snprintf(out, size, "%d", (int)(int32_t)bits);
++    }
++}
++static void *ds3_lod_watch(void *arg) {
++    (void)arg;
++    for (;;) {
++        struct timespec pause = {60, 0};
++        nanosleep(&pause, NULL);
++        for (int i = 0; i < ds3_lod_write_count; ++i) {
++            Ds3LodWrite *w = &ds3_lod_writes[i];
++            uint32_t now;
++            memcpy(&now, image + w->at, 4);
++            if (now != w->bits) {
++                char was[32], is[32];
++                ds3_lod_print(w, w->bits, was, sizeof(was));
++                ds3_lod_print(w, now, is, sizeof(is));
++                printf("LOD: the game changed %s: written %s, now %s\n", w->name, was, is);
++                fflush(stdout);
++                w->bits = now; /* said once per change */
++            }
++        }
++    }
++    return NULL;
++}
++static void ds3_lod_write(uint64_t image_size, uint32_t at, int is_float, uint32_t bits, uint32_t expected, const char *name) {
++    if (image_size < (uint64_t)at + 4 || ds3_lod_write_count >= (int)(sizeof(ds3_lod_writes) / sizeof(ds3_lod_writes[0]))) {
++        printf("LOD: %s: the image is too small (%#llx): not applied\n", name, (unsigned long long)image_size);
++        return;
++    }
++    uint32_t before;
++    memcpy(&before, image + at, 4);
++    Ds3LodWrite w = {at, is_float, bits, name};
++    char text[32], was[32];
++    ds3_lod_print(&w, bits, text, sizeof(text));
++    ds3_lod_print(&w, before, was, sizeof(was));
++    if (before != expected) {
++        printf("LOD: %s at +%#x is %s at load, not the expected value (another build of the game?): not applied\n", name, at, was);
++        return;
++    }
++    memcpy(image + at, &bits, 4);
++    ds3_lod_writes[ds3_lod_write_count++] = w;
++    printf("LOD: %s = %s (was %s; +%#x)\n", name, text, was, at);
++}
++static int ds3_lod_int(const char *name, long low, long high, long *out) {
++    const char *env = getenv(name);
++    if (!env || !*env) return 0;
++    char *end;
++    const long value = strtol(env, &end, 10);
++    if (*end || value < low || value > high) {
++        printf("LOD: %s=%s is not %ld..%ld: not applied\n", name, env, low, high);
++        return 0;
++    }
++    *out = value;
++    return 1;
++}
++static int ds3_lod_metres(const char *name, const char *text, float *out) {
++    char *end;
++    const float value = strtof(text, &end);
++    if (end == text || (*end && *end != ',') || !(value >= -10000.0f && value <= 10000.0f)) {
++        printf("LOD: %s=%s is not a distance in metres (-10000..10000): not applied\n", name, text);
++        return 0;
++    }
++    *out = value;
++    return 1;
++}
++static uint32_t ds3_float_bits(float value) {
++    uint32_t bits;
++    memcpy(&bits, &value, 4);
++    return bits;
++}
++static void ds3_lod_settings(uint64_t image_size) {
++    long level;
++    if (ds3_lod_int("DS3_LOD_OVERRIDE", 0, 2, &level))
++        ds3_lod_write(image_size, 0x4a16424u, 0, (uint32_t)(int32_t)level, 0xffffffffu, "LOD level override (DS3_LOD_OVERRIDE)");
++    if (ds3_lod_int("DS3_LOD_BIAS", -2, 2, &level))
++        ds3_lod_write(image_size, 0x4adf3ccu, 0, (uint32_t)(int32_t)level, 0, "LOD level bias (DS3_LOD_BIAS)");
++    const char *env = getenv("DS3_LOD_DIST_BIAS");
++    if (env && *env) {
++        float first, second;
++        const char *comma = strchr(env, ',');
++        if (ds3_lod_metres("DS3_LOD_DIST_BIAS", env, &first)) {
++            second = first;
++            if (!comma || ds3_lod_metres("DS3_LOD_DIST_BIAS", comma + 1, &second)) {
++                ds3_lod_write(image_size, 0x4adf3b0u, 1, ds3_float_bits(first), 0, "LOD switch distance bias Lv0<->Lv1 (DS3_LOD_DIST_BIAS)");
++                ds3_lod_write(image_size, 0x4adf3b4u, 1, ds3_float_bits(second), 0, "LOD switch distance bias Lv1<->Lv2 (DS3_LOD_DIST_BIAS)");
++            }
++        }
++    }
++    float metres;
++    env = getenv("DS3_DRAW_DIST_BIAS");
++    if (env && *env && ds3_lod_metres("DS3_DRAW_DIST_BIAS", env, &metres))
++        ds3_lod_write(image_size, 0x4adf3c0u, 1, ds3_float_bits(metres), 0, "draw distance bias (DS3_DRAW_DIST_BIAS)");
++    env = getenv("DS3_SHADOW_DIST_BIAS");
++    if (env && *env && ds3_lod_metres("DS3_SHADOW_DIST_BIAS", env, &metres))
++        ds3_lod_write(image_size, 0x4adf3c4u, 1, ds3_float_bits(metres), 0, "shadow draw distance bias (DS3_SHADOW_DIST_BIAS)");
++    if (ds3_lod_write_count) {
++        pthread_t thread;
++        if (pthread_create(&thread, NULL, ds3_lod_watch, NULL) == 0) pthread_detach(thread);
++    }
++}
++#endif
+ /* DS3 port: frame-rate unlock (DS3_FPS_UNLOCK=1; docs/design/ds3_frame_rate_unlock.md in the DS3 repo).
+  * The game's own frame pacer (SprjFlipper, image +0x17fe730) defaults Game.FlipMode and Game.IsVFRMode from
+  * sceKernelIsNeoMode: on a PS4 Pro it targets 1/60 s with measured frame time (variable step, clamped to 1/20 s,
+@@ -1213,6 +1343,7 @@ int main(int argc, char **argv) {
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_fps_unlock(size); /* DS3 port: DS3_FPS_UNLOCK */
+ #ifndef _WIN32
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_lod_level(size); /* DS3 port: DS3_LOD_LEVEL */
++    if (runtime_game() == RUNTIME_GAME_DS3) ds3_lod_settings(size); /* DS3 port: DS3_LOD_OVERRIDE and the biases */
+ #endif
+     if (!cpu_only) {
+         bbgpu_patch_image(image, size); /* Bloodborne's hooks and patches only (bbgpu.cpp) */

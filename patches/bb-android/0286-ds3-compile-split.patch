@@ -1,0 +1,142 @@
+From 22f841f11eeb3232a34ff9b0a0d4ab60e63e26d6 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Sun, 29 Nov 2026 20:48:10 +0800
+Subject: [PATCH] DS3 port (0286): a Compiles (5 s) line: shader translations,
+ graphics pipelines on the GPU thread by why they waited (loading,
+ full-screen, indirect, target not every frame), compute, background
+
+---
+ .../renderer_vulkan/vk_pipeline_cache.cpp     | 57 ++++++++++++++++---
+ 1 file changed, 50 insertions(+), 7 deletions(-)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index bfea72a..18477b6 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -500,13 +500,30 @@ PipelineCache::~PipelineCache() = default;
+ std::atomic<u64> g_bb_compile_ns;
+ std::atomic<u32> g_bb_compiles;
+ namespace {
++/// DS3 port (0286): what a compile on the GPU thread is, and (graphics pipelines) why it was not left to a worker.
++enum class CompileKind : u32 { Translate, Graphics, Compute, Count };
++enum class SyncReason : u32 { Off, Loading, FullScreen, Indirect, NotEveryFrame, Count };
++std::atomic<u64> g_kind_ns[u32(CompileKind::Count)];
++std::atomic<u32> g_kind_n[u32(CompileKind::Count)];
++std::atomic<u32> g_reason_n[u32(SyncReason::Count)];
++std::atomic<u64> g_reason_ns[u32(SyncReason::Count)];
++SyncReason g_last_reason = SyncReason::Off; // AsyncSkippable's last "no" (GPU thread only)
+ struct CompileTimer {
++    CompileKind kind;
+     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
++    explicit CompileTimer(CompileKind k = CompileKind::Graphics) : kind(k) {}
+     ~CompileTimer() {
+-        g_bb_compile_ns += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+-                                   std::chrono::steady_clock::now() - start)
+-                                   .count());
++        const u64 ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                               std::chrono::steady_clock::now() - start)
++                               .count());
++        g_bb_compile_ns += ns;
+         ++g_bb_compiles;
++        g_kind_ns[u32(kind)] += ns;
++        ++g_kind_n[u32(kind)];
++        if (kind == CompileKind::Graphics) {
++            g_reason_ns[u32(g_last_reason)] += ns;
++            ++g_reason_n[u32(g_last_reason)];
++        }
+     }
+ };
+ } // namespace
+@@ -744,7 +761,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
+     if (is_new) {
+         const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(sel.graphics_key);
+         LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
+-        CompileTimer timer;
++        CompileTimer timer{CompileKind::Graphics};
+ 
+         GraphicsPipeline::SerializationSupport sdata{};
+         it.value() = std::make_unique<GraphicsPipeline>(
+@@ -806,6 +823,7 @@ bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indi
+         const char* env = std::getenv("BB_ASYNC_PIPELINES");
+         return !(env && env[0] == '0');
+     }();
++    g_last_reason = SyncReason::Off;
+     if (!enabled || !instance.IsVertexInputDynamicState() || !selection.regs) {
+         return false;
+     }
+@@ -819,6 +837,25 @@ bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indi
+         frame_seen = frame;
+         static u32 printed = 0;
+         const u32 second = BbStats::coarse_second.load(std::memory_order_relaxed);
++        // DS3 port (0286): the compiles of the last 5 s by kind, and why graphics pipelines waited.
++        static u32 split_printed = 0;
++        if (second - split_printed >= 5) {
++            split_printed = second;
++            const auto ms = [](std::atomic<u64>& ns) { return double(ns.exchange(0)) / 1e6; };
++            const auto n = [](std::atomic<u32>& c) { return c.exchange(0); };
++            const u32 tn = n(g_kind_n[0]), gn = n(g_kind_n[1]), cn = n(g_kind_n[2]);
++            const double tms = ms(g_kind_ns[0]), gms = ms(g_kind_ns[1]), cms = ms(g_kind_ns[2]);
++            if (tn + gn + cn != 0) {
++                u32 rn[u32(SyncReason::Count)];
++                double rms[u32(SyncReason::Count)];
++                for (u32 r = 0; r < u32(SyncReason::Count); ++r) { rn[r] = n(g_reason_n[r]); rms[r] = ms(g_reason_ns[r]); }
++                std::printf("Compiles (5 s, on the GPU thread): shader translations %u, %.1f ms; graphics pipelines %u, "
++                            "%.1f ms (loading %u %.1f ms, full-screen %u %.1f ms, indirect %u %.1f ms, target not every "
++                            "frame %u %.1f ms, async off %u %.1f ms); compute pipelines %u, %.1f ms; "
++                            "in the background %llu\n",
++                            tn, tms, gn, gms, rn[1], rms[1], rn[2], rms[2], rn[3], rms[3], rn[4], rms[4], rn[0], rms[0], cn, cms, (unsigned long long)async_started);
++            }
++        }
+         if (async_started != 0 && second - printed >= 5) {
+             printed = second;
+             std::printf("GPU: %llu pipelines compiled in the background, %llu draws went without "
+@@ -829,6 +866,7 @@ bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indi
+         }
+     }
+     if (last_frame_draws < 300) {
++        g_last_reason = SyncReason::Loading;
+         return false;
+     }
+     // A full-screen pass (one triangle or quad: lighting, fog, post-processing) waits for its
+@@ -836,6 +874,7 @@ bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indi
+     // (its size unknown here). What may go without is geometry, which shows a frame later.
+     constexpr u32 FullScreenIndices = 12;
+     if (indirect || selection.regs->num_indices <= FullScreenIndices) {
++        g_last_reason = indirect ? SyncReason::Indirect : SyncReason::FullScreen;
+         return false;
+     }
+     // A pass drawn every frame: its render target drawn to in each of the last 8 frames (the
+@@ -845,7 +884,11 @@ bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indi
+     constexpr u32 PerFrameStreak = 8;
+     const u64 target = DrawTarget(*selection.regs);
+     const auto streak = target_streaks.find(target);
+-    return target != 0 && streak != target_streaks.end() && streak->second.frames >= PerFrameStreak;
++    const bool every = target != 0 && streak != target_streaks.end() && streak->second.frames >= PerFrameStreak;
++    if (!every) {
++        g_last_reason = SyncReason::NotEveryFrame;
++    }
++    return every;
+ }
+ 
+ const ComputePipeline* PipelineCache::GetComputePipeline() {
+@@ -856,7 +899,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
+     if (is_new) {
+         const auto pipeline_hash = std::hash<ComputePipelineKey>{}(compute_key);
+         LOG_INFO(Render_Vulkan, "Compiling compute pipeline {:#x}", pipeline_hash);
+-        CompileTimer timer;
++        CompileTimer timer{CompileKind::Compute};
+ 
+         ComputePipeline::SerializationSupport sdata{};
+         it.value() = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
+@@ -1249,7 +1292,7 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
+              perm_idx != 0 ? "(permutation)" : "");
+     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
+-    CompileTimer timer;
++    CompileTimer timer{CompileKind::Translate};
+ 
+     // DS3 port: a failed assertion or an instruction the recompiler lacks throws BbCompileGuard::Abort out of
+     // the translation and the SPIR-V emission (GetProgram drops the shader) instead of stopping the process.
+-- 
+2.43.0
+

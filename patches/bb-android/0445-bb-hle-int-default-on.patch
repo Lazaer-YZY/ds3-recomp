@@ -1,0 +1,106 @@
+bb-android 0445: the HLE integer lane (0444) on by default; the code review's minor points (q329t; docs/analysis/fable_review_0444.md).
+
+q329t (Thor, owner_1204b, A B C C B A): BB_HLE_INT=1 +1.0 fps (33.0 -> 34.0), median frame -0.9 ms, 1% low +1.3, both pairs
+the same sign; the main thread -1.1 ms CPU a frame. Fable code review of 0444: no defects, nothing blocks a default.
+- BB_HLE_INT unset or anything but 0: on; BB_HLE_INT=0: off (as before 0445). Still off with BB_AOT_TRACE or BB_GUEST_PROF.
+- The start line says when BB_AOT_STATS is on that every host call then runs with full marshalling (the lane is not
+  exercised in a stats run).
+- stub_int is std::atomic<uint8_t> (relaxed): marks may be written while other threads dispatch.
+- A note at the integer-only definitions (src/runtime.c guest_mem*, src/runtime_mutex.c mutex_*) that runtime_int_only binds
+  them so: keep their signatures integer-only.
+- Needs 0444. Runtime only.
+
+diff -ruN a/cpu/guest_cpu_aot.cpp b/cpu/guest_cpu_aot.cpp
+--- a/cpu/guest_cpu_aot.cpp
++++ b/cpu/guest_cpu_aot.cpp
+@@ -139,10 +139,10 @@
+     // away (HostCallFast) instead of through Slow. Set once in guest_cpu_init, before any guest code; off with BB_AOT_TRACE or
+     // BB_GUEST_PROF (their bookkeeping lives in Slow and HostCall).
+     bool hle_fast = false;
+-    // BB_HLE_INT=1 (0444, q321t): a host function the runtime bound as integer-only (guest_cpu_host_function_int: memcpy,
+-    // memset, memmove, memcmp, strlen, the mutex lock/trylock/unlock family) is called with the six integer argument
+-    // registers only (bbcpu_host_call_int), not CallHostFn's eight vector registers, stack-slot copy and two vector results.
+-    // Same conditions as hle_fast (off with BB_AOT_TRACE or BB_GUEST_PROF).
++    // BB_HLE_INT (0444, q321t; on by default since 0445, q329t: +1.0 fps at the hard spot): a host function the runtime bound
++    // as integer-only (guest_cpu_host_function_int: memcpy, memset, memmove, memcmp, strlen, the mutex lock/trylock/unlock
++    // family) is called with the six integer argument registers only (bbcpu_host_call_int), not CallHostFn's eight vector
++    // registers, stack-slot copy and two vector results. Off with BB_HLE_INT=0, BB_AOT_TRACE or BB_GUEST_PROF.
+     bool hle_int = false;
+     // Code the guest may run besides the image (guest_cpu_code ranges).
+     std::vector<std::pair<uintptr_t, size_t>> ranges;
+@@ -215,7 +215,7 @@
+ std::atomic<uint64_t> hle_fast_calls {0}, hle_slow_calls {0};   // BB_AOT_STATS only (0411): host function calls by lane
+ std::atomic<uint64_t> hle_int_calls {0};                         // BB_AOT_STATS only (0444): calls on the integer lane
+ // 0444: per host-function stub slot (16 bytes each, cpu/guest_cpu_native.cpp's 1 MiB region): 1 = bound as integer-only.
+-uint8_t stub_int[1 << 16];
++std::atomic<uint8_t> stub_int[1 << 16];   // 0445: atomic (relaxed): marks are written while other threads dispatch
+ std::atomic<uint32_t> stub_int_marked {0};
+ 
+ void RegisterThread(Thread* t) {
+@@ -1160,7 +1160,7 @@
+     if (H.hle_fast | H.hle_int) {
+         if (void* host = FastStub(target)) {
+             if (census_on) CensusNote(s, tail ? 3 : 2, target);
+-            if (H.hle_int && stub_int[(target - H.stub_base) >> 4]) return HostCallInt(s, host);
++            if (H.hle_int && stub_int[(target - H.stub_base) >> 4].load(std::memory_order_relaxed)) return HostCallInt(s, host);
+             if (H.hle_fast) return HostCallFast(s, host);
+             return Slow(s, target, tail);
+         }
+@@ -1358,14 +1358,16 @@
+         std::printf("AOT: HLE fast lane %s\n", E.hle_fast ? "on (BB_HLE_FAST=1)"
+                     : want ? "off: BB_AOT_TRACE or BB_GUEST_PROF is set (or no host-function stubs)" : "off (BB_HLE_FAST=1 turns it on)");
+     }
+-    {   // 0444: BB_HLE_INT=1 turns the integer lane on (off by default until measured)
++    {   // 0444: the integer lane; 0445: on by default (q329t), BB_HLE_INT=0 turns it off
+         const char* hi = std::getenv("BB_HLE_INT");
+-        const bool want = hi && std::strcmp(hi, "1") == 0;
++        const bool want = !hi || std::strcmp(hi, "0") != 0;
+         const bool can = E.stub_fns && E.stub_bytes && !E.trace && !E.gprof;
+         E.hle_int = want && can;
+         H.hle_int = E.hle_int;
+-        std::printf("AOT: HLE integer lane %s\n", E.hle_int ? "on (BB_HLE_INT=1): integer-only host functions without vector marshalling"
+-                    : want ? "off: BB_AOT_TRACE or BB_GUEST_PROF is set (or no host-function stubs)" : "off (BB_HLE_INT=1 turns it on)");
++        std::printf("AOT: HLE integer lane %s\n",
++                    E.hle_int ? (E.stats ? "on, but BB_AOT_STATS runs every host call with full marshalling (the lane is not exercised)"
++                                         : "on: integer-only host functions without vector marshalling (BB_HLE_INT=0 turns it off)")
++                    : want ? "off: BB_AOT_TRACE or BB_GUEST_PROF is set (or no host-function stubs)" : "off (BB_HLE_INT=0)");
+     }
+     if (E.stats) {
+         std::atexit([] { Report("exit"); });
+@@ -1401,10 +1403,9 @@
+     size_t bytes = 0;
+     bbnative::Stubs(&base, &bytes);
+     const uint64_t index = (address - base) >> 4;
+-    if (address - base < bytes && index < sizeof(stub_int) && !stub_int[index]) {
+-        stub_int[index] = 1;
++    if (address - base < bytes && index < (sizeof(stub_int) / sizeof(stub_int[0])) &&
++        !stub_int[index].exchange(1, std::memory_order_relaxed))
+         stub_int_marked.fetch_add(1, std::memory_order_relaxed);
+-    }
+     return address;
+ }
+ 
+diff -ruN a/src/runtime.c b/src/runtime.c
+--- a/src/runtime.c
++++ b/src/runtime.c
+@@ -192,6 +192,8 @@
+     fputs("STOP: guest stack protector detected corruption\n", stderr);
+     exit(22);
+ }
++/* bb-android 0444: guest_memset, guest_memcpy, guest_memmove, guest_memcmp and guest_strlen are bound integer-only
++ * (runtime_int_only, below): keep them at most six integer or pointer arguments and an integer, pointer or no result. */
+ static ABI void *guest_memset(void *dst, int value, size_t size) {
+     COUNT_MEMORY_CALL();
+     runtime_memory_prepare_cpu_write((uintptr_t)dst, size);
+diff -ruN a/src/runtime_mutex.c b/src/runtime_mutex.c
+--- a/src/runtime_mutex.c
++++ b/src/runtime_mutex.c
+@@ -109,6 +109,8 @@
+     pthread_mutex_unlock(&static_init);
+     return e;
+ }
++/* bb-android 0444: mutex_lock, mutex_trylock, mutex_unlock and their posix_ wrappers are bound integer-only
++ * (runtime_mutex_int_only): keep them at most six integer or pointer arguments and an integer result. */
+ static ABI int32_t mutex_lock(GuestMutex **mutex) {
+     int32_t e = ensure_mutex(mutex);
+     if (e) return e;

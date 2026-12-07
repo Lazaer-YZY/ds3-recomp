@@ -1,0 +1,1105 @@
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index 7a1bb3d..0826454 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -283,7 +283,16 @@ if (ANDROID)
+         -Wl,--exclude-libs,libavcodec.a:libavformat.a:libavutil.a:libswscale.a:libswresample.a
+         # The runtime_* functions come from bb-probe (see below); the NDK's --no-undefined would
+         # refuse them. tools/android/check_bionic_symbols.sh verifies every one is provided.
+-        -Wl,-z,undefs)
++        -Wl,-z,undefs
++        # DS3 port (0253): calls between the library's own functions bind inside it, without a PLT
++        # stub each (664 samples of bb:DrawRec and 176 of shadPS4:GpuComm were @plt stubs in the
++        # q103 Thor profile, e.g. DrawPipe::Run -> PublishConsumed@plt). Nothing interposes them:
++        # none of its exported names is defined by bb-probe (-rdynamic), libbbcpu, libbbnet20,
++        # libc++_shared or the system libraries it loads with (checked with llvm-nm on 0252's
++        # build), run-bionic.sh unsets LD_PRELOAD, its vk* forwarders are hidden, and no code
++        # looks its own functions up with dlsym. Data symbols stay preemptible. libbbnet20 is
++        # linked with -Bsymbolic already.
++        -Wl,-Bsymbolic-functions)
+ endif()
+ # Runtime symbols (runtime_memory_*, runtime_process_*) resolve against bb-probe.
+ target_link_options(bbgpu PRIVATE -Wl,--allow-shlib-undefined)
+diff --git a/gpu/shadps4/core/libraries/videoout/driver.cpp b/gpu/shadps4/core/libraries/videoout/driver.cpp
+index 5d1f80e..071b5b0 100644
+--- a/gpu/shadps4/core/libraries/videoout/driver.cpp
++++ b/gpu/shadps4/core/libraries/videoout/driver.cpp
+@@ -901,11 +901,19 @@ void VideoOutDriver::Flip(const Request& req) {
+             static u64 window_draws = 0, window_gpu_us = 0;
+             const u64 all_draws = BbStats::draws.load();
+             const u64 gpu_us = BbStats::gpu_user_us.load() + BbStats::gpu_sys_us.load();
+-            const double us_per_draw = all_draws > window_draws
+-                                           ? double(gpu_us - window_gpu_us) / (all_draws - window_draws)
++            // DS3 port (0253, DS3_PERDRAW_RUSAGE): the GPU thread's times are read at most every
++            // 250 ms: divided by the draws counted when they were read (the same span), not by
++            // the draws now. The frame rate's draws per frame stay the current count.
++            static const bool rusage_limited = Ds3PerDraw::On(Ds3PerDraw::Rusage);
++            static u64 window_rusage_draws = 0;
++            const u64 rusage_draws = rusage_limited ? BbStats::gpu_rusage_draws.load() : all_draws;
++            const u64 base_draws = rusage_limited ? window_rusage_draws : window_draws;
++            const double us_per_draw = rusage_draws > base_draws
++                                           ? double(gpu_us - window_gpu_us) / (rusage_draws - base_draws)
+                                            : 0.0;
+             const double draws_per_frame = frames ? double(all_draws - window_draws) / frames : 0.0;
+             window_draws = all_draws;
++            window_rusage_draws = rusage_draws;
+             window_gpu_us = gpu_us;
+             // Hot pages (RegionManager) and protection changes over this window.
+             static u64 win_promoted, win_expired, win_refused, win_protect, win_revoke;
+@@ -977,12 +985,13 @@ void VideoOutDriver::Flip(const Request& req) {
+             Vulkan::Breadcrumbs::PrintProgress();
+             PrintMemory();
+             PrintMemorySplit();
+-            if (const u64 in_place = BbStats::bound_in_place_bytes.exchange(0)) {
++            // DS3 port (0253, DS3_PERDRAW_BBSTATS): the counts are per thread (TakeBound sums them).
++            if (const u64 in_place = BbStats::TakeBound(BbStats::BoundInPlace)) {
+                 std::printf("Buffer bindings: %.1f MB/frame in place (%.1f GPU-written), %.1f MB/frame "
+                             "VRAM copies\n",
+                             in_place / (frames * 1e6),
+-                            BbStats::bound_in_place_written_bytes.exchange(0) / (frames * 1e6),
+-                            BbStats::bound_vram_bytes.exchange(0) / (frames * 1e6));
++                            BbStats::TakeBound(BbStats::BoundInPlaceWritten) / (frames * 1e6),
++                            BbStats::TakeBound(BbStats::BoundVram) / (frames * 1e6));
+             }
+             {
+                 const u64 updates = BbStats::gpu_data_updates.exchange(0);
+diff --git a/gpu/shadps4/video_core/amdgpu/liverpool.cpp b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+index a96c82c..e14f8e8 100644
+--- a/gpu/shadps4/video_core/amdgpu/liverpool.cpp
++++ b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+@@ -19,6 +19,7 @@
+ #include "bbport_timeline.h"
+ #include "bbport_copy.h"
+ #include "bbport_toggles.h"
++#include "ds3_perdraw.h"
+ #include <cstdio>
+ #include <boost/preprocessor/stringize.hpp>
+ 
+@@ -2516,14 +2517,27 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+     }
+     if (seq != NoSeq && BbStats::enabled) {
+         BbStats::submissions.fetch_add(1, std::memory_order_relaxed);
+-        if (rusage usage{}; getrusage(RUSAGE_THREAD, &usage) == 0) {
+-            BbStats::gpu_user_us.store(u64(usage.ru_utime.tv_sec) * 1000000 + usage.ru_utime.tv_usec,
+-                                       std::memory_order_relaxed);
+-            BbStats::gpu_sys_us.store(u64(usage.ru_stime.tv_sec) * 1000000 + usage.ru_stime.tv_usec,
+-                                      std::memory_order_relaxed);
+-            BbStats::gpu_invol_switches.store(usage.ru_nivcsw, std::memory_order_relaxed);
+-            BbStats::gpu_vol_switches.store(usage.ru_nvcsw, std::memory_order_relaxed);
+-            BbStats::gpu_minor_faults.store(usage.ru_minflt, std::memory_order_relaxed);
++        // DS3 port (0253, DS3_PERDRAW_RUSAGE): getrusage at most every 250 ms (68 samples of
++        // shadPS4:GpuComm in the q103 Thor profile: a syscall per submission). The values are
++        // kept between; the 5-s "us/draw" pairs them with the draw count read with them
++        // (gpu_rusage_draws), and the stall lines' GPU-thread times are 250 ms coarse.
++        static const bool rusage_limited = Ds3PerDraw::On(Ds3PerDraw::Rusage);
++        static const u64 rusage_every = BbCpu::MicrosToCycles(250000);
++        thread_local u64 rusage_next = 0;
++        const u64 rusage_now = rusage_limited ? BbCpu::Cycles() : 0;
++        if (!rusage_limited || rusage_now >= rusage_next) {
++            rusage_next = rusage_now + rusage_every;
++            BbStats::gpu_rusage_draws.store(BbStats::draws.load(std::memory_order_relaxed),
++                                            std::memory_order_relaxed);
++            if (rusage usage{}; getrusage(RUSAGE_THREAD, &usage) == 0) {
++                BbStats::gpu_user_us.store(u64(usage.ru_utime.tv_sec) * 1000000 + usage.ru_utime.tv_usec,
++                                           std::memory_order_relaxed);
++                BbStats::gpu_sys_us.store(u64(usage.ru_stime.tv_sec) * 1000000 + usage.ru_stime.tv_usec,
++                                          std::memory_order_relaxed);
++                BbStats::gpu_invol_switches.store(usage.ru_nivcsw, std::memory_order_relaxed);
++                BbStats::gpu_vol_switches.store(usage.ru_nvcsw, std::memory_order_relaxed);
++                BbStats::gpu_minor_faults.store(usage.ru_minflt, std::memory_order_relaxed);
++            }
+         }
+     }
+ 
+diff --git a/gpu/shadps4/video_core/amdgpu/regs.h b/gpu/shadps4/video_core/amdgpu/regs.h
+index 1e79f29..1dbde96 100644
+--- a/gpu/shadps4/video_core/amdgpu/regs.h
++++ b/gpu/shadps4/video_core/amdgpu/regs.h
+@@ -199,16 +199,39 @@ union Regs {
+ struct RegDirty {
+     static constexpr u32 BlockWords = 32;
+     static constexpr u32 NumBlocks = Regs::NumRegs / BlockWords;
+-    std::bitset<NumBlocks> blocks;
++    // DS3 port (0253): the block set is 26 u64 words walked with ctz, not a std::bitset<1664>.
++    // libc++ (Bionic) has no _Find_first/_Find_next, so PostDraw tested all 1,664 bits one by one
++    // on every packet: 20.6% of shadPS4:GpuComm in the q103 Thor profile (2,916 samples,
++    // ~2.2 us a draw at ~1,470 draws a frame). Same set, same ascending order.
++    static constexpr u32 NumWords64 = (NumBlocks + 63) / 64;
++    static_assert(NumBlocks % 64 == 0, "a partial last word would need masking in ForEach");
++    std::array<u64, NumWords64> blocks{};
+     bool reset = false; ///< ClearState: defaults, then only the blocks marked after it
+ 
++    void Set(u32 block) {
++        blocks[block / 64] |= u64(1) << (block % 64);
++    }
++    bool Test(u32 block) const {
++        return (blocks[block / 64] >> (block % 64)) & 1;
++    }
++    /// Calls fn(block) for every marked block, in ascending order.
++    template <typename Fn>
++    void ForEach(Fn&& fn) const {
++        for (u32 w = 0; w < NumWords64; ++w) {
++            u64 bits = blocks[w];
++            while (bits) {
++                fn(u32(w * 64 + u32(__builtin_ctzll(bits))));
++                bits &= bits - 1;
++            }
++        }
++    }
+     void Mark(u32 word, u32 count) {
+         if (count == 0 || word >= Regs::NumRegs) {
+             return;
+         }
+         const u32 last = std::min(word + count, Regs::NumRegs) - 1;
+         for (u32 block = word / BlockWords; block <= last / BlockWords; ++block) {
+-            blocks.set(block);
++            Set(block);
+         }
+     }
+     template <typename T>
+@@ -218,7 +241,7 @@ struct RegDirty {
+         Mark(u32(offset / sizeof(u32)), u32((sizeof(T) + sizeof(u32) - 1) / sizeof(u32)));
+     }
+     void Clear() {
+-        blocks.reset();
++        blocks.fill(0);
+         reset = false;
+     }
+ };
+@@ -232,13 +255,12 @@ struct RegDelta {
+         reset = dirty.reset;
+         blocks.clear();
+         words.clear();
+-        for (u32 block = 0; block < RegDirty::NumBlocks; ++block) {
+-            if (dirty.blocks.test(block)) {
+-                blocks.push_back(u16(block));
+-                const u32* src = regs.reg_array.data() + block * RegDirty::BlockWords;
+-                words.insert(words.end(), src, src + RegDirty::BlockWords);
+-            }
+-        }
++        // DS3 port (0253): word-wise walk (RegDirty::ForEach), same blocks in the same order.
++        dirty.ForEach([&](u32 block) {
++            blocks.push_back(u16(block));
++            const u32* src = regs.reg_array.data() + block * RegDirty::BlockWords;
++            words.insert(words.end(), src, src + RegDirty::BlockWords);
++        });
+     }
+     void Apply(Regs& regs) const {
+         if (reset) {
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index cdd9e8f..a88d89c 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -1965,7 +1965,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
+     if (memo_candidate && read_memo.first == memo_first && read_memo.last == memo_last &&
+         read_memo.generation == ResidencyGeneration()) {
+         NoteUse(memo_first << block_shift, (memo_last - memo_first + 1) << block_shift);
+-        BbStats::bound_in_place_bytes.fetch_add(size, std::memory_order_relaxed);
++        BbStats::AddBound(BbStats::BoundInPlace, size); // DS3 port (0253): per thread
+         return {read_memo.arena, read_memo.arena->Offset(device_addr)};
+     }
+     if (GuestInPlace() && (is_written || size > STREAM_THRESHOLD || ConstantsInPlace() ||
+@@ -1997,9 +1997,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
+             if (is_written) {
+                 WriteTicks().Note(device_addr, size, scheduler.CurrentTick());
+             }
+-            BbStats::bound_in_place_bytes.fetch_add(size, std::memory_order_relaxed);
++            BbStats::AddBound(BbStats::BoundInPlace, size); // DS3 port (0253): per thread
+             if (is_written) {
+-                BbStats::bound_in_place_written_bytes.fetch_add(size, std::memory_order_relaxed);
++                BbStats::AddBound(BbStats::BoundInPlaceWritten, size); // DS3 port (0253): per thread
+             }
+             if (is_texel_buffer && !is_written) {
+                 SynchronizeMemoryFromImage(arena, arena->Offset(device_addr), device_addr, size);
+@@ -2064,7 +2064,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
+     }
+     const u64 uploaded_before = BbStats::buffer_upload_bytes.load(std::memory_order_relaxed);
+     if (GuestInPlace()) {
+-        BbStats::bound_vram_bytes.fetch_add(size, std::memory_order_relaxed);
++        BbStats::AddBound(BbStats::BoundVram, size); // DS3 port (0253): per thread
+     }
+     // bbport BB_UMA: GPU data is about to be noted over [device_addr, +size) (the only place copy
+     // mode marks pages GPU-modified): in-place verdicts over armed blocks there are taken again.
+@@ -4032,7 +4032,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::UmaDirect(VAddr device
+     const auto bound = [&](const std::pair<const Buffer*, u64>& source) {
+         counters.direct_bindings.fetch_add(1, std::memory_order_relaxed);
+         counters.direct_bytes.fetch_add(size, std::memory_order_relaxed);
+-        BbStats::bound_in_place_bytes.fetch_add(size, std::memory_order_relaxed);
++        BbStats::AddBound(BbStats::BoundInPlace, size); // DS3 port (0253): per thread
+         if (BbUma::VerifyEnabled()) {
+             BbUma::VerifyRecord(cls, device_addr, size, scheduler.CurrentTick());
+         }
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache_layer.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache_layer.cpp
+index a651e40..63857f9 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache_layer.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache_layer.cpp
+@@ -309,7 +309,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
+     if (resolution.kind == Kind::Mirror && vram_allowed && !is_written && volatile_in_place &&
+         scheduler.IsRendering() && layer_volatile.Overlaps(first, end)) {
+         if (const auto in_place = LayerInPlace(address, size, true)) {
+-            BbStats::bound_in_place_bytes.fetch_add(size, std::memory_order_relaxed);
++            BbStats::AddBound(BbStats::BoundInPlace, size); // DS3 port (0253): per thread
+             layer_volatile_in_pass_bytes += size;
+             if (is_texel_buffer) {
+                 SynchronizeMemoryFromImage(in_place->first, in_place->second, address,
+@@ -321,7 +321,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
+     }
+     if (resolution.kind == Kind::Mirror && vram_allowed) {
+         auto* mirror = static_cast<Buffer*>(resolution.span.source->owner);
+-        BbStats::bound_vram_bytes.fetch_add(size, std::memory_order_relaxed);
++        BbStats::AddBound(BbStats::BoundVram, size); // DS3 port (0253): per thread
+         NoteDirectUse(address, size); // stale copies yield first (LayerYieldToImages)
+         if (layer_volatile.Overlaps(first, end)) {
+             // Experiment bit 16 (diagnostics, while the game runs): no refreshes, the range read
+@@ -377,7 +377,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
+     const auto [buffer, offset] = *in_place;
+     if (is_written) {
+         NoteWriteTick(address, size);
+-        BbStats::bound_in_place_written_bytes.fetch_add(size, std::memory_order_relaxed);
++        BbStats::AddBound(BbStats::BoundInPlaceWritten, size); // DS3 port (0253): per thread
+         // What the GPU writes often moves to VRAM once its blocks are all known data
+         // (NoteGpuWrite: written in 3 of 60 frames). Some writers stay in place (the copy
+         // shader's destinations: force_writes_in_place).
+@@ -385,7 +385,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
+             NoteGpuWrite(address, size);
+         }
+     }
+-    BbStats::bound_in_place_bytes.fetch_add(size, std::memory_order_relaxed);
++    BbStats::AddBound(BbStats::BoundInPlace, size); // DS3 port (0253): per thread
+     if (is_texel_buffer && !is_written) {
+         SynchronizeMemoryFromImage(buffer, offset, address, static_cast<u32>(size));
+     }
+@@ -1186,7 +1186,7 @@ std::pair<const Buffer*, u64> BufferCache::LayerPagedRecord(VAddr address, u64 s
+                                             (2 * sizeof(vk::DeviceAddress))),
+                            0};
+     const u64 offset = stream_buffer.Copy(record, sizeof(record), instance.StorageMinAlignment());
+-    BbStats::bound_in_place_bytes.fetch_add(size, std::memory_order_relaxed);
++    BbStats::AddBound(BbStats::BoundInPlace, size); // DS3 port (0253): per thread
+     return {&stream_buffer, offset};
+ }
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp
+index b51fa97..26f00ea 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.cpp
+@@ -14,6 +14,7 @@
+ #include <string>
+ #include <vector>
+ 
++#include "ds3_perdraw.h"
+ #include "video_core/host_shaders/ds3_cluster_cull_comp.h"
+ #include "video_core/host_shaders/ds3_cluster_cull_emit_comp.h"
+ #include "video_core/renderer_vulkan/vk_ds3_hidden.h"
+@@ -591,8 +592,14 @@ bool Ds3ClusterCull::Prepare(const Ds3LodGen::Mesh& mesh, std::span<const std::a
+                              const Ds3Cull::View& view, bool map_piece, u32 instances, bool occlusion_ok, u64 vs,
+                              u64 indices, VAddr position_address, u32 position_stride, u32 vertex_offset,
+                              const std::function<bool(VAddr, u64)>& readable) {
+-    const u64 begin = NowNs();
++    // DS3 port (0253, DS3_PERDRAW_CLOCKS): the "CPU x us a culled draw" statistic from one draw in
++    // 16 (Prepare and its Place both). Four clock reads every culled draw were 252 samples of
++    // bb:DrawRec in the q103 Thor profile (with Ds3LodDraw's two, ~0.22 us a draw).
++    static const bool sampled = Ds3PerDraw::On(Ds3PerDraw::Clocks);
++    const bool timed = !sampled || (++time_tick & 15) == 0;
++    const u64 begin = timed ? NowNs() : 0;
+     plan.pending = false;
++    plan.timed = timed;
+     if (!usable) {
+         return false;
+     }
+@@ -673,7 +680,7 @@ bool Ds3ClusterCull::Prepare(const Ds3LodGen::Mesh& mesh, std::span<const std::a
+     plan.vertices = vertices;
+     plan.indices = indices;
+     plan.pending = true;
+-    plan.ns = NowNs() - begin;
++    plan.ns = timed ? NowNs() - begin : 0;
+     return true;
+ }
+ 
+@@ -797,7 +804,7 @@ bool Ds3ClusterCull::Place(s32 vertex_offset, u32 first_instance, Placed& out) {
+         return false;
+     }
+     plan.pending = false;
+-    const u64 begin = NowNs();
++    const u64 begin = plan.timed ? NowNs() : 0; // DS3 port (0253): one draw in 16
+     if (!frame_ok) {
+         NoteFallback(Fallback::Slot, plan.indices, plan.vs);
+         return false;
+@@ -878,7 +885,10 @@ bool Ds3ClusterCull::Place(s32 vertex_offset, u32 first_instance, Placed& out) {
+     s.jobs[kind] += jobs;
+     s.records[kind] += plan.map_piece ? plan.instances : plan.records;
+     s.vertices_before[kind] += plan.vertices;
+-    window.cpu_ns += plan.ns + (NowNs() - begin);
++    if (plan.timed) {
++        window.cpu_ns += plan.ns + (NowNs() - begin);
++        ++window.cpu_timed;
++    }
+     ++window.cpu_draws;
+     return true;
+ }
+@@ -1037,7 +1047,7 @@ void Ds3ClusterCull::PrintLine(u32 at) {
+         double(after) / stat / Mega, saved, before ? 100.0 * saved * read * Mega / double(before) : 0.0, 1.1 * saved,
+         w.timed ? double(w.gpu_ns) / read / Mega : 0.0, per_read(w.batches), per_read(w.chunks),
+         double(w.gpu_max_ns) / Mega,
+-        w.cpu_draws ? double(w.cpu_ns) / double(w.cpu_draws) / 1e3 : 0.0, double(lod.ClusterGpuBytes()) / double(1 << 20),
++        w.cpu_timed ? double(w.cpu_ns) / double(w.cpu_timed) / 1e3 : 0.0, double(lod.ClusterGpuBytes()) / double(1 << 20),
+         double(lod.UsedBytes()) / double(1 << 20), static_cast<unsigned long long>(lod.CapBytes() >> 20),
+         double(arenas) / double(1 << 20), w.tiles_frames, w.frames, w.no_slot_frames,
+         static_cast<unsigned long long>(w.window_closed), static_cast<unsigned long long>(w.segments_wanted),
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h
+index d3523ff..264f1ca 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_cluster_cull.h
+@@ -233,6 +233,7 @@ private:
+         u64 vertices = 0;        ///< before, by estimate
+         u64 indices = 0;         ///< for the fallbacks
+         u64 ns = 0;
++        bool timed = false; ///< DS3 port (0253): this draw's CPU time is taken (one in 16)
+     };
+ 
+     bool MakePipeline();
+@@ -271,6 +272,7 @@ private:
+     u32 frame = ~0u;
+     u64 need_host = 0, need_out = 0;
+     Plan plan{};
++    u32 time_tick = 0; ///< DS3 port (0253): Prepare calls, for the one-in-16 CPU timing
+     // The tiles' camera this frame (the header's), for the jobs' moves.
+     bool tiles_ready = false;
+     std::array<double, 3> tiles_position{}, tiles_eye{};
+@@ -291,6 +293,7 @@ private:
+         u64 chunks = 0;
+         u64 gpu_ns = 0, gpu_max_ns = 0, batches = 0, timed = 0;
+         u64 cpu_ns = 0, cpu_draws = 0;
++        u64 cpu_timed = 0; ///< DS3 port (0253): the draws of cpu_ns (DS3_PERDRAW_CLOCKS: one in 16)
+         std::array<u64, u32(Fallback::Count)> fallbacks{}, fallback_indices{};
+         u64 window_closed = 0, not_deferred = 0, ranges = 0, segments_wanted = 0;
+         // The shadow survey.
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
+index cfdb8c2..8763502 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.cpp
+@@ -1129,7 +1129,7 @@ u32 Ds3LodGen::PickPoints(const Mesh& mesh, std::span<const std::array<double, 3
+ }
+ 
+ void Ds3LodGen::NoteDraw(u64 indices_before, u64 indices_after, u64 invocations_before, u64 invocations_after,
+-                         u32 instances_swapped, u32 runs, u64 ns) noexcept {
++                         u32 instances_swapped, u32 runs, u64 ns, bool timed) noexcept {
+     ++window.draws;
+     window.indices_before += indices_before;
+     window.indices_after += indices_after;
+@@ -1140,7 +1140,10 @@ void Ds3LodGen::NoteDraw(u64 indices_before, u64 indices_after, u64 invocations_
+         window.instances_swapped += instances_swapped;
+     }
+     window.multi_run += runs > 1 ? 1 : 0;
+-    window.ns += ns;
++    if (timed) {
++        window.ns += ns;
++        ++window.timed_draws;
++    }
+ }
+ 
+ void Ds3LodGen::BeginDraw(u32 new_frame) {
+@@ -1248,7 +1251,7 @@ void Ds3LodGen::PrintLine(u32 at) {
+         dr(Skip::Character), ix(Skip::Character), min_indices, dr(Skip::Small), ix(Skip::Small), dr(Skip::State),
+         ix(Skip::State), dr(Skip::Inputs), ix(Skip::Inputs), dr(Skip::NotReady), ix(Skip::NotReady),
+         dr(Skip::Bounds), ix(Skip::Bounds), dr(Skip::Layout), ix(Skip::Layout),
+-        window.draws ? double(window.ns) / double(window.draws) / 1e3 : 0.0,
++        window.timed_draws ? double(window.ns) / double(window.timed_draws) / 1e3 : 0.0,
+         worker_cores.empty() ? "nice 15" : worker_cores.c_str(), static_cast<unsigned long long>(window.worker_meshes),
+         double(cpu) / 1e6, static_cast<unsigned long long>(totals.worker_meshes), double(totals.worker_ns) / 1e6,
+         double(totals.worker_max_ns) / 1e6, double(window.read_bytes) / double(1 << 20),
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
+index 4cd8801..cf90e5f 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_lod_gen.h
+@@ -238,8 +238,13 @@ public:
+     }
+     /// An eligible draw with ready levels: indices and invocations (by estimate) as submitted and as drawn (or as
+     /// they would be drawn, DS3_LOD_GEN=2), instances drawn at a generated level, and its CPU time.
++    /// DS3 port (0253): `timed` false: `ns` was not taken (DS3_PERDRAW_CLOCKS times one draw in 16).
+     void NoteDraw(u64 indices_before, u64 indices_after, u64 invocations_before, u64 invocations_after,
+-                  u32 instances_swapped, u32 runs, u64 ns) noexcept;
++                  u32 instances_swapped, u32 runs, u64 ns, bool timed = true) noexcept;
++    /// DS3 port (0253): whether to time this draw for the "CPU x us a draw" statistic.
++    [[nodiscard]] bool TimeDraw(bool sampled) noexcept {
++        return !sampled || (++time_tick & 15) == 0;
++    }
+ 
+     /// The game unmapped memory (any thread): levels made from it go.
+     void NoteUnmap(VAddr address, u64 size);
+@@ -471,12 +476,14 @@ private:
+         u64 draws = 0, swapped = 0, instances_swapped = 0, multi_run = 0;
+         u64 indices_before = 0, indices_after = 0, invocations_before = 0, invocations_after = 0;
+         u64 ns = 0;
++        u64 timed_draws = 0; ///< DS3 port (0253): the draws of `ns`
+         std::array<u64, u32(Skip::Count)> skipped{};
+         std::array<u64, u32(Skip::Count)> skipped_indices{};
+         u64 worker_ns = 0, worker_meshes = 0, read_ns = 0, read_bytes = 0;
+         u64 cpu_start = 0;
+         std::vector<float> frame_ms; ///< 0222: each frame's time between its first draws
+     } window;
++    u32 time_tick = 0; ///< DS3 port (0253): TimeDraw's count
+ };
+ 
+ } // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 128a270..41d0b2f 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -17,6 +17,7 @@
+ #include <unordered_map>
+ #include "bbport_ce_stats.h"
+ #include "bbport_toggles.h"
++#include "ds3_perdraw.h"
+ #include "bbport_fault.h"
+ #include "bbport_write_log.h"
+ #include "bbport_free_check.h"
+@@ -87,6 +88,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
+       pipeline_cache{instance, scheduler, liverpool, buffer_cache.GetSparsePageShift()},
+       host_markers_enabled{EmulatorSettings.IsVkHostMarkersEnabled()},
+       guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
++    (void)Ds3PerDraw::Flags(); // DS3 port (0253): the per-draw switches' lines, at start
+     // Before the rasterizer is bound: Liverpool enqueues buffers only once it sees it.
+     draw_prep = std::make_unique<DrawPreparation>(pipeline_cache);
+     scene_targets = std::make_unique<SceneTargets>(instance, scheduler, runtime, texture_cache);
+@@ -1663,9 +1665,12 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
+     }
+ }
+ 
++// DS3 port (0253): the parameter type now matches GraphicsPipeline::GetFetchShader()
++// (optional<const FetchShaderData>). The old optional<FetchShaderData> made every call build a
++// temporary copy (a vector malloc, copy and free): 463 samples, ~0.34 us a draw of bb:DrawRec (q103).
+ static std::pair<u32, u32> GetDrawOffsets(
+     const AmdGpu::Regs& regs, const Shader::Info& info,
+-    const std::optional<Shader::Gcn::FetchShaderData>& fetch_shader) {
++    const std::optional<const Shader::Gcn::FetchShaderData>& fetch_shader) {
+     u32 vertex_offset = regs.index_offset;
+     u32 instance_offset = 0;
+     if (fetch_shader) {
+@@ -1966,19 +1971,9 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
+     }
+     std::array<u16, AmdGpu::RegDirty::NumBlocks> blocks;
+     u32 num_blocks = 0;
+-#ifdef __GLIBCXX__
+-    for (size_t block = dirty.blocks._Find_first(); block < dirty.blocks.size();
+-         block = dirty.blocks._Find_next(block)) {
+-        blocks[num_blocks++] = static_cast<u16>(block);
+-    }
+-#else
+-    // bbport: _Find_first/_Find_next are libstdc++ extensions (libc++ on Bionic).
+-    for (size_t block = 0; block < dirty.blocks.size(); ++block) {
+-        if (dirty.blocks.test(block)) {
+-            blocks[num_blocks++] = static_cast<u16>(block);
+-        }
+-    }
+-#endif
++    // DS3 port (0253): 26 u64 words walked with ctz (RegDirty::ForEach) instead of testing all
++    // 1,664 bits: the bit loop was 20.6% of GpuComm (~2.2 us a draw, q103). Same blocks, same order.
++    dirty.ForEach([&](u32 block) { blocks[num_blocks++] = static_cast<u16>(block); });
+     const auto stages =
+         pipeline ? pipeline->GetStages() : std::span<const Shader::Info* const>{};
+     // Constants: copied here into the ring, the recording thread only binds them.
+@@ -9862,7 +9857,11 @@ void Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+         }
+         return;
+     }
+-    const auto begin = std::chrono::steady_clock::now();
++    // DS3 port (0253, DS3_PERDRAW_CLOCKS): the "CPU x us a draw with levels" statistic from one draw in 16; its two
++    // clock reads every draw were 85 samples of bb:DrawRec in the q103 Thor profile (~0.06 us a draw).
++    static const bool clocks_sampled = Ds3PerDraw::On(Ds3PerDraw::Clocks);
++    const bool timed = lod.TimeDraw(clocks_sampled);
++    const auto begin = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+     // Its inputs: EvaluateCull's for a map piece (one matrix base), the per-instance bases for the instanced objects.
+     CullBounds::MeshInputs mesh{};
+     CullBounds::ViewInputs view{};
+@@ -10068,8 +10067,11 @@ void Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+         }
+     }
+     lod.NoteDraw(indices, indices_after, u64(levels->distinct) * instances, invocations_after, swapped, num_runs,
+-                 u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin)
+-                         .count()));
++                 timed ? u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
++                                                                                   begin)
++                                 .count())
++                       : 0,
++                 timed);
+ }
+ 
+ void Rasterizer::Ds3ClusterShadowNote(const GraphicsPipeline* pipeline, u32 index_offset) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+index 62b7311..86b72b3 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -20,6 +20,7 @@
+ #include "bbport_wait.h"
+ #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+ #include "bbport_toggles.h"
++#include "ds3_perdraw.h"
+ #include "bbport_wait_trace.h"
+ #include "common/assert.h"
+ #include "common/debug.h"
+@@ -118,6 +119,10 @@ vk::CommandBuffer BeginCommandBuffer(CommandPool& pool) {
+ 
+ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
+     : instance{instance}, work_semaphore{instance}, command_pool{instance, &work_semaphore} {
++    // DS3 port (0253, DS3_PERDRAW_HOIST): the draws' hoist ranges merge when a hoist checks them.
++    const bool lazy_hoist_ranges = Ds3PerDraw::On(Ds3PerDraw::Hoist);
++    pass_reads.SetLazy(lazy_hoist_ranges);
++    pass_writes.SetLazy(lazy_hoist_ranges);
+     crumb_stream = Breadcrumbs::NewStream(
+         instance, threaded_recording ? "draws: game and presenter" : "presentation");
+     // bbport: BB_VK_RECORD_THREAD=0 records on the calling thread.
+@@ -650,7 +655,8 @@ constexpr vk::AccessFlags2 AllAccess =
+ 
+ } // namespace
+ 
+-bool Scheduler::HoistRanges::Overlaps(const void* buffer, u64 start, u64 end) const noexcept {
++bool Scheduler::HoistRanges::Overlaps(const void* buffer, u64 start, u64 end) {
++    Settle(); // DS3 port (0253): lazy, as the eager path would stand now
+     for (const Range& range : tail) {
+         if (range.buffer == buffer && range.start < end && start < range.end) {
+             return true;
+@@ -671,7 +677,9 @@ bool Scheduler::HoistRanges::Overlaps(const void* buffer, u64 start, u64 end) co
+ 
+ bool Scheduler::HoistRanges::Add(const void* buffer, u64 start, u64 end) {
+     // Neighbours of one binding stream (ring allocations, a draw's buffers in turn) merge.
+-    const size_t first = tail.size() > 4 ? tail.size() - 4 : 0;
++    // DS3 port (0253): lazy, among the eager tail's last four (`recent`), as the eager path.
++    const size_t eager = lazy ? recent : tail.size();
++    const size_t first = tail.size() - std::min<size_t>(eager, 4);
+     for (size_t i = tail.size(); i-- > first;) {
+         Range& range = tail[i];
+         if (range.buffer == buffer && range.start <= end && start <= range.end) {
+@@ -681,6 +689,18 @@ bool Scheduler::HoistRanges::Add(const void* buffer, u64 start, u64 end) {
+         }
+     }
+     tail.push_back({buffer, start, end});
++    if (lazy) {
++        // DS3 port (0253): where the eager path merges, only the overflow check, and only when
++        // the ranges in all could be too many (the merge is made then, as there).
++        if (++recent >= 256) {
++            recent = 0;
++            if (merged.size() + tail.size() > MaxRanges) {
++                MergeTail();
++                return merged.size() <= MaxRanges;
++            }
++        }
++        return true;
++    }
+     if (tail.size() >= 256) {
+         MergeTail();
+         return merged.size() <= MaxRanges;
+@@ -688,10 +708,12 @@ bool Scheduler::HoistRanges::Add(const void* buffer, u64 start, u64 end) {
+     return true;
+ }
+ 
+-void Scheduler::HoistRanges::MergeTail() {
+-    std::ranges::sort(tail, Before);
+-    std::vector<Range> all(merged.size() + tail.size());
+-    std::ranges::merge(merged, tail, all.begin(), Before);
++void Scheduler::HoistRanges::MergeTail(size_t keep) {
++    // DS3 port (0253): all but the tail's last `keep` (0 before: all of it).
++    const auto end = tail.end() - std::ptrdiff_t(keep);
++    std::sort(tail.begin(), end, Before);
++    std::vector<Range> all(merged.size() + size_t(end - tail.begin()));
++    std::merge(merged.begin(), merged.end(), tail.begin(), end, all.begin(), Before);
+     size_t out = 0;
+     for (const Range& range : all) {
+         if (out != 0 && all[out - 1].buffer == range.buffer && range.start <= all[out - 1].end) {
+@@ -702,7 +724,7 @@ void Scheduler::HoistRanges::MergeTail() {
+     }
+     all.resize(out);
+     merged = std::move(all);
+-    tail.clear();
++    tail.erase(tail.begin(), end);
+ }
+ 
+ void Scheduler::NoteDrawRange(const void* buffer, u64 start, u64 end, bool write) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+index 51e8950..8ab374b 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+@@ -1274,17 +1274,35 @@ private:
+     // ---- bbport: copy hoisting (see TryHoist) ----
+     /// A set of buffer ranges: disjoint ranges ordered by buffer and start, plus the newest ones
+     /// in an unordered tail that is merged in when it grows (a pass notes thousands).
++    ///
++    /// DS3 port (0253, DS3_PERDRAW_HOIST; the draws' sets only, SetLazy): every 256 ranges the
++    /// tail was sorted and merged into the ordered ranges (a new vector of all of them), on every
++    /// pass, while ~240 copies a second are hoisted against ~45,000 draws: ~700 samples of
++    /// bb:DrawRec in the q103 Thor profile (~0.37 us a draw). Lazy, Add only notes where those
++    /// merges would have been (`recent`: the eager tail's length) and a query (Overlaps, Size)
++    /// first merges what they would have merged by then (Settle): the same ordered ranges (the
++    /// merged form of a set of ranges does not depend on the order they came in) and the same
++    /// tail, so the same answers. Add's neighbour merge looks at the eager tail's last four only,
++    /// as before. Too many ranges is decided where it was: at a would-be merge with more than
++    /// MaxRanges ranges in all, the merge is made then and its size checked; with fewer, the merged
++    /// set (never larger than the ranges merged) cannot be over.
+     class HoistRanges {
+     public:
+         static constexpr size_t MaxRanges = 1 << 16;
+         void Clear() {
+             merged.clear();
+             tail.clear();
++            recent = 0;
+         }
+-        [[nodiscard]] size_t Size() const noexcept {
++        /// DS3 port (0253): merge only when a query needs it (see above).
++        void SetLazy(bool on) noexcept {
++            lazy = on;
++        }
++        [[nodiscard]] size_t Size() {
++            Settle();
+             return merged.size() + tail.size();
+         }
+-        [[nodiscard]] bool Overlaps(const void* buffer, u64 start, u64 end) const noexcept;
++        [[nodiscard]] bool Overlaps(const void* buffer, u64 start, u64 end);
+         /// False when there are too many separate ranges to keep (the caller gives up).
+         bool Add(const void* buffer, u64 start, u64 end);
+ 
+@@ -1298,9 +1316,18 @@ private:
+             return a.buffer != b.buffer ? std::less<const void*>{}(a.buffer, b.buffer)
+                                         : a.start < b.start;
+         }
+-        void MergeTail();
++        /// Merges the tail into the ordered ranges, all but its last `keep` (DS3 port 0253).
++        void MergeTail(size_t keep = 0);
++        /// DS3 port (0253): lazy, the merges the eager path would have made by now.
++        void Settle() {
++            if (lazy && tail.size() > recent) {
++                MergeTail(recent);
++            }
++        }
+         std::vector<Range> merged;
+         std::vector<Range> tail;
++        size_t recent = 0; ///< DS3 port (0253): lazy, the eager tail (the last ranges of `tail`)
++        bool lazy = false;
+     };
+ 
+     void NoteDrawRange(const void* buffer, u64 start, u64 end, bool write);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+index 3546e05..ff1bb61 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "bbport_toggles.h"
++#include "ds3_perdraw.h"
+ #include <algorithm>
+ #include <bit>
+ #include <chrono>
+@@ -1071,7 +1072,53 @@ u64 StagingBufferPool::TrimFreeRingBlocks(u64 target) {
+     return freed;
+ }
+ 
++bool StagingBufferPool::ThrottleQuiet() {
++    // DS3 port (0253, DS3_PERDRAW_THROTTLE): Throttle runs per SynchronizeMemory, and for DS3 it
++    // read the clock on every call (pace_active is always on: the load test by new memory): 353
++    // samples, ~0.25 us a draw of bb:DrawRec in the q103 Thor profile. In gameplay nothing it does
++    // with the time can happen, and that is known without it:
++    // - NoteNewMemory: no new GPU memory and no file reads since the last look, and the pacer's
++    //   bucket full (with tokens at the burst, how long since the last look changes nothing: they
++    //   stay at the burst, and an older pace_time later only earns more that is cut to it);
++    // - no staging signal (the frame staged less than BB_LOAD_STAGED_MB);
++    // - the load test off (its state off, its hold seen over at an earlier clock read: a steady
++    //   clock only grows, so it stays over until a new signal sets last_load_time);
++    // - LogLoadMemory prints nothing: not loading, its 10 s after a load seen over, the pacer has
++    //   not slept since its last line.
++    // Then Throttle does nothing (not loading: no budget, no ring cap), with or without the clock.
++    // What NoteNewMemory notes without the time (the totals at this look) is noted here.
++    if (!pace_active || !load_by_new_memory || load_state_on || pace_sleeps != load_log_sleeps ||
++        (pace_rate != 0 && pace_tokens != pace_burst) ||
++        (load_staged_bytes != 0 && frame_staged >= load_staged_bytes) ||
++        (last_load_time != Clock::time_point{} && last_load_time != quiet_load_lapsed) ||
++        (load_off_time != Clock::time_point{} && load_off_time != quiet_off_lapsed)) {
++        return false;
++    }
++    const u64 total = BbStats::vk_image_bytes.load(std::memory_order_relaxed) +
++                      BbStats::residency_alloc_bytes.load(std::memory_order_relaxed);
++    if (pace_last_total != ~0ULL && total > pace_last_total) {
++        return false; // new GPU memory: NoteNewMemory counts it at this time
++    }
++    u64 files = 0;
++    if (load_file_rate != 0) {
++        files = runtime_file_bytes_read();
++        if (file_last_total != ~0ULL && files > file_last_total) {
++            return false; // file reads: their rate window needs the time
++        }
++    }
++    pace_last_total = total;
++    if (load_file_rate != 0) {
++        file_last_total = files;
++    }
++    return true;
++}
++
+ void StagingBufferPool::Throttle(u64 upcoming) {
++    // DS3 port (0253): without the clock when the call would do nothing (ThrottleQuiet).
++    static const bool quiet_on = Ds3PerDraw::On(Ds3PerDraw::Throttle);
++    if (quiet_on && ThrottleQuiet()) {
++        return;
++    }
+     // DS3 port (0235): the clock is read once for the pacer, its load line, the staged-load signal
+     // and the load test (it was up to three reads a call, ~6% of the S10's bb:DrawRec), and only
+     // when one of them uses it. PaceAt returns the time after its sleep, when it slept.
+@@ -1084,6 +1131,15 @@ void StagingBufferPool::Throttle(u64 upcoming) {
+         MarkLoad(LoadReason::Staging, now, frame_staged);
+     }
+     const bool loading = LoadingAt(now);
++    // DS3 port (0253): the lapses seen at this real clock read (ThrottleQuiet relies on them).
++    if (quiet_on && timed) {
++        if (!loading && load_by_new_memory && last_load_time != Clock::time_point{}) {
++            quiet_load_lapsed = last_load_time;
++        }
++        if (load_off_time != Clock::time_point{} && now - load_off_time >= std::chrono::seconds(10)) {
++            quiet_off_lapsed = load_off_time; // LogLoadMemory's after_load window
++        }
++    }
+     // 0136: checked ahead: what is staged since the last wait plus what the caller is about to
+     // stage. With nothing staged a wait would free nothing, so an upload over the budget alone
+     // goes ahead (the next one waits).
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+index b04a066..2359e83 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+@@ -289,6 +289,15 @@ private:
+     Clock::duration file_hold{};          ///< how much file reads pushed the end of loads, in all
+     u64 throttle_ahead_waits = 0;         ///< budget waits only for the upcoming staging
+     u64 pace_image_sleeps = 0, pace_image_sleep_ns = 0; ///< PaceSleep's (before images)
++
++    // DS3 port (0253, DS3_PERDRAW_THROTTLE): Throttle without the clock when nothing it would do
++    // with the time can happen (ThrottleQuiet). The two lapses are monotonic: a hold or an
++    // after-load window seen over at one real clock read stays over until its time changes.
++    /// True when this Throttle call would end with nothing done; then it noted what
++    /// NoteNewMemory notes without time (the totals at this look).
++    bool ThrottleQuiet();
++    Clock::time_point quiet_load_lapsed{}; ///< a last_load_time whose hold was seen over
++    Clock::time_point quiet_off_lapsed{};  ///< a load_off_time seen 10 s past (LogLoadMemory)
+ };
+ 
+ } // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index 25b84d8..5b0a9a3 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -11,6 +11,8 @@
+ #include <xxhash.h>
+ 
+ #include "bbport_toggles.h"
++#include "ds3_perdraw.h"
++#include "bbport_cpu.h"
+ #include "bbport_free_check.h"
+ #include "bbport_gc_budget.h"
+ #include "bbport_guest_memory.h"
+@@ -1503,19 +1505,57 @@ void TextureCache::RefreshImage(Image& image) {
+ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
+                                      AmdGpu::BorderColorBuffer border_color_base,
+                                      const bool is_depth, float extra_lod_bias) {
++    // DS3 port (0253, DS3_PERDRAW_SAMPLER): an XXH3, the mutex, a hash-map lookup and an LRU touch
++    // for every sampler of every draw were 474 samples of bb:DrawRec in the q103 Thor profile
++    // (~0.22 us a draw). A thread-local direct-mapped memo answers repeats: keyed by the whole
++    // S#, the depth use and the bias (equal keys make equal map keys, so a hit is the sampler the
++    // map holds for it; the border colour base, as before, only matters when one is made). It
++    // holds for one GC tick: the first use in a tick takes the path below, whose LRU touch is the
++    // only one with effect (Touch ignores a tick not newer than the item's), and it is dropped
++    // when the collector destroys samplers (sampler_generation).
++    static_assert(sizeof(AmdGpu::Sampler) == 16);
++    struct MemoEntry {
++        const TextureCache* owner = nullptr;
++        u64 raw0 = 0, raw1 = 0;
++        u32 bias = 0;
++        bool is_depth = false;
++        u64 tick = 0, generation = 0;
++        vk::Sampler handle{};
++    };
++    static const bool memo_on = Ds3PerDraw::On(Ds3PerDraw::Sampler);
++    thread_local std::array<MemoEntry, 64> memo{};
++    const u32 bias_bits = std::bit_cast<u32>(extra_lod_bias);
++    MemoEntry* entry = nullptr;
++    if (memo_on) {
++        const u64 mix = (sampler.raw0 ^ (sampler.raw1 * 0x9e3779b97f4a7c15ull) ^ bias_bits ^
++                         u64(is_depth)) *
++                        0xff51afd7ed558ccdull;
++        entry = &memo[mix >> 58];
++        if (entry->owner == this && entry->raw0 == sampler.raw0 && entry->raw1 == sampler.raw1 &&
++            entry->bias == bias_bits && entry->is_depth == is_depth && entry->tick == gc_tick &&
++            entry->generation == sampler_generation.load(std::memory_order_acquire)) {
++            return entry->handle;
++        }
++    }
++
+     // Compare and plain uses of one S# need separate samplers; so do extra LOD biases.
+     const u64 hash = HashCombine(HashCombine(XXH3_64bits(&sampler, sizeof(sampler)), is_depth),
+                                  u64(std::bit_cast<u32>(extra_lod_bias)));
+ 
+     std::scoped_lock lock{samplers_mutex};
++    const u64 tick = gc_tick; // DS3 port (0253): the tick of this touch, for the memo
+     const auto [it, new_sampler] = samplers.try_emplace(hash, instance, sampler, border_color_base,
+                                                         is_depth, extra_lod_bias);
+     if (new_sampler) {
+-        samplers.at(hash).lru_id = sampler_lru_cache.Insert(hash, gc_tick);
++        samplers.at(hash).lru_id = sampler_lru_cache.Insert(hash, tick);
+     } else {
+-        sampler_lru_cache.Touch(it->second.lru_id, gc_tick);
++        sampler_lru_cache.Touch(it->second.lru_id, tick);
+     }
+ 
++    if (entry) {
++        *entry = {this, sampler.raw0, sampler.raw1, bias_bits, is_depth, tick,
++                  sampler_generation.load(std::memory_order_relaxed), it->second.Handle()};
++    }
+     return it->second.Handle();
+ }
+ 
+@@ -1678,12 +1718,24 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
+ 
+ void TextureCache::GarbageCollectImages() {
+     if (instance.CanReportMemoryUsage()) {
+-        total_used_memory = instance.GetDeviceMemoryUsage();
+-        // bbport: memory shared with the CPU (BB_UMA granules; v1's chunks) is the game's data, not
+-        // the textures' or buffers' VRAM: it would keep the usage over the trigger for good.
+-        const u64 shared = BbGuestMemory::UmaSharedBytes() +
+-                           (BbGuestMemory::Unified() ? BbGuestMemory::ChunkBytes() : 0);
+-        total_used_memory = total_used_memory > shared ? total_used_memory - shared : 0;
++        // DS3 port (0253, DS3_PERDRAW_MEMINFO): the driver's usage at most every 250 ms. Turnip
++        // answers the budget query by opening and parsing /proc/meminfo, and this runs after every
++        // submission: 151 samples of shadPS4:GpuComm in the q103 Thor profile. Between two reads
++        // the usage is the running count RegisterImage and UnregisterImage keep (as within one
++        // pass before), so evictions made since the last read are counted.
++        static const bool usage_limited = Ds3PerDraw::On(Ds3PerDraw::Meminfo);
++        static const u64 usage_every = BbCpu::MicrosToCycles(250000);
++        const u64 usage_now = usage_limited ? BbCpu::Cycles() : 0;
++        const bool usage_read = !usage_limited || usage_now >= gc_usage_next;
++        if (usage_read) {
++            gc_usage_next = usage_now + usage_every;
++            total_used_memory = instance.GetDeviceMemoryUsage();
++            // bbport: memory shared with the CPU (BB_UMA granules; v1's chunks) is the game's data,
++            // not the textures' or buffers' VRAM: it would keep the usage over the trigger for good.
++            const u64 shared = BbGuestMemory::UmaSharedBytes() +
++                               (BbGuestMemory::Unified() ? BbGuestMemory::ChunkBytes() : 0);
++            total_used_memory = total_used_memory > shared ? total_used_memory - shared : 0;
++        }
+         // bbport: on integrated GPUs (Steam Deck) the usage covers system-memory heaps holding
+         // much more than images (buffers backing guest memory), and the startup budget left
+         // ~1 GB after its 8 GB system reserve: usage stayed above the critical mark, so the
+@@ -1693,7 +1745,8 @@ void TextureCache::GarbageCollectImages() {
+         // phone's start value (run-bionic.sh). It follows the system's free memory while the game
+         // runs (BbGcBudget, bbport_gc_budget.cpp), read here on each call.
+         const u64 forced_budget = BbGcBudget::Bytes();
+-        if (instance.IsIntegrated() || forced_budget) {
++        // DS3 port (0253): the driver's budget (another /proc/meminfo parse) with its usage only.
++        if ((instance.IsIntegrated() || forced_budget) && (forced_budget || usage_read)) {
+             const u64 budget = forced_budget ? forced_budget : instance.GetDeviceMemoryBudgetNow();
+             if (budget != 0) {
+                 trigger_gc_memory = budget / 10 * 7;
+@@ -1893,6 +1946,8 @@ void TextureCache::GarbageCollectSamplers() {
+         }
+         --num_deletions;
+         const size_t lru_id = samplers.at(hash).lru_id;
++        // DS3 port (0253): before the sampler is destroyed, GetSampler's memos stop answering.
++        sampler_generation.fetch_add(1, std::memory_order_acq_rel);
+         samplers.erase(hash);
+         sampler_lru_cache.Free(lru_id);
+         return false;
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.h b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+index 11b7160..bb2aaa6 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.h
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+@@ -526,6 +526,7 @@ private:
+     tsl::robin_map<u64, Sampler> samplers;
+     std::unordered_set<ImageId> download_images;
+     u64 total_used_memory = 0;
++    u64 gc_usage_next = 0; ///< DS3 port (0253): cycle count of the next driver usage query
+     u64 gc_evictions = 0, gc_downloads = 0; ///< bbport: pressure report
+     std::chrono::steady_clock::time_point gc_report_time{};
+     /// bbport: gc_tick at each of the last 64 seconds (GarbageCollectImages).
+@@ -567,6 +568,9 @@ private:
+     std::unordered_set<VAddr> whole_textures;
+     std::atomic<u64> registry_generation{0};
+     std::mutex samplers_mutex;
++    /// DS3 port (0253): bumped (under samplers_mutex) before a sampler is destroyed: GetSampler's
++    /// thread-local memos made before it no longer answer.
++    std::atomic<u64> sampler_generation{0};
+     std::mutex download_images_mutex;
+     std::atomic<bool> downloads_queued{false}; ///< download_images may be non-empty (checked without the lock)
+     struct MetaDataInfo {
+diff --git a/gpu/shim/bbport_toggles.h b/gpu/shim/bbport_toggles.h
+index d656ca8..25b3b1b 100644
+--- a/gpu/shim/bbport_toggles.h
++++ b/gpu/shim/bbport_toggles.h
+@@ -8,6 +8,8 @@
+ #include <cstdint>
+ #include <cstdlib>
+ 
++#include "ds3_perdraw.h"
++
+ extern "C" std::uint64_t runtime_disabled_optimizations;
+ /// Temporary experiment bits: the second number in BB_TOGGLE_FILE (runtime_memory.c).
+ extern "C" std::uint64_t runtime_experiment_bits;
+@@ -110,6 +112,54 @@ inline std::atomic<std::uint64_t> gpu_range_allocs{0}, gpu_range_alloc_bytes{0};
+ /// discrete GPU) and bytes bound to VRAM copies.
+ inline std::atomic<std::uint64_t> bound_in_place_bytes{0}, bound_vram_bytes{0};
+ inline std::atomic<std::uint64_t> bound_in_place_written_bytes{0};
++/// DS3 port (0253, DS3_PERDRAW_BBSTATS): the same three counts per thread. ObtainBuffer's shared
++/// atomic adds (every binding of every draw, from the recording threads) were ~150-200 samples of
++/// bb:DrawRec in the q103 Thor profile. Each thread adds to its own slot with plain stores (one
++/// writer); TakeBound sums the slots for the 5-s report (driver.cpp, its thread only) and returns
++/// what came since its last take, plus whatever the shared counters above got (the =0 path).
++enum BoundKind : unsigned { BoundInPlace, BoundInPlaceWritten, BoundVram, BoundKinds };
++struct BoundSlot {
++    std::array<std::atomic<std::uint64_t>, BoundKinds> bytes{};
++    BoundSlot* next = nullptr;
++};
++inline std::atomic<BoundSlot*> bound_slots{nullptr};
++inline BoundSlot* NewBoundSlot() {
++    auto* slot = new BoundSlot; // never freed: a thread's counts stay in the sums after it ends
++    slot->next = bound_slots.load(std::memory_order_relaxed);
++    while (!bound_slots.compare_exchange_weak(slot->next, slot, std::memory_order_release,
++                                              std::memory_order_relaxed)) {
++    }
++    return slot;
++}
++inline void AddBound(BoundKind kind, std::uint64_t size) {
++    if (!Ds3PerDraw::On(Ds3PerDraw::BoundStats)) {
++        (kind == BoundInPlace          ? bound_in_place_bytes
++         : kind == BoundInPlaceWritten ? bound_in_place_written_bytes
++                                       : bound_vram_bytes)
++            .fetch_add(size, std::memory_order_relaxed);
++        return;
++    }
++    thread_local BoundSlot* slot = nullptr;
++    if (!slot) {
++        slot = NewBoundSlot();
++    }
++    auto& counter = slot->bytes[kind];
++    counter.store(counter.load(std::memory_order_relaxed) + size, std::memory_order_relaxed);
++}
++/// The bytes of `kind` since the last take (one taking thread).
++inline std::uint64_t TakeBound(BoundKind kind) {
++    static std::array<std::uint64_t, BoundKinds> taken{};
++    std::uint64_t sum = 0;
++    for (BoundSlot* slot = bound_slots.load(std::memory_order_acquire); slot; slot = slot->next) {
++        sum += slot->bytes[kind].load(std::memory_order_relaxed);
++    }
++    const std::uint64_t since = sum - taken[kind];
++    taken[kind] = sum;
++    auto& shared = kind == BoundInPlace          ? bound_in_place_bytes
++                   : kind == BoundInPlaceWritten ? bound_in_place_written_bytes
++                                                 : bound_vram_bytes;
++    return since + shared.exchange(0);
++}
+ /// Command processor writes put into the GPU's VRAM data (no readback); blocks whose GPU data went
+ /// back to the game's memory before moving in place; downloads of GPU data (readbacks).
+ inline std::atomic<std::uint64_t> gpu_data_updates{0}, copied_back_blocks{0}, readbacks{0};
+@@ -141,6 +191,9 @@ inline std::atomic<std::uint64_t> image_upload_bytes{0};
+ inline std::atomic<std::uint64_t> buffer_upload_bytes{0};
+ inline std::atomic<int> gpu_thread_clock{-1}; ///< clockid_t of the GPU command thread
+ inline std::atomic<std::uint64_t> draws{0}, dispatches{0}, submissions{0};
++/// DS3 port (0253): `draws` when the GPU thread's rusage below was last read (DS3_PERDRAW_RUSAGE
++/// reads it at most every 250 ms: the 5-s us/draw pairs the two).
++inline std::atomic<std::uint64_t> gpu_rusage_draws{0};
+ /// Frames the GPU command thread has started (display pass), for per-frame diagnostics.
+ inline std::atomic<std::uint64_t> gpu_frames{0};
+ /// Wall time spent in operations suspected of stalls (ns, all threads).
+diff --git a/gpu/shim/ds3_perdraw.h b/gpu/shim/ds3_perdraw.h
+new file mode 100644
+index 0000000..80c543f
+--- /dev/null
++++ b/gpu/shim/ds3_perdraw.h
+@@ -0,0 +1,96 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0253): per-draw CPU quick wins, the switches of those that are not exactly the old path.
++//
++// The q103 Thor profile at the owner's settings (High Wall, 960x540 + GSR 2, APK 0252; analysis
++// out/analysis/cpu_perdraw_hw540.md, section 2) found per-draw work that has no purpose in normal
++// play: bb:DrawRec ~16.5 us a draw (82-85% busy, the renderer's bottleneck), shadPS4:GpuComm ~10.5,
++// at ~1,470 draws a frame. Two of the cuts are exact and have no switch: the dirty-register-block
++// scan by 64-bit words (GpuComm, ~2.2 us a draw) and GetDrawOffsets taking the fetch shader by
++// reference (DrawRec, ~0.34). libbbgpu.so is also linked with -Bsymbolic-functions (no switch).
++// Each other one is on by default and DS3_PERDRAW_<ITEM>=0 restores the old path; read once, one
++// line each at start and a summary line.
++#pragma once
++
++#include <array>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++namespace Ds3PerDraw {
++
++enum Item : unsigned {
++    Throttle, ///< StagingBufferPool::Throttle reads the clock only when its answer can depend on it
++    Clocks,   ///< the cluster cull's and Ds3LodDraw's CPU-time statistic times one draw in 16
++    Sampler,  ///< GetSampler: a thread-local memo in front of the mutex and the hash map
++    Hoist,    ///< the pass's copy-hoist ranges are merged when a hoist asks, not every 256
++    Rusage,   ///< the GPU thread's getrusage at most every 250 ms, not every submission
++    Meminfo,  ///< the texture collector's device usage query (Turnip reads /proc/meminfo) every 250 ms
++    BoundStats, ///< ObtainBuffer's bound-bytes counters per thread, no shared atomic adds
++    Count
++};
++
++struct ItemInfo {
++    const char* env;
++    const char* on;  ///< what the default does
++    const char* off; ///< what =0 restores
++};
++
++inline constexpr std::array<ItemInfo, Count> Items{{
++    {"DS3_PERDRAW_THROTTLE",
++     "the staging throttle reads the clock only when the pacer, the load test or the load line "
++     "can use it (no new GPU memory, staging or file reads since the last look: the same answer)",
++     "a clock read on every call (~0.25 us a draw)"},
++    {"DS3_PERDRAW_CLOCKS",
++     "the cluster cull's and the LOD draws' \"CPU us a draw\" statistic from one draw in 16",
++     "every draw timed (six clock reads a culled draw, ~0.22 us a draw)"},
++    {"DS3_PERDRAW_SAMPLER",
++     "GetSampler answers repeats from a thread-local memo (the same S#, depth use and bias; LRU "
++     "touched once a GC tick, as before; dropped when samplers are destroyed)",
++     "the mutex, hash and map lookup for every sampler of every draw (~0.22 us a draw)"},
++    {"DS3_PERDRAW_HOIST",
++     "a pass's copy-hoist ranges are merged when a hoist checks them (the same sets and "
++     "decisions)",
++     "sorted and merged every 256 ranges (~0.37 us a draw)"},
++    {"DS3_PERDRAW_RUSAGE",
++     "the GPU thread's getrusage at most every 250 ms (the us/draw line pairs it with the draw "
++     "count read with it; the stall lines' GPU-thread times are 250 ms coarse)",
++     "getrusage after every submission"},
++    {"DS3_PERDRAW_MEMINFO",
++     "the texture collector asks the driver for its memory usage (Turnip parses /proc/meminfo) "
++     "at most every 250 ms, between them its own running count",
++     "the driver query on every collector pass (every submission)"},
++    {"DS3_PERDRAW_BBSTATS",
++     "the buffer bindings' byte counters per thread (plain stores), summed for the 5 s report",
++     "shared atomic adds on every ObtainBuffer"},
++}};
++
++/// Every switch, read once; the first call prints one line per switch and the summary line.
++inline const std::array<bool, Count>& Flags() {
++    static const std::array<bool, Count> flags = [] {
++        std::array<bool, Count> on{};
++        char summary_on[256] = "", summary_off[256] = "";
++        for (unsigned i = 0; i < Count; ++i) {
++            const char* env = std::getenv(Items[i].env);
++            on[i] = !(env && env[0] == '0');
++            std::printf("Per-draw (0253) %s: %s (%s; =%s: %s)\n", Items[i].env, on[i] ? "on" : "OFF",
++                        on[i] ? Items[i].on : Items[i].off, on[i] ? "0" : "1",
++                        on[i] ? Items[i].off : Items[i].on);
++            char* list = on[i] ? summary_on : summary_off;
++            const size_t used = std::strlen(list);
++            std::snprintf(list + used, sizeof(summary_on) - used, "%s%s", used ? " " : "",
++                          Items[i].env + sizeof("DS3_PERDRAW_") - 1);
++        }
++        std::printf("Per-draw quick wins (0253): on: %s; off: %s; always: dirty-block scan by "
++                    "words, GetDrawOffsets by reference, libbbgpu -Bsymbolic-functions\n",
++                    summary_on[0] ? summary_on : "none", summary_off[0] ? summary_off : "none");
++        std::fflush(stdout);
++        return on;
++    }();
++    return flags;
++}
++
++inline bool On(Item item) {
++    return Flags()[item];
++}
++
++} // namespace Ds3PerDraw

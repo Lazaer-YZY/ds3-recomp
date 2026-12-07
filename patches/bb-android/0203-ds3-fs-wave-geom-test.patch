@@ -1,0 +1,1011 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_shader_tests.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_shader_tests.cpp
+new file mode 100644
+index 0000000..b13283d
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_shader_tests.cpp
+@@ -0,0 +1,602 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0203): the pixel-shader wave size and geometry test switches (vk_ds3_shader_tests.h).
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <string_view>
++#include <unordered_map>
++#include <unordered_set>
++
++#include "video_core/renderer_vulkan/vk_ds3_shader_tests.h"
++
++namespace Vulkan::Ds3ShaderTests {
++namespace {
++
++using u32 = std::uint32_t;
++using u64 = std::uint64_t;
++
++// The SPIR-V opcodes, decorations and enumerants used here.
++constexpr u32 SpirvMagic = 0x07230203u;
++constexpr u32 OpExtInstImport = 11;
++constexpr u32 OpEntryPoint = 15;
++constexpr u32 OpTypeFloat = 22;
++constexpr u32 OpTypeVector = 23;
++constexpr u32 OpTypePointer = 32;
++constexpr u32 OpConstant = 43;
++constexpr u32 OpConstantNull = 46;
++constexpr u32 OpFunction = 54;
++constexpr u32 OpVariable = 59;
++constexpr u32 OpLoad = 61;
++constexpr u32 OpStore = 62;
++constexpr u32 OpAccessChain = 65;
++constexpr u32 OpInBoundsAccessChain = 66;
++constexpr u32 OpDecorate = 71;
++constexpr u32 OpCompositeInsert = 82;
++constexpr u32 OpCopyObject = 83;
++constexpr u32 DecorationBuiltIn = 11;
++constexpr u32 DecorationLocation = 30;
++constexpr u32 BuiltInPosition = 0;
++constexpr u32 StorageInput = 1;
++constexpr u32 StorageOutput = 3;
++constexpr u32 ExecutionModelVertex = 0;
++constexpr u32 FloatMinusOne = 0xbf800000u;
++
++constexpr u32 Word(u32 count, u32 op) {
++    return (count << 16) | op;
++}
++
++/// Instructions whose result depends on the wave (subgroup) they run in.
++bool IsWaveOpcode(u32 op) {
++    return (op >= 261 && op <= 271) ||   // OpGroupAll .. OpGroupSMax (a subgroup scope is possible)
++           (op >= 333 && op <= 366) ||   // OpGroupNonUniformElect .. OpGroupNonUniformQuadSwap
++           op == 4421 || op == 4422 ||   // OpSubgroupBallotKHR, OpSubgroupFirstInvocationKHR
++           (op >= 4428 && op <= 4432) || // OpSubgroupAllKHR .. OpSubgroupReadInvocationKHR, RotateKHR
++           (op >= 5000 && op <= 5007) || // SPV_AMD_shader_ballot: OpGroupIAddNonUniformAMD ..
++           op == 5296 ||                 // OpGroupNonUniformPartitionNV
++           (op >= 5571 && op <= 5578);   // SPV_INTEL_subgroups
++}
++
++/// SubgroupSize .. SubgroupLocalInvocationId, SubgroupEqMask .. SubgroupLtMask.
++bool IsWaveBuiltIn(u32 builtin) {
++    return (builtin >= 36 && builtin <= 41) || (builtin >= 4416 && builtin <= 4420);
++}
++
++std::vector<u64> ParseHashes(const char* text) {
++    std::vector<u64> hashes;
++    std::string token;
++    for (const char* p = text;; ++p) {
++        if (*p == ',' || *p == ' ' || *p == ';' || *p == '\0') {
++            if (!token.empty()) {
++                const u64 hash = std::strtoull(token.c_str(), nullptr, 16); // "0x" or not
++                if (hash) {
++                    hashes.push_back(hash);
++                }
++                token.clear();
++            }
++            if (*p == '\0') {
++                break;
++            }
++        } else {
++            token += *p;
++        }
++    }
++    return hashes;
++}
++
++std::string HashList(const std::vector<u64>& hashes) {
++    std::string text;
++    for (const u64 hash : hashes) {
++        char buf[24];
++        std::snprintf(buf, sizeof(buf), "%s%llx", text.empty() ? "" : ",",
++                      static_cast<unsigned long long>(hash));
++        text += buf;
++    }
++    return text;
++}
++
++// --- BB_FS_WAVE -------------------------------------------------------------------------------------------
++
++struct WaveSettings {
++    const char* env;
++    bool auto_size;
++    bool valid;
++};
++
++const WaveSettings& Wave() {
++    static const WaveSettings settings = [] {
++        const char* env = std::getenv("BB_FS_WAVE");
++        const std::string_view value = env ? env : "";
++        const bool auto_size = value == "auto";
++        return WaveSettings{env, auto_size, value.empty() || value == "64" || auto_size};
++    }();
++    return settings;
++}
++
++struct StatsSettings {
++    const char* env = nullptr;
++    bool requested = false;
++    bool first = false; ///< "1": the first StatsFirst distinct pixel shaders
++    std::vector<u64> hashes;
++};
++constexpr size_t StatsFirst = 15;
++
++const StatsSettings& Stats() {
++    static const StatsSettings settings = [] {
++        StatsSettings s;
++        s.env = std::getenv("BB_FS_WAVE_STATS");
++        if (!s.env || !s.env[0] || std::string_view{s.env} == "0") {
++            return s;
++        }
++        if (std::string_view{s.env} == "1") {
++            s.first = true;
++        } else {
++            s.hashes = ParseHashes(s.env);
++        }
++        s.requested = s.first || !s.hashes.empty();
++        return s;
++    }();
++    return settings;
++}
++
++std::mutex wave_mutex;
++std::unordered_map<u64, bool> module_wave_ops;
++std::unordered_set<u64> fs_free, fs_kept;
++bool summary_started = false;
++std::unordered_set<u64> stats_taken;
++bool stats_available = false;
++
++void PrintSummary(const char* when) {
++    if (Wave().auto_size) {
++        std::printf("Wave size: %zu fragment shaders free to pick (no wave ops), %zu kept at 64 "
++                    "(BB_FS_WAVE=auto; %s)\n",
++                    fs_free.size(), fs_kept.size(), when);
++    } else {
++        std::printf("Wave size: %zu fragment shaders without wave ops (free to pick with "
++                    "BB_FS_WAVE=auto), %zu with; all at 64 (BB_FS_WAVE=64; %s)\n",
++                    fs_free.size(), fs_kept.size(), when);
++    }
++}
++
++// --- DS3_GEOM_TEST ----------------------------------------------------------------------------------------
++
++enum class Geom { Off, W, Vary, Mtx };
++
++struct GeomSettings {
++    const char* env = nullptr;
++    Geom mode = Geom::Off;
++    bool valid = true;
++    const char* name = "";
++    const char* what = "";
++    std::vector<u64> hashes;
++    bool hashes_by_hand = false;
++};
++
++const GeomSettings& Geometry() {
++    static const GeomSettings settings = [] {
++        GeomSettings g;
++        g.env = std::getenv("DS3_GEOM_TEST");
++        const std::string_view value = g.env ? g.env : "";
++        if (value == "w") {
++            g.mode = Geom::W;
++            g.name = "w";
++            g.what = "clip-space w = -1 for every vertex: the clipper rejects every triangle";
++        } else if (value == "vary") {
++            g.mode = Geom::Vary;
++            g.name = "vary";
++            g.what = "the varyings (outputs with a location, not the position) written as 0";
++        } else if (value == "mtx") {
++            g.mode = Geom::Mtx;
++            g.name = "mtx";
++            g.what = "the per-vertex matrix index (byte 3 of attribute 1) forced to 0: every vertex reads "
++                     "its draw's or instance's base matrix";
++        } else {
++            g.valid = value.empty() || value == "0" || value == "off";
++        }
++        if (const char* list = std::getenv("DS3_GEOM_TEST_VS"); list && list[0]) {
++            g.hashes = ParseHashes(list);
++            g.hashes_by_hand = true;
++        } else {
++            g.hashes = {0x612549bcull, 0xfd44ce67ull}; // the G-buffer's map pieces and instanced objects
++        }
++        return g;
++    }();
++    return settings;
++}
++
++std::mutex geom_mutex;
++std::unordered_set<u64> geom_logged;
++
++struct Pointer {
++    u32 storage;
++    u32 pointee;
++};
++struct Variable {
++    u32 type;
++    u32 storage;
++};
++struct Vector {
++    u32 component;
++    u32 count;
++};
++struct Chain {
++    u32 type;
++    u32 base;
++    u32 index; ///< the first index's id
++    u32 num_indices;
++};
++
++/// The edit of one mode; false (and why) when the module has nothing it could edit.
++bool EditGeometry(std::span<const u32> in, Geom mode, std::vector<u32>& out, u32& edits, std::string& why) {
++    edits = 0;
++    if (in.size() < 5 || in[0] != SpirvMagic) {
++        why = "not SPIR-V";
++        return false;
++    }
++    // What the module declares.
++    bool vertex = false;
++    std::unordered_map<u32, u32> builtin, location, constants;
++    std::unordered_map<u32, Pointer> pointers;
++    std::unordered_map<u32, Variable> variables;
++    std::unordered_map<u32, Vector> vectors;
++    std::unordered_map<u32, Chain> chains;
++    u32 f32_type = 0;
++    size_t first_function = 0;
++    for (size_t i = 5; i < in.size();) {
++        const u32 count = in[i] >> 16;
++        const u32 op = in[i] & 0xffffu;
++        if (count == 0 || i + count > in.size()) {
++            why = "malformed SPIR-V";
++            return false;
++        }
++        const u32* w = &in[i];
++        switch (op) {
++        case OpEntryPoint:
++            vertex |= count >= 3 && w[1] == ExecutionModelVertex;
++            break;
++        case OpDecorate:
++            if (count >= 4 && w[2] == DecorationBuiltIn) {
++                builtin[w[1]] = w[3];
++            } else if (count >= 4 && w[2] == DecorationLocation) {
++                location[w[1]] = w[3];
++            }
++            break;
++        case OpTypeFloat:
++            if (count == 3 && w[2] == 32 && !f32_type) {
++                f32_type = w[1];
++            }
++            break;
++        case OpTypeVector:
++            if (count >= 4) {
++                vectors[w[1]] = {w[2], w[3]};
++            }
++            break;
++        case OpTypePointer:
++            if (count >= 4) {
++                pointers[w[1]] = {w[2], w[3]};
++            }
++            break;
++        case OpConstant:
++            if (count == 4) {
++                constants[w[2]] = w[3];
++            }
++            break;
++        case OpVariable:
++            if (count >= 4) {
++                variables[w[2]] = {w[1], w[3]};
++            }
++            break;
++        case OpAccessChain:
++        case OpInBoundsAccessChain:
++            if (count >= 4) {
++                chains[w[2]] = {w[1], w[3], count >= 5 ? w[4] : 0u, count - 4};
++            }
++            break;
++        case OpFunction:
++            if (!first_function) {
++                first_function = i;
++            }
++            break;
++        default:
++            break;
++        }
++        i += count;
++    }
++    if (!vertex) {
++        why = "not a vertex shader";
++        return false;
++    }
++    if (!first_function) {
++        why = "no function";
++        return false;
++    }
++
++    // The variables the modes edit.
++    u32 position = 0;
++    u32 attribute1 = 0;
++    std::unordered_set<u32> varyings;
++    for (const auto& [id, variable] : variables) {
++        const auto b = builtin.find(id);
++        const auto l = location.find(id);
++        if (variable.storage == StorageOutput && b != builtin.end() && b->second == BuiltInPosition) {
++            position = id;
++        } else if (variable.storage == StorageOutput && b == builtin.end() && l != location.end()) {
++            varyings.insert(id);
++        } else if (variable.storage == StorageInput && b == builtin.end() && l != location.end() &&
++                   l->second == 1) {
++            attribute1 = id;
++        }
++    }
++    const auto pointee = [&](u32 pointer) -> u32 {
++        u32 type = 0;
++        if (const auto v = variables.find(pointer); v != variables.end()) {
++            type = v->second.type;
++        } else if (const auto c = chains.find(pointer); c != chains.end()) {
++            type = c->second.type;
++        }
++        const auto p = pointers.find(type);
++        return p != pointers.end() ? p->second.pointee : 0u;
++    };
++    const auto single_index = [&](const Chain& chain, u32 value) {
++        const auto c = constants.find(chain.index);
++        return chain.num_indices == 1 && c != constants.end() && c->second == value;
++    };
++
++    // New constants go at the end of the global declarations, before the first function.
++    u32 bound = in[3];
++    std::vector<u32> globals;
++    std::unordered_map<u32, u32> nulls;
++    u32 minus_one = 0;
++    const auto null_of = [&](u32 type) {
++        if (const auto it = nulls.find(type); it != nulls.end()) {
++            return it->second;
++        }
++        const u32 id = bound++;
++        globals.insert(globals.end(), {Word(3, OpConstantNull), type, id});
++        nulls.emplace(type, id);
++        return id;
++    };
++    const auto float_minus_one = [&] {
++        if (!minus_one) {
++            minus_one = bound++;
++            globals.insert(globals.end(), {Word(4, OpConstant), f32_type, minus_one, FloatMinusOne});
++        }
++        return minus_one;
++    };
++
++    std::vector<u32> body;
++    body.reserve(in.size() - first_function + 64);
++    for (size_t i = first_function; i < in.size();) {
++        const u32 count = in[i] >> 16;
++        const u32 op = in[i] & 0xffffu;
++        const u32* w = &in[i];
++        i += count;
++        if (op == OpStore && count >= 3 && mode != Geom::Mtx) {
++            const u32 pointer = w[1];
++            u32 object = w[2];
++            bool edited = false;
++            const auto chain = chains.find(pointer);
++            if (mode == Geom::W && position && f32_type) {
++                if (chain != chains.end() && chain->second.base == position &&
++                    single_index(chain->second, 3) && pointee(pointer) == f32_type) {
++                    object = float_minus_one();
++                    edited = true;
++                } else if (pointer == position) {
++                    // The whole vector: its w replaced just before the store.
++                    const u32 type = pointee(pointer);
++                    const auto v = vectors.find(type);
++                    if (v != vectors.end() && v->second.component == f32_type && v->second.count == 4) {
++                        const u32 inserted = bound++;
++                        const u32 value = float_minus_one();
++                        body.insert(body.end(),
++                                    {Word(6, OpCompositeInsert), type, inserted, value, object, 3u});
++                        object = inserted;
++                        edited = true;
++                    }
++                }
++            } else if (mode == Geom::Vary) {
++                const u32 base = chain != chains.end() ? chain->second.base : pointer;
++                if (const u32 type = pointee(pointer); type && varyings.contains(base)) {
++                    object = null_of(type);
++                    edited = true;
++                }
++            }
++            if (edited) {
++                ++edits;
++                body.insert(body.end(), {w[0], pointer, object});
++                body.insert(body.end(), w + 3, w + count); // memory operands
++                continue;
++            }
++        } else if (op == OpLoad && count >= 4 && mode == Geom::Mtx && attribute1) {
++            const u32 type = w[1];
++            const u32 result = w[2];
++            const u32 pointer = w[3];
++            if (const auto chain = chains.find(pointer); chain != chains.end() &&
++                                                         chain->second.base == attribute1 &&
++                                                         single_index(chain->second, 3)) {
++                const u32 zero = null_of(type);
++                body.insert(body.end(), {Word(4, OpCopyObject), type, result, zero});
++                ++edits;
++                continue;
++            }
++            if (const auto v = vectors.find(type);
++                pointer == attribute1 && v != vectors.end() && v->second.count == 4) {
++                // The whole vector: component 3 replaced just after the load.
++                const u32 loaded = bound++;
++                const u32 zero = null_of(v->second.component);
++                body.insert(body.end(), {Word(count, OpLoad), type, loaded});
++                body.insert(body.end(), w + 3, w + count);
++                body.insert(body.end(), {Word(6, OpCompositeInsert), type, result, zero, loaded, 3u});
++                ++edits;
++                continue;
++            }
++        }
++        body.insert(body.end(), w, w + count);
++    }
++    if (edits == 0) {
++        why = mode == Geom::W      ? "no store of the position's w"
++              : mode == Geom::Vary ? "no store to an output with a location"
++                                   : "no load of component 3 of the vertex input at location 1";
++        return false;
++    }
++    out.assign(in.begin(), in.begin() + first_function);
++    out.insert(out.end(), globals.begin(), globals.end());
++    out.insert(out.end(), body.begin(), body.end());
++    out[3] = bound;
++    return true;
++}
++
++} // namespace
++
++void LogSettings(bool fragment_size_control) {
++    static std::once_flag once;
++    std::call_once(once, [fragment_size_control] {
++        const auto& wave = Wave();
++        if (!wave.valid) {
++            std::printf("Wave size: BB_FS_WAVE=%s is neither 64 nor auto: 64\n", wave.env);
++        }
++        if (wave.auto_size) {
++            std::printf("Wave size: BB_FS_WAVE=auto: pixel shaders without wave operations get no required "
++                        "size (ALLOW_VARYING_SUBGROUP_SIZE: the driver may pick wave128)%s; those with them, "
++                        "vertex and compute stages stay at 64\n",
++                        fragment_size_control ? "" : " (this driver takes no required size for pixel "
++                                                     "shaders: no change)");
++        } else {
++            std::printf("Wave size: BB_FS_WAVE=64%s: every pixel shader at wave64 as before (auto: those "
++                        "without wave operations may pick)\n",
++                        wave.env && wave.valid ? " (set by hand)" : " (the default)");
++        }
++        const auto& stats = Stats();
++        if (stats.requested) {
++            std::printf("Wave stats: BB_FS_WAVE_STATS=%s: the driver's statistics of %s%s\n", stats.env,
++                        stats.first ? "the first 15 distinct pixel shaders" : "pixel shaders ",
++                        stats.first ? "" : HashList(stats.hashes).c_str());
++        }
++        const auto& geom = Geometry();
++        if (!geom.valid) {
++            std::printf("Geometry test: DS3_GEOM_TEST=%s is not w, vary or mtx: off\n", geom.env);
++        } else if (geom.mode != Geom::Off) {
++            std::printf("Geometry test: DS3_GEOM_TEST=%s (%s) on vs %s%s (measurement only: the picture "
++                        "changes)\n",
++                        geom.name, geom.what, HashList(geom.hashes).c_str(),
++                        geom.hashes_by_hand ? " (DS3_GEOM_TEST_VS)" : "");
++        }
++    });
++}
++
++bool FsWaveAuto() {
++    return Wave().auto_size;
++}
++
++bool UsesWaveOps(std::span<const std::uint32_t> spirv) {
++    if (spirv.size() < 5 || spirv[0] != SpirvMagic) {
++        return true; // unknown: as with them
++    }
++    for (size_t i = 5; i < spirv.size();) {
++        const u32 count = spirv[i] >> 16;
++        const u32 op = spirv[i] & 0xffffu;
++        if (count == 0 || i + count > spirv.size()) {
++            return true;
++        }
++        if (IsWaveOpcode(op)) {
++            return true;
++        }
++        if (op == OpDecorate && count >= 4 && spirv[i + 2] == DecorationBuiltIn &&
++            IsWaveBuiltIn(spirv[i + 3])) {
++            return true;
++        }
++        if (op == OpExtInstImport && count >= 3) {
++            const std::string_view name{reinterpret_cast<const char*>(&spirv[i + 2]),
++                                        (count - 2) * sizeof(u32)};
++            if (name.find("SPV_AMD_shader_ballot") != std::string_view::npos) {
++                return true;
++            }
++        }
++        i += count;
++    }
++    return false;
++}
++
++void NoteModule(std::uint64_t module, std::span<const std::uint32_t> spirv) {
++    if (!module) {
++        return;
++    }
++    const bool wave_ops = UsesWaveOps(spirv);
++    std::scoped_lock lock{wave_mutex};
++    module_wave_ops[module] = wave_ops;
++}
++
++int ModuleWaveOps(std::uint64_t module) {
++    std::scoped_lock lock{wave_mutex};
++    const auto it = module_wave_ops.find(module);
++    return it == module_wave_ops.end() ? -1 : int(it->second);
++}
++
++void CountFragmentShader(std::uint64_t module, bool free_to_pick) {
++    std::scoped_lock lock{wave_mutex};
++    const bool added = free_to_pick ? fs_free.insert(module).second : fs_kept.insert(module).second;
++    if (added && summary_started && (fs_free.size() + fs_kept.size()) % 100 == 0) {
++        PrintSummary("so far, as pipelines are built");
++    }
++}
++
++void LogWaveSummary(const char* when) {
++    std::scoped_lock lock{wave_mutex};
++    PrintSummary(when);
++    summary_started = true;
++}
++
++bool WaveStatsRequested() {
++    return Stats().requested;
++}
++
++void SetWaveStatsAvailable(bool available) {
++    std::scoped_lock lock{wave_mutex};
++    stats_available = available;
++}
++
++bool WantWaveStats(std::uint64_t ps_hash) {
++    const auto& stats = Stats();
++    if (!stats.requested) {
++        return false;
++    }
++    std::scoped_lock lock{wave_mutex};
++    if (!stats_available || stats_taken.contains(ps_hash)) {
++        return false;
++    }
++    if (stats.first ? stats_taken.size() >= StatsFirst
++                    : std::find(stats.hashes.begin(), stats.hashes.end(), ps_hash) == stats.hashes.end()) {
++        return false;
++    }
++    stats_taken.insert(ps_hash);
++    return true;
++}
++
++bool ApplyGeometryTest(std::span<const std::uint32_t> spirv, std::uint64_t pgm_hash,
++                       std::vector<std::uint32_t>& out) {
++    const auto& geom = Geometry();
++    if (geom.mode == Geom::Off ||
++        std::find(geom.hashes.begin(), geom.hashes.end(), pgm_hash) == geom.hashes.end()) {
++        return false;
++    }
++    u32 edits = 0;
++    std::string why;
++    const bool applied = EditGeometry(spirv, geom.mode, out, edits, why);
++    std::scoped_lock lock{geom_mutex};
++    if (geom_logged.insert(pgm_hash).second) {
++        if (applied) {
++            std::printf("Geometry test: %s applied to vs %llx (%u %s edited)\n", geom.name,
++                        static_cast<unsigned long long>(pgm_hash), edits,
++                        geom.mode == Geom::Mtx ? "loads" : "stores");
++        } else {
++            std::printf("Geometry test: %s NOT applied to vs %llx: %s\n", geom.name,
++                        static_cast<unsigned long long>(pgm_hash), why.c_str());
++        }
++    }
++    return applied;
++}
++
++} // namespace Vulkan::Ds3ShaderTests
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_shader_tests.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_shader_tests.h
+new file mode 100644
+index 0000000..1fdac54
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_shader_tests.h
+@@ -0,0 +1,76 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0203): two test switch sets on the translated shaders, read once from the environment.
++//
++// BB_FS_WAVE=64|auto, the pixel-shader wave size. 64 (the default, as before): every stage the driver takes a
++// required subgroup size on (Turnip: fragment and compute, "required-size stages 0x30") runs at wave64. auto: a
++// pixel shader whose SPIR-V uses no wave operation gets no required size and ALLOW_VARYING_SUBGROUP_SIZE, so
++// the driver may pick wave128 (ir3 doubles the fragment wave when its registers allow). Such a shader cannot see
++// the wave size: derivatives work per quad. "Wave operations" (UsesWaveOps) are any OpGroupNonUniform*
++// instruction (quad operations included), the SPV_KHR_shader_ballot / subgroup_vote and SPV_AMD_shader_ballot
++// instructions, and the subgroup built-ins (SubgroupSize, SubgroupLocalInvocationId, the masks...): the SPIR-V the
++// driver gets, so a pixel shader whose wave operations the translator lowered to a one-lane wave
++// (DS3_SUBGROUP_LOWER, the Adreno 6xx default) counts as free. Pixel shaders with wave operations, and every
++// vertex and compute stage, keep 64. "Wave size:" lines count the distinct pixel shaders of the pipelines built
++// (after the pipeline cache preload, then every 100 more). The BB_PIPELINE_CACHE store needs no new key: it holds
++// SPIR-V and pipeline keys only, and every pipeline is created at start with this run's switch (the Vulkan
++// pipeline cache object starts empty each run); Turnip's own cache hashes the stage's wave-size key.
++// BB_FS_WAVE_STATS=1 (needs VK_KHR_pipeline_executable_properties, enabled only then): "Wave stats:" lines with
++// the driver's statistics (subgroup size, registers, max waves...) of the pixel shaders of the first 15 distinct
++// pixel shaders' pipelines; BB_FS_WAVE_STATS=<hash,hash,...>: those pixel shaders instead (hashes as the GPU
++// profile prints them).
++//
++// DS3_GEOM_TEST=w|vary|mtx (measurement only: it changes the picture), on the translated vertex shaders of the
++// G-buffer geometry, vs 612549bc (map pieces) and fd44ce67 (instanced objects); DS3_GEOM_TEST_VS=<hash,hash,...>
++// names others instead:
++//   w:    clip-space w = -1 for every vertex: the clipper rejects every triangle (no setup, raster or pixels);
++//   vary: the four varyings (every output with a location, not the position) written as 0;
++//   mtx:  the per-vertex matrix index forced to 0: byte 3 of attribute 1 (component 3 of the vertex input at
++//         location 1), which both shaders add to the draw's (612549bc: word 20 of buffer 0) or the instance's
++//         (fd44ce67) base before reading three 3x4 matrix rows (48 bytes each); every vertex then reads its draw's
++//         or instance's base matrix, an address that no longer waits on the vertex fetch.
++// The edit is made on the SPIR-V when the module is created, from a fresh translation or from the shader cache;
++// the cache keeps the untouched SPIR-V, so no cache key changes and a run without the switch is as before.
++// "Geometry test:" lines: the setting at start, and once per vertex shader it was (or could not be) applied to.
++
++#pragma once
++
++#include <cstdint>
++#include <span>
++#include <vector>
++
++namespace Vulkan::Ds3ShaderTests {
++
++/// The settings lines (once, at the pipeline cache's start); whether the driver takes a required subgroup
++/// size for pixel shaders.
++void LogSettings(bool fragment_size_control);
++
++/// BB_FS_WAVE=auto.
++bool FsWaveAuto();
++
++/// Whether the SPIR-V uses wave (subgroup) operations, as above.
++bool UsesWaveOps(std::span<const std::uint32_t> spirv);
++
++/// Remembers whether a module (its handle) uses wave operations; every module creation of the renderer
++/// notes its module (CompileSPV, the shader cache's preload), so a reused handle is never stale.
++void NoteModule(std::uint64_t module, std::span<const std::uint32_t> spirv);
++/// 1: wave operations, 0: none, -1: a module never noted.
++int ModuleWaveOps(std::uint64_t module);
++
++/// A pipeline's pixel shader module and whether it is free to pick its wave size (counted once per module).
++void CountFragmentShader(std::uint64_t module, bool free_to_pick);
++/// The "Wave size:" line ("when": what the counts cover).
++void LogWaveSummary(const char* when);
++
++/// BB_FS_WAVE_STATS set.
++bool WaveStatsRequested();
++/// The device was created with VK_KHR_pipeline_executable_properties (Instance, for BB_FS_WAVE_STATS).
++void SetWaveStatsAvailable(bool available);
++/// Whether to capture the statistics of a pipeline with this pixel shader (each pixel shader once).
++bool WantWaveStats(std::uint64_t ps_hash);
++
++/// DS3_GEOM_TEST: when it applies to this program (a vertex shader in the list), writes the edited SPIR-V to
++/// `out` and returns true. Logs once per program.
++bool ApplyGeometryTest(std::span<const std::uint32_t> spirv, std::uint64_t pgm_hash,
++                       std::vector<std::uint32_t>& out);
++
++} // namespace Vulkan::Ds3ShaderTests
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index 4fa291c..2e81a91 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -2,7 +2,10 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <algorithm>
++#include <cstdio>
++#include <string>
+ #include <utility>
++#include <vector>
+ #include <boost/container/small_vector.hpp>
+ 
+ #include "common/serdes.h"
+@@ -10,6 +13,7 @@
+ #include "shader_recompiler/backend/spirv/emit_spirv_discard_frag.h"
+ #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
+ #include "video_core/renderer_vulkan/liverpool_to_vk.h"
++#include "video_core/renderer_vulkan/vk_ds3_shader_tests.h"
+ #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+@@ -28,6 +32,78 @@ static constexpr std::array LogicalStageToStageBit = {
+     vk::ShaderStageFlagBits::eCompute,
+ };
+ 
++namespace {
++/// DS3 port (0203): BB_FS_WAVE_STATS: one "Wave stats:" line per pixel shader executable of a pipeline
++/// created with CAPTURE_STATISTICS (VK_KHR_pipeline_executable_properties): its subgroup size and the
++/// driver's non-zero statistics (Turnip: max waves per core, full and half registers, instructions...).
++void LogWaveStats(vk::Device device, vk::Pipeline pipeline, u64 vs_hash, u64 ps_hash, bool free_to_pick) {
++    const auto get_properties = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPipelineExecutablePropertiesKHR;
++    const auto get_statistics = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPipelineExecutableStatisticsKHR;
++    if (!get_properties || !get_statistics) {
++        return;
++    }
++    const VkDevice dev = static_cast<VkDevice>(device);
++    const VkPipeline pipe = static_cast<VkPipeline>(pipeline);
++    const VkPipelineInfoKHR info{.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR, .pipeline = pipe};
++    u32 count = 0;
++    if (get_properties(dev, &info, &count, nullptr) != VK_SUCCESS || count == 0) {
++        return;
++    }
++    std::vector<VkPipelineExecutablePropertiesKHR> properties(
++        count, {.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR});
++    if (get_properties(dev, &info, &count, properties.data()) != VK_SUCCESS) {
++        return;
++    }
++    for (u32 i = 0; i < count; ++i) {
++        if (!(properties[i].stages & VK_SHADER_STAGE_FRAGMENT_BIT)) {
++            continue;
++        }
++        const VkPipelineExecutableInfoKHR executable{
++            .sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR, .pipeline = pipe, .executableIndex = i};
++        u32 num_stats = 0;
++        std::vector<VkPipelineExecutableStatisticKHR> stats;
++        if (get_statistics(dev, &executable, &num_stats, nullptr) == VK_SUCCESS && num_stats) {
++            stats.resize(num_stats, {.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR});
++            if (get_statistics(dev, &executable, &num_stats, stats.data()) != VK_SUCCESS) {
++                stats.clear();
++            }
++            stats.resize(std::min<size_t>(stats.size(), num_stats));
++        }
++        std::string text;
++        for (const auto& stat : stats) {
++            switch (stat.format) {
++            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR:
++                if (stat.value.b32) {
++                    text += fmt::format("; {}", stat.name);
++                }
++                break;
++            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR:
++                if (stat.value.i64) {
++                    text += fmt::format("; {} {}", stat.name, stat.value.i64);
++                }
++                break;
++            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
++                if (stat.value.u64) {
++                    text += fmt::format("; {} {}", stat.name, stat.value.u64);
++                }
++                break;
++            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR:
++                if (stat.value.f64 != 0.0) {
++                    text += fmt::format("; {} {:.3g}", stat.name, stat.value.f64);
++                }
++                break;
++            default:
++                break;
++            }
++        }
++        std::printf("Wave stats: ps %llx (vs %llx), %s: subgroup size %u (%s)%s\n",
++                    static_cast<unsigned long long>(ps_hash), static_cast<unsigned long long>(vs_hash),
++                    properties[i].name, properties[i].subgroupSize,
++                    free_to_pick ? "free to pick" : "required 64 or the driver's own", text.c_str());
++    }
++}
++} // namespace
++
+ GraphicsPipeline::GraphicsPipeline(
+     const Instance& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
+     const Shader::Profile& profile, const GraphicsPipelineKey& key_,
+@@ -256,8 +332,23 @@ GraphicsPipeline::GraphicsPipeline(
+     const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size_ci = {
+         .requiredSubgroupSize = 64,
+     };
++    bool fs_free_to_pick = false;
+     for (auto& stage : shader_stages) {
+         stage.pNext = instance.IsSubgroupSize64Supported(stage.stage) ? &subgroup_size_ci : nullptr;
++        if (stage.stage != vk::ShaderStageFlagBits::eFragment) {
++            continue;
++        }
++        // DS3 port (0203): BB_FS_WAVE=auto, a pixel shader without wave operations (its SPIR-V, noted when
++        // its module was made; a module never noted counts as with them) gets no required size and may
++        // run at the size the driver picks (vk_ds3_shader_tests.h). Counted either way ("Wave size:").
++        const u64 module = reinterpret_cast<u64>(static_cast<VkShaderModule>(stage.module));
++        const bool free_to_pick = Ds3ShaderTests::ModuleWaveOps(module) == 0;
++        Ds3ShaderTests::CountFragmentShader(module, free_to_pick);
++        if (free_to_pick && stage.pNext && Ds3ShaderTests::FsWaveAuto()) {
++            stage.pNext = nullptr;
++            stage.flags |= vk::PipelineShaderStageCreateFlagBits::eAllowVaryingSubgroupSize;
++            fs_free_to_pick = true;
++        }
+     }
+ 
+     const auto depth_format =
+@@ -426,8 +517,14 @@ GraphicsPipeline::GraphicsPipeline(
+     // In practice, we use dynamic state for all of it.
+     constexpr vk::PipelineDepthStencilStateCreateInfo depth_stencil_info = {};
+ 
++    // DS3 port (0203): BB_FS_WAVE_STATS, the driver's statistics of this pipeline's pixel shader.
++    const auto* ps_info = infos[u32(Shader::SwStage::Fragment)];
++    const bool capture_stats = ps_info && Ds3ShaderTests::WantWaveStats(ps_info->pgm_hash);
++
+     const vk::GraphicsPipelineCreateInfo pipeline_info = {
+         .pNext = &pipeline_rendering_ci,
++        .flags = capture_stats ? vk::PipelineCreateFlags{vk::PipelineCreateFlagBits::eCaptureStatisticsKHR}
++                               : vk::PipelineCreateFlags{},
+         .stageCount = static_cast<u32>(shader_stages.size()),
+         .pStages = shader_stages.data(),
+         .pVertexInputState = !instance.IsVertexInputDynamicState() ? &vertex_input_info : nullptr,
+@@ -457,6 +554,11 @@ GraphicsPipeline::GraphicsPipeline(
+                vk::to_string(pipeline_result));
+     pipeline = std::move(pipe);
+     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
++    if (capture_stats) {
++        const auto* vs_info = infos[u32(Shader::SwStage::Vertex)];
++        LogWaveStats(device, *pipeline, vs_info ? vs_info->pgm_hash : 0, ps_info->pgm_hash,
++                     fs_free_to_pick);
++    }
+ }
+ 
+ GraphicsPipeline::~GraphicsPipeline() = default;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+index aa257ec..0c529ca 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+@@ -15,6 +15,7 @@
+ #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+ #include "bbport_toggles.h"
+ #include "video_core/renderer_vulkan/vk_dlss.h"
++#include "video_core/renderer_vulkan/vk_ds3_shader_tests.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_platform.h"
+ 
+@@ -239,7 +240,8 @@ bool Instance::CreateDevice() {
+         vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT, vk::PhysicalDeviceShaderClockFeaturesKHR,
+         vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR,
+         vk::PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE,
+-        vk::PhysicalDeviceCooperativeMatrixFeaturesKHR, vk::PhysicalDeviceShaderFloat8FeaturesEXT>();
++        vk::PhysicalDeviceCooperativeMatrixFeaturesKHR, vk::PhysicalDeviceShaderFloat8FeaturesEXT,
++        vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>();
+     features = feature_chain.get().features;
+     Game::NoteSparseBinding(features.sparseBinding); // DS3 port: see game_profile.h
+     std::printf("GPU sparse features: sparseBinding=%u sparseResidencyBuffer=%u\n",
+@@ -458,6 +460,18 @@ bool Instance::CreateDevice() {
+     }
+     const bool calibrated_timestamps =
+         TRACY_GPU_ENABLED ? add_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) : false;
++    // DS3 port (0203, measurement only): the driver's shader statistics for BB_FS_WAVE_STATS
++    // (vk_ds3_shader_tests.h). Not enabled otherwise: the device is created as before.
++    const bool pipeline_executable_info =
++        Ds3ShaderTests::WaveStatsRequested() &&
++        feature_chain.get<vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>()
++            .pipelineExecutableInfo &&
++        add_extension(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
++    Ds3ShaderTests::SetWaveStatsAvailable(pipeline_executable_info);
++    if (Ds3ShaderTests::WaveStatsRequested() && !pipeline_executable_info) {
++        std::printf("Wave stats: BB_FS_WAVE_STATS: the driver has no "
++                    "VK_KHR_pipeline_executable_properties: no statistics\n");
++    }
+ 
+     const auto family_properties = physical_device.getQueueFamilyProperties();
+     if (family_properties.empty()) {
+@@ -693,6 +707,9 @@ bool Instance::CreateDevice() {
+             .shaderFloat8 = true,
+             .shaderFloat8CooperativeMatrix = true,
+         },
++        vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR{
++            .pipelineExecutableInfo = true,
++        },
+     };
+ 
+     if (!custom_border_color) {
+@@ -756,6 +773,9 @@ bool Instance::CreateDevice() {
+     if (!shader_float8) {
+         device_chain.unlink<vk::PhysicalDeviceShaderFloat8FeaturesEXT>();
+     }
++    if (!pipeline_executable_info) {
++        device_chain.unlink<vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>();
++    }
+ 
+     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
+     if (device_result != vk::Result::eSuccess) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index ff187df..f674bc0 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -32,6 +32,7 @@
+ #include "video_core/renderer_vulkan/motion_history.h"
+ #include "video_core/renderer_vulkan/vk_draw_prep.h"
+ #include "bbport_display.h"
++#include "video_core/renderer_vulkan/vk_ds3_shader_tests.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+@@ -481,7 +482,10 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+                     "(BB_SCENE_PROXY_FETCH=%c)\n",
+                     env[0] == '1' ? "read" : "are compiled for, but do not read,", env[0]);
+     }
++    // DS3 port (0203): BB_FS_WAVE, BB_FS_WAVE_STATS and DS3_GEOM_TEST (vk_ds3_shader_tests.h).
++    Ds3ShaderTests::LogSettings(instance.IsSubgroupSize64Supported(vk::ShaderStageFlagBits::eFragment));
+     WarmUp();
++    Ds3ShaderTests::LogWaveSummary("the pipelines of the pipeline cache preload; then every 100 more");
+ 
+     auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
+     ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
+@@ -1228,16 +1232,21 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+ 
+     auto patch = GetShaderPatch(info.pgm_hash, info.hw_stage, perm_idx, "spv");
+     const bool is_patched = patch && EmulatorSettings.IsPatchShaders();
++    std::span<const u32> module_spv{spv};
+     if (is_patched) {
+         LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.hw_stage, info.pgm_hash);
+-        module = CompileSPV(*patch, instance.GetDevice());
+-    } else {
+-        module = CompileSPV(spv, instance.GetDevice());
++        module_spv = *patch;
++    }
++    // DS3 port (0203): DS3_GEOM_TEST edits the module's SPIR-V; the shader cache gets the translation as it is
++    // (vk_ds3_shader_tests.h).
++    std::vector<u32> edited;
++    if (Ds3ShaderTests::ApplyGeometryTest(module_spv, info.pgm_hash, edited)) {
++        module_spv = edited;
+     }
++    module = CompileSPV(module_spv, instance.GetDevice());
+ 
+     const auto name = GetShaderName(info.hw_stage, info.pgm_hash, perm_idx);
+-    Vulkan::RegisterModuleSpirv(module, is_patched ? std::span<const u32>{*patch} : std::span<const u32>{spv},
+-                                name);
++    Vulkan::RegisterModuleSpirv(module, module_spv, name);
+     RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
+ 
+     Vulkan::SetObjectName(instance.GetDevice(), module, name);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+index e2ddf5a..bd8994c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+@@ -8,6 +8,7 @@
+ #include "shader_recompiler/frontend/fetch_shader.h"
+ #include "shader_recompiler/info.h"
+ #include "video_core/cache_storage.h"
++#include "video_core/renderer_vulkan/vk_ds3_shader_tests.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+ #include "video_core/renderer_vulkan/vk_shader_util.h"
+@@ -299,14 +300,21 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage)
+     vk::ShaderModule module{};
+     // bbport: a module the driver rejects is a damaged entry (WarmUp rebuilds the cache), not a
+     // fatal error as in CompileSPV.
++    // DS3 port (0203): DS3_GEOM_TEST edits the module's SPIR-V, never the cache's (vk_ds3_shader_tests.h).
+     const auto compile = [&] {
++        std::vector<u32> edited;
++        const std::span<const u32> code =
++            Ds3ShaderTests::ApplyGeometryTest(spv, program->info.pgm_hash, edited)
++                ? std::span<const u32>{edited}
++                : std::span<const u32>{spv};
+         auto [result, created] = instance.GetDevice().createShaderModule(
+-            {.codeSize = spv.size() * sizeof(u32), .pCode = spv.data()});
++            {.codeSize = code.size() * sizeof(u32), .pCode = code.data()});
+         if (result != vk::Result::eSuccess) {
+             throw Serialization::CorruptData{"cached SPIR-V rejected by the driver"};
+         }
+-        Vulkan::RegisterModuleSpirv(created, spv,
++        Vulkan::RegisterModuleSpirv(created, code,
+                                     fmt::format("cached shader {:#x} perm {}", program->info.pgm_hash, perm_idx));
++        Ds3ShaderTests::NoteModule(reinterpret_cast<u64>(static_cast<VkShaderModule>(created)), code);
+         return created;
+     };
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_shader_util.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_shader_util.cpp
+index 7d030e8..be788ef 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_shader_util.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_shader_util.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include "common/assert.h"
+ #include "common/logging/log.h"
++#include "video_core/renderer_vulkan/vk_ds3_shader_tests.h"
+ #include "video_core/renderer_vulkan/vk_platform.h"
+ #include "video_core/renderer_vulkan/vk_shader_util.h"
+ 
+@@ -145,6 +146,8 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device,
+     ASSERT_MSG(module_result == vk::Result::eSuccess, "Failed to compile SPIR-V shader at {}: {}",
+                ShortName(loc), vk::to_string(module_result));
+     RegisterModuleSpirv(module, code, ShortName(loc));
++    // DS3 port (0203): whether it uses wave operations (BB_FS_WAVE), for every module made here.
++    Ds3ShaderTests::NoteModule(reinterpret_cast<u64>(static_cast<VkShaderModule>(module)), code);
+     return module;
+ }
+ 

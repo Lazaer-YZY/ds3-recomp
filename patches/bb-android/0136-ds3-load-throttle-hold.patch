@@ -1,0 +1,692 @@
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index cb8ab34..ad486e8 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -27,6 +27,7 @@
+ #include "video_core/buffer_cache/buffer_cache.h"
+ #include "video_core/buffer_cache/memory_tracker.h"
+ #include "video_core/buffer_cache/page_generation.h"
++#include "video_core/renderer_vulkan/vk_draw_pipe.h"
+ #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_platform.h"
+@@ -1598,7 +1599,9 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::CommandWriteTarget(VAd
+ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_addr, u32 size) {
+     // DS3 port (0132): an image refresh (TextureCache::RefreshImage) holds no staging yet: the
+     // load-time throttle may wait here, also before a snapshot (no SynchronizeMemory below then).
+-    staging_pool.Throttle();
++    // 0136: checked ahead for what the refresh stages, at most twice the image (its snapshot and
++    // the detiled copy): the 35 images of one frame staged 301 MiB between two checks.
++    staging_pool.Throttle(u64{size} * 2);
+     BbTexHome::BeforeAccess(device_addr, size); // bbport BB_TEX_HOME
+     // bbport BB_GUEST_IN_PLACE: texture data is read by the GPU from the game's memory itself:
+     // through the arena where it is bound in place, else (BB_CHUNK_TEXTURES) from its guest
+@@ -1661,6 +1664,22 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
+     return ObtainSnapshot(device_addr, size);
+ }
+ 
++double BufferCache::ImagePaceSeconds(u64 bytes) {
++    // DS3 port (0136): the pacer's state is the cache owner's: the GPU command thread, or the draw
++    // recording thread while it runs. Video out buffers are registered on the game's thread: no
++    // pacing there.
++    if (!staging_pool.PaceEnabled() ||
++        (std::this_thread::get_id() != liverpool->GetGpuCommandProcessorThread() &&
++         !Vulkan::DrawPipe::OnStageB())) {
++        return 0.0;
++    }
++    return staging_pool.PaceAheadSeconds(bytes);
++}
++
++void BufferCache::PaceImage(double seconds) {
++    staging_pool.PaceSleep(seconds); // DS3 port (0136)
++}
++
+ std::pair<const Buffer*, u64> BufferCache::ObtainSnapshot(VAddr device_addr, u32 size) {
+     BbTexHome::BeforeAccess(device_addr, size); // bbport BB_TEX_HOME: copied on the copy threads
+     const auto staging = staging_pool.Request(size, VideoCore::MemoryType::HostUncached,
+@@ -5315,7 +5334,8 @@ void BufferCache::UploadChunked(const Buffer* arena, std::span<const vk::BufferC
+         // start of each sync, one ~310 MiB texel buffer sync staged all of it between two checks
+         // (DS3's level load: 1,375 MiB staged in one frame with 0132). Here nothing of this upload
+         // is held unrecorded: each piece's copy is recorded before the next asks for staging.
+-        staging_pool.Throttle();
++        // 0136: checked ahead for this piece (a wait before the budget is passed, not after).
++        staging_pool.Throttle(piece_bytes);
+         const auto staging = staging_pool.RequestChunk(piece_bytes, MemoryType::HostUncached);
+         StageCopies(staging, arena, piece, piece_bytes);
+         runtime.CopyBuffer(staging.buffer, arena, piece);
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.h b/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
+index d79b4d9..67f9ecf 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
+@@ -197,6 +197,12 @@ public:
+     /// Attempts to obtain a buffer without modifying the cache contents.
+     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferForImage(VAddr device_addr, u32 size);
+ 
++    /// DS3 port (0136): the load pacer before an image of `bytes` is made (TextureCache::FindImage,
++    /// which releases its lock for the sleep): the seconds to sleep first (0: none, the pacer is
++    /// off, or this is not the thread that owns the caches). PaceImage sleeps them.
++    [[nodiscard]] double ImagePaceSeconds(u64 bytes);
++    void PaceImage(double seconds);
++
+     /// bbport BB_UMA: a CPU snapshot of [device_addr, device_addr + size) in staging, taken now (what copy
+     /// mode reads at record time): for sources that must not be read live out of shared memory.
+     [[nodiscard]] std::pair<const Buffer*, u64> ObtainSnapshot(VAddr device_addr, u32 size);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+index c388dcb..0348726 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+@@ -8,6 +8,8 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <ctime>
++#include <numeric>
+ #include <thread>
+ 
+ #include "common/alignment.h"
+@@ -108,8 +110,9 @@ StagingBufferPool::StagingBufferPool(const Instance& instance_, Scheduler& sched
+         ring_max = std::max(ring_max, (keep_blocks + 2 * other_keep_blocks + 2) * BLOCK_SIZE);
+     }
+     load_idle_frames = env_number("BB_STAGING_LOAD_IDLE_FRAMES", bloodborne ? LOAD_IDLE_FRAMES : 1);
+-    std::printf("Staging throttle: %llu MiB a frame while loading, rings at most %llu MiB, ring blocks "
+-                "idle %llu frames go while loading (0: off)\n",
++    std::printf("Staging throttle: %llu MiB a frame while loading (checked ahead of image refreshes "
++                "and chunk pieces), rings at most %llu MiB, ring blocks idle %llu frames go while "
++                "loading (0: off)\n",
+                 (unsigned long long)(load_upload_budget >> 20), (unsigned long long)(ring_max >> 20),
+                 (unsigned long long)load_idle_frames);
+     // DS3 port (0133): with 0132, DS3's load was still killed in about half the runs. One frame
+@@ -122,24 +125,44 @@ StagingBufferPool::StagingBufferPool(const Instance& instance_, Scheduler& sched
+     // second: the old test (a request over a ring block) held in gameplay, where DS3 uploads a
+     // 26 MB image every frame, and gameplay frames waited for the load budget. Bloodborne keeps
+     // its test and has no pacer unless BB_LOAD_PACE_MB_S is set.
++    // DS3 port (0136): with 0133 the load test lapsed mid-load: DS3 read files for ~10 s without
++    // new GPU memory (5 s hold), and the next frame staged 301 MiB without a wait (staging 288 ->
++    // 528 MiB in under 0.25 s; lmkd killed the game in the reclaim after). Now a frame that stages
++    // BB_LOAD_STAGED_MB (96; gameplay frames stage 46-69) is a load too, the game's file reads of
++    // BB_LOAD_FILE_MB_S (8) MiB/s or more hold one (within BB_LOAD_FILE_WITHIN_S, 30 s, of its last
++    // other signal: never alone for long), "within a second" slides (two half-second buckets),
++    // the hold is 10 s and the pacer's rate 96 MiB/s, paced before images are made. 0 turns each
++    // off; Bloodborne has the staging and file signals off unless set.
+     load_by_new_memory = !bloodborne;
+     load_new_bytes = env_number("BB_LOAD_NEW_MB", 96) * 1_MB;
+-    load_hold = std::chrono::seconds(std::max<u64>(env_number("BB_LOAD_HOLD_S", 5), 1));
+-    pace_rate = env_number("BB_LOAD_PACE_MB_S", bloodborne ? 0 : 128) * 1_MB;
++    load_hold = std::chrono::seconds(std::max<u64>(env_number("BB_LOAD_HOLD_S", 10), 1));
++    load_staged_bytes = env_number("BB_LOAD_STAGED_MB", bloodborne ? 0 : 96) * 1_MB;
++    load_file_rate = env_number("BB_LOAD_FILE_MB_S", bloodborne ? 0 : 8) * 1_MB;
++    load_file_within = std::chrono::seconds(env_number("BB_LOAD_FILE_WITHIN_S", 30));
++    pace_rate = env_number("BB_LOAD_PACE_MB_S", bloodborne ? 0 : 96) * 1_MB;
+     pace_burst = static_cast<s64>(std::max<u64>(env_number("BB_LOAD_PACE_BURST_MB", 128), 16) * 1_MB);
+     pace_tokens = pace_burst;
+-    pace_active = load_by_new_memory || pace_rate != 0;
++    pace_active =
++        load_by_new_memory || pace_rate != 0 || load_staged_bytes != 0 || load_file_rate != 0;
+     std::printf("Load pacer: new GPU memory (images, arena residency) at most %llu MiB/s after a "
+-                "burst of %llu MiB (0: off); a load: ",
++                "burst of %llu MiB (0: off), images paced before they are made; a load: ",
+                 (unsigned long long)(pace_rate >> 20), (unsigned long long)(pace_burst >> 20));
++    const auto seconds_of = [](Clock::duration d) {
++        return (unsigned long long)std::chrono::duration_cast<std::chrono::seconds>(d).count();
++    };
+     if (load_by_new_memory) {
+-        std::printf("%llu MiB of new GPU memory within a second (0: never), for %llu s after\n",
++        std::printf("%llu MiB of new GPU memory within a second (sliding) or %llu MiB staged in a "
++                    "frame (0: never), held by file reads of %llu MiB/s (0: never) within %llu s "
++                    "of the last such signal, for %llu s after\n",
+                     (unsigned long long)(load_new_bytes >> 20),
+-                    (unsigned long long)std::chrono::duration_cast<std::chrono::seconds>(load_hold)
+-                        .count());
++                    (unsigned long long)(load_staged_bytes >> 20),
++                    (unsigned long long)(load_file_rate >> 20), seconds_of(load_file_within),
++                    seconds_of(load_hold));
+     } else {
+-        std::printf("a large or chunked upload in the last %llu frames\n",
+-                    (unsigned long long)LOAD_FRAMES);
++        std::printf("a large or chunked upload in the last %llu frames; also %llu MiB staged in a "
++                    "frame, held by file reads of %llu MiB/s within %llu s (0: never)\n",
++                    (unsigned long long)LOAD_FRAMES, (unsigned long long)(load_staged_bytes >> 20),
++                    (unsigned long long)(load_file_rate >> 20), seconds_of(load_file_within));
+     }
+     Ring& ring = rings[u32(MemoryType::HostUncached)];
+     for (u64 i = 0; i < PREWARM_BLOCKS; ++i) {
+@@ -158,7 +181,9 @@ StagingBufferPool::~StagingBufferPool() = default;
+ 
+ StagingBufferRef StagingBufferPool::Request(u64 size, MemoryType type, u64 alignment,
+                                             bool deferred) {
+-    NoteStaged(size, type); // DS3 port (0132)
++    // DS3 port (0132); 0136: counted, never waited for here (callers may hold staging not recorded
++    // yet): the load budget is checked ahead at the safe points (Throttle).
++    NoteStaged(size, type);
+     Ring& ring = rings[u32(type)];
+     if (deferred || size > BLOCK_SIZE) {
+         return RequestLarge(size, type, deferred);
+@@ -316,8 +341,11 @@ void StagingBufferPool::LogDedicated() {
+             held += entry.held ? size : 0;
+         }
+     }
++    // DS3 port (0136): the load test's turns count too.
++    const u64 load_turns =
++        std::accumulate(load_turned_on.begin(), load_turned_on.end(), load_turned_off);
+     const u64 activity = chunk_pieces + chunk_allocs + cap_freed + cap_over + ring_blocks_freed +
+-                         throttle_waits + ring_cap_waits + pace_sleeps;
++                         throttle_waits + ring_cap_waits + pace_sleeps + load_turns;
+     // DS3 port (0132): a frame that staged a quarter of the load budget (16 MiB) or more is worth
+     // a line too (the per-frame peak below).
+     const u64 frame_peak = std::max(window_frame_peak, frame_staged);
+@@ -364,13 +392,42 @@ void StagingBufferPool::LogDedicated() {
+                 "%llu waits in the last 10 s, %llu overall (%llu for the load budget of "
+                 "%llu MiB a frame, %llu for the ring cap of %llu MiB), %.1f ms waited, %llu ring "
+                 "blocks freed after them; rings %llu MiB; pacer: %llu sleeps, %.1f ms, new GPU "
+-                "memory %llu MiB so far\n",
++                "memory %llu MiB so far",
+                 Loading() ? "loading" : "not loading", mib(frame_peak),
+                 mib(std::max(frame_staged_peak, frame_staged)), mib(between_peak),
+                 mib(std::max(throttle_staged_max, between_peak)), n(waits - window_waits_logged),
+                 n(waits), n(throttle_waits), mib(load_upload_budget), n(ring_cap_waits), mib(ring_max),
+                 double(throttle_wait_ns) / 1e6, n(throttle_blocks_freed), mib(RingBytes()),
+                 n(pace_sleeps), double(pace_sleep_ns) / 1e6, mib(new_memory_total));
++    // DS3 port (0136): the checks ahead, the pacer before images, and the load test's turns: how
++    // often it turned on and why, off, how long file reads held it, and the last on and off.
++    if (pace_active) {
++        UpdateLoadState(Clock::now());
++        char on[32] = "never", off[32] = "never", on_why[96] = "", off_why[96] = "";
++        if (load_on_time != Clock::time_point{}) {
++            FormatWallClock(on, sizeof(on), load_on_time);
++            DescribeLoad(on_why, sizeof(on_why), load_on_reason, load_on_amount);
++        }
++        if (load_off_time != Clock::time_point{}) {
++            FormatWallClock(off, sizeof(off), load_off_time);
++            DescribeLoad(off_why, sizeof(off_why), load_off_reason, load_off_amount);
++        }
++        std::printf("; %llu budget waits only for staging about to come (checked ahead); pacer "
++                    "before images %llu sleeps, %.1f ms; loading turned on %llu times (%llu by new "
++                    "GPU memory, %llu by staging, %llu by file reads, %llu by large uploads), off "
++                    "%llu, file reads held it %.1f s longer in all; last on at %s%s%s%s, last off "
++                    "at %s%s%s%s",
++                    n(throttle_ahead_waits), n(pace_image_sleeps), double(pace_image_sleep_ns) / 1e6,
++                    n(std::accumulate(load_turned_on.begin(), load_turned_on.end(), u64{0})),
++                    n(load_turned_on[size_t(LoadReason::NewMemory)]),
++                    n(load_turned_on[size_t(LoadReason::Staging)]),
++                    n(load_turned_on[size_t(LoadReason::FileReads)]),
++                    n(load_turned_on[size_t(LoadReason::LargeUpload)]), n(load_turned_off),
++                    std::chrono::duration<double>(file_hold).count(), on, *on_why ? " (" : "",
++                    on_why, *on_why ? ")" : "", off,
++                    *off_why ? " (its last signal: " : "", off_why, *off_why ? ")" : "");
++    }
++    std::printf("\n");
+     window_waits_logged = waits;
+     window_frame_peak = 0;
+     throttle_staged_max = std::max(throttle_staged_max, between_peak);
+@@ -534,9 +591,15 @@ void StagingBufferPool::FreeDeferred(const StagingBufferRef& ref) {
+ 
+ void StagingBufferPool::TickFrame() {
+     // DS3 port (0133): new GPU memory of a frame without uploads counts too; the load line.
++    // 0136: so do the file reads, and the frame's staging (a frame with no Throttle after it
++    // crossed BB_LOAD_STAGED_MB); the load test's turns are noted before the line.
+     if (pace_active) {
+         const auto now = Clock::now();
+         NoteNewMemory(now);
++        if (load_staged_bytes != 0 && frame_staged >= load_staged_bytes) {
++            MarkLoad(LoadReason::Staging, now, frame_staged);
++        }
++        UpdateLoadState(now);
+         LogLoadMemory(now);
+     }
+     // DS3 port (0132): the frame's staged bytes (the throttle's budget is per frame).
+@@ -622,20 +685,148 @@ void StagingBufferPool::NoteNewMemory(Clock::time_point now) {
+         pace_tokens = std::min<s64>(pace_burst, pace_tokens + static_cast<s64>(earned)) -
+                       static_cast<s64>(grown);
+     }
++    // DS3 port (0136): the game's file reads hold a load (they stream between its bursts of GPU
++    // memory), within load_file_within of its last other signal: never one on their own for long.
++    if (load_file_rate != 0) {
++        const u64 files = runtime_file_bytes_read();
++        const u64 read =
++            file_last_total != ~0ULL && files > file_last_total ? files - file_last_total : 0;
++        file_last_total = files;
++        if (read != 0) {
++            file_window.Add(now, read);
++            if (last_signal_time != Clock::time_point{} &&
++                now - last_signal_time < load_file_within) {
++                const u64 rate = file_window.PerSecond(now);
++                if (rate >= load_file_rate) {
++                    MarkLoad(LoadReason::FileReads, now, rate);
++                }
++            }
++        }
++    }
+     if (grown == 0) {
+         return;
+     }
+     new_memory_total += grown;
+-    if (now - load_window_start >= std::chrono::seconds(1)) {
+-        load_window_start = now;
+-        load_window_bytes = 0;
++    // 0136: within a second sliding (two half-second buckets): a one-second bucket started anew
++    // each second split a burst between two of them.
++    const u64 window = memory_window.Add(now, grown);
++    if (load_by_new_memory && load_new_bytes != 0 && window >= load_new_bytes) {
++        MarkLoad(LoadReason::NewMemory, now, window);
++    }
++}
++
++void StagingBufferPool::RateWindow::Advance(Clock::time_point now) noexcept {
++    constexpr auto half = std::chrono::milliseconds(500);
++    const auto elapsed = now - start;
++    if (elapsed < half) {
++        return;
++    }
++    // The current bucket ends: it is the one before the next, unless the next starts later.
++    previous_valid = elapsed < 2 * half;
++    previous = previous_valid ? current : 0;
++    current = 0;
++    start = previous_valid ? start + half : now;
++}
++
++u64 StagingBufferPool::RateWindow::Add(Clock::time_point now, u64 bytes) noexcept {
++    Advance(now);
++    current += bytes;
++    return current + previous;
++}
++
++u64 StagingBufferPool::RateWindow::PerSecond(Clock::time_point now) noexcept {
++    Advance(now);
++    // Over the window's span, taken as at least a second: what came within it (0.5-1 s) is a
++    // lower bound of the rate, and one read is not a rate.
++    const double span = std::max(std::chrono::duration<double>(now - start).count() +
++                                     (previous_valid ? 0.5 : 0.0),
++                                 1.0);
++    return static_cast<u64>(double(current + previous) / span);
++}
++
++void StagingBufferPool::MarkLoad(LoadReason reason, Clock::time_point now, u64 amount) {
++    UpdateLoadState(now);
++    if (reason != LoadReason::FileReads) {
++        last_signal_time = now;
++    } else if (load_state_on && now > last_load_time) {
++        file_hold += now - last_load_time; // the end of this load moved on by that much
++    }
++    last_load_time = now;
++    last_load_frame = frame; // Bloodborne's test (by frames), when its signals are set
++    last_load_reason = reason;
++    last_load_amount = amount;
++    if (!load_state_on) {
++        load_state_on = true;
++        load_on_time = now;
++        load_on_reason = reason;
++        load_on_amount = amount;
++        ++load_turned_on[size_t(reason)];
++    }
++}
++
++void StagingBufferPool::UpdateLoadState(Clock::time_point now) {
++    const bool loading = Loading();
++    if (loading == load_state_on) {
++        return;
++    }
++    load_state_on = loading;
++    if (loading) {
++        // Only Bloodborne's test turns on without MarkLoad (a large or chunked upload).
++        load_on_time = last_signal_time = now;
++        load_on_reason = last_load_reason = LoadReason::LargeUpload;
++        load_on_amount = last_load_amount = 0;
++        ++load_turned_on[size_t(LoadReason::LargeUpload)];
++        return;
+     }
+-    load_window_bytes += grown;
+-    if (load_by_new_memory && load_new_bytes != 0 && load_window_bytes >= load_new_bytes) {
+-        last_load_time = now;
++    // Lapsed by itself: when the hold after its last signal ran out (by frames: noticed now).
++    load_off_time = load_by_new_memory && last_load_time != Clock::time_point{}
++                        ? std::min(now, last_load_time + load_hold)
++                        : now;
++    load_off_reason = last_load_reason;
++    load_off_amount = last_load_amount;
++    ++load_turned_off;
++}
++
++void StagingBufferPool::DescribeLoad(char* out, size_t size, LoadReason reason, u64 amount) {
++    const auto mib = static_cast<unsigned long long>(amount >> 20);
++    switch (reason) {
++    case LoadReason::NewMemory:
++        std::snprintf(out, size, "%llu MiB of new GPU memory within a second", mib);
++        break;
++    case LoadReason::Staging:
++        std::snprintf(out, size, "%llu MiB staged in a frame", mib);
++        break;
++    case LoadReason::FileReads:
++        std::snprintf(out, size, "file reads at %llu MiB/s", mib);
++        break;
++    case LoadReason::LargeUpload:
++        std::snprintf(out, size, "a large or chunked upload");
++        break;
++    default:
++        std::snprintf(out, size, "none");
++        break;
+     }
+ }
+ 
++void StagingBufferPool::FormatWallClock(char* out, size_t size, Clock::time_point when) {
++    const auto wall = std::chrono::system_clock::now() -
++                      std::chrono::duration_cast<std::chrono::system_clock::duration>(Clock::now() -
++                                                                                     when);
++    const std::time_t seconds = std::chrono::system_clock::to_time_t(wall);
++    std::tm local{};
++#ifdef _WIN32
++    localtime_s(&local, &seconds);
++#else
++    localtime_r(&seconds, &local);
++#endif
++    const auto tenths = std::chrono::duration_cast<std::chrono::milliseconds>(
++                            wall.time_since_epoch())
++                            .count() %
++                        1000 / 100;
++    std::snprintf(out, size, "%02d:%02d:%02d.%d", local.tm_hour, local.tm_min, local.tm_sec,
++                  static_cast<int>(tenths));
++}
++
+ void StagingBufferPool::Pace() {
+     if (!pace_active) {
+         return;
+@@ -659,6 +850,38 @@ void StagingBufferPool::Pace() {
+     LogLoadMemory(now);
+ }
+ 
++double StagingBufferPool::PaceAheadSeconds(u64 bytes) {
++    if (pace_rate == 0) {
++        return 0.0;
++    }
++    NoteNewMemory(Clock::now());
++    // The tokens cover the new memory before it is made (all of it, up to the burst: a larger
++    // image waits for a full bucket); the image takes them when NoteNewMemory sees it.
++    const s64 need = static_cast<s64>(std::min<u64>(bytes, static_cast<u64>(pace_burst)));
++    if (pace_tokens >= need) {
++        return 0.0;
++    }
++    return std::min(double(need - pace_tokens) / double(pace_rate), 1.0);
++}
++
++void StagingBufferPool::PaceSleep(double seconds) {
++    if (seconds <= 0.0) {
++        return;
++    }
++    // As Pace: nothing submitted or waited for, only time passes (the caller released its lock).
++    const auto now = Clock::now();
++    std::this_thread::sleep_for(std::chrono::duration<double>(std::min(seconds, 1.0)));
++    const auto after = Clock::now();
++    const u64 slept =
++        static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(after - now).count());
++    ++pace_sleeps;
++    pace_sleep_ns += slept;
++    ++pace_image_sleeps;
++    pace_image_sleep_ns += slept;
++    NoteNewMemory(after);
++    LogLoadMemory(after);
++}
++
+ void StagingBufferPool::LogLoadMemory(Clock::time_point now) {
+     // Once a second while a load streams or the pacer slept since the last line (BB_LOAD_MEMORY_LOG=0:
+     // never): where the process's memory is (kernel counters, no page walk), the GPU's (ours), what
+@@ -671,9 +894,36 @@ void StagingBufferPool::LogLoadMemory(Clock::time_point now) {
+         (load_log_time != Clock::time_point{} && now - load_log_time < std::chrono::seconds(1))) {
+         return;
+     }
+-    if (!Loading() && pace_sleeps == load_log_sleeps) {
++    // DS3 port (0136): and for 10 s after a load (what reclaim does after it), with when the load
++    // test turned on and off and why.
++    UpdateLoadState(now);
++    const bool after_load = !load_state_on && load_off_time != Clock::time_point{} &&
++                            now - load_off_time < std::chrono::seconds(10);
++    if (!load_state_on && !after_load && pace_sleeps == load_log_sleeps) {
+         return;
+     }
++    char state[320] = "not loading";
++    {
++        char on[32] = "", why[96] = "", last[32] = "", last_why[96] = "";
++        if (load_on_time != Clock::time_point{}) {
++            FormatWallClock(on, sizeof(on), load_on_time);
++            DescribeLoad(why, sizeof(why), load_on_reason, load_on_amount);
++        }
++        if (load_state_on) {
++            FormatWallClock(last, sizeof(last), last_load_time);
++            DescribeLoad(last_why, sizeof(last_why), last_load_reason, last_load_amount);
++            std::snprintf(state, sizeof(state), "loading since %s (%s), last signal %s (%s)", on, why,
++                          last, last_why);
++        } else if (load_off_time != Clock::time_point{}) {
++            FormatWallClock(last, sizeof(last), load_off_time);
++            DescribeLoad(last_why, sizeof(last_why), load_off_reason, load_off_amount);
++            std::snprintf(state, sizeof(state),
++                          "not loading since %s (lapsed after its last signal: %s; on from %s for "
++                          "%.1f s, by %s)",
++                          last, last_why, on,
++                          std::chrono::duration<double>(load_off_time - load_on_time).count(), why);
++        }
++    }
+     const double seconds = load_log_time == Clock::time_point{}
+                                ? 0.0
+                                : std::chrono::duration<double>(now - load_log_time).count();
+@@ -734,20 +984,27 @@ void StagingBufferPool::LogLoadMemory(Clock::time_point now) {
+     const u64 files = runtime_file_bytes_read();
+     const u64 holes = runtime_memory_hole_bytes();
+     const auto mib = [](u64 v) { return static_cast<unsigned long long>(v >> 20); };
++    // 0136: also the frame's staging so far, the new GPU memory of the sliding window and the
++    // file read rate since the last line: the three signals of the load test.
++    const u64 read = files - load_log_files;
++    const auto read_rate = static_cast<unsigned long long>(
++        seconds > 0.05 ? double(read) / double(1_MB) / seconds : 0.0);
+     std::printf(
+         "Load memory (%s, %.1f s since the last line): process Rss %llu MiB (anon %llu, file %llu, "
+         "shmem %llu: the game's memory), swap %llu MiB; GPU images %llu, arena residency %llu, "
+-        "staging %llu MiB, %llu MiB new (%llu so far); pacer slept %llu times, %.0f ms (%.0f so "
+-        "far), tokens %lld MiB; the game read %llu MiB of files; copies skipped %llu MiB of "
+-        "never-written guest memory (%llu so far); system MemAvailable %llu, MemFree %llu, "
+-        "SwapFree %llu MiB; PSI memory %s\n",
+-        Loading() ? "loading" : "not loading", seconds, rss >> 10, anon >> 10, file >> 10,
+-        shmem >> 10, swap >> 10, mib(BbStats::vk_image_bytes.load(std::memory_order_relaxed)),
++        "staging %llu MiB (%llu staged in this frame), %llu MiB new (%llu within the last second, "
++        "%llu so far); pacer slept %llu times, %.0f ms (%.0f so far), tokens %lld MiB; the game "
++        "read %llu MiB of files (%llu MiB/s); copies skipped %llu MiB of never-written guest "
++        "memory (%llu so far); system MemAvailable %llu, MemFree %llu, SwapFree %llu MiB; PSI "
++        "memory %s\n",
++        state, seconds, rss >> 10, anon >> 10, file >> 10, shmem >> 10, swap >> 10,
++        mib(BbStats::vk_image_bytes.load(std::memory_order_relaxed)),
+         mib(BbStats::residency_alloc_bytes.load(std::memory_order_relaxed)),
+-        mib(RingBytes() + DedicatedBytes()), mib(new_memory_total - load_log_new),
+-        mib(new_memory_total), static_cast<unsigned long long>(pace_sleeps - load_log_sleeps),
++        mib(RingBytes() + DedicatedBytes()), mib(frame_staged), mib(new_memory_total - load_log_new),
++        mib(memory_window.Add(now, 0)), mib(new_memory_total),
++        static_cast<unsigned long long>(pace_sleeps - load_log_sleeps),
+         double(pace_sleep_ns - load_log_sleep_ns) / 1e6, double(pace_sleep_ns) / 1e6,
+-        static_cast<long long>(pace_tokens / s64(1_MB)), mib(files - load_log_files),
++        static_cast<long long>(pace_tokens / s64(1_MB)), mib(read), read_rate,
+         mib(holes - load_log_holes), mib(holes), mem_available >> 10, mem_free >> 10,
+         swap_free >> 10, psi);
+     std::fflush(stdout);
+@@ -799,10 +1056,22 @@ u64 StagingBufferPool::TrimFreeRingBlocks(u64 target) {
+     return freed;
+ }
+ 
+-void StagingBufferPool::Throttle() {
++void StagingBufferPool::Throttle(u64 upcoming) {
+     Pace(); // DS3 port (0133): may sleep first (no GPU wait)
++    // DS3 port (0136): a frame that staged BB_LOAD_STAGED_MB is a load's, whatever else says so
++    // (what it staged, not what comes: an estimate ahead would take gameplay frames for loads).
++    if (load_staged_bytes != 0 && frame_staged >= load_staged_bytes) {
++        MarkLoad(LoadReason::Staging, Clock::now(), frame_staged);
++    }
+     const bool loading = Loading();
+-    const bool budget = load_upload_budget != 0 && throttle_staged >= load_upload_budget && loading;
++    // 0136: checked ahead: what is staged since the last wait plus what the caller is about to
++    // stage. With nothing staged a wait would free nothing, so an upload over the budget alone
++    // goes ahead (the next one waits).
++    const bool over = throttle_staged >= load_upload_budget;
++    const bool ahead =
++        !over && throttle_staged != 0 && throttle_staged + upcoming > load_upload_budget;
++    const bool budget = load_upload_budget != 0 && loading && (over || ahead);
++    throttle_ahead_waits += budget && ahead;
+     // DS3 port (0133): the ring cap only while a load streams. In DS3's gameplay the rings sat at
+     // the cap (the 26 MB image a frame detiles through the device-local ring) and frames waited
+     // for it ~10 times a second, a whole GPU frame each.
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+index d202f5e..40bda2b 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+@@ -78,6 +78,11 @@ public:
+     /// least BB_LOAD_NEW_MB (96) MiB of new GPU memory (images, arena residency) within a second,
+     /// in the last BB_LOAD_HOLD_S (5) seconds. DS3's gameplay uploads one 26 MB image a frame over
+     /// a ring block, which kept every frame "loading" (and waiting) with the old test.
++    /// 0136: within a second is a sliding window (two half-second buckets); BB_LOAD_STAGED_MB (96)
++    /// MiB staged in one frame is a load too; the game's file reads of BB_LOAD_FILE_MB_S (8) MiB/s
++    /// or more hold it, within BB_LOAD_FILE_WITHIN_S (30) s of the last other signal; the hold is
++    /// 10 s. Mid-load DS3 streamed files for ~10 s without new GPU memory, the test lapsed, and the
++    /// next burst ran unthrottled (staging 288 -> 528 MiB in under 0.25 s, then lmkd killed it).
+     [[nodiscard]] bool Loading() const noexcept;
+ 
+     /// DS3 port (0132): called where the caller holds no staging whose use it has not recorded yet
+@@ -87,11 +92,18 @@ public:
+     /// 0133: only while a load streams), the current command buffer is submitted and waited for:
+     /// the staging it used is free for the next uploads (the rings stop growing), and ring blocks
+     /// over what each keeps go at once. Paces first (Pace).
+-    void Throttle();
++    /// 0136: checked ahead: `upcoming` is what the caller is about to stage (an image refresh twice
++    /// its size: snapshot and detiling; a chunk piece its size); with something staged since the
++    /// last wait and that plus `upcoming` over the budget, it waits first. A frame's staging of
++    /// BB_LOAD_STAGED_MB turns the load test on here. Request() itself never waits: its callers
++    /// may hold staging whose use is not recorded yet (ObtainSnapshot's until its detile is), which
++    /// a wait would let MakeRoom or TrimFreeRingBlocks hand out again.
++    void Throttle(u64 upcoming = 0);
+ 
+     /// DS3 port (0133): the load pacer. New GPU memory (images and arena residency: Vulkan memory
+-    /// the kernel cannot page out) goes at most BB_LOAD_PACE_MB_S (128) MiB a second after a burst
+-    /// of BB_LOAD_PACE_BURST_MB (128); over it this sleeps (no GPU wait, nothing submitted) up to
++    /// the kernel cannot page out) goes at most BB_LOAD_PACE_MB_S (128; 96 since 0136) MiB a second
++    /// after a burst of BB_LOAD_PACE_BURST_MB (128); over it this sleeps (no GPU wait, nothing
++    /// submitted) up to
+     /// 1 s a call until it is back in. Called where the caller may sleep: Throttle's callers, and
+     /// before each piece (at most 64 MiB) of an arena residency allocation. Every game but
+     /// Bloodborne, which has it off unless set. Also keeps the load test (Loading) and the
+@@ -103,6 +115,14 @@ public:
+         return pace_rate != 0;
+     }
+ 
++    /// DS3 port (0136): the pacer before new GPU memory of `bytes` is made (an image: TextureCache::
++    /// FindImage, which releases its lock for the sleep): the seconds to sleep first (at most 1; 0:
++    /// none) for the tokens to cover it (up to the burst). PaceSleep sleeps them. Without this an
++    /// image was paced only after it was made (its refresh), and a frame's images ran ahead of the
++    /// rate (150-190 MiB/s against 128).
++    [[nodiscard]] double PaceAheadSeconds(u64 bytes);
++    void PaceSleep(double seconds);
++
+ private:
+     struct Block {
+         std::unique_ptr<VideoCore::StreamBuffer> buffer;
+@@ -213,10 +233,8 @@ private:
+     bool load_by_new_memory = false; ///< Loading: by new GPU memory (not Bloodborne)
+     bool pace_active = false;        ///< the pacer or the load test by new memory is on
+     u64 load_new_bytes = 0;          ///< new GPU memory within a second that makes a load
+-    Clock::duration load_hold{};     ///< how long a load lasts after the last such second
++    Clock::duration load_hold{};     ///< how long a load lasts after its last signal
+     Clock::time_point last_load_time{};
+-    Clock::time_point load_window_start{};
+-    u64 load_window_bytes = 0;
+     u64 pace_rate = 0;               ///< bytes a second (0: off)
+     s64 pace_burst = 0, pace_tokens = 0;
+     Clock::time_point pace_time{};
+@@ -229,6 +247,43 @@ private:
+     u64 load_log_new = 0, load_log_sleeps = 0, load_log_sleep_ns = 0, load_log_files = 0,
+         load_log_holes = 0;
+     bool load_log_psi = true; ///< /proc/pressure/memory readable (an app may be denied it)
++
++    // DS3 port (0136): what turns the load test on and holds it, and when it turned on and off.
++    /// Bytes over the last 0.5-1 s: the current half-second bucket and the one before it.
++    struct RateWindow {
++        Clock::time_point start{};
++        u64 current = 0, previous = 0;
++        bool previous_valid = false; ///< `previous` is the bucket right before `current`
++        void Advance(Clock::time_point now) noexcept;
++        u64 Add(Clock::time_point now, u64 bytes) noexcept; ///< returns the window's bytes
++        u64 PerSecond(Clock::time_point now) noexcept;      ///< bytes a second over the window
++    };
++    enum class LoadReason : u8 { None, NewMemory, Staging, FileReads, LargeUpload, Count };
++    /// A load signal now: Loading() holds from now on (turned on if it was off).
++    void MarkLoad(LoadReason reason, Clock::time_point now, u64 amount);
++    /// Notes the load test's turns since the last look (it lapses by itself).
++    void UpdateLoadState(Clock::time_point now);
++    /// "<what> (<amount>)" of a signal, for the log lines.
++    static void DescribeLoad(char* out, size_t size, LoadReason reason, u64 amount);
++    /// Local wall-clock time of `when` (HH:MM:SS.s), to line up with lmkd's lines.
++    static void FormatWallClock(char* out, size_t size, Clock::time_point when);
++    u64 load_staged_bytes = 0;            ///< staged in one frame that makes a load (0: never)
++    u64 load_file_rate = 0;               ///< file reads a second that hold a load (0: never)
++    Clock::duration load_file_within{};   ///< ... within this of the last other signal
++    RateWindow memory_window, file_window;
++    u64 file_last_total = ~0ULL;          ///< the game's file bytes read at the last look
++    Clock::time_point last_signal_time{}; ///< the last signal other than file reads
++    LoadReason last_load_reason = LoadReason::None;
++    u64 last_load_amount = 0;
++    bool load_state_on = false;           ///< Loading() at the last look (UpdateLoadState)
++    Clock::time_point load_on_time{}, load_off_time{};
++    LoadReason load_on_reason = LoadReason::None, load_off_reason = LoadReason::None;
++    u64 load_on_amount = 0, load_off_amount = 0;
++    std::array<u64, size_t(LoadReason::Count)> load_turned_on{}; ///< by reason, cumulative
++    u64 load_turned_off = 0;
++    Clock::duration file_hold{};          ///< how much file reads pushed the end of loads, in all
++    u64 throttle_ahead_waits = 0;         ///< budget waits only for the upcoming staging
++    u64 pace_image_sleeps = 0, pace_image_sleep_ns = 0; ///< PaceSleep's (before images)
+ };
+ 
+ } // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index 6d34154..ef8f79f 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -700,10 +700,14 @@ void TextureCache::AdjustView(const Image& image, ImageViewInfo& view) {
+ }
+ 
+ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
++    return FindImage(desc, exact_fmt, true);
++}
++
++ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt, bool may_pace) {
+     const auto& info = desc.info;
+     ASSERT(info.guest_address != 0);
+ 
+-    std::scoped_lock lock{mutex};
++    std::unique_lock lock{mutex}; // DS3 port (0136): released for the load pacer (below)
+ 
+     u64 key_hash = info.guest_address ^ info.guest_size << 17 ^ u64(info.pixel_format) << 40 ^
+                    u64(info.size.width) << 24 ^ info.size.height ^ u64(desc.type) << 58 ^
+@@ -831,6 +835,18 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
+     }
+     // Create and register a new image
+     if (!image_id) {
++        // DS3 port (0136): the load pacer before the image's memory is made, not after (its
++        // refresh): a frame's images ran ahead of the rate. The sleep is taken without the lock (the
++        // fault handlers take it) and the image looked up again after it, once: the cache may have
++        // changed meanwhile, and what the sleep left unpaid is paid at the next Pace.
++        if (may_pace) {
++            if (const double seconds = buffer_cache.ImagePaceSeconds(info.guest_size);
++                seconds > 0.0) {
++                lock.unlock();
++                buffer_cache.PaceImage(seconds);
++                return FindImage(desc, exact_fmt, false);
++            }
++        }
+         if (const u32 skip = SkipLevelsFor(desc)) {
+             image_id = slot_images.insert(instance, runtime, slot_image_views, info.Reduced(skip));
+             slot_images[image_id].guest_info = info;
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.h b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+index 79b9ac2..276ad5b 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.h
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+@@ -131,6 +131,9 @@ public:
+ 
+     /// Retrieves the image handle of the image with the provided attributes.
+     [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false);
++    /// DS3 port (0136): `may_pace`: a new image may wait for the load pacer first (once, the lock
++    /// released for it).
++    [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt, bool may_pace);
+ 
+     /// Retrieves image whose address matches provided
+     [[nodiscard]] ImageId FindImageFromRange(VAddr address, size_t size, bool ensure_valid = true);

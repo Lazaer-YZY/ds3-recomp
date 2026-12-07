@@ -1,0 +1,394 @@
+diff --git a/src/runtime_hud.c b/src/runtime_hud.c
+index 2bac3c2..8ded2d8 100755
+--- a/src/runtime_hud.c
++++ b/src/runtime_hud.c
+@@ -110,12 +110,16 @@ static int low_ok(uintptr_t at, uint32_t n) {
+     const unsigned traps = runtime_memory_trap_reasons(at) | runtime_memory_trap_reasons(at + n - 1);
+     return !(traps & 0xf0u);
+ }
++/* 0312: one pipe per thread (the probe and the publisher may both run; a shared pipe could hand one thread the
++ * other's bytes). Made on first use; hud_pipe stays for the start's check. */
++static __thread int tl_pipe[2] = {-1, -1};
+ static int pipe_read(uintptr_t at, void *out, size_t n) {
+-    const ssize_t put = write(hud_pipe[1], (const void *)at, n);
++    if (tl_pipe[0] < 0 && pipe2(tl_pipe, O_CLOEXEC | O_NONBLOCK) != 0) return 0;
++    const ssize_t put = write(tl_pipe[1], (const void *)at, n);
+     if (put < 0) return 0;
+     size_t got = 0;
+     while (got < (size_t)put) {
+-        const ssize_t r = read(hud_pipe[0], (unsigned char *)out + got, (size_t)put - got);
++        const ssize_t r = read(tl_pipe[0], (unsigned char *)out + got, (size_t)put - got);
+         if (r <= 0) break;
+         got += (size_t)r;
+     }
+@@ -638,7 +642,8 @@ static void *hud_probe_thread(void *arg) {
+  *   An empty slot is "-1:0". Ids are the game's item ids (the item FMGs name them, app-side); icon is the param row's
+  *   icon id = the menu/knowledge file number (weapons +0xba, goods +0x2c, magic +0x10).
+  * The same reads as the probe (the backing view, the pipe for statics, every link checked); the param rows are
+- * looked up only when an id is new (a 64-entry cache). Nothing is written to the game. The thread runs at default
++ * looked up only when an id is new (a 64-entry cache). Nothing is written to the game. 0312: the review's fixes
++ * (Fable, 2026-11-29): a fully allocated file, fewer lock takes per tick, failures not cached, misses tolerated. The thread runs at default
+  * priority on the little cores (it takes the VMA table's read lock briefly; see the probe's note). */
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+@@ -648,34 +653,48 @@ enum { HudFileSize = 4096, HudBodyAt = 64, HudTickMs = 100, HudIdleMs = 250, Ico
+ static unsigned char *hud_map;
+ static uint32_t hud_seq;
+ 
+-static uint64_t param_file_of(const char *want) {
++/* 0312: all five tables in one pass over the ResCaps (up to 200, as the probe), at most once a second while any is
++ * missing (a load can move them; a failed lookup is not cached). */
++static uint64_t param_files[5]; /* weapon, protector, accessory, goods, magic */
++static const char *const param_types[5] = {"EQUIP_PARAM_WEAPON_ST", "EQUIP_PARAM_PROTECTOR_ST",
++                                           "EQUIP_PARAM_ACCESSORY_ST", "EQUIP_PARAM_GOODS_ST", "MAGIC_PARAM_ST"};
++static uint64_t param_scan_ms;
++static void param_files_find(void) {
++    const uint64_t now = ms_now(CLOCK_MONOTONIC);
++    if (now - param_scan_ms < 1000) return;
++    param_scan_ms = now;
+     uint64_t inst = 0;
+-    if (!static_read(SoloParamSlot, &inst, 8) || !inst) return 0;
+-    for (int i = 0; i < 40; ++i) {
++    if (!static_read(SoloParamSlot, &inst, 8) || !inst) return;
++    for (int i = 0; i < 200; ++i) {
+         uint64_t cap = 0, link = 0, p = 0;
+         if (!heap_read(inst + 0x78 + 0x48u * i, &cap, 8) || !object_vt(cap)) break;
+         uint16_t rc;
+         if (!heap_read(cap + 0x70, &link, 8) || !heap_read(link + 0x70, &p, 8) || !looks_like_param(p, &rc)) continue;
+         char ty[48];
+         param_type(p, ty, sizeof(ty));
+-        if (!strcmp(ty, want)) return p;
++        int missing = 0;
++        for (int k = 0; k < 5; ++k) {
++            if (!param_files[k] && !strcmp(ty, param_types[k])) param_files[k] = p;
++            missing |= !param_files[k];
++        }
++        if (!missing) break;
+     }
+-    return 0;
+ }
+ 
+-/* The u16 at `field` of the row `id` (binary search: the rows are sorted by id); -1 when there is no such row.
++/* The u16 at `field` of the row `id` (binary search: the rows are sorted by id); -1 when there is no such row, -2
++ * when a read failed (0312: not cached, retried later).
+  * 0309: heap_read takes 8-byte-aligned addresses only (the probe's rule), so the header and the field are read as
+  * aligned blocks and picked out; 0307 read them unaligned, every read was refused and every icon came out 0. */
+ static int param_u16(uint64_t file, int32_t id, uint32_t field) {
+     uint16_t n;
+     unsigned char head[0x10];
+-    if (!file || !heap_read(file, head, sizeof(head))) return -1;
++    if (!file || !heap_read(file, head, sizeof(head))) return -2;
+     memcpy(&n, head + 0x0a, 2);
+     uint32_t lo = 0, hi = n;
+     while (lo < hi) {
+         const uint32_t mid = (lo + hi) / 2;
+         unsigned char e[0x10];
+-        if (!heap_read(file + 0x40 + 0x18u * mid, e, sizeof(e))) return -1;
++        if (!heap_read(file + 0x40 + 0x18u * mid, e, sizeof(e))) return -2;
+         int32_t rid;
+         uint64_t off;
+         memcpy(&rid, e, 4);
+@@ -684,7 +703,8 @@ static int param_u16(uint64_t file, int32_t id, uint32_t field) {
+             const uint64_t at = file + off + field, base = at & ~(uint64_t)7;
+             unsigned char blk[16];
+             uint16_t v;
+-            if (off >= 0x8000000u || !heap_read(base, blk, sizeof(blk))) return -1;
++            if (off >= 0x8000000u) return -1;
++            if (!heap_read(base, blk, sizeof(blk))) return -2;
+             memcpy(&v, blk + (at - base), 2);
+             return v;
+         }
+@@ -695,9 +715,6 @@ static int param_u16(uint64_t file, int32_t id, uint32_t field) {
+ 
+ typedef struct { int32_t id; int16_t icon; uint8_t kind, used; } IconEntry;
+ static IconEntry icon_cache[IconCache];
+-static uint64_t param_files[5]; /* weapon, protector, accessory, goods, magic */
+-static const char *const param_types[5] = {"EQUIP_PARAM_WEAPON_ST", "EQUIP_PARAM_PROTECTOR_ST",
+-                                           "EQUIP_PARAM_ACCESSORY_ST", "EQUIP_PARAM_GOODS_ST", "MAGIC_PARAM_ST"};
+ static const uint32_t icon_field[5] = {0xba, 0xa2, 0x22, 0x2c, 0x10};
+ 
+ /* The icon id of an item of a table (0 weapon, 3 goods, 4 magic); 0 when unknown. Weapons: the exact row, else the
+@@ -706,10 +723,12 @@ static int icon_of(int kind, int32_t id) {
+     if (id <= 0) return 0;
+     for (int i = 0; i < IconCache; ++i)
+         if (icon_cache[i].used && icon_cache[i].kind == kind && icon_cache[i].id == id) return icon_cache[i].icon;
+-    if (!param_files[kind]) param_files[kind] = param_file_of(param_types[kind]);
++    if (!param_files[kind]) param_files_find();
++    if (!param_files[kind]) return 0; /* not cached: tried again (at most once a second) */
+     int v = param_u16(param_files[kind], id, icon_field[kind]);
+-    if (v < 0 && kind == 0) v = param_u16(param_files[kind], id - id % 100, icon_field[kind]);
+-    if (v < 0 && kind == 0) v = param_u16(param_files[kind], id - id % 10000, icon_field[kind]);
++    if (v == -1 && kind == 0) v = param_u16(param_files[kind], id - id % 100, icon_field[kind]);
++    if (v == -1 && kind == 0) v = param_u16(param_files[kind], id - id % 10000, icon_field[kind]);
++    if (v == -2) return 0; /* a read failed: not cached */
+     if (v < 0) v = 0;
+     static int next;
+     icon_cache[next] = (IconEntry){id, (int16_t)v, (uint8_t)kind, 1};
+@@ -748,41 +767,80 @@ static void hud_publish(uint32_t flags, uint64_t player, uint32_t serial, const
+ 
+ #define BODY(...) do { if (k < (int)sizeof(body)) k += snprintf(body + k, sizeof(body) - (size_t)k, __VA_ARGS__); } while (0)
+ 
++/* 0312 (the review): each heap_read takes the runtime's VMA read lock twice, and 0307 took ~30 a tick. Now: the full
++ * checked chain (read_chain) once a second or when the player pointer changes; in between a tick reads the player
++ * pointer, the data module's values (with its owner, so a reused block is noticed), PlayerGameData's first 0x600
++ * bytes and the attuned spells (~10 lock takes); the map and the inventory (4 KB) once a second or when the quick
++ * item handles change. A chain that fails three ticks running is "no player"; a failed read inside a tick keeps the
++ * last published body. */
+ static void *hud_publish_thread(void *arg) {
+     (void)arg;
+     cpu_set_t little;
+     CPU_ZERO(&little);
+     for (int c = 0; c < 3; ++c) CPU_SET(c, &little);
+     sched_setaffinity(0, sizeof(little), &little);
+-    uint64_t last_player = 0;
+-    uint32_t serial = 0;
++    uint64_t last_player = 0, verified_ms = 0, slow_ms = 0;
++    uint32_t serial = 0, quick_sig = 0, map_id = 0;
++    int misses = 0, have_inv = 0;
++    Chain c;
++    memset(&c, 0, sizeof(c));
+     static unsigned char g[0x600], inv[0x1000];
++    static char body[2048], last_body[2048];
++    uint32_t last_len = 0;
+     for (;;) {
+-        Chain c;
+-        char body[2048];
+-        int k = 0;
+-        uint64_t world = 0;
+-        static_read(WorldChrManSlot, &world, 8);
+-        if (!read_chain(&c)) {
+-            hud_publish(world ? 1u : 0u, 0, serial, "", 0);
+-            last_player = 0;
+-            sleep_ms(HudIdleMs);
++        const uint64_t now = ms_now(CLOCK_MONOTONIC);
++        uint64_t world = 0, player = 0;
++        int ok = static_read(WorldChrManSlot, &world, 8) && world && heap_read(world + PlayerAt, &player, 8) && player;
++        if (ok && (player != c.player || now - verified_ms >= 1000)) {
++            ok = read_chain(&c);
++            verified_ms = now;
++        }
++        unsigned char d[0x100];
++        uint64_t owner = 0;
++        if (ok) {
++            ok = heap_read(c.data, d, sizeof(d));
++            memcpy(&owner, d + OwnerAt, 8);
++            ok = ok && owner == c.player;
++        }
++        if (!ok) {
++            if (++misses >= 3) {
++                hud_publish(world ? 1u : 0u, 0, serial, "", 0);
++                last_player = 0;
++                memset(&c, 0, sizeof(c));
++                last_len = 0;
++            }
++            sleep_ms(misses >= 3 ? HudIdleMs : HudTickMs);
+             continue;
+         }
++        misses = 0;
+         if (c.player != last_player) {
+             ++serial;
+             last_player = c.player;
+             memset(param_files, 0, sizeof(param_files)); /* a load can move the tables */
+             memset(icon_cache, 0, sizeof(icon_cache));
++            param_scan_ms = 0;
++            slow_ms = 0;
++            quick_sig = 0;
++            have_inv = 0;
+             printf("HUD: player %#" PRIx64 " (serial %u), PlayerGameData %#" PRIx64 "\n", c.player, serial, c.game);
+             fflush(stdout);
+         }
+-        int32_t d[8];
+-        if (heap_read(c.data + 0xd8, d, sizeof(d)))
+-            BODY("hp=%d;hpmax=%d;fp=%d;fpmax=%d;st=%d;stmax=%d;", d[0], d[1], d[3], d[4], d[6], d[7]);
+-        uint32_t map_id = 0;
+-        if (heap_read(c.player + 0x1908, &map_id, 4)) BODY("map=%08x;", map_id);
+-        if (c.game && heap_read(c.game, g, sizeof(g))) {
++        int k = 0, partial = 0;
++        int32_t dv[8];
++        memcpy(dv, d + 0xd8, sizeof(dv));
++        BODY("hp=%d;hpmax=%d;fp=%d;fpmax=%d;st=%d;stmax=%d;", dv[0], dv[1], dv[3], dv[4], dv[6], dv[7]);
++        if (!c.game || !heap_read(c.game, g, sizeof(g))) {
++            partial = 1;
++        } else {
++            uint32_t qs = 0;
++            for (int i = 0; i < 10; ++i) { uint32_t w; memcpy(&w, g + 0x490 + 4 * i, 4); qs = qs * 31u + w; }
++            if (now - slow_ms >= 1000 || qs != quick_sig) {
++                slow_ms = now;
++                quick_sig = qs;
++                if (!heap_read(c.player + 0x1908, &map_id, 4)) map_id = 0;
++                have_inv = heap_read(c.game + 0x800, inv, sizeof(inv));
++            }
++            BODY("map=%08x;", map_id);
+             int32_t lv, souls, ar, al, aq;
+             memcpy(&lv, g + 0x70, 4);
+             memcpy(&souls, g + 0x74, 4);
+@@ -803,7 +861,6 @@ static void *hud_publish_thread(void *arg) {
+                 BODY("%s%d:%d", i ? "," : "", id, icon_of(0, id));
+             }
+             BODY(";al=%d;", al);
+-            const int have_inv = heap_read(c.game + 0x800, inv, sizeof(inv));
+             memcpy(&aq, g + 0x4e0, 4);
+             BODY("q=");
+             for (int i = 0; i < 5; ++i) {
+@@ -819,20 +876,31 @@ static void *hud_publish_thread(void *arg) {
+             BODY(";aq=%d;", aq);
+             uint64_t spells = 0;
+             unsigned char sp[0x90];
+-            if (heap_read(c.game + 0x470, &spells, 8) && object_vt(spells) && heap_read(spells, sp, sizeof(sp))) {
++            memcpy(&spells, g + 0x470, 8);
++            if (object_vt(spells) && heap_read(spells, sp, sizeof(sp))) {
+                 int32_t as;
+                 memcpy(&as, sp + 0x88, 4);
++                /* 0312: every slot, empty ones as -1:0, so "as" (a slot index) stays aligned (the review). */
+                 BODY("s=");
+                 for (int i = 0; i < 14; ++i) {
+                     int32_t id;
+                     memcpy(&id, sp + 0x18 + 8 * i, 4);
+-                    if (id <= 0) break;
+-                    BODY("%s%d:%d", i ? "," : "", id, icon_of(4, id));
++                    if (id > 0) BODY("%s%d:%d", i ? "," : "", id, icon_of(4, id));
++                    else BODY("%s-1:0", i ? "," : "");
+                 }
+                 BODY(";as=%d;", as);
++            } else {
++                partial = 1;
+             }
+         }
+-        hud_publish(3u, c.player, serial, body, k < (int)sizeof(body) ? (uint32_t)k : (uint32_t)sizeof(body) - 1);
++        uint32_t len = k < (int)sizeof(body) ? (uint32_t)k : (uint32_t)sizeof(body) - 1;
++        if (partial && last_len) {
++            hud_publish(3u, c.player, serial, last_body, last_len);
++        } else {
++            hud_publish(3u, c.player, serial, body, len);
++            memcpy(last_body, body, len);
++            last_len = len;
++        }
+         sleep_ms(HudTickMs);
+     }
+     return NULL;
+@@ -842,19 +910,28 @@ static void *hud_publish_thread(void *arg) {
+ static void hud_publish_start(const char *path) {
+     const int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+     if (fd < 0) { printf("HUD: cannot open %s (%s)\n", path, strerror(errno)); fflush(stdout); return; }
+-    struct stat st;
+-    if (fstat(fd, &st) || (st.st_size < HudFileSize && ftruncate(fd, HudFileSize))) { close(fd); return; }
++    /* 0312: every byte written through the file first (pwrite of the old contents' sequence and zeros), so no page of
++     * the mapping is a hole: a store into a hole on full storage raises SIGBUS in the game process. Any failure: off. */
++    uint32_t old = 0;
++    if (pread(fd, &old, 4, 8) != 4) old = 0;
++    static unsigned char zeros[HudFileSize];
++    memset(zeros, 0, sizeof(zeros));
++    const uint32_t odd = (old & ~1u) + 1u; /* a reader sees "being written" until the header is complete */
++    memcpy(zeros + 8, &odd, 4);
++    if (pwrite(fd, zeros, HudFileSize, 0) != HudFileSize || fsync(fd) != 0) {
++        printf("HUD: cannot allocate %s (%s): the publisher is off\n", path, strerror(errno));
++        fflush(stdout);
++        close(fd);
++        return;
++    }
+     void *m = mmap(NULL, HudFileSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+     close(fd);
+     if (m == MAP_FAILED) return;
+     hud_map = m;
+-    uint32_t old;
+-    memcpy(&old, hud_map + 8, 4);
+-    hud_seq = old & ~1u; /* a file left by an earlier run keeps its sequence moving forward */
+-    memset(hud_map, 0, HudFileSize);
+-    memcpy(hud_map + 8, &hud_seq, 4);
+     hud_put32(0, 0x48335344u);
+     hud_put32(4, 1);
++    hud_seq = odd + 1u; /* a file left by an earlier run keeps its sequence moving forward */
++    __atomic_store_n((uint32_t *)(hud_map + 8), hud_seq, __ATOMIC_RELEASE);
+     pthread_t thread;
+     if (pthread_create(&thread, NULL, hud_publish_thread, NULL) != 0) { puts("HUD: its thread did not start"); return; }
+     pthread_setname_np(thread, "ds3-hud-pub");
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/HudArt.java b/tools/android/frontend/src/com/lazaer/ds3/HudArt.java
+index e0da480..7525295 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/HudArt.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/HudArt.java
+@@ -46,6 +46,9 @@ final class HudArt {
+         {"ornament", "MENU_MessageBox", 8, 1422, 911, 1448, 0, 1},
+     };
+ 
++    /** 0312: one build at a time in the app (the setup thread and the HUD's own thread raced: one deleted the other's
++     *  work folder, s10_hud_preview_0310). */
++    private static final Object BUILD_LOCK = new Object();
+     private final File dir;
+     private final String gameDir;
+     private final Map<String, Bitmap> loaded = new HashMap<>();
+@@ -80,6 +83,11 @@ final class HudArt {
+         HudArt a = new HudArt(filesDir, gameDir);
+         File menu = a.menu();
+         if (menu == null) return;
++        synchronized (BUILD_LOCK) { a.buildIfStale(menu); }
++    }
++
++    private void buildIfStale(File menu) {
++        HudArt a = this;
+         File stampFile = new File(a.dir, "stamp.txt");
+         try {
+             String have = stampFile.isFile() ? new String(Ds3Tex.readAll(stampFile), "UTF-8").trim() : "";
+@@ -98,8 +106,10 @@ final class HudArt {
+         File stampFile = new File(dir, "stamp.txt");
+         String want = stamp(menu);
+         try {
+-            String have = stampFile.isFile() ? new String(Ds3Tex.readAll(stampFile), "UTF-8").trim() : "";
+-            if (!want.equals(have)) build(menu, want);
++            synchronized (BUILD_LOCK) {
++                String have = stampFile.isFile() ? new String(Ds3Tex.readAll(stampFile), "UTF-8").trim() : "";
++                if (!want.equals(have)) build(menu, want);
++            }
+             for (Object[] p : PIECES) {
+                 Bitmap b = BitmapFactory.decodeFile(new File(dir, p[0] + ".png").getPath());
+                 if (b == null) throw new java.io.IOException("piece " + p[0] + " missing");
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/HudState.java b/tools/android/frontend/src/com/lazaer/ds3/HudState.java
+index a16870a..dd8e025 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/HudState.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/HudState.java
+@@ -52,7 +52,8 @@ final class HudState {
+     private static File mappedFile;
+     private static long mappedAt;
+ 
+-    /** Reads the file once (consistent: the sequence is even and unchanged across the copy). */
++    /** Reads the file once (consistent: the sequence is even and unchanged across the copy). null: the game is in the
++     *  middle of a write (or was stopped there: SIGSTOP); the caller keeps what it showed (0312, the review). */
+     static HudState read(File file) {
+         HudState s = new HudState();
+         MappedByteBuffer m = map(file);
+@@ -69,10 +70,12 @@ final class HudState {
+             s.serial = m.getInt(32);
+             int len = Math.max(0, Math.min(m.getInt(36), 4096 - 64));
+             byte[] b = new byte[len];
+-            for (int i = 0; i < len; ++i) b[i] = m.get(64 + i);
++            java.nio.ByteBuffer dup = m.duplicate();
++            dup.position(64);
++            dup.get(b, 0, len);
+             if (m.getInt(8) == seq) { body = b; break; }
+         }
+-        if (body == null) return s;
++        if (body == null) return null;
+         s.fileOk = true;
+         s.world = (flags & 1) != 0;
+         s.player = (flags & 2) != 0;
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/HudSurface.java b/tools/android/frontend/src/com/lazaer/ds3/HudSurface.java
+index 7af318b..0e79452 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/HudSurface.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/HudSurface.java
+@@ -76,6 +76,7 @@ final class HudSurface extends SurfaceView implements SurfaceHolder.Callback {
+         @Override public void run() {
+             if (!running) return;
+             HudState st = demo != null ? HudState.demo(SystemClock.uptimeMillis() - demoStart) : HudState.read(stateFile);
++            if (st == null) { worker.postDelayed(this, POLL_MS); return; } // mid-write: keep what is shown
+             if (renderer.setState(st)) dirty = true;
+             boolean inGame = renderer.inGame();
+             if (lastInGame == null || lastInGame != inGame) {
+@@ -186,7 +187,8 @@ final class HudSurface extends SurfaceView implements SurfaceHolder.Callback {
+             v.layout(1240, 1080);
+             android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(1240, 1080, android.graphics.Bitmap.Config.ARGB_8888);
+             while (!Thread.currentThread().isInterrupted()) {
+-                v.setState(HudState.read(stateFile));
++                HudState st = HudState.read(stateFile);
++                if (st != null) v.setState(st);
+                 for (int i = 0; i < 40 && v.animate(SystemClock.uptimeMillis()); ++i) { }
+                 v.draw(new Canvas(bmp));
+                 File tmp = new File(png.getPath() + ".tmp");

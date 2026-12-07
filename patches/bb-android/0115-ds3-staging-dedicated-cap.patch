@@ -1,0 +1,266 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+index c88d87a..6c69134 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+@@ -26,11 +26,14 @@ namespace {
+ // in between and copies into them ran at 0.3 GB/s (stutter). Blocks now live 30 s idle, the
+ // upload ring keeps BB_STAGING_KEEP_MB (512) and is populated at startup.
+ constexpr u64 RING_IDLE_FRAMES = 3000;
+-constexpr u64 LARGE_IDLE_FRAMES = 3000;
++// DS3 port: dedicated buffers (a few large ones, not the ring's blocks) go after ~10 s idle, not
++// ~100 s: a level load left 1.2 GB of them standing on the Thor.
++constexpr u64 LARGE_IDLE_FRAMES = 300;
+ constexpr u64 PREWARM_BLOCKS = 8;
+ constexpr u64 LARGE_MIN_GRANULARITY = 64_KB;
+ constexpr u64 BLOCK_SIZE = 16_MB;
+-// DS3 port: chunk buffers of one memory type, at most (at least one): 8 of the default 32 MiB.
++// DS3 port: chunk buffers of one memory type, at most (at least one), when dedicated staging
++// has no cap (BB_STAGING_DEDICATED_MB=0): 8 of the default 32 MiB.
+ constexpr u64 CHUNK_POOL_BYTES = 256_MB;
+ 
+ u64 RoundAllocationSize(u64 size) {
+@@ -56,6 +59,11 @@ StagingBufferPool::StagingBufferPool(const Instance& instance_, Scheduler& sched
+     const char* chunk_env = std::getenv("BB_STAGING_CHUNK_MB");
+     const u64 chunk_mb = chunk_env && *chunk_env ? std::strtoull(chunk_env, nullptr, 10) : 32;
+     chunk_bytes = std::min<u64>(chunk_mb, 1024) * 1_MB;
++    // DS3 port: dedicated buffers (large requests and chunk buffers) together stay under
++    // BB_STAGING_DEDICATED_MB (256; 0: no cap): over it, idle ones are freed, then submitted
++    // ones waited for, before another is made (MakeRoom).
++    const char* cap_env = std::getenv("BB_STAGING_DEDICATED_MB");
++    dedicated_cap = (cap_env && *cap_env ? std::strtoull(cap_env, nullptr, 10) : 256) * 1_MB;
+     Ring& ring = rings[u32(MemoryType::HostUncached)];
+     for (u64 i = 0; i < PREWARM_BLOCKS; ++i) {
+         auto& block = ring.blocks.emplace_back(Block{
+@@ -149,13 +157,22 @@ StagingBufferRef StagingBufferPool::RequestLarge(u64 size, MemoryType type, bool
+     }
+ 
+     if (!best) {
+-        best = &cache.emplace_back(LargeBuffer{
+-            .buffer = std::make_unique<VideoCore::Buffer>(instance, 0, RoundAllocationSize(size),
+-                                                          type, "StagingBufferPool:Dedicated"),
+-            .tick = 0,
+-            .last_used_frame = frame,
+-            .held = false,
++        // DS3 port: under the cap first; a buffer it waited for that fits is taken instead.
++        const u64 alloc_size = RoundAllocationSize(size);
++        best = MakeRoom(alloc_size, true, [&](size_t t, const LargeBuffer& entry) {
++            const u64 entry_size = entry.buffer->SizeBytes();
++            return t == u32(type) && !entry.chunk && entry_size >= size && entry_size <= max_size;
+         });
++        if (!best) {
++            best = &cache.emplace_back(LargeBuffer{
++                .buffer = std::make_unique<VideoCore::Buffer>(instance, 0, alloc_size, type,
++                                                              "StagingBufferPool:Dedicated"),
++                .tick = 0,
++                .last_used_frame = frame,
++                .held = false,
++            });
++            NoteDedicatedAlloc();
++        }
+     }
+ 
+     best->tick = scheduler.CurrentTick();
+@@ -175,12 +192,98 @@ StagingBufferRef StagingBufferPool::RequestLarge(u64 size, MemoryType type, bool
+     return ref;
+ }
+ 
++u64 StagingBufferPool::DedicatedBytes() const {
++    u64 bytes = 0;
++    for (const auto& cache : large_caches) {
++        for (const LargeBuffer& entry : cache) {
++            bytes += entry.buffer->SizeBytes();
++        }
++    }
++    return bytes;
++}
++
++void StagingBufferPool::NoteDedicatedAlloc() {
++    const u64 bytes = DedicatedBytes();
++    dedicated_peak = std::max(dedicated_peak, bytes);
++    cap_over += dedicated_cap != 0 && bytes > dedicated_cap;
++}
++
++template <typename Fits>
++StagingBufferPool::LargeBuffer* StagingBufferPool::MakeRoom(u64 bytes, bool wait, Fits&& fits) {
++    if (dedicated_cap == 0) {
++        return nullptr;
++    }
++    // Which buffers may go: not held, and a dedicated one only when handed out before this
++    // frame (TickFrame runs between the GPU thread's packets, so its user has recorded the copy
++    // that reads it; one handed out since may still be in its user's hands, e.g. a snapshot
++    // waiting for its image copy). A chunk buffer's copies are recorded when it is handed out.
++    const auto may_go = [this](const LargeBuffer& entry) {
++        return !entry.held && (entry.chunk || entry.last_used_frame < frame);
++    };
++    while (DedicatedBytes() + bytes > dedicated_cap) {
++        // 1. The idle buffer unused the longest.
++        size_t type = NUM_TYPES, index = 0;
++        for (size_t t = 0; t < NUM_TYPES; ++t) {
++            const auto& cache = large_caches[t];
++            for (size_t i = 0; i < cache.size(); ++i) {
++                const LargeBuffer& entry = cache[i];
++                if (!may_go(entry) || !scheduler.IsFree(entry.tick)) {
++                    continue;
++                }
++                if (type == NUM_TYPES ||
++                    entry.last_used_frame < large_caches[type][index].last_used_frame) {
++                    type = t;
++                    index = i;
++                }
++            }
++        }
++        // 2. Else the one in flight with the oldest tick, among those submitted (never the
++        //    current command buffer: its users may not have recorded their copies yet).
++        if (type == NUM_TYPES && wait) {
++            const u64 current = scheduler.CurrentTick();
++            for (size_t t = 0; t < NUM_TYPES; ++t) {
++                const auto& cache = large_caches[t];
++                for (size_t i = 0; i < cache.size(); ++i) {
++                    const LargeBuffer& entry = cache[i];
++                    if (!may_go(entry) || entry.tick >= current) {
++                        continue;
++                    }
++                    if (type == NUM_TYPES || entry.tick < large_caches[type][index].tick) {
++                        type = t;
++                        index = i;
++                    }
++                }
++            }
++            if (type != NUM_TYPES) {
++                ++cap_waits;
++                scheduler.Wait(large_caches[type][index].tick);
++            }
++        }
++        if (type == NUM_TYPES) {
++            break;
++        }
++        LargeBuffer& entry = large_caches[type][index];
++        if (fits(type, entry)) {
++            return &entry;
++        }
++        large_caches[type].erase(large_caches[type].begin() + index);
++        ++cap_freed;
++    }
++    return nullptr;
++}
++
+ bool StagingBufferPool::ChunkRoom(MemoryType type) const {
+     u64 count = 0;
+     for (const LargeBuffer& entry : large_caches[u32(type)]) {
+         count += entry.chunk;
+     }
+-    return count == 0 || (count + 1) * chunk_bytes <= CHUNK_POOL_BYTES;
++    if (count == 0) {
++        return true;
++    }
++    if (dedicated_cap != 0) {
++        return DedicatedBytes() + chunk_bytes <= dedicated_cap;
++    }
++    return (count + 1) * chunk_bytes <= CHUNK_POOL_BYTES;
+ }
+ 
+ StagingBufferRef StagingBufferPool::RequestChunk(u64 size, MemoryType type) {
+@@ -188,24 +291,37 @@ StagingBufferRef StagingBufferPool::RequestChunk(u64 size, MemoryType type) {
+                size, chunk_bytes);
+     auto& cache = large_caches[u32(type)];
+     // The chunk buffer the GPU used the longest ago: when it is not free, none is.
+-    LargeBuffer* oldest{};
+-    for (LargeBuffer& entry : cache) {
+-        if (entry.chunk && (!oldest || entry.tick < oldest->tick)) {
+-            oldest = &entry;
++    const auto find_oldest = [&cache] {
++        LargeBuffer* oldest{};
++        for (LargeBuffer& entry : cache) {
++            if (entry.chunk && (!oldest || entry.tick < oldest->tick)) {
++                oldest = &entry;
++            }
+         }
+-    }
++        return oldest;
++    };
++    LargeBuffer* oldest = find_oldest();
+     LargeBuffer* pick{};
+     if (oldest && scheduler.IsFree(oldest->tick)) {
+         pick = oldest;
+-    } else if (oldest && !ChunkRoom(type)) {
+-        // No more may be made: wait for the oldest. Its copies are recorded (each piece's are,
+-        // before the next piece asks), so it can be submitted now if it is in the current
+-        // command buffer.
+-        ++chunk_waits;
+-        chunk_submits += oldest->tick >= scheduler.CurrentTick();
+-        scheduler.Wait(oldest->tick);
+-        pick = oldest;
+     } else {
++        // Room for one more under the cap: idle and submitted buffers go first; a chunk buffer
++        // of this type it waited for is taken instead.
++        pick = MakeRoom(chunk_bytes, true, [type](size_t t, const LargeBuffer& entry) {
++            return t == u32(type) && entry.chunk;
++        });
++        oldest = find_oldest(); // MakeRoom may have freed buffers
++        if (!pick && oldest && !ChunkRoom(type)) {
++            // No more may be made: wait for the oldest. Its copies are recorded (each piece's
++            // are, before the next piece asks), so it can be submitted now if it is in the
++            // current command buffer.
++            ++chunk_waits;
++            chunk_submits += oldest->tick >= scheduler.CurrentTick();
++            scheduler.Wait(oldest->tick);
++            pick = oldest;
++        }
++    }
++    if (!pick) {
+         ++chunk_allocs;
+         pick = &cache.emplace_back(LargeBuffer{
+             .buffer = std::make_unique<VideoCore::Buffer>(instance, 0, chunk_bytes, type,
+@@ -215,6 +331,7 @@ StagingBufferRef StagingBufferPool::RequestChunk(u64 size, MemoryType type) {
+             .held = false,
+             .chunk = true,
+         });
++        NoteDedicatedAlloc();
+     }
+     pick->tick = scheduler.CurrentTick();
+     pick->last_used_frame = frame;
+@@ -250,6 +367,9 @@ void StagingBufferPool::TickFrame() {
+     for (auto& cache : large_caches) {
+         TrimLarge(cache);
+     }
++    // DS3 port: back under the dedicated cap with the idle buffers (every user of one has
++    // recorded its copies by now), the longest unused first.
++    MakeRoom(0, false, [](size_t, const LargeBuffer&) { return false; });
+     if (BbStats::enabled) {
+         u64 bytes = 0;
+         for (size_t i = 0; i < NUM_TYPES && i < 3; ++i) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+index 259a4f6..cbd67c7 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+@@ -98,6 +98,16 @@ private:
+     StagingBufferRef RequestLarge(u64 size, VideoCore::MemoryType type, bool deferred);
+     /// DS3 port: whether another chunk buffer of `type` may be made now.
+     bool ChunkRoom(VideoCore::MemoryType type) const;
++    /// DS3 port: bytes of the dedicated buffers (large requests and chunk buffers, all types).
++    u64 DedicatedBytes() const;
++    /// DS3 port: after a dedicated buffer was made: the peak, and whether it went over the cap.
++    void NoteDedicatedAlloc();
++    /// DS3 port: frees dedicated buffers until `bytes` more fit under the cap: idle ones, then
++    /// (`wait`) submitted ones waited for, oldest first; never the current command buffer's. One
++    /// for which `fits(type index, buffer)` holds is returned for reuse instead of being freed.
++    /// Null when none came up (the caller then makes one, over the cap if still short).
++    template <typename Fits>
++    LargeBuffer* MakeRoom(u64 bytes, bool wait, Fits&& fits);
+ 
+     void TrimRing(Ring& ring);
+     void TrimLarge(std::vector<LargeBuffer>& cache);
+@@ -118,6 +128,13 @@ private:
+     u64 chunk_allocs = 0;  ///< chunk buffers made
+     u64 chunk_waits = 0;   ///< pieces that waited for a chunk buffer the GPU was still reading
+     u64 chunk_submits = 0; ///< of them, waits that submitted the current command buffer first
++
++    // DS3 port: the cap on dedicated staging (BB_STAGING_DEDICATED_MB; 0: none). Cumulative.
++    u64 dedicated_cap = 0;
++    u64 dedicated_peak = 0; ///< bytes, the most so far
++    u64 cap_freed = 0;      ///< buffers freed to stay under the cap
++    u64 cap_waits = 0;      ///< submitted buffers waited for (then freed, or reused if they fit)
++    u64 cap_over = 0;       ///< buffers made although over the cap (nothing could go)
+ };
+ 
+ } // namespace Vulkan

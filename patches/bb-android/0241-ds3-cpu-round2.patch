@@ -1,0 +1,713 @@
+diff --git a/build.sh b/build.sh
+index 116f2b3..c46237f 100644
+--- a/build.sh
++++ b/build.sh
+@@ -112,6 +112,10 @@ if [[ ${1:-} == --test ]]; then
+     out/file-mods-test
+     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_sema.c "${runtime[@]}" out/libatrac9.a -lm "${gpu[@]}" "${cpu[@]}" "${libraries[@]}" -o out/sema-test
+     out/sema-test
++    # DS3 port (0241): the guest condition variables on both paths (BB_COND_FAST=1: no wake when nobody waits).
++    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_cond.c src/runtime_mutex.c -o out/cond-test
++    out/cond-test --stress
++    BB_COND_FAST=1 out/cond-test --stress
+     "$CC" -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -I. -Isrc tests/test_content.c src/runtime_content.c -o out/content-test
+     out/content-test
+     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_atlas.c -o out/atlas-test
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h b/gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h
+index 3b2649d..98d0813 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h
+@@ -18,7 +18,9 @@
+ #include <array>
+ #include <atomic>
+ #include <chrono>
++#include <cstdio>
+ #include <cstring>
++#include <limits>
+ #include <memory>
+ #include <thread>
+ #include "bbport_cpu.h"
+@@ -37,9 +39,41 @@ public:
+ 
+     DrawPipe(Handler handler_, void* context_) : handler{handler_}, context{context_} {
+         ring = std::make_unique<u8[]>(Capacity);
++        if (LazyWakes()) {
++            std::printf("GPU: draw pipe: lazy wake-ups (BB_DRAWPIPE_LAZY=1: the draw recording thread "
++                        "wakes a waiting GPU command thread once what it waits for is done, not per "
++                        "packet)\n");
++        }
+         thread = std::jthread([this](std::stop_token stop) { Run(stop); });
+     }
+ 
++    /// DS3 port (0241): BB_DRAWPIPE_LAZY=1 (default off: an A/B for the device tests). Stage A
++    /// sleeps in Drain, WaitForPacket and WaitForSpace on consumed_event; stage B used to notify it
++    /// after every packet it ran, so a stage A asleep behind a backlog of N packets was woken N
++    /// times (a futex wake on stage B, a context switch and a futex wait on stage A each time) to
++    /// find its condition still false. The S10's profile: bb:DrawRec 11% in those wakes, the GPU
++    /// command thread ~220 context switches a frame. With the switch a waiter publishes what it
++    /// waits for (a `consumed` position or a packet number) and stage B wakes it only once that is
++    /// reached. Lost wake-ups: the waiter stores its target before BbWait::Event::Wait registers it
++    /// and fences (seq_cst); stage B stores its position, fences, then reads the target: either
++    /// stage B sees the target or the waiter's re-check sees the new position. One waiter owns the
++    /// target at a time; another one meanwhile (not seen: only stage A waits) counts as eager and
++    /// is woken after every packet, as without the switch. Stage B's own wake-ups (Commit: only
++    /// when it sleeps, after its spin found the ring empty) are unchanged: already lazy.
++    [[nodiscard]] static bool LazyWakes() {
++        static const bool lazy = [] {
++            const char* env = std::getenv("BB_DRAWPIPE_LAZY");
++            return env && env[0] == '1';
++        }();
++        return lazy;
++    }
++    /// Packets stage B ran while stage A waited for a later one, with no wake-up of stage A
++    /// (BB_DRAWPIPE_LAZY statistics; an upper bound of the futex wakes saved: a waiter still in
++    /// its spin needed none).
++    [[nodiscard]] u64 LazySkips() const noexcept {
++        return lazy_skips.load(std::memory_order_relaxed);
++    }
++
+     ~DrawPipe() {
+         Drain();
+         thread.request_stop();
+@@ -132,7 +166,7 @@ public:
+             }
+         } else {
+             // bbport: spin briefly, then sleep until stage B publishes `consumed`.
+-            BbWait::SpinThenWait(consumed_event, [this] {
++            WaitConsumed(head, NoTarget, [this] {
+                 return consumed.load(std::memory_order_acquire) == head;
+             });
+         }
+@@ -172,7 +206,7 @@ public:
+             }
+         } else {
+             // consumed_packets advances before `consumed`, whose store notifies.
+-            BbWait::SpinThenWait(consumed_event, [this, number] { return ReachedPacket(number); });
++            WaitConsumed(NoTarget, number, [this, number] { return ReachedPacket(number); });
+         }
+         const u64 waited = BbCpu::Cycles() - start;
+         drain_cycles += waited;
+@@ -222,14 +256,62 @@ private:
+             }
+             return;
+         }
+-        BbWait::SpinThenWait(consumed_event, [this, at, size] {
++        // Done once consumed >= at + size - Capacity (at + size > Capacity here: else done at once).
++        WaitConsumed(at + size > Capacity ? at + size - Capacity : 0, NoTarget, [this, at, size] {
+             return at + size - consumed.load(std::memory_order_acquire) <= Capacity;
+         });
+     }
+ 
++    /// DS3 port (0241): no target (BB_DRAWPIPE_LAZY).
++    static constexpr u64 NoTarget = std::numeric_limits<u64>::max();
++
++    /// Spins, then sleeps on consumed_event until done(). DS3 port (0241): with BB_DRAWPIPE_LAZY=1
++    /// done() must be true once consumed >= want_position or consumed_packets >= want_packet
++    /// (NoTarget: not that one): stage B wakes the waiter only then (PublishConsumed).
++    template <typename Done>
++    void WaitConsumed(u64 want_position, u64 want_packet, Done&& done) {
++        if (!LazyWakes()) {
++            BbWait::SpinThenWait(consumed_event, done);
++            return;
++        }
++        // The target is stored before Event::Wait's registration and seq_cst fence: a stage B
++        // that misses it (reads an older one) published its position before the waiter's fence,
++        // so the waiter's re-check of done() sees that position.
++        const bool owner = !target_owned.exchange(true, std::memory_order_seq_cst);
++        if (owner) {
++            want_consumed.store(want_position, std::memory_order_seq_cst);
++            want_packets.store(want_packet, std::memory_order_seq_cst);
++        } else {
++            eager_waiters.fetch_add(1, std::memory_order_seq_cst);
++        }
++        BbWait::SpinThenWait(consumed_event, done);
++        if (owner) {
++            want_consumed.store(NoTarget, std::memory_order_relaxed);
++            want_packets.store(NoTarget, std::memory_order_relaxed);
++            target_owned.store(false, std::memory_order_release);
++        } else {
++            eager_waiters.fetch_sub(1, std::memory_order_release);
++        }
++    }
++
+     /// Stage B: publishes its position and wakes stage A when it sleeps in a wait above.
+     void PublishConsumed(u64 at) {
+         consumed.store(at, std::memory_order_release);
++        if (LazyWakes()) {
++            // DS3 port (0241): pairs with the waiter's fence (BbWait::Event::Wait); see LazyWakes.
++            std::atomic_thread_fence(std::memory_order_seq_cst);
++            const u64 want_position = want_consumed.load(std::memory_order_relaxed);
++            const u64 want_packet = want_packets.load(std::memory_order_relaxed);
++            if (eager_waiters.load(std::memory_order_relaxed) == 0 && at < want_position &&
++                consumed_packets.load(std::memory_order_relaxed) < want_packet) {
++                if (want_position != NoTarget || want_packet != NoTarget) {
++                    // A waiter's target not reached (stage B is the only writer of the count).
++                    lazy_skips.store(lazy_skips.load(std::memory_order_relaxed) + 1,
++                                     std::memory_order_relaxed);
++                }
++                return; // what the waiter (if any) waits for is not reached yet
++            }
++        }
+         consumed_event.Notify();
+     }
+ 
+@@ -310,6 +392,12 @@ private:
+     alignas(64) std::atomic<u64> consumed{0};
+     std::atomic<u64> consumed_packets{0}; ///< packets stage B has run (NextPacket numbers)
+     BbWait::Event consumed_event;         ///< stage A sleeps on it for `consumed` (Drain etc.)
++    // DS3 port (0241): BB_DRAWPIPE_LAZY: what the waiting thread waits for (WaitConsumed).
++    alignas(64) std::atomic<u64> want_consumed{NoTarget};
++    std::atomic<u64> want_packets{NoTarget};
++    std::atomic<u32> eager_waiters{0};
++    std::atomic<bool> target_owned{false};
++    std::atomic<u64> lazy_skips{0};
+     alignas(64) std::atomic<u32> wake{0};
+     std::atomic<bool> sleeping{false};
+     std::atomic<u32> stage_b_tid{0};
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 6162fcb..e242e0a 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -2476,6 +2476,13 @@ void Rasterizer::PrintPipeStats() {
+         std::printf(" ConstRam not waited=%.0f", constram_waits_skipped / seconds);
+         constram_waits_skipped = 0;
+     }
++    if (DrawPipe::LazyWakes()) { // DS3 port (0241): stage A wake-ups BB_DRAWPIPE_LAZY left out
++        static u64 last_lazy_skips = 0;
++        const u64 lazy_skips = draw_pipe->LazySkips();
++        std::printf(" lazy: packets run while stage A waited, not woken=%.0f",
++                    (lazy_skips - last_lazy_skips) / seconds);
++        last_lazy_skips = lazy_skips;
++    }
+     if (BbSections::Enabled()) {
+         static std::array<u64, BbSections::Count> last_sections{};
+         const double packets = double(draw_pipe->packets - last_packets);
+diff --git a/src/runtime.h b/src/runtime.h
+index 9263e35..4181f9d 100644
+--- a/src/runtime.h
++++ b/src/runtime.h
+@@ -40,6 +40,8 @@ void runtime_stub_report(int final);
+          runtime_stub_call((name_), (what_), (uintptr_t)__builtin_return_address(0), &runtime_stub_id_); } while (0)
+ uintptr_t runtime_mutex_resolve(const char *name);
+ void runtime_mutex_report(void);
++/* DS3 port (0241): condition variable signals and broadcasts BB_COND_FAST=1 found nobody waiting for (tests). */
++size_t runtime_cond_wakeups_skipped(void);
+ uintptr_t runtime_memory_resolve(const char *name);
+ void runtime_memory_report(void);
+ int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
+diff --git a/src/runtime_mutex.c b/src/runtime_mutex.c
+index caa3f69..fa85a57 100644
+--- a/src/runtime_mutex.c
++++ b/src/runtime_mutex.c
+@@ -132,8 +132,37 @@ static ABI int32_t mutex_timedlock(GuestMutex **mutex, uint32_t usec) {
+ }
+ /* Condition variables: opaque handles over host pthread_cond (CLOCK_REALTIME,
+  * like FreeBSD's default), sharing the host mutex behind GuestMutex. */
+-typedef struct { pthread_cond_t native; } GuestCond;
++typedef struct {
++    pthread_cond_t native;
++    uint32_t waiters; /* DS3 port (0241): threads inside a wait (BB_COND_FAST=1 only) */
++} GuestCond;
+ static size_t conds, waits, wakeups;
++static size_t wakeups_skipped; /* DS3 port (0241): signals and broadcasts with nobody waiting (atomic) */
++/* DS3 port (0241): BB_COND_FAST=1 (default off: an A/B for the device tests). Bionic's pthread_cond_signal and
++ * pthread_cond_broadcast make a futex wake syscall on every call, waiter or not; the S10's profile had the game's
++ * main thread at 3% in cond_broadcast's wakes. Here each condition variable counts the threads inside a wait:
++ * a waiter adds itself before pthread_cond_wait (it holds the guest mutex, which the wait releases) and removes
++ * itself once the wait returns (the mutex held again); a signal or broadcast that finds the count at zero makes
++ * no syscall. Why no wake-up is lost: a signaller that changed the predicate under the mutex either ran before
++ * the waiter took the mutex (the waiter sees the predicate and does not wait) or after the waiter's wait
++ * released it (the release orders the waiter's count before the signaller's read, as for the predicate). A
++ * signal sent with no predicate under the mutex can be lost here as it can with any condition variable: the
++ * window between the waiter's predicate check and its wait is a few instructions wider (the count's add). */
++static int cond_fast(void) {
++    static int mode = -1;
++    int m = __atomic_load_n(&mode, __ATOMIC_ACQUIRE);
++    if (m >= 0) return m;
++    const char *env = getenv("BB_COND_FAST");
++    m = env && env[0] == '1';
++    int expected = -1;
++    if (__atomic_compare_exchange_n(&mode, &expected, m, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++        if (m) printf("Runtime: condition variables: fast path (BB_COND_FAST=1: a waiter count per condition "
++                      "variable; signal and broadcast make no futex wake when nobody waits)\n");
++    } else {
++        m = expected;
++    }
++    return m;
++}
+ static ABI int32_t cond_init(GuestCond **out, void **attr, const char *name) {
+     (void)attr; (void)name;
+     if (!out) return orbis_error(EINVAL);
+@@ -141,6 +170,7 @@ static ABI int32_t cond_init(GuestCond **out, void **attr, const char *name) {
+     if (!c) return orbis_error(ENOMEM);
+     int e = pthread_cond_init(&c->native, NULL);
+     if (e) { free(c); return orbis_error(e); }
++    c->waiters = 0;
+     *out = c; ++conds; return 0;
+ }
+ /* Handles 0/1 are static initializers, 2 marks a destroyed cond (EINVAL, as on
+@@ -189,7 +219,10 @@ static ABI int32_t cond_wait(GuestCond **cond, GuestMutex **mutex) {
+     ++waits;
+     const int profile = runtime_wait_profiling();
+     const uint64_t start = profile ? runtime_wait_clock() : 0;
++    const int fast = cond_fast();
++    if (fast) __atomic_fetch_add(&c->waiters, 1, __ATOMIC_SEQ_CST); /* 0241: before the wait releases the mutex */
+     const int e2 = pthread_cond_wait(&c->native, &(*mutex)->native);
++    if (fast) __atomic_fetch_sub(&c->waiters, 1, __ATOMIC_SEQ_CST);
+     if (profile) runtime_wait_note(0, runtime_wait_clock() - start);
+     return orbis_error(e2);
+ }
+@@ -201,7 +234,10 @@ static int32_t cond_wait_until(GuestCond **cond, GuestMutex **mutex, const struc
+     ++waits;
+     const int profile = runtime_wait_profiling();
+     const uint64_t start = profile ? runtime_wait_clock() : 0;
++    const int fast = cond_fast();
++    if (fast) __atomic_fetch_add(&c->waiters, 1, __ATOMIC_SEQ_CST); /* 0241: as cond_wait */
+     const int e2 = pthread_cond_timedwait(&c->native, &(*mutex)->native, end);
++    if (fast) __atomic_fetch_sub(&c->waiters, 1, __ATOMIC_SEQ_CST);
+     if (profile) runtime_wait_note(0, runtime_wait_clock() - start);
+     return timed_error(e2);
+ }
+@@ -210,17 +246,27 @@ static ABI int32_t cond_timedwait(GuestCond **cond, GuestMutex **mutex, uint32_t
+     if (deadline_after(&end, usec)) return orbis_error(EINVAL);
+     return cond_wait_until(cond, mutex, &end);
+ }
++/* DS3 port (0241): with BB_COND_FAST=1, true when nobody waits on c (the signal or broadcast is then a no-op). */
++static int cond_nobody_waits(GuestCond *c) {
++    if (!cond_fast() || __atomic_load_n(&c->waiters, __ATOMIC_SEQ_CST)) return 0;
++    __atomic_fetch_add(&wakeups_skipped, 1, __ATOMIC_RELAXED);
++    return 1;
++}
+ static ABI int32_t cond_signal(GuestCond **cond) {
+     GuestCond *c;
+     int32_t e = ensure_cond(cond, &c);
+     if (e) return e;
+-    ++wakeups; return orbis_error(pthread_cond_signal(&c->native));
++    ++wakeups;
++    if (cond_nobody_waits(c)) return 0;
++    return orbis_error(pthread_cond_signal(&c->native));
+ }
+ static ABI int32_t cond_broadcast(GuestCond **cond) {
+     GuestCond *c;
+     int32_t e = ensure_cond(cond, &c);
+     if (e) return e;
+-    ++wakeups; return orbis_error(pthread_cond_broadcast(&c->native));
++    ++wakeups;
++    if (cond_nobody_waits(c)) return 0;
++    return orbis_error(pthread_cond_broadcast(&c->native));
+ }
+ /* PS4 struct timespec is {int64 sec, int64 nsec}, identical to Linux x86-64. */
+ typedef struct { int64_t sec, nsec; } GuestTimespec;
+@@ -280,8 +326,13 @@ uintptr_t runtime_mutex_resolve(const char *name) {
+ }
+ void runtime_mutex_report(void) {
+     printf("Runtime: mutexes created=%zu, locks=%zu, unlocks=%zu\n", created, locks, unlocks);
+-    printf("Runtime: condition variables created=%zu, waits=%zu, wakeups=%zu\n", conds, waits, wakeups);
++    printf("Runtime: condition variables created=%zu, waits=%zu, wakeups=%zu", conds, waits, wakeups);
++    if (cond_fast()) printf(", %zu of them with nobody waiting (no syscall, BB_COND_FAST=1)",
++                            __atomic_load_n(&wakeups_skipped, __ATOMIC_RELAXED));
++    printf("\n");
+ }
++/* DS3 port (0241): signals and broadcasts BB_COND_FAST skipped so far (tests, diagnostics). */
++size_t runtime_cond_wakeups_skipped(void) { return __atomic_load_n(&wakeups_skipped, __ATOMIC_RELAXED); }
+ #else
+ static ABI int32_t posix_cond_init(GuestCond **c, void **a) { return posix_result(cond_init(c, a, NULL)); }
+ static ABI int32_t posix_cond_destroy(GuestCond **c) { return posix_result(cond_destroy(c)); }
+diff --git a/tests/draw_pipe_shim/common/assert.h b/tests/draw_pipe_shim/common/assert.h
+new file mode 100644
+index 0000000..c4ed0c9
+--- /dev/null
++++ b/tests/draw_pipe_shim/common/assert.h
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0241): common/assert.h for tests/test_draw_pipe.cpp, which builds vk_draw_pipe.h without
++// shadPS4's logging: ASSERT aborts with the failed expression.
++#pragma once
++
++#include <cstdio>
++#include <cstdlib>
++
++#define ASSERT(_a_)                                                                                \
++    do {                                                                                           \
++        if (!(_a_)) [[unlikely]] {                                                                 \
++            std::fprintf(stderr, "Assertion failed: %s (%s:%d)\n", #_a_, __FILE__, __LINE__);    \
++            std::abort();                                                                          \
++        }                                                                                          \
++    } while (false)
+diff --git a/tests/run_draw_pipe_test.sh b/tests/run_draw_pipe_test.sh
+new file mode 100755
+index 0000000..6e40aa7
+--- /dev/null
++++ b/tests/run_draw_pipe_test.sh
+@@ -0,0 +1,13 @@
++#!/usr/bin/env bash
++# DS3 port (0241): builds and runs tests/test_draw_pipe.cpp on the PC (the draw pipeline's ring and waits,
++# vk_draw_pipe.h) with both wake-up paths: as before, and BB_DRAWPIPE_LAZY=1. An x86-64 PC orders memory more
++# strongly than the phones: this checks the logic (order, no lost wake-up), the phones judge the ordering.
++#   tests/run_draw_pipe_test.sh [packets per run, default 200000]
++set -euo pipefail
++cd -- "$(dirname -- "$0")/.."
++out=out/host/draw-pipe
++mkdir -p "$out"
++"${CXX:-clang++}" -std=c++20 -O2 -g -Wall -Wextra -Werror -pthread -I tests/draw_pipe_shim -I gpu/shadps4 -I gpu/shim \
++    tests/test_draw_pipe.cpp -o "$out/test"
++"$out/test" "${1:-200000}"
++BB_DRAWPIPE_LAZY=1 "$out/test" "${1:-200000}"
+diff --git a/tests/test_cond.c b/tests/test_cond.c
+new file mode 100644
+index 0000000..a444fe5
+--- /dev/null
++++ b/tests/test_cond.c
+@@ -0,0 +1,213 @@
++/* DS3 port (0241): the guest condition variables (src/runtime_mutex.c) on both paths: BB_COND_FAST=1 selects the
++ * one that skips the futex wake when nobody waits. Linked with runtime_mutex.c alone (build.sh --test):
++ *   cond-test            contracts: static initializers, a signal with nobody waiting, timeouts, destroy
++ *   cond-test --stress   a bounded queue (4 producers, 4 consumers, signal and broadcast, inside and after the
++ *                        unlock, timed waits) where every item is taken exactly once, and a ping-pong of 200,000
++ *                        turns that hangs (the alarm ends the test) if one wake-up is lost. */
++#define _GNU_SOURCE
++#include "runtime.h"
++#include <assert.h>
++#include <pthread.h>
++#include <sched.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++/* runtime_mutex.c's only other dependencies (runtime_kernel.c's wait profiler): off here. */
++int runtime_wait_profiling(void) { return 0; }
++void runtime_wait_note(int kind, uint64_t ns) { (void)kind; (void)ns; }
++
++typedef void *Handle;
++typedef int32_t (ABI *CondInit)(Handle *, void **, const char *);
++typedef int32_t (ABI *MutexInit)(Handle *, void **, const char *);
++typedef int32_t (ABI *One)(Handle *);
++typedef int32_t (ABI *CondWait)(Handle *, Handle *);
++typedef int32_t (ABI *CondTimedWait)(Handle *, Handle *, uint32_t);
++#define GET(t, n) ((t)runtime_mutex_resolve(n))
++static CondInit cond_init;
++static MutexInit mutex_init;
++static One cond_destroy, cond_signal, cond_broadcast, mutex_lock, mutex_unlock, mutex_destroy;
++static CondWait cond_wait;
++static CondTimedWait cond_timedwait;
++static int fast;
++
++static void setup(void) {
++    cond_init = GET(CondInit, "2Tb92quprl0#p#J");
++    cond_destroy = GET(One, "g+PZd2hiacg#p#J");
++    cond_wait = GET(CondWait, "WKAXJ4XBPQ4#p#J");
++    cond_timedwait = GET(CondTimedWait, "BmMjYxmew1w#p#J");
++    cond_signal = GET(One, "kDh-NfxgMtE#p#J");
++    cond_broadcast = GET(One, "JGgj7Uvrl+A#p#J");
++    mutex_init = GET(MutexInit, "cmo1RIYva9o#p#J");
++    mutex_lock = GET(One, "9UK1vLZQft4#p#J");
++    mutex_unlock = GET(One, "tn3VlD0hG60#p#J");
++    mutex_destroy = GET(One, "2Of0f+3mhhE#p#J");
++    assert(cond_init && cond_destroy && cond_wait && cond_timedwait && cond_signal && cond_broadcast);
++    assert(mutex_init && mutex_lock && mutex_unlock && mutex_destroy);
++    const char *env = getenv("BB_COND_FAST");
++    fast = env && env[0] == '1';
++}
++
++typedef struct { Handle *cond, *mutex; volatile int *flag; int32_t result; } Waiter;
++static void *flag_waiter(void *p) {
++    Waiter *w = p;
++    assert(mutex_lock(w->mutex) == 0);
++    while (!*w->flag) assert(cond_wait(w->cond, w->mutex) == 0);
++    assert(mutex_unlock(w->mutex) == 0);
++    return NULL;
++}
++
++static void contracts(void) {
++    /* Static initializers (handle 0) become real objects on first use; a signal and a broadcast with nobody
++     * waiting succeed (with BB_COND_FAST=1 without a syscall: counted). */
++    Handle cond = NULL, mutex = NULL;
++    const size_t skipped0 = runtime_cond_wakeups_skipped();
++    assert(cond_signal(&cond) == 0 && (uintptr_t)cond > 2);
++    assert(cond_broadcast(&cond) == 0);
++    assert(runtime_cond_wakeups_skipped() - skipped0 == (fast ? 2u : 0u));
++    /* A timed wait times out, and leaves no waiter counted behind: the next signal is skipped again. */
++    assert(mutex_lock(&mutex) == 0 && (uintptr_t)mutex > 2);
++    assert((uint32_t)cond_timedwait(&cond, &mutex, 2000) == 0x8002003c);
++    assert(mutex_unlock(&mutex) == 0);
++    const size_t skipped1 = runtime_cond_wakeups_skipped();
++    assert(cond_signal(&cond) == 0);
++    assert(runtime_cond_wakeups_skipped() - skipped1 == (fast ? 1u : 0u));
++    /* Waiters inside a wait are woken by a broadcast (the count is not zero then). */
++    volatile int flag = 0;
++    Waiter w = {&cond, &mutex, &flag, 0};
++    pthread_t t[3];
++    for (int i = 0; i < 3; ++i) assert(pthread_create(&t[i], NULL, flag_waiter, &w) == 0);
++    usleep(20000);
++    assert(mutex_lock(&mutex) == 0);
++    flag = 1;
++    assert(mutex_unlock(&mutex) == 0);
++    assert(cond_broadcast(&cond) == 0);
++    for (int i = 0; i < 3; ++i) assert(pthread_join(t[i], NULL) == 0);
++    /* An explicitly made one, destroyed: later calls fail with EINVAL. */
++    Handle made = NULL;
++    assert(cond_init(&made, NULL, "test") == 0);
++    assert(cond_signal(&made) == 0);
++    assert(cond_destroy(&made) == 0);
++    assert((uint32_t)cond_signal(&made) == 0x80020016);
++    assert((uint32_t)cond_broadcast(&made) == 0x80020016);
++    assert(cond_destroy(&cond) == 0 && mutex_destroy(&mutex) == 0);
++    puts("contracts: static initializers, nobody waiting, timeouts, broadcast, destroy");
++}
++
++/* A bounded queue: items 1..N from each producer, each consumer sums what it takes. */
++enum { PRODUCERS = 4, CONSUMERS = 4, PER_PRODUCER = 50000, CAPACITY = 4 };
++static Handle queue_mutex, not_empty, not_full;
++static int64_t queue[CAPACITY];
++static int queue_head, queue_count, producers_left = PRODUCERS;
++typedef struct { int index; int64_t sum, items, timeouts; } Party;
++static void *producer(void *p) {
++    Party *party = p;
++    for (int64_t i = 1; i <= PER_PRODUCER; ++i) {
++        assert(mutex_lock(&queue_mutex) == 0);
++        while (queue_count == CAPACITY) assert(cond_wait(&not_full, &queue_mutex) == 0);
++        queue[(queue_head + queue_count) % CAPACITY] = i;
++        ++queue_count;
++        /* Half the signals inside the mutex, half after the unlock; now and then a broadcast. */
++        const int after = (i + party->index) & 1, wide = !(i % 97);
++        if (!after) assert((wide ? cond_broadcast : cond_signal)(&not_empty) == 0);
++        assert(mutex_unlock(&queue_mutex) == 0);
++        if (after) assert((wide ? cond_broadcast : cond_signal)(&not_empty) == 0);
++        party->sum += i;
++        ++party->items;
++    }
++    assert(mutex_lock(&queue_mutex) == 0);
++    --producers_left;
++    assert(mutex_unlock(&queue_mutex) == 0);
++    assert(cond_broadcast(&not_empty) == 0); /* the consumers see the end */
++    return NULL;
++}
++static void *consumer(void *p) {
++    Party *party = p;
++    for (;;) {
++        assert(mutex_lock(&queue_mutex) == 0);
++        while (!queue_count && producers_left) {
++            if (party->index & 1) {
++                const int32_t r = cond_timedwait(&not_empty, &queue_mutex, 300);
++                assert(r == 0 || (uint32_t)r == 0x8002003c);
++                party->timeouts += r != 0;
++            } else {
++                assert(cond_wait(&not_empty, &queue_mutex) == 0);
++            }
++        }
++        if (!queue_count) {
++            assert(mutex_unlock(&queue_mutex) == 0);
++            return NULL;
++        }
++        const int64_t item = queue[queue_head];
++        queue_head = (queue_head + 1) % CAPACITY;
++        --queue_count;
++        const int after = (int)(item & 1);
++        if (!after) assert(cond_signal(&not_full) == 0);
++        assert(mutex_unlock(&queue_mutex) == 0);
++        if (after) assert(cond_signal(&not_full) == 0);
++        party->sum += item;
++        ++party->items;
++    }
++}
++
++/* Two threads take turns: a lost wake-up leaves both waiting (the alarm then ends the test). */
++enum { TURNS = 200000 };
++static Handle turn_mutex, turn_cond;
++static int turn;
++static void *player(void *p) {
++    const int me = (int)(intptr_t)p;
++    for (int i = 0; i < TURNS; ++i) {
++        assert(mutex_lock(&turn_mutex) == 0);
++        while (turn != me) assert(cond_wait(&turn_cond, &turn_mutex) == 0);
++        turn = !me;
++        const int after = i & 1;
++        if (!after) assert((me ? cond_broadcast : cond_signal)(&turn_cond) == 0);
++        assert(mutex_unlock(&turn_mutex) == 0);
++        if (after) assert((me ? cond_signal : cond_broadcast)(&turn_cond) == 0);
++    }
++    return NULL;
++}
++
++static void stress(void) {
++    alarm(60); /* a hang (a lost wake-up) fails the test */
++    const size_t skipped0 = runtime_cond_wakeups_skipped();
++    Party producers[PRODUCERS], consumers[CONSUMERS];
++    pthread_t pt[PRODUCERS], ct[CONSUMERS];
++    for (int i = 0; i < CONSUMERS; ++i) {
++        consumers[i] = (Party){i, 0, 0, 0};
++        assert(pthread_create(&ct[i], NULL, consumer, &consumers[i]) == 0);
++    }
++    for (int i = 0; i < PRODUCERS; ++i) {
++        producers[i] = (Party){i, 0, 0, 0};
++        assert(pthread_create(&pt[i], NULL, producer, &producers[i]) == 0);
++    }
++    int64_t produced = 0, consumed = 0, items = 0, timeouts = 0;
++    for (int i = 0; i < PRODUCERS; ++i) { assert(pthread_join(pt[i], NULL) == 0); produced += producers[i].sum; }
++    for (int i = 0; i < CONSUMERS; ++i) {
++        assert(pthread_join(ct[i], NULL) == 0);
++        consumed += consumers[i].sum; items += consumers[i].items; timeouts += consumers[i].timeouts;
++    }
++    assert(items == (int64_t)PRODUCERS * PER_PRODUCER && consumed == produced && queue_count == 0);
++    printf("stress: %lld items through a queue of %d, each taken once; %lld timed waits timed out\n",
++           (long long)items, CAPACITY, (long long)timeouts);
++    pthread_t a, b;
++    assert(pthread_create(&a, NULL, player, (void *)(intptr_t)0) == 0);
++    assert(pthread_create(&b, NULL, player, (void *)(intptr_t)1) == 0);
++    assert(pthread_join(a, NULL) == 0 && pthread_join(b, NULL) == 0);
++    printf("stress: %d turns taken in order, no wake-up lost\n", 2 * TURNS);
++    const size_t skipped = runtime_cond_wakeups_skipped() - skipped0;
++    printf("stress: %zu signals and broadcasts with nobody waiting skipped\n", skipped);
++    assert(fast ? skipped > 0 : skipped == 0);
++    alarm(0);
++}
++
++int main(int argc, char **argv) {
++    setup();
++    contracts();
++    if (argc > 1 && !strcmp(argv[1], "--stress")) stress();
++    runtime_mutex_report();
++    printf("PASS: condition variables%s\n", fast ? " (BB_COND_FAST=1)" : "");
++    return 0;
++}
+diff --git a/tests/test_draw_pipe.cpp b/tests/test_draw_pipe.cpp
+new file mode 100644
+index 0000000..393fac7
+--- /dev/null
++++ b/tests/test_draw_pipe.cpp
+@@ -0,0 +1,133 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0241): the two-stage draw pipeline's ring and waits (gpu/shadps4/video_core/renderer_vulkan/
++// vk_draw_pipe.h) on both wake-up paths; BB_DRAWPIPE_LAZY=1 selects the lazy one. Stage A (this thread) commits
++// packets of mixed sizes (large ones wrap the ring and wait for space), drains and waits for packets; stage B's
++// handler checks the order and now and then stalls so that stage A's waits outlast their spin and sleep. A
++// second thread waits for packets too (the eager path of the lazy wake-ups). A lost wake-up hangs: the alarm
++// then ends the test. tests/run_draw_pipe_test.sh builds and runs it.
++#include <algorithm>
++#include <atomic>
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <string>
++#include <thread>
++#include <unistd.h>
++
++#include "video_core/renderer_vulkan/vk_draw_pipe.h"
++
++namespace Common {
++void SetCurrentThreadName(const char*) {}
++} // namespace Common
++
++namespace {
++
++struct Payload {
++    u64 sequence;
++    u32 stall_us;
++    u32 size;
++};
++
++struct StageB {
++    std::atomic<u64> last{0};
++    std::atomic<u64> bytes{0};
++};
++
++void RunPacket(void* context, const u8* packet, u32 size) {
++    auto& b = *static_cast<StageB*>(context);
++    Payload p;
++    assert(size >= sizeof(p));
++    std::memcpy(&p, packet, sizeof(p));
++    assert(p.size == size);
++    // Every byte after the header is the sequence's low byte: the packet was not overwritten.
++    for (u32 i = sizeof(p); i < size; i += 4093) {
++        assert(packet[i] == static_cast<u8>(p.sequence));
++    }
++    const u64 expected = b.last.load(std::memory_order_relaxed) + 1;
++    if (p.sequence != expected) {
++        std::fprintf(stderr, "packet %llu after %llu\n", (unsigned long long)p.sequence,
++                     (unsigned long long)(expected - 1));
++        std::abort();
++    }
++    if (p.stall_us) {
++        std::this_thread::sleep_for(std::chrono::microseconds(p.stall_us));
++    }
++    b.bytes.fetch_add(size, std::memory_order_relaxed);
++    b.last.store(p.sequence, std::memory_order_release);
++}
++
++} // namespace
++
++int main(int argc, char** argv) {
++    const u64 packets = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 200000;
++    alarm(240); // a hang (a lost wake-up) fails the test
++    StageB b;
++    u64 drains = 0, packet_waits = 0, watcher_waits = 0;
++    {
++        Vulkan::DrawPipe pipe{&RunPacket, &b};
++        std::mt19937_64 random{0x0241};
++        std::atomic<u64> committed{0};
++        std::atomic<bool> done{false};
++        // A second waiter: WaitForPacket from another thread (with BB_DRAWPIPE_LAZY, the target slot is
++        // taken by stage A now and then, and this one is then woken eagerly).
++        std::thread watcher([&] {
++            std::mt19937 r{7};
++            while (!done.load(std::memory_order_acquire)) {
++                const u64 n = committed.load(std::memory_order_acquire);
++                if (n) {
++                    pipe.WaitForPacket(n, Vulkan::DrawPipe::ReasonDraw);
++                    assert(pipe.ReachedPacket(n));
++                    ++watcher_waits;
++                }
++                if (r() % 4 == 0) {
++                    std::this_thread::sleep_for(std::chrono::microseconds(r() % 300));
++                }
++            }
++        });
++        for (u64 i = 1; i <= packets; ++i) {
++            const u32 kind = random() % 1000;
++            // Mostly small packets; a few of 1-4 MiB (the ring is 16 MiB: they wrap it and wait for space).
++            u32 size = kind < 997 ? 32 + random() % 2048 : (1u << 20) + random() % (3u << 20) - 64;
++            size = std::max<u32>(size, sizeof(Payload)) & ~7u;
++            Payload p{i, 0, size};
++            if (random() % 300 == 0) {
++                p.stall_us = 50 + random() % 400; // longer than the 20 us spin: stage A sleeps
++            }
++            u8* out = pipe.Begin(size);
++            std::memcpy(out, &p, sizeof(p));
++            std::memset(out + sizeof(p), static_cast<u8>(i), size - sizeof(p));
++            assert(pipe.NextPacket() == i);
++            pipe.Commit(size);
++            committed.store(i, std::memory_order_release);
++            const u32 action = random() % 500;
++            if (action == 0) {
++                pipe.Drain();
++                assert(pipe.Idle() && b.last.load(std::memory_order_acquire) == i);
++                ++drains;
++            } else if (action < 4) {
++                const u64 n = i - random() % std::min<u64>(i, 64);
++                pipe.WaitForPacket(n, Vulkan::DrawPipe::ReasonConstRam);
++                assert(pipe.ReachedPacket(n) && b.last.load(std::memory_order_acquire) >= n);
++                ++packet_waits;
++            }
++        }
++        pipe.Drain();
++        assert(b.last.load() == packets);
++        done.store(true, std::memory_order_release);
++        watcher.join();
++        std::printf("draw pipe: %llu packets (%.0f MiB) in order; %llu drains, %llu packet waits, "
++                    "%llu waits of a second thread; %llu packets run while stage A waited, not woken%s\n",
++                    (unsigned long long)packets, b.bytes.load() / 1048576.0,
++                    (unsigned long long)drains, (unsigned long long)packet_waits,
++                    (unsigned long long)watcher_waits, (unsigned long long)pipe.LazySkips(),
++                    Vulkan::DrawPipe::LazyWakes() ? " (BB_DRAWPIPE_LAZY=1)" : "");
++        if (Vulkan::DrawPipe::LazyWakes()) {
++            assert(pipe.LazySkips() > 0);
++        }
++    }
++    std::puts("PASS: draw pipe");
++    return 0;
++}

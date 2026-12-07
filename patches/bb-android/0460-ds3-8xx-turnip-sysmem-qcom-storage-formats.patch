@@ -1,0 +1,89 @@
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index b3cf1ea..38085b7 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -533,6 +533,22 @@ if [ "$game_kind" = ds3 ]; then
+         ds3_class=other; ds3_class_how="${ds3_how:-GPU not identified: no kgsl gpu_model, ro.soc.model '$ds3_soc'}"
+     fi
+     ds3_scene_auto= # 0416b: what the scene-size and upscaler Autos below chose, for the "CTRL options:" line
++    # DS3 port (0460, the S25 2026-12-07): on an Adreno 8xx, Turnip (Gen8) renders in sysmem mode (TU_DEBUG=sysmem: no GMEM
++    # tiling). The Galaxy S25 (Adreno 830, Turnip Gen8 V39) lost the device at the first draws of G-buffer passes (5 colour
++    # targets) four times; GMEM rendering is the newest part of Turnip on a8xx. bbport.ini ds3_tu_debug=<flags> replaces the
++    # value, ds3_tu_debug=none sets nothing; TU_DEBUG set by hand (bionic-local.sh, the environment) wins. Qualcomm's own
++    # driver ignores it.
++    if [ "$ds3_class" = 8 ]; then
++        ds3_tu=$(setting ds3_tu_debug)
++        if [ -n "${TU_DEBUG+x}" ]; then
++            echo "Turnip: TU_DEBUG=$TU_DEBUG (set by hand)"
++        elif [ "$ds3_tu" = none ]; then
++            echo "Turnip: no TU_DEBUG (ds3_tu_debug=none)"
++        else
++            export TU_DEBUG="${ds3_tu:-sysmem}"
++            echo "Turnip: TU_DEBUG=$TU_DEBUG (Adreno 8xx: ${ds3_tu:+ds3_tu_debug}${ds3_tu:-the default, no GMEM tiling}; ds3_tu_debug=none turns it off)"
++        fi
++    fi
+     # DS3 port (0422; the owner, 2026-12-05): the performance preset, the CTRL menu's ctrl_perf_preset (auto, low, medium,
+     # high; missing or anything else: auto). It holds the settings that trade picture for frame time; exact fixes (no
+     # visual cost) are not in it and stay the same on every GPU (the DS3 defaults below). Auto picks it by the GPU class:
+diff --git a/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+index f19eee6..fc457cc 100644
+--- a/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp
++++ b/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+@@ -966,7 +966,9 @@ void EmitContext::DefineBuffers() {
+     }
+ }
+ 
+-spv::ImageFormat GetFormat(const AmdGpu::Image& image) {
++/// DS3 port (0460): strict = false returns Unknown for a format with no SPIR-V storage format (a written image keeps
++/// the without-format path there).
++spv::ImageFormat GetFormat(const AmdGpu::Image& image, bool strict = true) {
+     if (image.GetDataFmt() == AmdGpu::DataFormat::Format32 &&
+         image.GetNumberFmt() == AmdGpu::NumberFormat::Uint) {
+         return spv::ImageFormat::R32ui;
+@@ -1039,13 +1041,19 @@ spv::ImageFormat GetFormat(const AmdGpu::Image& image) {
+         image.GetNumberFmt() == AmdGpu::NumberFormat::Float) {
+         return spv::ImageFormat::Rgba32f;
+     }
++    if (!strict) {
++        return spv::ImageFormat::Unknown;
++    }
+     UNREACHABLE_MSG("Unknown storage format data_format={}, num_format={}", image.GetDataFmt(),
+                     image.GetNumberFmt());
+ }
+ 
+ Id ImageType(EmitContext& ctx, const ImageResource& desc, Id sampled_type) {
+     const auto image = desc.GetSharp(ctx.info);
+-    const auto format = desc.is_atomic ? GetFormat(image) : spv::ImageFormat::Unknown;
++    // DS3 port (0460): a written image declares its format too where the profile asks (Qualcomm's own driver).
++    const auto format = desc.is_atomic ? GetFormat(image)
++                        : desc.is_written && ctx.profile.storage_image_formats ? GetFormat(image, false)
++                                                                                : spv::ImageFormat::Unknown;
+     const auto type = image.GetViewType(desc.is_array);
+     const u32 sampled = desc.is_written ? 2 : 1;
+     switch (type) {
+diff --git a/gpu/shadps4/shader_recompiler/profile.h b/gpu/shadps4/shader_recompiler/profile.h
+index 064b9d5..ed3bab9 100644
+--- a/gpu/shadps4/shader_recompiler/profile.h
++++ b/gpu/shadps4/shader_recompiler/profile.h
+@@ -56,6 +56,9 @@ struct Profile {
+     bool needs_buffer_offsets{};
+     bool needs_unorm_fixup{};
+     bool needs_clip_distance_emulation{};
++    /// DS3 port (0460): written storage images declare their format (where it maps) instead of Unknown: Qualcomm's
++    /// own driver (Adreno 830, 512.800) fails a 3D image write without format with VK_ERROR_UNKNOWN.
++    bool storage_image_formats{};
+     bool supports_shader_stencil_export{};
+     /// bbport BB_LAYER_MEMORY: guest buffers of IsPagedBuffer size go through the page table.
+     bool paged_buffers{};
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index e4a068f..739558b 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -563,6 +563,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+         .needs_buffer_offsets = instance.StorageMinAlignment() > 4,
+         .needs_unorm_fixup = instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp,
+         .needs_clip_distance_emulation = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
++        .storage_image_formats = instance.GetDriverID() == vk::DriverId::eQualcommProprietary, // DS3 port (0460)
+         .supports_shader_stencil_export = instance_.IsShaderStencilExportSupported(),
+         // bbport BB_LAYER_MEMORY: buffers over nearly all memory go through the page table.
+         .paged_buffers = VideoCore::BufferCache::LayerPagedActive(),

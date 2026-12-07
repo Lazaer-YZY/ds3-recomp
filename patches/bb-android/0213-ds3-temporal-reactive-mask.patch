@@ -1,0 +1,653 @@
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index 34c166c..1008ad9 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -119,6 +119,8 @@ add_host_shader(ds3_motion.comp ds3_motion_debug_comp DEBUG_VIEW=1)
+ add_host_shader(gsr2_upscale.comp gsr2_upscale_ds3_comp DS3_OUTPUT=1)
+ # DS3 port (0211): GSR 2's convert pass taking the DS3 motion pass's history rejection as its depth clip.
+ add_host_shader(gsr2_convert.comp gsr2_convert_ds3_comp DS3_REJECT=1)
++# DS3 port (0213): the reactive mask of blended effects (vk_ds3_temporal.cpp).
++add_host_shader(ds3_reactive.comp ds3_reactive_comp)
+ add_host_shader(post_process.frag post_process_frag)
+ add_host_shader(camera_motion.comp camera_motion_comp)
+ add_host_shader(upscale_merge.comp upscale_merge_comp)
+diff --git a/gpu/shadps4/video_core/host_shaders/ds3_motion.comp b/gpu/shadps4/video_core/host_shaders/ds3_motion.comp
+index f07bf6e..b38f13c 100644
+--- a/gpu/shadps4/video_core/host_shaders/ds3_motion.comp
++++ b/gpu/shadps4/video_core/host_shaders/ds3_motion.comp
+@@ -17,6 +17,8 @@
+ // reprojects onto itself and keeps its history; a character's trail over the background (the doubled
+ // silhouette of 0206's walk) and the background's over the character do not. DEBUG_VIEW mode 4: the weight in
+ // red over the view.
++// DS3 port (0213): the reactive mask (ds3_reactive.comp: where blended effects changed the HDR scene colour)
++// joins the weight, its larger value counting.
+ #version 450
+ #extension GL_EXT_samplerless_texture_functions : require
+ 
+@@ -70,6 +72,7 @@ layout(binding = 0) uniform texture2D depth_tex; // the scene depth (D32), 0..1
+ layout(binding = 1, rgba16f) uniform writeonly image2D motion_img; // xy: motion; z (0211): rejection
+ layout(binding = 2) uniform texture2D prev_depth_tex;              // 0211: the previous frame's depth
+ layout(binding = 3, r32f) uniform writeonly image2D depth_out;     // 0211: this frame's depth, kept
++layout(binding = 4) uniform texture2D reactive_tex;                // 0213: the reactive mask (flags & 4)
+ 
+ layout(push_constant) uniform Constants {
+     vec4 reproject[4];    // rows: this frame's (ndc x, y, z, 1) -> the previous frame's clip position
+@@ -81,7 +84,7 @@ layout(push_constant) uniform Constants {
+     vec2 prev_linear;     // 0211: the previous camera's k, b: its clip w at a depth is b / (ndc z - k)
+     uvec2 size;           // the scene (render) size
+     uint flags;           // 1: a previous camera (else the motion is 0); 2: the rejection (prev_depth_tex is
+-                          // the previous frame's)
++                          // the previous frame's); 4 (0213): reactive_tex is this frame's mask
+     float tolerance;      // 0211: the relative depth difference from which the history is rejected
+ } pc;
+ 
+@@ -156,6 +159,10 @@ void main() {
+             reject = 1.0;
+         }
+     }
++    // 0213: where blended effects (particles, glows) changed the scene colour, less history too.
++    if ((pc.flags & 4u) != 0u) {
++        reject = max(reject, clamp(texelFetch(reactive_tex, pixel, 0).r, 0.0, 1.0));
++    }
+     imageStore(motion_img, pixel, vec4(motion, reject, 0.0));
+ }
+ #endif
+diff --git a/gpu/shadps4/video_core/host_shaders/ds3_reactive.comp b/gpu/shadps4/video_core/host_shaders/ds3_reactive.comp
+new file mode 100644
+index 0000000..17c4ba5
+--- /dev/null
++++ b/gpu/shadps4/video_core/host_shaders/ds3_reactive.comp
+@@ -0,0 +1,43 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (0213): the reactive mask of Dark Souls III's temporal upscaler (vk_ds3_temporal.h): where the
++// blended effects drawn into the HDR scene colour (particles, embers, glows, sparks; their own depth is none)
++// changed it. The scene colour is copied before the first blended draw (the snapshot) and compared with
++// itself after the last one; the relative change of the brightest channel, above an absolute floor, becomes a
++// weight 0..max that the motion pass puts in the history rejection (GSR 2's depth clip): less history there,
++// so a moving glow leaves no streak.
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++
++layout(local_size_x = 8, local_size_y = 8) in;
++
++layout(binding = 0) uniform texture2D before_tex; // the snapshot (before the blended draws)
++layout(binding = 1) uniform texture2D after_tex;  // the scene colour after them
++layout(binding = 2, r32f) uniform writeonly image2D mask_img;
++
++layout(push_constant) uniform Constants {
++    uvec2 size;
++    float max_weight; // DS3_TEMPORAL_REACTIVE
++    float low;        // relative change where the weight starts
++    float high;       // and where it is full
++    float floor_abs;  // an absolute change below which nothing counts (HDR units)
++} pc;
++
++float Max3(vec3 v) {
++    return max(max(v.r, v.g), v.b);
++}
++
++void main() {
++    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
++    if (any(greaterThanEqual(uvec2(pixel), pc.size))) {
++        return;
++    }
++    const vec3 before = texelFetch(before_tex, pixel, 0).rgb;
++    const vec3 after = texelFetch(after_tex, pixel, 0).rgb;
++    const float change = Max3(abs(after - before));
++    const float level = max(Max3(max(after, before)), 1e-3);
++    float weight = change > pc.floor_abs ? smoothstep(pc.low, pc.high, change / level) * pc.max_weight : 0.0;
++    if (isnan(weight) || isinf(weight)) {
++        weight = 0.0;
++    }
++    imageStore(mask_img, pixel, vec4(weight, 0.0, 0.0, 0.0));
++}
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
+index 2d08efc..a3d3520 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include "video_core/host_shaders/ds3_motion_comp.h"
+ #include "video_core/host_shaders/ds3_motion_debug_comp.h"
++#include "video_core/host_shaders/ds3_reactive_comp.h"
+ #include "video_core/renderer_vulkan/motion_history.h"
+ #include "video_core/renderer_vulkan/vk_ds3_temporal.h"
+ #include "video_core/renderer_vulkan/vk_gsr2.h"
+@@ -457,9 +458,11 @@ bool Ds3Temporal::Prepare(Reprojection& out, const char*& why) {
+     return true;
+ }
+ 
+-vk::ImageView Ds3Temporal::DepthView(vk::Image image, u64 uid, vk::Format format) {
++vk::ImageView Ds3Temporal::CachedView(vk::Image image, u64 uid, vk::Format format,
++                                      vk::ImageAspectFlags aspect) {
+     for (const auto& entry : depth_views) {
+-        if (entry.view && entry.image == image && entry.uid == uid && entry.format == format) {
++        if (entry.view && entry.image == image && entry.uid == uid && entry.format == format &&
++            entry.aspect == aspect) {
+             return entry.view;
+         }
+     }
+@@ -474,17 +477,155 @@ vk::ImageView Ds3Temporal::DepthView(vk::Image image, u64 uid, vk::Format format
+         .image = image,
+         .viewType = vk::ImageViewType::e2D,
+         .format = format,
+-        .subresourceRange = {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1},
++        .subresourceRange = {aspect, 0, 1, 0, 1},
+     });
+     if (view.result != vk::Result::eSuccess) {
+         return {};
+     }
+-    entry = {image, uid, format, view.value};
++    entry = {image, uid, format, aspect, view.value};
+     return entry.view;
+ }
+ 
++float Ds3Temporal::ReactiveMax() noexcept {
++    static const float weight = [] {
++        const char* env = std::getenv("DS3_TEMPORAL_REACTIVE");
++        const float value = env && env[0] ? float(std::atof(env)) : 0.9f;
++        const float result = std::clamp(value, 0.0f, 1.0f);
++        std::printf("Temporal reactive: %s (DS3_TEMPORAL_REACTIVE=%.2f; 0: off)\n",
++                    result > 0.0f ? "the mask of blended effects in the scene colour lowers GSR 2's history there"
++                                  : "off: no mask of blended effects",
++                    double(result));
++        return result;
++    }();
++    return weight;
++}
++
++bool Ds3Temporal::MakeReactivePipeline() {
++    if (reactive_pipeline) {
++        return true;
++    }
++    if (reactive_failed) {
++        return false;
++    }
++    static constexpr std::array types{vk::DescriptorType::eSampledImage, vk::DescriptorType::eSampledImage,
++                                      vk::DescriptorType::eStorageImage};
++    if (MakeLayouts(device, types, 24, reactive_set_layout, reactive_layout)) {
++        reactive_pipeline = MakeCompute(device, DS3_REACTIVE_COMP, *reactive_layout, "ds3_reactive.comp");
++    }
++    reactive_failed = !reactive_pipeline;
++    if (reactive_failed) {
++        std::printf("Temporal reactive: the mask's pipeline could not be made: no mask this session\n");
++    }
++    return !reactive_failed;
++}
++
++bool Ds3Temporal::ReactiveSnapshot(vk::Image target, vk::Format format, u32 w, u32 h) {
++    if (ReactiveMax() <= 0.0f || !MakeReactivePipeline() ||
++        !instance.IsFormatSupported(format, vk::FormatFeatureFlagBits2::eSampledImage |
++                                                vk::FormatFeatureFlagBits2::eTransferDst)) {
++        return false;
++    }
++    if (!snapshot_image || reactive_w != w || reactive_h != h || snapshot_format != format) {
++        MakeImage(snapshot_image, snapshot_view, format, w, h, "DS3 temporal reactive snapshot",
++                  vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled);
++        MakeImage(mask_image, mask_view, vk::Format::eR32Sfloat, w, h, "DS3 temporal reactive mask");
++        reactive_w = w;
++        reactive_h = h;
++        snapshot_format = format;
++        mask_frame = ~0ull;
++    }
++    snapshot_frame = frames;
++    const vk::ImageCopy copy{
++        .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
++        .srcOffset = {0, 0, 0},
++        .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
++        .dstOffset = {0, 0, 0},
++        .extent = {w, h, 1},
++    };
++    scheduler.Record([target, snapshot = static_cast<vk::Image>(snapshot_image), copy](vk::CommandBuffer cmd) {
++        const vk::ImageSubresourceRange color{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
++        // Rewritten whole: its last use (the previous frame's mask pass) only has to be over.
++        vk::ImageMemoryBarrier2 barrier{
++            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
++            .srcAccessMask = vk::AccessFlagBits2::eNone,
++            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
++            .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
++            .oldLayout = vk::ImageLayout::eUndefined,
++            .newLayout = vk::ImageLayout::eTransferDstOptimal,
++            .image = snapshot,
++            .subresourceRange = color,
++        };
++        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
++        cmd.copyImage(target, vk::ImageLayout::eTransferSrcOptimal, snapshot,
++                      vk::ImageLayout::eTransferDstOptimal, copy);
++        barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
++        barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
++        barrier.dstStageMask = vk::PipelineStageFlagBits2::eComputeShader;
++        barrier.dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead;
++        barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
++        barrier.newLayout = vk::ImageLayout::eGeneral;
++        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
++    });
++    return true;
++}
++
++bool Ds3Temporal::ReactiveMask(vk::ImageView target_view, u32 w, u32 h) {
++    if (!reactive_pipeline || !target_view || snapshot_frame != frames || reactive_w != w ||
++        reactive_h != h) {
++        return false;
++    }
++    mask_frame = frames;
++    struct Push {
++        std::array<u32, 2> size;
++        float max_weight, low, high, floor_abs;
++    };
++    static_assert(sizeof(Push) == 24);
++    const Push push{{w, h}, ReactiveMax(), 0.05f, 0.30f, 0.01f};
++    scheduler.Record([pipeline = *reactive_pipeline, layout = *reactive_layout, before = *snapshot_view,
++                      target_view, mask = static_cast<vk::Image>(mask_image), mask_out = *mask_view, push,
++                      w, h](vk::CommandBuffer cmd) {
++        const vk::ImageSubresourceRange color{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
++        // Rewritten whole: its last use (the previous frame's motion pass) only has to be over.
++        vk::ImageMemoryBarrier2 barrier{
++            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
++            .srcAccessMask = vk::AccessFlagBits2::eNone,
++            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
++            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
++            .oldLayout = vk::ImageLayout::eUndefined,
++            .newLayout = vk::ImageLayout::eGeneral,
++            .image = mask,
++            .subresourceRange = color,
++        };
++        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
++        const vk::DescriptorImageInfo infos[3] = {
++            {.imageView = before, .imageLayout = vk::ImageLayout::eGeneral},
++            {.imageView = target_view, .imageLayout = vk::ImageLayout::eGeneral},
++            {.imageView = mask_out, .imageLayout = vk::ImageLayout::eGeneral},
++        };
++        std::array<vk::WriteDescriptorSet, 3> writes{};
++        for (u32 i = 0; i < 3; ++i) {
++            writes[i] = {.dstBinding = i,
++                         .descriptorCount = 1,
++                         .descriptorType = i < 2 ? vk::DescriptorType::eSampledImage
++                                                 : vk::DescriptorType::eStorageImage,
++                         .pImageInfo = &infos[i]};
++        }
++        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
++        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
++        cmd.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
++        cmd.dispatch((w + 7) / 8, (h + 7) / 8, 1);
++        // Read by this frame's motion pass.
++        barrier.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader;
++        barrier.srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite;
++        barrier.dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead;
++        barrier.oldLayout = vk::ImageLayout::eGeneral;
++        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
++    });
++    return true;
++}
++
+ void Ds3Temporal::MakeImage(VideoCore::UniqueImage& image, vk::UniqueImageView& view, vk::Format format,
+-                            u32 w, u32 h, const char* name) {
++                            u32 w, u32 h, const char* name, vk::ImageUsageFlags usage) {
+     if (image) {
+         // Submitted frames may still use it: destroyed once the GPU is past them.
+         scheduler.DeferOperation([old = std::move(image), old_view = std::move(view)]() mutable {
+@@ -501,7 +642,7 @@ void Ds3Temporal::MakeImage(VideoCore::UniqueImage& image, vk::UniqueImageView&
+         .arrayLayers = 1,
+         .samples = vk::SampleCountFlagBits::e1,
+         .tiling = vk::ImageTiling::eOptimal,
+-        .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
++        .usage = usage,
+         .initialLayout = vk::ImageLayout::eUndefined,
+     });
+     SetObjectName(device, static_cast<vk::Image>(image), "{} {}x{}", name, w, h);
+@@ -532,8 +673,10 @@ bool Ds3Temporal::MakeMotionPipeline() {
+             return false;
+         }
+     }
++    // (0213: the fifth, the reactive mask.)
+     static constexpr std::array types{vk::DescriptorType::eSampledImage, vk::DescriptorType::eStorageImage,
+-                                      vk::DescriptorType::eSampledImage, vk::DescriptorType::eStorageImage};
++                                      vk::DescriptorType::eSampledImage, vk::DescriptorType::eStorageImage,
++                                      vk::DescriptorType::eSampledImage};
+     if (MakeLayouts(device, types, sizeof(MotionPush), motion_set_layout, motion_layout)) {
+         motion_pipeline = MakeCompute(device, DS3_MOTION_COMP, *motion_layout, "ds3_motion.comp");
+     }
+@@ -675,6 +818,8 @@ bool Ds3Temporal::RecordMotion(const Reprojection& r, vk::ImageView depth, u32 w
+     const u32 write = depth_keep_index, read = depth_keep_index ^ 1u;
+     depth_keep_index ^= 1u;
+     depth_kept_frame = frames;
++    // 0213: the reactive mask made in this frame, of this size.
++    const bool reactive = mask_image && mask_frame == frames && reactive_w == w && reactive_h == h;
+     if (!motion_said) {
+         motion_said = true;
+         std::printf("Temporal motion: camera vectors for %ux%u from the scene depth and the game's camera "
+@@ -691,14 +836,16 @@ bool Ds3Temporal::RecordMotion(const Reprojection& r, vk::ImageView depth, u32 w
+         .previous_jitter = previous_jitter,
+         .prev_linear = r.prev_linear,
+         .size = {w, h},
+-        .flags = (r.previous ? 1u : 0u) | (rejection ? 2u : 0u),
++        .flags = (r.previous ? 1u : 0u) | (rejection ? 2u : 0u) | (reactive ? 4u : 0u),
+         .tolerance = tolerance,
+     };
++    // 0213: this frame's reactive mask (General after its pass), else any General image (not read).
++    const vk::ImageView reactive_view = reactive ? *mask_view : *depth_keep_view[read];
+     scheduler.Record([pipeline = *motion_pipeline, layout = *motion_layout,
+                       image = static_cast<vk::Image>(motion_image), view = *motion_view, depth,
+                       keep = static_cast<vk::Image>(depth_keep[write]), keep_view = *depth_keep_view[write],
+                       kept = static_cast<vk::Image>(depth_keep[read]), kept_view = *depth_keep_view[read],
+-                      have_previous_depth, push, w, h](vk::CommandBuffer cmd) {
++                      reactive_view, have_previous_depth, push, w, h](vk::CommandBuffer cmd) {
+         const vk::ImageSubresourceRange color{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+         const auto all = vk::PipelineStageFlagBits2::eAllCommands;
+         const auto compute = vk::PipelineStageFlagBits2::eComputeShader;
+@@ -732,14 +879,15 @@ bool Ds3Temporal::RecordMotion(const Reprojection& r, vk::ImageView depth, u32 w
+         }};
+         cmd.pipelineBarrier2({.imageMemoryBarrierCount = u32(before.size()),
+                               .pImageMemoryBarriers = before.data()});
+-        const vk::DescriptorImageInfo infos[4] = {
++        const vk::DescriptorImageInfo infos[5] = {
+             {.imageView = depth, .imageLayout = vk::ImageLayout::eGeneral},
+             {.imageView = view, .imageLayout = vk::ImageLayout::eGeneral},
+             {.imageView = kept_view, .imageLayout = vk::ImageLayout::eGeneral},
+             {.imageView = keep_view, .imageLayout = vk::ImageLayout::eGeneral},
++            {.imageView = reactive_view, .imageLayout = vk::ImageLayout::eGeneral},
+         };
+-        std::array<vk::WriteDescriptorSet, 4> writes{};
+-        for (u32 i = 0; i < 4; ++i) {
++        std::array<vk::WriteDescriptorSet, 5> writes{};
++        for (u32 i = 0; i < 5; ++i) {
+             writes[i] = {.dstBinding = i,
+                          .descriptorCount = 1,
+                          .descriptorType = i % 2 == 0 ? vk::DescriptorType::eSampledImage
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
+index f83f88b..bbb47a7 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_ds3_temporal.h
+@@ -70,6 +70,16 @@
+ // the current frame alone there (as its depth clip). The background no longer takes the character's colours
+ // (nor the character the background's); inside a moving character the history is still the camera's guess,
+ // held by GSR 2's colour box. DS3_MOTION_DEBUG=4 shows the weight in red.
++// DS3 port (0213): the reactive mask, for what has no depth of its own: particles, embers, glows, sparks, drawn
++// blended into the HDR scene colour (the Thor walk with 0211: a glowing object left three orange streaks). The
++// rasterizer (Ds3ReactiveDraw) copies the scene colour (RGBA16F, the view's size) before the first blended draw
++// into it that writes no depth and is not a full-screen pass (ReactiveSnapshot), and compares it with itself
++// when that series ends: the first draw into another target, a full-screen pass into it, a dispatch that binds
++// its memory, or the stretch (ReactiveMask, host_shaders/ds3_reactive.comp): the relative change of the
++// brightest channel (from 5% to 30%, above 0.01) gives a weight up to DS3_TEMPORAL_REACTIVE (0.9; 0: off) that
++// joins the history rejection. The game's own see-through dither on the character near the camera is opaque
++// G-buffer geometry with a fixed per-pixel pattern: the mask does not see it (nor should GSR 2 smooth a fixed
++// pattern it cannot tell from detail).
+ 
+ #pragma once
+ 
+@@ -160,7 +170,20 @@ public:
+     bool Prepare(Reprojection& out, const char*& why);
+ 
+     /// A depth-aspect view of the scene depth (cached per image), or null.
+-    vk::ImageView DepthView(vk::Image image, u64 uid, vk::Format format);
++    vk::ImageView DepthView(vk::Image image, u64 uid, vk::Format format) {
++        return CachedView(image, uid, format, vk::ImageAspectFlagBits::eDepth);
++    }
++    /// 0213: a view of an image of the texture cache (cached per image and aspect), or null.
++    vk::ImageView CachedView(vk::Image image, u64 uid, vk::Format format, vk::ImageAspectFlags aspect);
++
++    /// 0213: DS3_TEMPORAL_REACTIVE: the reactive mask's largest weight (0.9; 0: no mask).
++    [[nodiscard]] static float ReactiveMax() noexcept;
++    /// 0213: records the copy of the HDR scene colour (`target`, w x h at 0,0, TransferSrcOptimal after the
++    /// caller's barrier) into the snapshot, before the first blended draw. False when it cannot be kept.
++    bool ReactiveSnapshot(vk::Image target, vk::Format format, u32 w, u32 h);
++    /// 0213: records the mask from the snapshot and the scene colour now (`target_view`, sampled, General after
++    /// the caller's barrier), after the last blended draw. The motion pass of this frame takes it.
++    bool ReactiveMask(vk::ImageView target_view, u32 w, u32 h);
+ 
+     /// Records the motion pass (Scheduler::Record) from `depth` (depth aspect, General, written before) into
+     /// the motion image (w x h RG16F, General afterwards, ready for compute reads). `jitter`: the viewport shift
+@@ -202,7 +225,8 @@ private:
+     bool MakeMotionPipeline();
+     bool MakeDebugPipeline();
+     void MakeImage(VideoCore::UniqueImage& image, vk::UniqueImageView& view, vk::Format format, u32 w,
+-                   u32 h, const char* name);
++                   u32 h, const char* name,
++                   vk::ImageUsageFlags usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled);
+     void SayCamera(const Ds3Camera& camera, const char* what);
+ 
+     const Instance& instance;
+@@ -239,9 +263,10 @@ private:
+         vk::Image image{};
+         u64 uid = 0;
+         vk::Format format{};
++        vk::ImageAspectFlags aspect{}; ///< 0213: colour views too
+         vk::ImageView view{};
+     };
+-    std::array<DepthViewEntry, 4> depth_views{};
++    std::array<DepthViewEntry, 6> depth_views{};
+     u32 depth_view_next = 0;
+ 
+     // 0205: the jitter.
+@@ -259,6 +284,18 @@ private:
+     vk::UniqueImageView depth_keep_view[2];
+     u32 depth_keep_index = 0;
+     u64 depth_kept_frame = ~0ull; ///< the frame of the last motion pass (`frames`)
++
++    // 0213: the reactive mask: the HDR scene colour before the blended draws (its format), the mask (R32F).
++    bool MakeReactivePipeline();
++    VideoCore::UniqueImage snapshot_image, mask_image;
++    vk::UniqueImageView snapshot_view, mask_view;
++    vk::Format snapshot_format{};
++    u32 reactive_w = 0, reactive_h = 0;
++    u64 snapshot_frame = ~0ull, mask_frame = ~0ull; ///< the frames (`frames`) they were made in
++    vk::UniqueDescriptorSetLayout reactive_set_layout;
++    vk::UniquePipelineLayout reactive_layout;
++    vk::UniquePipeline reactive_pipeline;
++    bool reactive_failed = false;
+ };
+ 
+ } // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 2a1aeb3..5b5a953 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1404,6 +1404,10 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
+             }
+         }
+     }
++    // DS3 port (0213): the reactive mask's series of blended draws into the HDR scene colour.
++    if (ds3_reactive_on && ds3_reactive.state != Ds3Reactive::State::Done) {
++        Ds3ReactiveDraw(pipeline);
++    }
+ }
+ 
+ static std::pair<u32, u32> GetDrawOffsets(
+@@ -8184,6 +8188,18 @@ void Rasterizer::Ds3BeforeDispatch(const Shader::Info& cs, const AmdGpu::Compute
+                                    u32 x, u32 y, u32 z) {
+     ds3_inplace = false;
+     ++ds3_draw_index;
++    // DS3 port (0213): a dispatch that binds the HDR scene colour ends the reactive mask's series first.
++    if (ds3_reactive.state == Ds3Reactive::State::Open) {
++        if (const auto* target = texture_cache.TryGetImage(ds3_reactive.target, ds3_reactive.uid)) {
++            const VAddr address = target->info.guest_address;
++            for (const auto& image : cs.images) {
++                if (image.GetSharp(cs).Address() == address) {
++                    Ds3ReactiveClose(ds3_reactive.ended_dispatch);
++                    break;
++                }
++            }
++        }
++    }
+     const ViewStretch& view = Ds3ViewStretch();
+     // A dispatch writing the view's rectangle of a display-size image: Dark Souls III's last scene
+     // pass is a compute shader (cs 7b8ab9da) that writes the view at 0,0 of its 1920x1080 back
+@@ -8319,6 +8335,10 @@ void Rasterizer::Ds3StretchView(const char* why) {
+     if (!pending.address) {
+         return;
+     }
++    // DS3 port (0213): a series of blended effects still open ends here, before the motion pass.
++    if (ds3_reactive.state == Ds3Reactive::State::Open) {
++        Ds3ReactiveClose(ds3_reactive.ended_stretch);
++    }
+     const ViewStretch& view = Ds3ViewStretch();
+     VideoCore::Image* image =
+         pending.image ? texture_cache.TryGetImage(pending.image, pending.uid) : nullptr;
+@@ -8878,6 +8898,102 @@ bool Rasterizer::Ds3SceneDepth(VideoCore::ImageId depth) {
+            texture_cache.GetImage(depth).image_uid == ds3_scene_depth.uid;
+ }
+ 
++void Rasterizer::Ds3ReactiveDraw(const GraphicsPipeline* pipeline) {
++    auto& r = ds3_reactive;
++    const auto& regs = Regs();
++    const auto& key = pipeline->GetGraphicsKey();
++    const VideoCore::ImageId color = (key.mrt_mask & 1u) && regs.color_buffers[0] ? cb_descs[0].first
++                                                                                   : VideoCore::ImageId{};
++    const bool full_screen = regs.num_indices <= 6 && regs.num_instances.NumInstances() <= 1;
++    if (r.state == Ds3Reactive::State::Open) {
++        // The series goes on while blended draws go into the same target; anything else ends it.
++        const bool same = color && color == r.target && texture_cache.GetImage(color).image_uid == r.uid;
++        if (same && !full_screen) {
++            ++r.draws;
++            return;
++        }
++        Ds3ReactiveClose(same ? r.ended_full : r.ended_target);
++        return;
++    }
++    // Closed: a blended draw, not a full-screen pass, that writes no depth, into an RGBA16F target of the
++    // scene's size (with the scene depth or none): the effects begin; the scene colour is kept as it is.
++    if (!color || full_screen || !regs.blend_control[0].enable || regs.color_buffers[0].info.blend_bypass ||
++        (db_desc.first && regs.depth_control.depth_enable && regs.depth_control.depth_write_enable) ||
++        (db_desc.first && !Ds3SceneDepth(db_desc.first))) {
++        return;
++    }
++    auto& image = texture_cache.GetImage(color);
++    const ViewStretch& view = Ds3ViewStretch();
++    const u32 w = u32(view.w), h = u32(view.h);
++    if (!image.backing || image.backing->num_samples != 1 ||
++        image.backing->image.image_ci.format != vk::Format::eR16G16B16A16Sfloat ||
++        !(image.usage_flags & vk::ImageUsageFlagBits::eTransferSrc) ||
++        !(image.usage_flags & vk::ImageUsageFlagBits::eSampled) || image.info.size.width < w ||
++        image.info.size.height < h || image.info.size.width >= w + 64 || image.info.size.height >= h + 64 ||
++        !ds3_temporal) {
++        return;
++    }
++    scheduler.EndRendering();
++    const Runtime::TransferMark mark{runtime, "temporal reactive snapshot", image};
++    runtime.Transit(&image, vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eTransfer,
++                    vk::AccessFlagBits2::eTransferRead);
++    runtime.FlushBarriers();
++    if (!ds3_temporal->ReactiveSnapshot(image.GetImage(), vk::Format::eR16G16B16A16Sfloat, w, h)) {
++        r.state = Ds3Reactive::State::Done;
++        return;
++    }
++    r.state = Ds3Reactive::State::Open;
++    r.target = color;
++    r.uid = image.image_uid;
++    r.format = vk::Format::eR16G16B16A16Sfloat;
++    r.draws = 1;
++    static bool said = false;
++    if (!said) {
++        said = true;
++        const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++        std::printf("Temporal reactive: the scene colour %#llx (%s %ux%u): blended effects begin with vs %016llx "
++                    "ps %016llx; the mask covers %ux%u\n",
++                    static_cast<unsigned long long>(image.info.guest_address),
++                    vk::to_string(image.info.pixel_format).c_str(), image.info.size.width,
++                    image.info.size.height,
++                    static_cast<unsigned long long>(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash),
++                    static_cast<unsigned long long>(ps ? ps->pgm_hash : 0), w, h);
++    }
++}
++
++void Rasterizer::Ds3ReactiveClose(u32& counter) {
++    auto& r = ds3_reactive;
++    if (r.state != Ds3Reactive::State::Open) {
++        return;
++    }
++    r.state = Ds3Reactive::State::Done;
++    ++counter;
++    r.total_draws += r.draws;
++    VideoCore::Image* image = texture_cache.TryGetImage(r.target, r.uid);
++    if (!image || !image->backing || !ds3_temporal) {
++        ++r.dropped;
++        return;
++    }
++    const ViewStretch& view = Ds3ViewStretch();
++    const u32 w = u32(view.w), h = u32(view.h);
++    const vk::ImageView target_view =
++        ds3_temporal->CachedView(image->GetImage(), image->image_uid, r.format, vk::ImageAspectFlagBits::eColor);
++    if (!target_view) {
++        ++r.dropped;
++        return;
++    }
++    scheduler.EndRendering();
++    const Runtime::TransferMark mark{runtime, "temporal reactive mask", *image};
++    runtime.Transit(image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
++                    vk::AccessFlagBits2::eShaderRead);
++    runtime.FlushBarriers();
++    if (ds3_temporal->ReactiveMask(target_view, w, h)) {
++        ++r.masks;
++    } else {
++        ++r.dropped;
++    }
++}
++
+ void Rasterizer::Ds3NoteJitterDraw(const GraphicsPipeline* pipeline, bool scene_depth, bool jittered,
+                                    bool indirect) {
+     auto& c = ds3_jitter_counts;
+@@ -9073,6 +9189,15 @@ void Rasterizer::Ds3ViewFrameEnd(VAddr presented) {
+         ds3_jitter_on = ds3_temporal->JitterOn();
+         ds3_jitter = ds3_temporal->Jitter();
+     }
++    // DS3 port (0213): the reactive mask's series begins again; on while GSR 2 is chosen and can run.
++    if (ds3_reactive.state == Ds3Reactive::State::Open) {
++        ++ds3_reactive.dropped; // never ended before the flip (no stretch): its mask unused
++    } else if (ds3_reactive.state == Ds3Reactive::State::Closed && ds3_reactive_on) {
++        ++ds3_reactive.none;
++    }
++    ds3_reactive.state = Ds3Reactive::State::Closed;
++    ds3_reactive_on = view.on && ds3_temporal && ds3_upscale.mode == Ds3UpscaleMode::Temporal &&
++                      !ds3_temporal_broken && Ds3Temporal::ReactiveMax() > 0.0f;
+     // DS3_JITTER_LOG: the draws by kind, per frame, every 300 frames.
+     ds3_jitter_log = view.on && Ds3Temporal::JitterLog();
+     if (ds3_jitter_log && ++ds3_jitter_counts.frames >= 300) {
+@@ -9103,6 +9228,16 @@ void Rasterizer::Ds3ViewFrameEnd(VAddr presented) {
+                         why[u32(Ds3ResetReason::ViewSize)], why[u32(Ds3ResetReason::Jump)],
+                         why[u32(Ds3ResetReason::Viewport)], why[u32(Ds3ResetReason::Fov)],
+                         ds3_counts.temporal_fallbacks, ds3_jitter_on ? "on" : "off");
++            // 0213: the reactive mask.
++            auto& r = ds3_reactive;
++            std::printf("Temporal reactive: last 600 frames: %u masks (%.1f blended draws each), %u frames "
++                        "without blended effects, %u given up; ended by another target %u, a full-screen "
++                        "pass %u, a dispatch %u, the stretch %u\n",
++                        r.masks, r.masks ? double(r.total_draws) / double(r.masks) : 0.0, r.none, r.dropped,
++                        r.ended_target, r.ended_full, r.ended_dispatch, r.ended_stretch);
++            r.masks = r.none = r.dropped = r.ended_target = r.ended_full = r.ended_dispatch =
++                r.ended_stretch = 0;
++            r.total_draws = 0;
+         }
+         ds3_counts = {};
+     }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index cb0d4a6..cff991a 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -645,6 +645,27 @@ private:
+     bool ds3_jitter_on = false;
+     std::array<float, 2> ds3_jitter{};
+     bool ds3_temporal_ran = false;
++    /// DS3 port (0213): the temporal upscaler's reactive mask (vk_ds3_temporal.h): on for this frame (GSR 2
++    /// chosen and able, DS3_TEMPORAL_REACTIVE above 0); the series of blended draws into the HDR scene colour
++    /// (Closed: not begun this frame; Open: the snapshot taken; Done: the mask made or given up).
++    bool ds3_reactive_on = false;
++    struct Ds3Reactive {
++        enum class State : u8 { Closed, Open, Done } state = State::Closed;
++        VideoCore::ImageId target{};
++        u64 uid = 0;
++        vk::Format format{};
++        u32 draws = 0; ///< blended draws in the series this frame
++        // Per 600 frames: masks made, frames without a series, series given up, the draws, how they ended.
++        u32 masks = 0, none = 0, dropped = 0, ended_target = 0, ended_full = 0, ended_dispatch = 0,
++            ended_stretch = 0;
++        u64 total_draws = 0;
++    } ds3_reactive{};
++    /// Every draw (PrepareRenderState, its targets known): opens the series at a blended draw into an RGBA16F
++    /// target of the scene's size that writes no depth and is not a full-screen pass (the snapshot), and ends
++    /// it at a draw into another target or a full-screen pass into it (the mask).
++    void Ds3ReactiveDraw(const GraphicsPipeline* pipeline);
++    /// Ends the open series: the mask from the snapshot and the scene colour now.
++    void Ds3ReactiveClose(u32& counter);
+     /// DS3_JITTER_LOG (with the view stretch): draws by kind since the last line (Ds3NoteJitterDraw).
+     bool ds3_jitter_log = false;
+     struct Ds3JitterCounts {

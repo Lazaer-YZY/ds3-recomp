@@ -1,0 +1,1778 @@
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index 012ee43..626c8d9 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -122,6 +122,7 @@ add_host_shader(buffer_multi_copy.comp buffer_multi_copy_comp)
+ add_host_shader(occlusion_resolve.comp occlusion_resolve_comp)
+ add_host_shader(gpu_timestamp.comp gpu_timestamp_comp)
+ add_host_shader(indirect_guard.comp indirect_guard_comp)
++add_host_shader(cull_proxy.vert cull_proxy_vert)
+ add_host_shader(depth_resample.frag depth_resample_frag)
+ add_host_shader(depth_resample.frag depth_stencil_resample_frag HAS_STENCIL=1)
+ add_host_shader(depth_resample.frag depth_stencil_bits_frag STENCIL_BITS=1)
+diff --git a/gpu/shadps4/video_core/host_shaders/cull_proxy.vert b/gpu/shadps4/video_core/host_shaders/cull_proxy.vert
+new file mode 100644
+index 0000000..2b7817f
+--- /dev/null
++++ b/gpu/shadps4/video_core/host_shaders/cull_proxy.vert
+@@ -0,0 +1,17 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port (BB_CULL_ORACLE, measurement only; vk_cull_bounds.h): a draw's bound as a rectangle at
++// one depth, drawn as a 4-vertex strip inside an occlusion query, colour, depth and stencil writes
++// off. Push constants: x0, y0, x1, y1 in normalized device coordinates; depth (0..1).
++
++#version 450
++
++layout(push_constant) uniform Proxy {
++    vec4 rect;
++    vec4 depth;
++} proxy;
++
++void main() {
++    const uint i = uint(gl_VertexIndex);
++    gl_Position = vec4((i & 1u) != 0u ? proxy.rect.z : proxy.rect.x,
++                       (i & 2u) != 0u ? proxy.rect.w : proxy.rect.y, proxy.depth.x, 1.0);
++}
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
+new file mode 100644
+index 0000000..6afbbbb
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
+@@ -0,0 +1,463 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port: draw bounds for exact culling (vk_cull_bounds.h).
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <span>
++#include <xxhash.h>
++
++#include "video_core/host_shaders/cull_proxy_vert.h"
++#include "video_core/renderer_vulkan/vk_cull_bounds.h"
++#include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
++#include "video_core/renderer_vulkan/vk_instance.h"
++#include "video_core/renderer_vulkan/vk_platform.h"
++#include "video_core/renderer_vulkan/vk_shader_util.h"
++
++namespace Vulkan {
++
++namespace {
++u64 NowNs() {
++    return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                   std::chrono::steady_clock::now().time_since_epoch())
++                   .count());
++}
++template <typename T>
++T Load(VAddr address) {
++    T value;
++    std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(T));
++    return value;
++}
++} // namespace
++
++void CullBounds::Init() {
++    if (instance_ptr) {
++        return;
++    }
++    const char* oracle_env = std::getenv("BB_CULL_ORACLE");
++    const bool oracle = oracle_env && oracle_env[0] == '1';
++    if (!oracle) {
++        return;
++    }
++    auto* bounds = new CullBounds();
++    bounds->oracle = oracle;
++    if (const char* ki = std::getenv("DS3_CULL_ANALYSIS_KI")) {
++        bounds->analysis_budget = std::clamp<u64>(std::strtoull(ki, nullptr, 10), 10, 100'000) * 1000;
++    }
++    std::printf("Cull bounds: BB_CULL_ORACLE=1 (measurement only: nothing is culled): bounds of the "
++                "draws of vs 612549bc from their own vertex data and matrices, meshes analysed "
++                "while drawn (%llu indices a frame at most); with BB_GPU_PROFILE_ALL=1 and "
++                "BB_OCCLUSION_STATS=1|2, two proxy rectangles in occlusion queries before each "
++                "G-buffer draw it bounds (logs/gpu_profile.txt, \"# cull oracle\")\n",
++                static_cast<unsigned long long>(bounds->analysis_budget));
++    instance_ptr = bounds;
++}
++
++size_t CullBounds::KeyHash::operator()(const Key& key) const noexcept {
++    return size_t(XXH3_64bits(&key, sizeof(key)));
++}
++
++void CullBounds::NoteWrite(VAddr address, u64 size) noexcept {
++    const u64 n = ring_head.fetch_add(1, std::memory_order_acq_rel);
++    auto& note = ring[n % RingSize];
++    note.seq.store(0, std::memory_order_release);
++    note.address.store(address, std::memory_order_relaxed);
++    note.size.store(size, std::memory_order_relaxed);
++    note.seq.store(n + 1, std::memory_order_release);
++}
++
++bool CullBounds::WrittenSince(u64& checked,
++                              std::span<const std::pair<VAddr, VAddr>> ranges) const {
++    const u64 head = ring_head.load(std::memory_order_acquire);
++    if (head - checked > RingSize) {
++        checked = head; // notes were overwritten before they were looked at
++        return true;
++    }
++    for (u64 n = checked; n < head; ++n) {
++        const auto& note = ring[n % RingSize];
++        if (note.seq.load(std::memory_order_acquire) != n + 1) {
++            checked = head; // being written (or already overwritten): as a write
++            return true;
++        }
++        const VAddr address = note.address.load(std::memory_order_relaxed);
++        const u64 size = note.size.load(std::memory_order_relaxed);
++        if (note.seq.load(std::memory_order_acquire) != n + 1) {
++            checked = head;
++            return true;
++        }
++        for (const auto& [begin, end] : ranges) {
++            if (address < end && begin < address + std::max<u64>(size, 1)) {
++                checked = head;
++                return true;
++            }
++        }
++    }
++    checked = head;
++    return false;
++}
++
++u64 CullBounds::Sample(const Key& key, u32 vmin, u32 vmax) {
++    u64 hash = 0x9e3779b97f4a7c15ull;
++    const u64 bytes = u64(key.count) * key.index_size;
++    const auto window = [&](u64 offset, u64 size) {
++        size = std::min(size, bytes - std::min(offset, bytes));
++        if (size != 0) {
++            hash = XXH3_64bits_withSeed(reinterpret_cast<const void*>(key.index_address + offset),
++                                        size, hash);
++        }
++    };
++    window(0, 256);
++    window(bytes > 256 ? bytes - 256 : 0, 256);
++    for (u32 i = 1; i <= 8; ++i) {
++        window(bytes * i / 9, 32);
++    }
++    for (u32 i = 0; i < 8; ++i) {
++        const u64 vertex = vmin + (u64(vmax - vmin) * i) / 7;
++        hash = XXH3_64bits_withSeed(
++            reinterpret_cast<const void*>(key.position_address + vertex * key.position_stride), 12,
++            hash);
++        hash = XXH3_64bits_withSeed(
++            reinterpret_cast<const void*>(key.matrix_index_address +
++                                          vertex * key.matrix_index_stride),
++            1, hash);
++    }
++    return hash;
++}
++
++bool CullBounds::Analyse(const Key& key, const MeshInputs& in, Mesh& mesh, u64& budget) {
++    constexpr u32 MaxVertices = 16u << 20;
++    if (mesh.next == 0) {
++        if (in.vertex_limit <= in.vertex_offset || in.vertex_limit - in.vertex_offset > MaxVertices) {
++            return false;
++        }
++        mesh.seen.assign((in.vertex_limit - in.vertex_offset + 63) / 64, 0);
++        mesh.slot.fill(-1);
++        mesh.boxes.clear();
++    }
++    const u32 restart_value = in.index_size == 2 ? 0xffffu : 0xffffffffu;
++    const u32 end = u32(std::min<u64>(in.count, u64(mesh.next) + budget));
++    for (u32 i = mesh.next; i < end; ++i) {
++        const u32 index = in.index_size == 2
++                              ? Load<u16>(in.index_address + u64(i) * 2)
++                              : Load<u32>(in.index_address + u64(i) * 4);
++        if (in.restart && index == restart_value) {
++            continue;
++        }
++        const u64 vertex = u64(index) + in.vertex_offset;
++        if (vertex >= in.vertex_limit) {
++            return false;
++        }
++        const u64 bit = vertex - in.vertex_offset;
++        u64& word = mesh.seen[bit / 64];
++        if (word & (1ull << (bit % 64))) {
++            continue;
++        }
++        word |= 1ull << (bit % 64);
++        const auto position = Load<std::array<float, 3>>(in.position_address +
++                                                        vertex * in.position_stride);
++        if (!std::isfinite(position[0]) || !std::isfinite(position[1]) ||
++            !std::isfinite(position[2])) {
++            return false;
++        }
++        const u8 matrix = Load<u8>(in.matrix_index_address + vertex * in.matrix_index_stride);
++        if (mesh.slot[matrix] < 0) {
++            mesh.slot[matrix] = s16(mesh.boxes.size());
++            mesh.boxes.push_back({matrix, position, position});
++        } else {
++            auto& box = mesh.boxes[mesh.slot[matrix]];
++            for (u32 axis = 0; axis < 3; ++axis) {
++                box.low[axis] = std::min(box.low[axis], position[axis]);
++                box.high[axis] = std::max(box.high[axis], position[axis]);
++            }
++        }
++        mesh.vmin = std::min(mesh.vmin, u32(vertex));
++        mesh.vmax = std::max(mesh.vmax, u32(vertex));
++    }
++    budget -= end - mesh.next;
++    stats.analysed_indices += end - mesh.next;
++    mesh.next = end;
++    if (end < in.count) {
++        return true; // more next time
++    }
++    mesh.seen = {};
++    if (mesh.boxes.empty()) {
++        return false;
++    }
++    for (auto& box : mesh.boxes) {
++        for (u32 axis = 0; axis < 3; ++axis) {
++            const float grow = 1e-4f * (box.high[axis] - box.low[axis]) + 1e-4f;
++            box.low[axis] -= grow;
++            box.high[axis] += grow;
++        }
++    }
++    mesh.hash = Sample(key, mesh.vmin, mesh.vmax);
++    mesh.state = Mesh::State::Ready;
++    ++stats.meshes_done;
++    return true;
++}
++
++CullResult CullBounds::Evaluate(const MeshInputs& in, const ViewInputs& view, u32 frame,
++                                const std::function<bool(VAddr, u64)>& gpu_written) {
++    const u64 begin = NowNs();
++    CullResult result{};
++    std::scoped_lock lock{mutex};
++    ++stats.evaluations;
++    const auto done = [&](CullResult::Status status) {
++        result.status = status;
++        stats.evaluation_ns += NowNs() - begin;
++        return result;
++    };
++    if (frame != budget_frame) {
++        budget_frame = frame;
++        budget_left = analysis_budget;
++    }
++    const Key key{in.index_address,
++                  in.position_address,
++                  in.matrix_index_address,
++                  in.count,
++                  in.index_size,
++                  in.vertex_offset,
++                  in.position_stride,
++                  in.matrix_index_stride,
++                  u32(in.restart)};
++    const u64 index_bytes = u64(in.count) * in.index_size;
++    if (gpu_written(in.index_address, index_bytes)) {
++        return done(CullResult::GpuWritten);
++    }
++    auto it = meshes.find(key);
++    if (it == meshes.end()) {
++        if (meshes.size() >= 16384) {
++            meshes.clear();
++        }
++        auto mesh = std::make_unique<Mesh>();
++        mesh->checked = ring_head.load(std::memory_order_acquire);
++        it = meshes.emplace(key, std::move(mesh)).first;
++    }
++    Mesh& mesh = *it->second;
++    if (mesh.state == Mesh::State::Analysing) {
++        if (budget_left == 0) {
++            return done(CullResult::Pending);
++        }
++        const u64 analysis_begin = NowNs();
++        // Its vertex streams as a whole: the vertices it uses are not known yet.
++        const bool streams_written =
++            gpu_written(in.position_address,
++                        u64(in.vertex_limit) * in.position_stride) ||
++            gpu_written(in.matrix_index_address, u64(in.vertex_limit) * in.matrix_index_stride);
++        if (streams_written) {
++            return done(CullResult::GpuWritten);
++        }
++        const bool usable = Analyse(key, in, mesh, budget_left);
++        stats.analysis_ns += NowNs() - analysis_begin;
++        if (!usable) {
++            mesh.state = Mesh::State::Unusable;
++            mesh.seen = {};
++            mesh.boxes = {};
++            ++stats.meshes_unusable;
++        } else if (mesh.state == Mesh::State::Analysing) {
++            return done(CullResult::Pending);
++        }
++    }
++    if (mesh.state == Mesh::State::Unusable) {
++        return done(CullResult::Unusable);
++    }
++    const std::array<std::pair<VAddr, VAddr>, 3> ranges{{
++        {in.index_address, in.index_address + index_bytes},
++        {in.position_address + u64(mesh.vmin) * in.position_stride,
++         in.position_address + u64(mesh.vmax) * in.position_stride + 12},
++        {in.matrix_index_address + u64(mesh.vmin) * in.matrix_index_stride,
++         in.matrix_index_address + u64(mesh.vmax) * in.matrix_index_stride + 1},
++    }};
++    if (WrittenSince(mesh.checked, ranges)) {
++        meshes.erase(it);
++        ++stats.changed_by_write;
++        return done(CullResult::Changed);
++    }
++    if (gpu_written(ranges[1].first, ranges[1].second - ranges[1].first) ||
++        gpu_written(ranges[2].first, ranges[2].second - ranges[2].first)) {
++        return done(CullResult::GpuWritten);
++    }
++    if (Sample(key, mesh.vmin, mesh.vmax) != mesh.hash) {
++        meshes.erase(it);
++        ++stats.changed_by_hash;
++        return done(CullResult::Changed);
++    }
++
++    // The corners through the draw's matrices (double: the margins cover the shader's float).
++    const auto& p = view.projection;
++    u32 outside = 0xf;
++    bool near = false;
++    double x0 = 1e30, y0 = 1e30, x1 = -1e30, y1 = -1e30, d0 = 1e30, d1 = -1e30;
++    for (const Box& box : mesh.boxes) {
++        const u64 index = u64(view.matrix_base) + box.matrix;
++        if (index >= view.matrix_count) {
++            return done(CullResult::Unusable);
++        }
++        const float* m = view.matrices + index * 12;
++        for (u32 corner = 0; corner < 8; ++corner) {
++            const double x = (corner & 1) ? box.high[0] : box.low[0];
++            const double y = (corner & 2) ? box.high[1] : box.low[1];
++            const double z = (corner & 4) ? box.high[2] : box.low[2];
++            const double wx = m[0] * x + m[1] * y + m[2] * z + m[3] - view.camera[0];
++            const double wy = m[4] * x + m[5] * y + m[6] * z + m[7] - view.camera[1];
++            const double wz = m[8] * x + m[9] * y + m[10] * z + m[11] - view.camera[2];
++            const double cx = p[0] * wx + p[1] * wy + p[2] * wz + p[3];
++            const double cy = p[4] * wx + p[5] * wy + p[6] * wz + p[7];
++            const double cz = p[8] * wx + p[9] * wy + p[10] * wz + p[11];
++            const double cw = p[12] * wx + p[13] * wy + p[14] * wz + p[15];
++            const double tx = 1e-5 * (std::abs(cx) + std::abs(cw)) + 1e-7;
++            const double ty = 1e-5 * (std::abs(cy) + std::abs(cw)) + 1e-7;
++            outside &= u32(cx < -cw - tx) | u32(cx > cw + tx) << 1 | u32(cy < -cw - ty) << 2 |
++                       u32(cy > cw + ty) << 3;
++            if (!(cw > 1e-3)) {
++                near = true;
++                continue;
++            }
++            const double nx = cx / cw, ny = cy / cw;
++            const double depth = view.minus_w_to_w ? (cz / cw + 1.0) * 0.5 : cz / cw;
++            x0 = std::min(x0, nx);
++            x1 = std::max(x1, nx);
++            y0 = std::min(y0, ny);
++            y1 = std::max(y1, ny);
++            d0 = std::min(d0, depth);
++            d1 = std::max(d1, depth);
++        }
++    }
++    result.outside = outside != 0;
++    result.near = near;
++    if (!near) {
++        const auto clamp = [](double v) { return float(std::clamp(v, -4.0, 4.0)); };
++        result.ndc = {clamp(x0), clamp(y0), clamp(x1), clamp(y1)};
++        result.depth_min = float(std::clamp(d0, -1.0, 2.0));
++        result.depth_max = float(std::clamp(d1, -1.0, 2.0));
++    }
++    return done(CullResult::Ok);
++}
++
++CullBounds::Stats CullBounds::TakeStats() {
++    std::scoped_lock lock{mutex};
++    Stats taken = stats;
++    taken.meshes = meshes.size();
++    stats = {};
++    return taken;
++}
++
++// ---- BB_CULL_ORACLE: proxy rectangle pipelines ----
++
++struct CullProxy::Entry {
++    PipelineRenderingFormats formats;
++    vk::UniquePipeline pipeline;
++};
++
++CullProxy::CullProxy(const Instance& instance_) : instance{instance_} {
++    const auto device = instance.GetDevice();
++    vertex = vk::UniqueShaderModule(CompileSPV(CULL_PROXY_VERT, device), device);
++    const vk::PushConstantRange push{vk::ShaderStageFlagBits::eVertex, 0, sizeof(Push)};
++    layout = Check<"create cull proxy layout">(device.createPipelineLayoutUnique({
++        .pushConstantRangeCount = 1,
++        .pPushConstantRanges = &push,
++    }));
++}
++
++CullProxy::~CullProxy() = default;
++
++vk::Pipeline CullProxy::Get(const PipelineRenderingFormats& formats) {
++    for (const auto& entry : pipelines) {
++        if (entry->formats == formats) {
++            return *entry->pipeline;
++        }
++    }
++    // The game's pipelines' dynamic state, so that binding this one leaves theirs in place (the
++    // vertex input excepted: re-emitted after the proxies, as after a new segment).
++    std::vector<vk::DynamicState> dynamic_states{
++        vk::DynamicState::eViewportWithCount,  vk::DynamicState::eScissorWithCount,
++        vk::DynamicState::eBlendConstants,     vk::DynamicState::eDepthTestEnable,
++        vk::DynamicState::eDepthWriteEnable,   vk::DynamicState::eDepthCompareOp,
++        vk::DynamicState::eDepthBiasEnable,    vk::DynamicState::eDepthBias,
++        vk::DynamicState::eStencilTestEnable,  vk::DynamicState::eStencilReference,
++        vk::DynamicState::eStencilCompareMask, vk::DynamicState::eStencilWriteMask,
++        vk::DynamicState::eStencilOp,          vk::DynamicState::eCullMode,
++        vk::DynamicState::eFrontFace,          vk::DynamicState::eRasterizerDiscardEnable,
++        vk::DynamicState::eLineWidth,          vk::DynamicState::ePrimitiveRestartEnable,
++    };
++    if (instance.IsDepthBoundsSupported()) {
++        dynamic_states.push_back(vk::DynamicState::eDepthBoundsTestEnable);
++        dynamic_states.push_back(vk::DynamicState::eDepthBounds);
++    }
++    if (instance.IsDynamicColorWriteMaskSupported()) {
++        dynamic_states.push_back(vk::DynamicState::eColorWriteMaskEXT);
++    }
++    const vk::PipelineDynamicStateCreateInfo dynamic_info{
++        .dynamicStateCount = u32(dynamic_states.size()),
++        .pDynamicStates = dynamic_states.data(),
++    };
++    const vk::PipelineShaderStageCreateInfo stage{
++        .stage = vk::ShaderStageFlagBits::eVertex,
++        .module = *vertex,
++        .pName = "main",
++    };
++    const vk::AttachmentSampleCountInfoAMD mixed_samples{
++        .colorAttachmentCount = formats.num_colors,
++        .pColorAttachmentSamples = formats.color_samples.data(),
++        .depthStencilAttachmentSamples = formats.depth_samples,
++    };
++    const vk::PipelineRenderingCreateInfo rendering{
++        .pNext = formats.mixed_samples ? &mixed_samples : nullptr,
++        .colorAttachmentCount = formats.num_colors,
++        .pColorAttachmentFormats = formats.colors.data(),
++        .depthAttachmentFormat = formats.depth,
++        .stencilAttachmentFormat = formats.stencil,
++    };
++    std::array<vk::PipelineColorBlendAttachmentState, 8> attachments{};
++    const vk::PipelineColorBlendStateCreateInfo color_blending{
++        .attachmentCount = formats.num_colors,
++        .pAttachments = attachments.data(),
++    };
++    const vk::PipelineVertexInputStateCreateInfo vertex_input{};
++    const vk::PipelineInputAssemblyStateCreateInfo input_assembly{
++        .topology = vk::PrimitiveTopology::eTriangleStrip,
++    };
++    const vk::PipelineViewportStateCreateInfo viewport_info{};
++    const vk::PipelineRasterizationStateCreateInfo raster{
++        .polygonMode = vk::PolygonMode::eFill,
++        .lineWidth = 1.f,
++    };
++    const vk::PipelineMultisampleStateCreateInfo multisampling{
++        .rasterizationSamples = formats.samples,
++    };
++    const vk::PipelineDepthStencilStateCreateInfo depth_stencil{};
++    auto result = instance.GetDevice().createGraphicsPipelineUnique(
++        VK_NULL_HANDLE, {
++                            .pNext = &rendering,
++                            .stageCount = 1,
++                            .pStages = &stage,
++                            .pVertexInputState = &vertex_input,
++                            .pInputAssemblyState = &input_assembly,
++                            .pViewportState = &viewport_info,
++                            .pRasterizationState = &raster,
++                            .pMultisampleState = &multisampling,
++                            .pDepthStencilState = &depth_stencil,
++                            .pColorBlendState = &color_blending,
++                            .pDynamicState = &dynamic_info,
++                            .layout = *layout,
++                        });
++    ReportPipelineFailure("cull_proxy", result.result,
++                          std::span<const vk::PipelineShaderStageCreateInfo>{&stage, 1});
++    auto entry = std::make_unique<Entry>();
++    entry->formats = formats;
++    if (result.result == vk::Result::eSuccess) {
++        entry->pipeline = std::move(result.value);
++    } else {
++        std::printf("Cull bounds: the proxy pipeline for %u colour targets could not be made "
++                    "(%s): no proxies for such passes\n",
++                    formats.num_colors, vk::to_string(result.result).c_str());
++    }
++    const vk::Pipeline pipeline = entry->pipeline ? *entry->pipeline : vk::Pipeline{};
++    pipelines.push_back(std::move(entry));
++    return pipeline;
++}
++
++} // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
+new file mode 100644
+index 0000000..3b09205
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
+@@ -0,0 +1,231 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// DS3 port: the bounds of a draw from the game's own vertex data and matrices, for exact culling
++// (the DS3 project's docs/design/ds3_occlusion_culling.md).
++//
++// Per mesh (index range, position stream, matrix index stream, vertex offset), once, on the
++// recording thread while the mesh is drawn (at most DS3_CULL_ANALYSIS_KI thousand indices a frame,
++// default 400): a box in the mesh's own space per matrix index its vertices use. Per draw: each
++// box's corners through the draw's own matrices, read from its constant buffers as its vertex
++// shader reads them (world = 3x4 matrix * position - camera, then the projection's four rows):
++//   - whether all of it lies outside one side plane of the clip volume (x or y beyond +-w): the
++//     clipper drops every primitive of such a draw;
++//   - when every corner has w > 0, its rectangle in normalized device coordinates and its depth
++//     range (z / w; (z / w + 1) / 2 for a -w..w clip space). Corners are extremes of both: they are
++//     linear-fractional over the box while w stays positive.
++// Only vertex shaders whose position path is decoded qualify: vs 612549bc (the map pieces; bb-android
++// 0159 matched it against the GPU's clipper counters): position = attribute 0 xyz, matrix index =
++// byte 3 of attribute 1 plus word 20 of buffer 0, 3x4 matrices in buffer 1 (48 bytes each), camera
++// at words 12..14 and projection rows at words 96..111 of buffer 2.
++//
++// A mesh's boxes are used only while they provably describe its memory:
++//   - its index and vertex ranges are not GPU-written (BufferCache::IsRegionGpuModified, each use);
++//   - no write the renderer heard of (invalidations, write faults, command writes, unmaps; NoteWrite)
++//     touched them since its analysis began;
++//   - a sample of its bytes (both ends of the index range, 8 windows in it, 8 vertices) hashes as
++//     when it was analysed.
++// Otherwise it is analysed again. Boxes are grown by 1e-4 of their size (and 1e-4 units), the side
++// plane tests by 1e-5 of |x| + |w|: float rounding of the shader's own arithmetic.
++//
++// Switches, read once: BB_CULL_ORACLE=1 (measurement only, vk_gpu_profiler.h: with
++// BB_GPU_PROFILE_ALL=1 and BB_OCCLUSION_STATS=1|2, two proxy rectangles before each G-buffer draw).
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <span>
++#include <unordered_map>
++#include <vector>
++
++#include "common/types.h"
++#include "video_core/renderer_vulkan/vk_common.h"
++
++namespace Vulkan {
++
++class Instance;
++struct PipelineRenderingFormats;
++
++/// What a draw's state would keep a cull from leaving it out unchanged (BB_CULL_ORACLE census).
++enum CullBlock : u16 {
++    CullDepthOff = 1 << 0,     ///< no depth test
++    CullDepthFunc = 1 << 1,    ///< a compare other than LESS(_OR_EQUAL) or GREATER(_OR_EQUAL)
++    CullStencilWrite = 1 << 2, ///< a stencil fail or depth-fail op writes (also when hidden)
++    CullStores = 1 << 3,       ///< a stage writes memory
++    CullDepthExport = 1 << 4,  ///< the pixel shader writes depth
++    CullDepthBias = 1 << 5,
++    CullClipOff = 1 << 6,      ///< screen space (clip disabled, rect lists)
++    CullRasterKill = 1 << 7,
++    CullGameQueries = 1 << 8,  ///< the game's occlusion queries are translated
++    CullStages = 1 << 9,       ///< tessellation or geometry stages, quad lists
++    CullClear = 1 << 10,       ///< a depth or stencil clear draw
++    // Not blockers (the census only).
++    CullBlend = 1 << 11,       ///< blending on a colour target
++    CullDiscard = 1 << 12,     ///< the pixel shader may discard
++    CullNoDepthWrite = 1 << 13, ///< depth test without depth writes
++};
++/// Blockers of a cull by occlusion (fragments that all fail depth must change nothing).
++inline constexpr u16 CullOcclusionBlockers = 0x7ff;
++/// Blockers of a cull by the view volume (no primitive reaches the rasterizer).
++inline constexpr u16 CullFrustumBlockers = CullStores | CullClipOff | CullGameQueries |
++                                           CullStages | CullClear;
++
++/// What a draw's bounds say (CullBounds::Evaluate).
++struct CullResult {
++    enum Status : u8 {
++        NotDecoded = 0, ///< no decoded position path (another shader, inputs unusable)
++        GpuWritten,     ///< an input range is GPU-written: the CPU's copy may not be what it draws
++        Pending,        ///< its mesh is being analysed
++        Unusable,       ///< its mesh cannot be bounded (indices past its vertices, no finite
++                        ///< positions, a matrix index past the palette)
++        Changed,        ///< its mesh changed since its analysis (analysed again)
++        Ok,
++        NumStatus,
++    };
++    Status status = NotDecoded;
++    bool outside = false; ///< wholly outside a side plane of the clip volume
++    bool near = false;    ///< a corner with w <= 1e-3: no rectangle or depth range
++    std::array<float, 4> ndc{}; ///< x0, y0, x1, y1
++    float depth_min = 0.f, depth_max = 0.f; ///< before the viewport's depth range
++};
++
++/// A draw as the culling switches see it (Rasterizer::EvaluateCull).
++struct CullDraw {
++    bool evaluated = false;
++    bool gbuffer = false;   ///< depth and 5 or more colour targets (as BB_OCCLUSION_STATS)
++    u16 blockers = 0;       ///< CullBlock bits
++    u64 signature = 0;      ///< its depth, stencil and blend state (BB_CULL_ORACLE census)
++    CullResult bounds{};
++    bool proxy = false;     ///< BB_CULL_ORACLE: proxy rectangles before it
++    bool proxy_stencil = false; ///< the second proxy with its stencil test (the first: depth only)
++    u32 query = ~0u;        ///< the proxies' first query (GpuProfiler::CullPool)
++};
++
++class CullBounds {
++public:
++    /// Null unless a switch wants bounds.
++    static CullBounds* Get() noexcept {
++        return instance_ptr;
++    }
++    /// Reads the switches (once).
++    static void Init();
++
++    /// BB_CULL_ORACLE=1.
++    [[nodiscard]] bool Oracle() const noexcept {
++        return oracle;
++    }
++
++    /// A draw's mesh, as its vertex shader fetches it (the caller checked every range readable).
++    struct MeshInputs {
++        VAddr index_address;
++        u32 count;
++        u32 index_size;
++        bool restart; ///< primitive restart: the all-ones index is no vertex
++        u32 vertex_offset;
++        VAddr position_address; ///< float x, y, z per vertex
++        u32 position_stride;
++        VAddr matrix_index_address; ///< the matrix index byte per vertex
++        u32 matrix_index_stride;
++        u32 vertex_limit; ///< vertices readable in every stream
++    };
++    /// A draw's matrices (readable, not GPU-written).
++    struct ViewInputs {
++        u32 matrix_base;       ///< added to each vertex's matrix index
++        const float* matrices; ///< 12 floats each: three rows of four
++        u32 matrix_count;
++        std::array<float, 3> camera;
++        std::array<float, 16> projection; ///< rows x, y, z, w
++        bool minus_w_to_w;                ///< clip space z from -w to w
++    };
++    /// `gpu_written(address, size)`: whether the GPU writes the range (BufferCache).
++    CullResult Evaluate(const MeshInputs& mesh, const ViewInputs& view, u32 frame,
++                        const std::function<bool(VAddr, u64)>& gpu_written);
++
++    /// A write to guest memory the renderer heard of (any thread, never blocks).
++    void NoteWrite(VAddr address, u64 size) noexcept;
++
++    struct Stats {
++        u64 evaluations = 0, evaluation_ns = 0;
++        u64 analysed_indices = 0, analysis_ns = 0, meshes_done = 0, meshes_unusable = 0;
++        u64 changed_by_write = 0, changed_by_hash = 0;
++        u64 meshes = 0; ///< in the cache now
++    };
++    /// The counts since the last call.
++    Stats TakeStats();
++
++private:
++    CullBounds() = default;
++
++    struct Key {
++        VAddr index_address, position_address, matrix_index_address;
++        u32 count, index_size, vertex_offset, position_stride, matrix_index_stride, restart;
++        bool operator==(const Key&) const = default;
++    };
++    struct KeyHash {
++        size_t operator()(const Key& key) const noexcept;
++    };
++    struct Box {
++        u32 matrix;
++        std::array<float, 3> low, high;
++    };
++    struct Mesh {
++        enum class State : u8 { Analysing, Ready, Unusable };
++        State state = State::Analysing;
++        u32 next = 0;              ///< analysis: the next index
++        u64 checked = 0;           ///< write notes looked at (from the analysis' start)
++        std::vector<u64> seen;     ///< analysis: vertices read (bits from the vertex offset)
++        std::array<s16, 256> slot; ///< analysis: box of each matrix index, -1 none
++        std::vector<Box> boxes;
++        u32 vmin = ~0u, vmax = 0;  ///< vertices used
++        u64 hash = 0;              ///< the sample's
++    };
++    /// Analyses up to `budget` more indices; false: the mesh is unusable.
++    bool Analyse(const Key& key, const MeshInputs& in, Mesh& mesh, u64& budget);
++    static u64 Sample(const Key& key, u32 vmin, u32 vmax);
++    /// Whether a noted write since `checked` may touch the ranges (moves `checked` on).
++    bool WrittenSince(u64& checked, std::span<const std::pair<VAddr, VAddr>> ranges) const;
++
++    static inline CullBounds* instance_ptr = nullptr;
++    bool oracle = false;
++    u64 analysis_budget = 400'000; ///< indices a frame (DS3_CULL_ANALYSIS_KI)
++
++    std::mutex mutex;
++    std::unordered_map<Key, std::unique_ptr<Mesh>, KeyHash> meshes;
++    u32 budget_frame = ~0u;
++    u64 budget_left = 0;
++    Stats stats{};
++
++    static constexpr u32 RingSize = 8192;
++    struct WriteNote {
++        std::atomic<u64> seq{0}; ///< note number + 1 once written
++        std::atomic<u64> address{0}, size{0};
++    };
++    std::array<WriteNote, RingSize> ring{};
++    std::atomic<u64> ring_head{0};
++};
++
++/// BB_CULL_ORACLE: the proxy rectangle pipelines, one per set of render target formats.
++class CullProxy {
++public:
++    explicit CullProxy(const Instance& instance);
++    ~CullProxy();
++    /// The pipeline for a pass whose draws `formats` describe; null if it could not be made.
++    vk::Pipeline Get(const PipelineRenderingFormats& formats);
++    [[nodiscard]] vk::PipelineLayout Layout() const noexcept {
++        return *layout;
++    }
++    struct Push {
++        std::array<float, 4> rect;  ///< x0, y0, x1, y1 (normalized device coordinates)
++        std::array<float, 4> depth; ///< x: depth 0..1
++    };
++
++private:
++    const Instance& instance;
++    vk::UniqueShaderModule vertex;
++    vk::UniquePipelineLayout layout;
++    struct Entry;
++    std::vector<std::unique_ptr<Entry>> pipelines;
++};
++
++} // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
+index e60e10e..10e29df 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.cpp
+@@ -7,6 +7,7 @@
+ #include <unordered_set>
+ #include <fmt/format.h>
+ 
++#include "video_core/renderer_vulkan/vk_cull_bounds.h"
+ #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+@@ -106,6 +107,29 @@ GpuProfiler::GpuProfiler(const Instance& instance, Scheduler& scheduler_)
+                     "depth-only passes, up to %u a frame%s\n",
+                     o[0], OccSliceQueries, clip);
+     }
++    // DS3 port: BB_CULL_ORACLE (vk_cull_bounds.h; the draws' own queries are BB_OCCLUSION_STATS').
++    if (const char* c = std::getenv("BB_CULL_ORACLE"); c && c[0] == '1') {
++        if (!occlusion) {
++            std::printf("GPU profile: cull oracle off: it needs BB_OCCLUSION_STATS=1|2 (the draws' "
++                        "own queries)\n");
++        } else {
++            const vk::QueryPoolCreateInfo cull_info = {
++                .queryType = vk::QueryType::eOcclusion,
++                .queryCount = NumSlices * CullSliceQueries,
++            };
++            cull_pool = Check<"create cull proxy query pool">(device.createQueryPoolUnique(cull_info));
++            device.resetQueryPool(*cull_pool, 0, NumSlices * CullSliceQueries);
++            cull_oracle = true;
++            std::printf("GPU profile: cull oracle on (BB_CULL_ORACLE=1): per G-buffer draw its "
++                        "bounds against its own queries, and two proxy rectangles at its nearest "
++                        "depth in occlusion queries just before it (depth only; with its stencil "
++                        "test), up to %u queries a frame%s\n",
++                        CullSliceQueries,
++                        occ_clip ? "" : "; no clipper query (BB_OCCLUSION_STATS=1 or no pipeline "
++                                        "statistics): bounds outside the view are checked against "
++                                        "the draws' samples only");
++        }
++    }
+     if (const char* n = std::getenv("BB_GPU_PROFILE_FRAMES")) {
+         window_frames = u32(std::clamp(std::atol(n), 0l, 100000l));
+     }
+@@ -189,6 +213,10 @@ void GpuProfiler::BeginFrame() {
+         }
+         occ_used[slice] = 0;
+     }
++    if (cull_used[slice]) { // BB_CULL_ORACLE: read in Collect (or their frame was not kept)
++        device.resetQueryPool(*cull_pool, slice * CullSliceQueries, cull_used[slice]);
++        cull_used[slice] = 0;
++    }
+     used[slice] = 0;
+     keys[slice].clear();
+     notes[slice].clear();
+@@ -214,6 +242,20 @@ u32 GpuProfiler::TakeOcclusionQuery(OcclusionKind kind) {
+     return occ_pending;
+ }
+ 
++u32 GpuProfiler::TakeCullQueries(u32 count) {
++    // As TakeOcclusionQuery: only in a frame whose timestamps are read.
++    if (!cull_oracle || count == 0 || used[slice] == 0 || used[slice] + 1 >= SliceQueries) {
++        return ~0u;
++    }
++    if (cull_used[slice] + count > CullSliceQueries) {
++        ++cull_over;
++        return ~0u;
++    }
++    const u32 first = slice * CullSliceQueries + cull_used[slice];
++    cull_used[slice] += count;
++    return first;
++}
++
+ void GpuProfiler::Collect(u32 which) {
+     const u32 count = used[which];
+     std::vector<u64> stamps(count);
+@@ -320,10 +362,301 @@ void GpuProfiler::Collect(u32 which) {
+                        kind}]
+                 .Add(note.vertices, no_sample, no_primitive);
+         }
++        if (cull_oracle) {
++            CollectCull(which, count, samples, clipped);
++        }
+     }
+     ++frames;
+ }
+ 
++namespace {
++/// BB_CULL_ORACLE: a census signature in words (GCN encodings, vk_rasterizer.cpp EvaluateCull).
++std::string CullSignatureText(u64 s) {
++    static constexpr std::array<const char*, 8> funcs{"never", "less", "equal", "less_equal",
++                                                      "greater", "not_equal", "greater_equal",
++                                                      "always"};
++    static constexpr std::array<const char*, 16> ops{"keep",    "zero",   "ones",   "repl_test",
++                                                     "repl_op", "add_c",  "sub_c",  "invert",
++                                                     "add_w",   "sub_w",  "and",    "or",
++                                                     "xor",     "nand",   "nor",    "xnor"};
++    std::string text = fmt::format("depth {} {}", (s & 1) ? funcs[(s >> 2) & 7] : "off",
++                                   (s & 2) ? "write" : "no-write");
++    if (s & (1ull << 5)) {
++        text += fmt::format("; stencil {} ref, pass {} fail {} zfail {}, write mask {:02x}{}",
++                            funcs[(s >> 18) & 7], ops[(s >> 10) & 15], ops[(s >> 6) & 15],
++                            ops[(s >> 14) & 15], (s >> 21) & 0xff,
++                            (s & (1ull << 29)) ? ", back faces apart" : "");
++    } else {
++        text += "; stencil off";
++    }
++    text += fmt::format("; blend mask {:02x}", (s >> 30) & 0xff);
++    return text;
++}
++} // namespace
++
++void GpuProfiler::CollectCull(u32 which, u32 count, const std::vector<u64>& samples,
++                              const std::vector<u64>& clipped) {
++    const u32 queries = cull_used[which];
++    std::vector<u64> proxies(size_t(queries) * 2);
++    if (queries != 0) {
++        (void)device.getQueryPoolResults(
++            *cull_pool, which * CullSliceQueries, queries, proxies.size() * sizeof(u64),
++            proxies.data(), 2 * sizeof(u64),
++            vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
++    }
++    const u32 occ_queries = occ_used[which];
++    auto& w = cull_window;
++    const auto describe = [&](const char* what, const GeoNote& note, u64 draw_samples,
++                              u64 primitives) {
++        if (w.violations.size() < 8) {
++            w.violations.push_back(fmt::format(
++                "{}: vs {:x} ps {:x}, {} indices x {}, the draw {} samples{}", what, note.vs,
++                note.ps, note.indices, note.instances, draw_samples,
++                occ_clip ? fmt::format(", {} primitives", primitives) : std::string{}));
++        }
++    };
++    for (const auto& note : geo[which]) {
++        const auto& c = note.cull;
++        if (!(c.flags & CullEvaluated) || !(c.flags & CullGBufferDraw) ||
++            note.segment + 1 >= count) {
++            continue;
++        }
++        const u64 v = note.vertices;
++        // The draw's own query (BB_OCCLUSION_STATS).
++        bool measured = false;
++        u64 draw_samples = 0, primitives = 1;
++        if (note.occ != ~0u) {
++            const u32 local = note.occ - which * OccSliceQueries;
++            measured = local < occ_queries && samples[size_t(local) * 2 + 1] != 0 &&
++                       (!occ_clip || clipped[size_t(local) * 2 + 1] != 0);
++            if (measured) {
++                draw_samples = samples[size_t(local) * 2];
++                primitives = occ_clip ? clipped[size_t(local) * 2] : 1;
++            }
++        }
++        const bool hidden = measured && draw_samples == 0;
++        const bool in_view_hidden = hidden && primitives != 0;
++        const bool eligible = (c.blockers & CullOcclusionBlockers) == 0;
++        w.gbuffer.Add(v);
++        w.by_status[c.status & 7].Add(v);
++        if (eligible) {
++            w.eligible.Add(v);
++            if (in_view_hidden) {
++                w.eligible_hidden.Add(v);
++            }
++        }
++        auto& pair = cull_pairs[{note.vs, note.ps}];
++        pair.all.Add(v);
++        pair.status[c.status & 7] += v;
++        if (eligible) {
++            pair.eligible.Add(v);
++        }
++        if (in_view_hidden) {
++            pair.hidden.Add(v);
++            if (eligible) {
++                pair.eligible_hidden.Add(v);
++            }
++        }
++        for (u32 bit = 0; bit < pair.blocked.size(); ++bit) {
++            if (c.blockers & (1u << bit)) {
++                pair.blocked[bit] += v;
++            }
++        }
++        pair.signatures[c.signature] += v;
++        if (c.status != u8(CullResult::Ok)) {
++            continue;
++        }
++        if (c.flags & CullNearPlane) {
++            w.near.Add(v);
++        }
++        if (occ_clip && measured && primitives == 0) {
++            w.clip_nothing.Add(v);
++            if (c.flags & CullOutsideView) {
++                w.clip_nothing_found.Add(v);
++            }
++        }
++        if (c.flags & CullOutsideView) {
++            w.outside.Add(v);
++            if (measured) {
++                const bool bad_clip = occ_clip && primitives != 0;
++                const bool bad_samples = draw_samples != 0;
++                if (bad_clip) {
++                    w.outside_bad_clip.Add(v);
++                    describe("outside by its bounds, yet primitives came out of the clipper", note,
++                             draw_samples, primitives);
++                }
++                if (bad_samples) {
++                    w.outside_bad_samples.Add(v);
++                    describe("outside by its bounds, yet samples passed", note, draw_samples,
++                             primitives);
++                }
++                if (!bad_clip && !bad_samples) {
++                    w.outside_clean.Add(v);
++                }
++            }
++        }
++        if (!(c.flags & CullProxied) || !measured) {
++            continue;
++        }
++        const u32 local = c.query - which * CullSliceQueries;
++        const bool stencil = (c.flags & CullProxyStencil) != 0;
++        if (local + (stencil ? 1 : 0) >= queries || proxies[size_t(local) * 2 + 1] == 0 ||
++            (stencil && proxies[size_t(local + 1) * 2 + 1] == 0)) {
++            ++w.unread;
++            continue;
++        }
++        const bool depth_none = proxies[size_t(local) * 2] == 0;
++        const bool stencil_none = stencil ? proxies[size_t(local + 1) * 2] == 0 : depth_none;
++        w.proxied.Add(v);
++        if (in_view_hidden) {
++            w.real_hidden.Add(v);
++        }
++        if (depth_none) {
++            w.depth_hidden.Add(v);
++            if (hidden) {
++                w.depth_hidden_real.Add(v);
++            } else {
++                w.depth_bad.Add(v);
++                describe("depth proxy without a sample, yet the draw had samples", note,
++                         draw_samples, primitives);
++            }
++        }
++        if (stencil_none) {
++            w.stencil_hidden.Add(v);
++            if (hidden) {
++                w.stencil_hidden_real.Add(v);
++            } else {
++                w.stencil_bad.Add(v);
++                describe("stencil proxy without a sample, yet the draw had samples", note,
++                         draw_samples, primitives);
++            }
++        }
++    }
++}
++
++void GpuProfiler::PrintCull(FILE* out) {
++    const double n = double(std::max<u64>(frames, 1));
++    const auto& w = cull_window;
++    const auto per = [&](const CullCount& c) {
++        return fmt::format("{:.1f} draws, {:.0f} vertices", double(c.draws) / n,
++                           double(c.vertices) / n);
++    };
++    const auto pct = [](u64 part, u64 whole) {
++        return whole ? 100.0 * double(part) / double(whole) : 0.0;
++    };
++    static constexpr std::array<const char*, 8> status_names{
++        "not decoded", "GPU-written inputs", "mesh analysis pending", "mesh unusable",
++        "mesh changed", "bounded", "?", "?"};
++    std::fprintf(out,
++                 "# cull oracle (BB_CULL_ORACLE, nothing culled): G-buffer draws per frame %s; "
++                 "without a blocker of an occlusion cull %s (%.1f%% of the vertices), of those no "
++                 "sample in view %s\n",
++                 per(w.gbuffer).c_str(), per(w.eligible).c_str(),
++                 pct(w.eligible.vertices, w.gbuffer.vertices), per(w.eligible_hidden).c_str());
++    std::string statuses;
++    for (u32 s = 0; s < CullResult::NumStatus; ++s) {
++        if (w.by_status[s].draws != 0) {
++            statuses += fmt::format("{}{}: {}", statuses.empty() ? "" : "; ", status_names[s],
++                                    per(w.by_status[s]));
++        }
++    }
++    std::fprintf(out, "  bounds: %s; of the bounded, a corner at or before the near plane %s\n",
++                 statuses.c_str(), per(w.near).c_str());
++    std::fprintf(out,
++                 "  view volume: bounded draws wholly outside a side plane %s; checked clean %s; "
++                 "VIOLATIONS %s with clipper primitives, %s with samples%s\n",
++                 per(w.outside).c_str(), per(w.outside_clean).c_str(),
++                 per(w.outside_bad_clip).c_str(), per(w.outside_bad_samples).c_str(),
++                 occ_clip ? fmt::format("; of the bounded draws the clipper saw nothing of ({}), "
++                                        "found by the bounds {:.1f}% of the vertices",
++                                        per(w.clip_nothing),
++                                        pct(w.clip_nothing_found.vertices, w.clip_nothing.vertices))
++                                .c_str()
++                          : "");
++    std::fprintf(out,
++                 "  proxies at the draw: proxied %s, of those no sample in view %s; the depth "
++                 "proxy no sample %s (%.1f%% of the hidden vertices), the stencil proxy %s "
++                 "(%.1f%%); VIOLATIONS depth %s, stencil %s; %.1f proxies a frame without a "
++                 "result, %.1f left out (queries used up)\n",
++                 per(w.proxied).c_str(), per(w.real_hidden).c_str(),
++                 per(w.depth_hidden_real).c_str(),
++                 pct(w.depth_hidden_real.vertices, w.real_hidden.vertices),
++                 per(w.stencil_hidden_real).c_str(),
++                 pct(w.stencil_hidden_real.vertices, w.real_hidden.vertices),
++                 per(w.depth_bad).c_str(), per(w.stencil_bad).c_str(), double(w.unread) / n,
++                 double(cull_over) / n);
++    for (const auto& text : w.violations) {
++        std::fprintf(out, "  VIOLATION %s\n", text.c_str());
++    }
++    if (auto* bounds = CullBounds::Get()) {
++        const auto s = bounds->TakeStats();
++        std::fprintf(out,
++                     "  CPU: %.1f evaluations a frame, %.2f us each; analysis %.0f indices a frame "
++                     "in %.2f ms a frame, %llu meshes done, %llu unusable, %llu cached; analysed "
++                     "again after a write %llu, after a changed sample %llu\n",
++                     double(s.evaluations) / n,
++                     s.evaluations ? double(s.evaluation_ns) / 1e3 / double(s.evaluations) : 0.0,
++                     double(s.analysed_indices) / n, double(s.analysis_ns) / 1e6 / n,
++                     static_cast<unsigned long long>(s.meshes_done),
++                     static_cast<unsigned long long>(s.meshes_unusable),
++                     static_cast<unsigned long long>(s.meshes),
++                     static_cast<unsigned long long>(s.changed_by_write),
++                     static_cast<unsigned long long>(s.changed_by_hash));
++    }
++    static constexpr std::array<const char*, 14> block_names{
++        "depth off",  "depth func",   "stencil writes when hidden", "stores",
++        "depth export", "depth bias", "clip off",     "raster kill", "game queries",
++        "stages",     "clear",        "blend",        "discard",     "no depth write"};
++    using Entry = std::pair<std::pair<u64, u64>, CullPair>;
++    std::vector<Entry> list(cull_pairs.begin(), cull_pairs.end());
++    std::ranges::sort(list, [](const Entry& a, const Entry& b) {
++        return a.second.all.vertices > b.second.all.vertices;
++    });
++    std::fprintf(out, "# cull census by shader pair (most vertices first): vertices/frame, "
++                      "draws/frame, eligible %%, no sample in view %%, eligible and no sample %%, "
++                      "vs/ps; blockers and notes (%% of the pair's vertices); bounds; main state\n");
++    for (size_t i = 0; i < list.size() && i < 16; ++i) {
++        const auto& [shaders, p] = list[i];
++        std::string blocked;
++        for (u32 bit = 0; bit < p.blocked.size(); ++bit) {
++            if (p.blocked[bit] != 0) {
++                blocked += fmt::format("{}{} {:.0f}", blocked.empty() ? "" : ", ",
++                                       block_names[bit], pct(p.blocked[bit], p.all.vertices));
++            }
++        }
++        std::string bounded;
++        for (u32 s = 0; s < CullResult::NumStatus; ++s) {
++            if (p.status[s] != 0 && s != u32(CullResult::NotDecoded)) {
++                bounded += fmt::format("{}{} {:.0f}", bounded.empty() ? "" : ", ", status_names[s],
++                                       pct(p.status[s], p.all.vertices));
++            }
++        }
++        u64 main = 0, main_vertices = 0;
++        for (const auto& [signature, vertices] : p.signatures) {
++            if (vertices > main_vertices) {
++                main = signature;
++                main_vertices = vertices;
++            }
++        }
++        std::fprintf(out, "  %10.0f\t%6.1f\t%5.1f\t%5.1f\t%5.1f\t%llx/%llx\t%s; %s; %s%s\n",
++                     double(p.all.vertices) / n, double(p.all.draws) / n,
++                     pct(p.eligible.vertices, p.all.vertices),
++                     pct(p.hidden.vertices, p.all.vertices),
++                     pct(p.eligible_hidden.vertices, p.all.vertices),
++                     static_cast<unsigned long long>(shaders.first),
++                     static_cast<unsigned long long>(shaders.second),
++                     blocked.empty() ? "no blockers" : blocked.c_str(),
++                     bounded.empty() ? "not decoded" : bounded.c_str(),
++                     CullSignatureText(main).c_str(),
++                     p.signatures.size() > 1
++                         ? fmt::format(" (+{} other states)", p.signatures.size() - 1).c_str()
++                         : "");
++    }
++    cull_window = {};
++    cull_pairs.clear();
++    cull_over = 0;
++}
++
+ namespace {
+ u32 OutCode(const float* m, const std::array<float, 3>& camera, const std::array<float, 16>& p,
+             float x, float y, float z) {
+@@ -1014,6 +1347,9 @@ void GpuProfiler::PrintAll(double sum) {
+     if (occlusion) {
+         PrintOcclusion(out);
+     }
++    if (cull_oracle) {
++        PrintCull(out);
++    }
+     std::fprintf(out, "== end of window %llu\n", static_cast<unsigned long long>(window_index));
+     if (out != stdout) {
+         std::fclose(out);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
+index ed04194..dd7f39a 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_gpu_profiler.h
+@@ -107,11 +107,50 @@ public:
+     void NoteGeometry(u64 vs, u64 ps, u64 vertices, u32 indices, u32 instances, u8 flags) {
+         const u32 occ = std::exchange(occ_pending, ~0u); // BB_OCCLUSION_STATS: this draw's
+         const u8 occ_kind = std::exchange(occ_pending_kind, u8(OccNone));
++        const CullNote cull = std::exchange(cull_pending, CullNote{}); // BB_CULL_ORACLE
+         if (!geometry || used[slice] == 0) {
+             return;
+         }
+         geo[slice].push_back(
+-            {used[slice] - 1, vs, ps, vertices, indices, instances, flags, occ, occ_kind});
++            {used[slice] - 1, vs, ps, vertices, indices, instances, flags, occ, occ_kind, cull});
++    }
++
++    /// DS3 port (measurement only): BB_CULL_ORACLE=1 with BB_OCCLUSION_STATS=1|2 (vk_cull_bounds.h;
++    /// nothing is culled). Every G-buffer draw notes what its state lets a cull do (the census)
++    /// and, where its bounds are known, what they say: wholly outside a side plane of the view
++    /// volume (checked against its clipper query with =2, and against its own occlusion query:
++    /// such a draw must have neither primitives nor samples), or a screen rectangle and depth
++    /// range. Then, in its pass just before it, that rectangle is drawn at its nearest depth
++    /// (writes off) in an occlusion query, and once more with its stencil test: no sample there
++    /// while the draw itself has samples would be a bound that is not conservative (a violation,
++    /// never expected); no sample in both is what a cull by these bounds at this point in the
++    /// frame would leave out (the ceiling of an in-order scheme, docs/design/ds3_occlusion_culling.md).
++    [[nodiscard]] bool CullOracle() const noexcept {
++        return cull_oracle;
++    }
++    /// `count` (1 or 2) consecutive queries of CullPool() for a draw's proxies; ~0u: none.
++    u32 TakeCullQueries(u32 count);
++    [[nodiscard]] vk::QueryPool CullPool() const noexcept {
++        return *cull_pool;
++    }
++    enum CullNoteFlags : u8 {
++        CullEvaluated = 1,
++        CullGBufferDraw = 2,
++        CullOutsideView = 4,
++        CullNearPlane = 8,     ///< a corner at w <= 0 or in front of the near plane
++        CullProxied = 16,      ///< proxy queries at `query`
++        CullProxyStencil = 32, ///< and a second one with its stencil test
++    };
++    struct CullNote {
++        u32 query = ~0u;
++        u8 status = 0; ///< CullResult::Status
++        u8 flags = 0;  ///< CullNoteFlags
++        u16 blockers = 0;
++        u64 signature = 0;
++    };
++    /// The cull view of the draw about to be noted (its NoteGeometry takes it).
++    void SetCullPending(const CullNote& note) noexcept {
++        cull_pending = note;
+     }
+ 
+     /// DS3 port (measurement only): BB_OCCLUSION_STATS=1 with BB_GPU_PROFILE_ALL=1 (implies
+@@ -244,6 +283,7 @@ private:
+         u8 flags;
+         u32 occ = ~0u;   ///< BB_OCCLUSION_STATS: its query, ~0u none
+         u8 occ_kind = 0; ///< OcclusionKind
++        CullNote cull{}; ///< BB_CULL_ORACLE
+     };
+     struct GeoSum {
+         u64 draws = 0, vertices = 0, instanced = 0, instances = 0, indirect = 0, unread = 0;
+@@ -304,6 +344,47 @@ private:
+     std::map<std::tuple<u64, u64, u64, u32, u32, u8>, OccSum> occ_draws;
+     void PrintOcclusion(FILE* out);
+ 
++    // DS3 port: BB_CULL_ORACLE.
++    static constexpr u32 CullSliceQueries = 4096;
++    bool cull_oracle = false;
++    vk::UniqueQueryPool cull_pool;
++    std::array<u32, NumSlices> cull_used{};
++    CullNote cull_pending{};
++    u64 cull_over = 0; ///< proxies left out in the window: the frame's queries used up
++    struct CullCount {
++        u64 draws = 0, vertices = 0;
++        void Add(u64 v) {
++            ++draws;
++            vertices += v;
++        }
++    };
++    struct CullWindow {
++        CullCount gbuffer;                          ///< G-buffer draws noted
++        std::array<CullCount, 8> by_status{};       ///< of those, by CullResult::Status
++        CullCount near;                             ///< Ok, but a corner at or before the near plane
++        CullCount outside, outside_clean;           ///< bounds outside; of those checked clean
++        CullCount outside_bad_clip, outside_bad_samples; ///< violations
++        CullCount clip_nothing, clip_nothing_found; ///< Ok draws the clipper saw nothing of; found
++        CullCount proxied, real_hidden;             ///< proxied draws; of those no sample (in view)
++        CullCount depth_hidden, depth_hidden_real;  ///< depth proxy no sample; and the draw neither
++        CullCount stencil_hidden, stencil_hidden_real;
++        CullCount depth_bad, stencil_bad;           ///< violations: proxy none, the draw some
++        CullCount eligible, eligible_hidden;        ///< G-buffer draws without blockers; no sample
++        u64 unread = 0;                             ///< proxies without a result
++        std::vector<std::string> violations;        ///< the first few, described
++    } cull_window;
++    struct CullPair {
++        CullCount all, eligible, hidden, eligible_hidden;
++        std::array<u64, 14> blocked{};             ///< vertices per CullBlock bit
++        std::array<u64, 8> status{};               ///< vertices per CullResult::Status
++        std::map<u64, u64> signatures;             ///< signature -> vertices
++    };
++    std::map<std::pair<u64, u64>, CullPair> cull_pairs; ///< (vs, ps)
++    /// In Collect: the slice's cull notes against the draws' own query results.
++    void CollectCull(u32 which, u32 count, const std::vector<u64>& samples,
++                     const std::vector<u64>& clipped);
++    void PrintCull(FILE* out);
++
+     // DS3 port: BB_GEOMETRY_STATS=2.
+     bool geometry_deep = false;
+     bool gpu_stats = false; ///< pipeline statistics queries, one per segment
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index 53b5b8c..4fa291c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -410,6 +410,18 @@ GraphicsPipeline::GraphicsPipeline(
+         .blendConstants = std::array{1.0f, 1.0f, 1.0f, 1.0f},
+     };
+ 
++    // DS3 port: what the pass it draws in has (vk_cull_bounds.h draws proxies there).
++    rendering_formats.num_colors = std::min<u32>(key.num_color_attachments, 8);
++    for (u32 i = 0; i < rendering_formats.num_colors; ++i) {
++        rendering_formats.colors[i] = color_formats[i];
++        rendering_formats.color_samples[i] = color_samples[i];
++    }
++    rendering_formats.depth = pipeline_rendering_ci.depthAttachmentFormat;
++    rendering_formats.stencil = pipeline_rendering_ci.stencilAttachmentFormat;
++    rendering_formats.samples = sdata.multisampling.rasterizationSamples;
++    rendering_formats.depth_samples = mixed_samples.depthStencilAttachmentSamples;
++    rendering_formats.mixed_samples = instance.IsMixedDepthSamplesSupported();
++
+     // Required by spec unless VK_EXT_extended_dynamic_state3 is supported.
+     // In practice, we use dynamic state for all of it.
+     constexpr vk::PipelineDepthStencilStateCreateInfo depth_stencil_info = {};
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.h b/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.h
+index b09b3c4..bcbf7ee 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.h
+@@ -29,6 +29,20 @@ class DescriptorHeap;
+ template <typename T>
+ using VertexInputs = boost::container::static_vector<T, MaxVertexBufferCount>;
+ 
++/// DS3 port: the render target formats and sample counts a graphics pipeline was made for; a
++/// pipeline drawn in the same pass must match them (vk_cull_bounds.h).
++struct PipelineRenderingFormats {
++    u32 num_colors = 0;
++    std::array<vk::Format, 8> colors{};
++    vk::Format depth = vk::Format::eUndefined;
++    vk::Format stencil = vk::Format::eUndefined;
++    vk::SampleCountFlagBits samples = vk::SampleCountFlagBits::e1;
++    std::array<vk::SampleCountFlagBits, 8> color_samples{};
++    vk::SampleCountFlagBits depth_samples = vk::SampleCountFlagBits::e1;
++    bool mixed_samples = false; ///< VK_AMD_mixed_attachment_samples counts chained
++    bool operator==(const PipelineRenderingFormats&) const = default;
++};
++
+ struct GraphicsPipelineKey {
+     std::array<size_t, MaxShaderStages> stage_hashes;
+     std::array<vk::Format, MaxVertexBufferCount> vertex_buffer_formats;
+@@ -102,6 +116,11 @@ public:
+         return key;
+     }
+ 
++    /// DS3 port: the render target formats it was made for.
++    const PipelineRenderingFormats& GetRenderingFormats() const noexcept {
++        return rendering_formats;
++    }
++
+     /// Gets the attributes and bindings for vertex inputs.
+     /// bbport: `sharps`, when given, are the V#s of the fetch shader's attributes as the GPU
+     /// command thread read them (in the draw packet): the V# tables they come from may have been
+@@ -118,6 +137,7 @@ private:
+ private:
+     GraphicsPipelineKey key;
+     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
++    PipelineRenderingFormats rendering_formats{};
+ };
+ 
+ struct ClipDistanceShaderKey {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 48ab83c..a22dc68 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -93,6 +93,11 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
+     memory->SetRasterizer(this);
+ 
+     GpuProfiler::Init(instance, scheduler);
++    // DS3 port: draw bounds (BB_CULL_ORACLE; vk_cull_bounds.h); its proxies need the profiler's.
++    CullBounds::Init();
++    if (CullBounds::Get() && GpuProfiler::Get() && GpuProfiler::Get()->CullOracle()) {
++        cull_proxy = std::make_unique<CullProxy>(instance);
++    }
+     if (DrawPipeWanted()) {
+         constant_ring = std::make_unique<ConstantRing>(instance, scheduler);
+         draw_pipe = std::make_unique<DrawPipe>(&RunDrawPacket, this);
+@@ -2313,6 +2318,300 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
+     DrawRecord(pipeline, used_prepared, is_indexed, index_offset, instance_base);
+ }
+ 
++CullDraw Rasterizer::EvaluateCull(const GraphicsPipeline* pipeline, const RenderState& state,
++                                  const PreparedDraw* prepared, bool is_indexed, u32 index_offset) {
++    CullDraw cull{};
++    auto* bounds = CullBounds::Get();
++    if (!bounds) {
++        return cull;
++    }
++    const auto& regs = Regs();
++    cull.evaluated = true;
++    u32 colors = 0;
++    for (u32 i = 0; i < state.num_color_attachments && i < state.color_attachments.size(); ++i) {
++        colors += state.color_attachments[i].image_view ? 1 : 0;
++    }
++    cull.gbuffer = state.depth_stencil_attachment.image_view && colors >= 5;
++
++    // What of its state a cull must respect (vk_cull_bounds.h, CullBlock).
++    u16 blockers = 0;
++    const bool depth_test = regs.depth_control.depth_enable && regs.depth_buffer.DepthValid();
++    const bool depth_write = depth_test && regs.depth_control.depth_write_enable;
++    if (!depth_test) {
++        blockers |= CullDepthOff;
++    } else {
++        const auto op = LiverpoolToVK::CompareOp(regs.depth_control.depth_func);
++        if (op != vk::CompareOp::eLess && op != vk::CompareOp::eLessOrEqual &&
++            op != vk::CompareOp::eGreater && op != vk::CompareOp::eGreaterOrEqual) {
++            blockers |= CullDepthFunc;
++        }
++        if (!depth_write) {
++            blockers |= CullNoDepthWrite;
++        }
++    }
++    if (regs.depth_render_control.depth_clear_enable ||
++        regs.depth_render_control.stencil_clear_enable) {
++        blockers |= CullClear;
++    }
++    const bool stencil = regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid();
++    const auto& sc = regs.stencil_control;
++    if (stencil) {
++        // A fragment that fails its stencil or depth test still writes stencil through these.
++        const auto writes_hidden = [](AmdGpu::StencilFunc fail, AmdGpu::StencilFunc zfail,
++                                      u32 mask) {
++            return mask != 0 &&
++                   (fail != AmdGpu::StencilFunc::Keep || zfail != AmdGpu::StencilFunc::Keep);
++        };
++        if (writes_hidden(sc.stencil_fail_front, sc.stencil_zfail_front,
++                          regs.stencil_ref_front.stencil_write_mask) ||
++            (regs.depth_control.backface_enable &&
++             writes_hidden(sc.stencil_fail_back, sc.stencil_zfail_back,
++                           regs.stencil_ref_back.stencil_write_mask))) {
++            blockers |= CullStencilWrite;
++        }
++    }
++    for (const auto* info : pipeline->GetStages()) {
++        if (!info) {
++            continue;
++        }
++        for (const auto& buffer : info->buffers) {
++            blockers |= buffer.is_written ? CullStores : 0;
++        }
++        for (const auto& image : info->images) {
++            blockers |= image.is_written || image.is_atomic ? CullStores : 0;
++        }
++    }
++    if (pipeline->GetGraphicsKey().motion_vectors) {
++        blockers |= CullStores; // its vertex shader stores this frame's positions (object motion)
++    }
++    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++    if (ps && ps->has_discard) {
++        blockers |= CullDiscard;
++    }
++    if (ps && ps->stores.Get(Shader::IR::Attribute::Depth)) {
++        blockers |= CullDepthExport;
++    }
++    if (regs.polygon_control.NeedsBias()) {
++        blockers |= CullDepthBias;
++    }
++    if (regs.IsClipDisabled()) {
++        blockers |= CullClipOff;
++    }
++    if (regs.clipper_control.dx_rasterization_kill) {
++        blockers |= CullRasterKill;
++    }
++    if (OcclusionTranslated()) {
++        blockers |= CullGameQueries;
++    }
++    const auto stages = pipeline->GetStages();
++    if (stages[u32(Shader::SwStage::Geometry)] ||
++        stages[u32(Shader::SwStage::TessellationControl)] ||
++        stages[u32(Shader::SwStage::TessellationEval)] ||
++        regs.primitive_type == AmdGpu::PrimitiveType::QuadList) {
++        blockers |= CullStages;
++    }
++    u32 blend_mask = 0;
++    for (u32 i = 0; i < state.num_color_attachments && i < AmdGpu::NUM_COLOR_BUFFERS; ++i) {
++        if (state.color_attachments[i].image_view && regs.blend_control[i].enable) {
++            blend_mask |= 1u << i;
++        }
++    }
++    blockers |= blend_mask ? CullBlend : 0;
++    cull.blockers = blockers;
++    // The census signature (GCN encodings; GpuProfiler CullSignatureText reads it).
++    cull.signature = u64(depth_test) | u64(depth_write) << 1 |
++                     u64(u32(regs.depth_control.depth_func) & 7) << 2 | u64(stencil) << 5 |
++                     u64(u32(sc.stencil_fail_front) & 15) << 6 |
++                     u64(u32(sc.stencil_zpass_front) & 15) << 10 |
++                     u64(u32(sc.stencil_zfail_front) & 15) << 14 |
++                     u64(u32(regs.depth_control.stencil_ref_func) & 7) << 18 |
++                     u64(regs.stencil_ref_front.stencil_write_mask) << 21 |
++                     u64(regs.depth_control.backface_enable) << 29 | u64(blend_mask & 0xff) << 30;
++
++    // The decoded position path: vs 612549bc (vk_cull_bounds.h), indexed, its streams as bound.
++    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
++    const auto& fetch = pipeline->GetFetchShader();
++    if (vs.pgm_hash != 0x612549bcull || !is_indexed || !fetch || vs.buffers.size() < 3 ||
++        cull_vsharps.size() != fetch->attributes.size() ||
++        (vs.loads.Get(Shader::IR::Attribute::InstanceId) &&
++         regs.num_instances.NumInstances() > 1)) {
++        return cull;
++    }
++    const auto readable = [&](VAddr address, u64 bytes) {
++        return address != 0 && bytes != 0 && memory->IsValidGpuMapping(address, 0) &&
++               memory->ClampRangeSize(address, bytes) == bytes;
++    };
++    CullBounds::MeshInputs mesh{};
++    mesh.vertex_limit = ~0u;
++    for (u32 i = 0; i < fetch->attributes.size(); ++i) {
++        const auto& attrib = fetch->attributes[i];
++        const auto& sharp = cull_vsharps[i];
++        const u32 stride = sharp.GetStride();
++        if (attrib.GetStepRate() != Shader::Gcn::VertexAttribute::None || stride == 0 ||
++            !readable(sharp.base_address, sharp.GetSize())) {
++            return cull;
++        }
++        mesh.vertex_limit = std::min<u32>(mesh.vertex_limit, sharp.GetSize() / stride);
++        if (attrib.semantic == 0) {
++            const auto format = sharp.GetDataFmt();
++            if (sharp.GetNumberFmt() != AmdGpu::NumberFormat::Float ||
++                (format != AmdGpu::DataFormat::Format32_32_32 &&
++                 format != AmdGpu::DataFormat::Format32_32_32_32) ||
++                sharp.dst_sel_x != 4 || sharp.dst_sel_y != 5 || sharp.dst_sel_z != 6 ||
++                stride < 12) {
++                return cull;
++            }
++            mesh.position_address = sharp.base_address;
++            mesh.position_stride = stride;
++        } else if (attrib.semantic == 1) {
++            if (sharp.GetDataFmt() != AmdGpu::DataFormat::Format8_8_8_8 ||
++                sharp.GetNumberFmt() != AmdGpu::NumberFormat::Uint || sharp.dst_sel_w != 7) {
++                return cull;
++            }
++            mesh.matrix_index_address = sharp.base_address + 3;
++            mesh.matrix_index_stride = stride;
++        }
++    }
++    if (mesh.position_address == 0 || mesh.matrix_index_address == 0) {
++        return cull;
++    }
++    const auto gpu_written = [this](VAddr address, u64 bytes) {
++        return buffer_cache.IsRegionGpuModified(address, bytes);
++    };
++    // The constant buffers as the draw binds them (BindBuffers: the prepared sharps if any).
++    const PreparedStage* prepared_vs = nullptr;
++    if (prepared && !BbToggle::Disabled(BbToggle::PreparedResources)) {
++        for (u32 i = 0; i < prepared->num_stages; ++i) {
++            const auto& candidate = prepared->stages[i];
++            if (&candidate.program->info == &vs && candidate.num_images == vs.images.size() &&
++                candidate.num_samplers == vs.samplers.size() &&
++                candidate.num_buffers == vs.buffers.size()) {
++                prepared_vs = &candidate;
++            }
++        }
++    }
++    std::array<AmdGpu::Buffer, 3> constants{};
++    for (u32 i = 0; i < 3; ++i) {
++        if (vs.buffers[i].IsSpecial()) {
++            return cull;
++        }
++        constants[i] = prepared_vs ? prepared_vs->buffer_sharps[i] : vs.buffers[i].GetSharp(vs);
++        if (!readable(constants[i].base_address, constants[i].GetSize())) {
++            return cull;
++        }
++    }
++    if (constants[0].GetSize() < 21 * 4 || constants[1].GetSize() < 48 ||
++        constants[2].GetSize() < 112 * 4) {
++        return cull;
++    }
++    for (const auto& constant : constants) {
++        if (gpu_written(constant.base_address, constant.GetSize())) {
++            cull.bounds.status = CullResult::GpuWritten;
++            return cull;
++        }
++    }
++    const u32 index_size =
++        regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16 ? 2u : 4u;
++    mesh.index_address = regs.index_base_address.Address<VAddr>() + u64(index_offset) * index_size;
++    mesh.count = regs.num_indices;
++    mesh.index_size = index_size;
++    mesh.restart = (regs.enable_primitive_restart & 1) != 0;
++    if (mesh.count < 3 || !readable(mesh.index_address, u64(mesh.count) * index_size)) {
++        return cull;
++    }
++    mesh.vertex_offset = GetDrawOffsets(regs, vs, fetch).first;
++    CullBounds::ViewInputs view{};
++    std::memcpy(&view.matrix_base,
++                reinterpret_cast<const u8*>(constants[0].base_address) + 20 * 4, 4);
++    view.matrices = reinterpret_cast<const float*>(constants[1].base_address);
++    view.matrix_count = constants[1].GetSize() / 48;
++    const auto* view_words = reinterpret_cast<const float*>(constants[2].base_address);
++    view.camera = {view_words[12], view_words[13], view_words[14]};
++    std::memcpy(view.projection.data(), view_words + 96, sizeof(view.projection));
++    view.minus_w_to_w = pipeline->GetGraphicsKey().clip_space == AmdGpu::ClipSpace::MinusWToW;
++    cull.bounds = bounds->Evaluate(mesh, view,
++                                   BbStats::frame_number.load(std::memory_order_relaxed),
++                                   gpu_written);
++
++    // BB_CULL_ORACLE: proxies for a G-buffer draw whose bound has a rectangle and depth.
++    const auto& b = cull.bounds;
++    cull.proxy = bounds->Oracle() && cull_proxy && cull.gbuffer && b.status == CullResult::Ok &&
++                 !b.outside && !b.near && b.depth_min >= 0.f &&
++                 !(blockers & CullOcclusionBlockers);
++    cull.proxy_stencil = cull.proxy && stencil;
++    return cull;
++}
++
++void Rasterizer::RecordCullProxy(const GraphicsPipeline* pipeline, CullDraw& cull,
++                                 bool is_indexed) {
++    auto* profiler = GpuProfiler::Get();
++    if (!profiler || !profiler->CullOracle() || !cull_proxy) {
++        return;
++    }
++    const vk::Pipeline proxy = cull_proxy->Get(pipeline->GetRenderingFormats());
++    if (!proxy) {
++        return;
++    }
++    const u32 query = profiler->TakeCullQueries(cull.proxy_stencil ? 2 : 1);
++    if (query == ~0u) {
++        return;
++    }
++    cull.query = query;
++    auto& dynamic_state = scheduler.GetDynamicState();
++    // The rectangle grown by two pixels each way (raster rules, the upscaler's jitter), at the
++    // bound's nearest depth in the direction of the draw's depth test: its window depth, which
++    // falls as the depth before the viewport rises when the viewport's range is reversed.
++    const auto& viewport = dynamic_state.viewports.empty() ? vk::Viewport{} : dynamic_state.viewports[0];
++    const float grow_x = 4.f / std::max(1.f, std::abs(viewport.width));
++    const float grow_y = 4.f / std::max(1.f, std::abs(viewport.height));
++    const auto& b = cull.bounds;
++    const bool greater = dynamic_state.depth_compare_op == vk::CompareOp::eGreater ||
++                         dynamic_state.depth_compare_op == vk::CompareOp::eGreaterOrEqual;
++    const bool use_max = greater != (viewport.minDepth > viewport.maxDepth);
++    const float depth = use_max ? std::min(1.f, b.depth_max + 1e-5f)
++                                : std::clamp(b.depth_min - 1e-5f, 0.f, 1.f);
++    const CullProxy::Push push{
++        .rect = {b.ndc[0] - grow_x, b.ndc[1] - grow_y, b.ndc[2] + grow_x, b.ndc[3] + grow_y},
++        .depth = {depth, 0.f, 0.f, 0.f},
++    };
++    const bool stencil = cull.proxy_stencil;
++    const bool write_masks = instance.IsDynamicColorWriteMaskSupported();
++    scheduler.Record([proxy, layout = cull_proxy->Layout(), pool = profiler->CullPool(), query,
++                      push, stencil, write_masks](vk::CommandBuffer cmdbuf) {
++        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, proxy);
++        // The draw's own depth compare, depth bounds, viewport and scissor stay; nothing written.
++        cmdbuf.setDepthWriteEnable(false);
++        cmdbuf.setDepthBiasEnable(false);
++        cmdbuf.setCullMode(vk::CullModeFlagBits::eNone);
++        cmdbuf.setRasterizerDiscardEnable(false);
++        if (write_masks) {
++            const std::array<vk::ColorComponentFlags, AmdGpu::NUM_COLOR_BUFFERS> none{};
++            cmdbuf.setColorWriteMaskEXT(0, none);
++        }
++        cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eVertex, 0, sizeof(push), &push);
++        cmdbuf.setStencilTestEnable(false);
++        cmdbuf.beginQuery(pool, query, {});
++        cmdbuf.draw(4, 1, 0, 0);
++        cmdbuf.endQuery(pool, query);
++        if (stencil) {
++            // Its stencil test (reference, compare mask and ops as set for it), writes masked.
++            cmdbuf.setStencilTestEnable(true);
++            cmdbuf.setStencilWriteMask(vk::StencilFaceFlagBits::eFrontAndBack, 0);
++            cmdbuf.beginQuery(pool, query + 1, {});
++            cmdbuf.draw(4, 1, 0, 0);
++            cmdbuf.endQuery(pool, query + 1);
++        }
++    });
++    // The draw's dynamic state and vertex inputs again (the proxy's pipeline has its own vertex
++    // input and the writes above).
++    dynamic_state.Invalidate();
++    UpdateDynamicState(pipeline, is_indexed);
++    EmitVertexBuffers();
++    if (is_indexed) {
++        EmitIndexBuffer();
++    }
++}
++
+ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
+                             bool is_indexed, u32 index_offset, u32 instance_base) {
+     BB_SECTION(DrawRecord);
+@@ -2409,6 +2708,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+             ResolveIndexBuffer(index_offset);
+         }
+     }
++    // DS3 port (BB_CULL_ORACLE; vk_cull_bounds.h): the draw's bounds from the V#s just bound and
++    // what of its state a cull must respect; before the merge check below (it reads the game's
++    // memory, which may merge arenas).
++    CullDraw cull{};
++    if (CullBounds::Get() && !no_effect) {
++        cull = EvaluateCull(pipeline, state, draw_prepared, is_indexed, index_offset);
++    }
+     // DS3 port: every buffer of the draw is resolved now and nothing of it is recorded yet: a
+     // merge since the packet began moves the bindings taken before it to the merged arena.
+     if (buffer_cache.ArenaMerges() != merges) {
+@@ -2584,6 +2890,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+             UpdateDynamicState(pipeline, is_indexed);
+         }
+         NotePassAttachments(state);
++        // DS3 port (BB_CULL_ORACLE): the proxies, before the draw's push constants (theirs share
++        // the driver's one set).
++        if (cull.proxy && !no_effect) {
++            RecordCullProxy(pipeline, cull, is_indexed);
++        }
+         // bbport: the push constants after the pass has begun: what starting it records may be a
+         // compute dispatch (occlusion results, GPU profiler marks) with push constants of its own,
+         // and the driver keeps one set for compute and graphics (RADV, Turnip): a clip-disabled
+@@ -2632,6 +2943,26 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+                 geo_flags |= regs.polygon_control.cull_front ? GpuProfiler::GeoCullFront : 0;
+                 geo_flags |= regs.polygon_control.cull_back ? GpuProfiler::GeoCullBack : 0;
+             }
++            if (cull.evaluated) { // DS3 port: BB_CULL_ORACLE (its NoteGeometry takes it)
++                if (auto* profiler = GpuProfiler::Get(); profiler && profiler->CullOracle()) {
++                    const auto& b = cull.bounds;
++                    u8 flags = GpuProfiler::CullEvaluated;
++                    flags |= cull.gbuffer ? GpuProfiler::CullGBufferDraw : 0;
++                    flags |= b.status == CullResult::Ok && b.outside ? GpuProfiler::CullOutsideView
++                                                                     : 0;
++                    flags |= b.status == CullResult::Ok && (b.near || b.depth_min < 0.f)
++                                 ? GpuProfiler::CullNearPlane
++                                 : 0;
++                    flags |= cull.query != ~0u ? GpuProfiler::CullProxied : 0;
++                    flags |= cull.query != ~0u && cull.proxy_stencil ? GpuProfiler::CullProxyStencil
++                                                                     : 0;
++                    profiler->SetCullPending({.query = cull.query,
++                                              .status = u8(b.status),
++                                              .flags = flags,
++                                              .blockers = cull.blockers,
++                                              .signature = cull.signature});
++                }
++            }
+             ProfileGeometry(pipeline, u64(num_indices) * std::max<u32>(num_instances, 1),
+                             num_indices, std::max<u32>(num_instances, 1), geo_flags);
+             // BB_GEOMETRY_STATS=2: the index buffer of a large draw, from the game's memory.
+@@ -4365,6 +4696,10 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
+             }
+         }
+     }
++    if (CullBounds::Get()) {
++        // DS3 port (vk_cull_bounds.h): the V#s bound, one per fetch shader attribute.
++        cull_vsharps.assign(guest_buffers.begin(), guest_buffers.end());
++    }
+ 
+     if (bindings.empty()) {
+         // If there are no bindings, there is nothing further to do.
+@@ -6572,6 +6907,9 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
+ }
+ 
+ bool Rasterizer::InvalidateMemoryUndrained(VAddr addr, u64 size, bool assume_locks) {
++    if (auto* cull = CullBounds::Get()) { // DS3 port: its cached meshes (vk_cull_bounds.h)
++        cull->NoteWrite(addr, size);
++    }
+     if (!IsMapped(addr, size)) {
+         // Not GPU mapped memory, can skip invalidation logic entirely.
+         return false;
+@@ -6584,6 +6922,9 @@ bool Rasterizer::InvalidateMemoryUndrained(VAddr addr, u64 size, bool assume_loc
+ void Rasterizer::InvalidateForAnnouncedWrite(VAddr buffer_addr, u64 buffer_size,
+                                              VAddr write_begin, VAddr write_end,
+                                              bool assume_locks) {
++    if (auto* cull = CullBounds::Get()) { // DS3 port: its cached meshes (vk_cull_bounds.h)
++        cull->NoteWrite(buffer_addr, buffer_size);
++    }
+     if (!IsMapped(buffer_addr, buffer_size)) {
+         return;
+     }
+@@ -6610,6 +6951,9 @@ void Rasterizer::NoteAssetWrite(VAddr addr, u64 size) {
+ }
+ 
+ void Rasterizer::InvalidateAfterWrite(VAddr addr, u64 size) {
++    if (auto* cull = CullBounds::Get()) { // DS3 port: its cached meshes (vk_cull_bounds.h)
++        cull->NoteWrite(addr, size);
++    }
+     if (VideoCore::WriteTracking() || !buffer_cache.IsRegionGpuModified(addr, size)) {
+         InvalidateMemory(addr, size);
+         return;
+@@ -6623,6 +6967,9 @@ void Rasterizer::InvalidateAfterWrite(VAddr addr, u64 size) {
+ }
+ 
+ void Rasterizer::NoteCommandWrite(VAddr addr, const void* data, u64 size, bool recording_thread) {
++    if (auto* cull = CullBounds::Get()) { // DS3 port: its cached meshes (vk_cull_bounds.h)
++        cull->NoteWrite(addr, size);
++    }
+     if (VideoCore::WriteTracking() || !IsMapped(addr, size)) {
+         return; // tracking catches it, or the GPU does not use it
+     }
+@@ -6909,6 +7256,9 @@ bool Rasterizer::IsMapped(VAddr addr, u64 size) {
+ }
+ 
+ void Rasterizer::MapMemory(VAddr addr, u64 size) {
++    if (auto* cull = CullBounds::Get()) { // DS3 port: its cached meshes (vk_cull_bounds.h)
++        cull->NoteWrite(addr, size);
++    }
+     // bbport BB_UMA: a new mapping starts without traps (the runtime forgot them): without marks.
+     BbUma::Dynamic::Forget(addr, size);
+     {
+@@ -6923,6 +7273,9 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
+ }
+ 
+ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
++    if (auto* cull = CullBounds::Get()) { // DS3 port: its cached meshes (vk_cull_bounds.h)
++        cull->NoteWrite(addr, size);
++    }
+     BbUma::Dynamic::Forget(addr, size); // bbport BB_UMA: the traps go with the mapping
+     buffer_cache.NotePreuploadMapping(addr, size, false);
+     buffer_cache.UnmapInPlace(addr, size);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 44c3997..d330703 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -17,6 +17,7 @@
+ #include "video_core/renderer_vulkan/vk_bind_helper.h"
+ #include "video_core/renderer_vulkan/vk_camera_motion.h"
+ #include "video_core/renderer_vulkan/vk_constant_ring.h"
++#include "video_core/renderer_vulkan/vk_cull_bounds.h"
+ #include "video_core/renderer_vulkan/vk_scene_resolution.h"
+ #include "video_core/renderer_vulkan/vk_object_motion.h"
+ #include "video_core/renderer_vulkan/vk_draw_pipe.h"
+@@ -345,6 +346,17 @@ private:
+     void DepthStencilCopy(bool is_depth, bool is_stencil);
+     void EliminateFastClear();
+ 
++    /// DS3 port (BB_CULL_ORACLE; vk_cull_bounds.h): the draw's bounds and what of its state a cull
++    /// must respect. Its vertex inputs are resolved (cull_vsharps).
++    CullDraw EvaluateCull(const GraphicsPipeline* pipeline, const RenderState& state,
++                          const PreparedDraw* prepared, bool is_indexed, u32 index_offset);
++    /// BB_CULL_ORACLE: the draw's proxy rectangles in occlusion queries, recorded in its pass before
++    /// its own bindings (their push constants come after); its dynamic state and vertex inputs
++    /// are recorded again behind them.
++    void RecordCullProxy(const GraphicsPipeline* pipeline, CullDraw& cull, bool is_indexed);
++    std::unique_ptr<CullProxy> cull_proxy;
++    VertexInputs<AmdGpu::Buffer> cull_vsharps; ///< the V#s ResolveVertexBuffers bound last
++
+     void UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed) const;
+     void UpdateViewportScissorState() const;
+     void UpdateDepthStencilState() const;
