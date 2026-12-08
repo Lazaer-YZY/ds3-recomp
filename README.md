@@ -46,7 +46,7 @@ On a dual-screen handheld such as the AYN Thor, the second screen becomes a live
 
 <sub>Both screens recorded at the same moment on the AYN Thor and stacked as they sit on the device: the game on top, the second-screen HUD below.</sub>
 
-**Video:** [two-screen gameplay trailer, 2 min](media/thor_dual_screen_trailer.mp4) (intro, Cemetery of Ash, Iudex Gundyr, Firelink Shrine, High Wall of Lothric, the Menu).
+**Video:** [two-screen gameplay trailer, 1.5 min](media/thor_dual_screen_trailer.mp4) (gameplay only: Cemetery of Ash, Iudex Gundyr, the Firelink Shrine bonfire, High Wall of Lothric, the Menu).
 
 | | |
 |---|---|
@@ -57,7 +57,7 @@ On a dual-screen handheld such as the AYN Thor, the second screen becomes a live
 
 <p align="center">
   <img src="media/highwall_exit.gif" alt="Stepping out onto the High Wall of Lothric" width="560">
-  <img src="media/firelink_arrival.gif" alt="Arriving at Firelink Shrine" width="560">
+  <img src="media/highwall_fight.gif" alt="Fighting hollows on the High Wall of Lothric" width="560">
 </p>
 
 | | |
