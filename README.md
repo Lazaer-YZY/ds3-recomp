@@ -104,8 +104,8 @@ The full source of the changes is in this repository as patch series against pin
 The footage above shows the parts that work. These are being worked on:
 
 - [#4](https://github.com/Lazaer-YZY/ds3-recomp/issues/4) Stutter: short frame-time hitches in gameplay (1% lows of 15-17 fps at a 30 fps cap), and longer ones when entering areas.
-- [#3](https://github.com/Lazaer-YZY/ds3-recomp/issues/3) Black triangles flash when leaving the first area (Cemetery of Ash to Firelink Shrine).
-- [#2](https://github.com/Lazaer-YZY/ds3-recomp/issues/2) Menu: one frame drawn as a corrupted pattern when switching tabs; the Quit dialog is drawn over the title screen.
+- [#3](https://github.com/Lazaer-YZY/ds3-recomp/issues/3) A stretched black polygon on the Cemetery of Ash cliff path.
+- [#2](https://github.com/Lazaer-YZY/ds3-recomp/issues/2) Now and then one frame is drawn as a corrupted pattern (Menu tab switches, and once in gameplay); the Quit dialog is drawn over the title screen.
 - [#1](https://github.com/Lazaer-YZY/ds3-recomp/issues/1) Menu: the controller's X button does not activate Quit (touch works).
 - Adreno 8xx phones throttle under sustained load (see the GPU table above).
 
