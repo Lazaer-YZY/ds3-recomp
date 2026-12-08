@@ -1,5 +1,7 @@
 # Notices and credits
 
+**First and foremost: the Bloodborne Android port by ducvd89.** DS3 Recomp is built directly on [Bloodborne-Android](https://github.com/ducvd89/Bloodborne-Android) and the [Bloodborne Android Rebuild Tool](https://github.com/ducvd89/Bloodborne-android-rebuild-tool): the Android app, the PS4 runtime, the Vulkan renderer and the static recompiler all come from that work. This project adapts it to Dark Souls III. Thank you.
+
 DS3 Recomp is a **modified version** of the projects below. It is not any of them, nor an official release of any of them. Their copyright notices, licences and attributions stay with their code. The pinned commits are in [`upstream/PINS.txt`](upstream/PINS.txt).
 
 | Project | Used for | Licence |

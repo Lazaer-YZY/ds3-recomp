@@ -4,11 +4,21 @@ An unofficial, fan-made port of the PS4 version of Dark Souls III to Android han
 
 It is not an emulator running the game in a loop of interpretation: the game's code is compiled ahead of time, once, on the phone itself.
 
+> **Built on the Bloodborne Android port.** This project exists because of [ducvd89](https://github.com/ducvd89)'s [Bloodborne-Android](https://github.com/ducvd89/Bloodborne-Android) (the Android app, runtime and renderer) and [Bloodborne Android Rebuild Tool](https://github.com/ducvd89/Bloodborne-android-rebuild-tool) (the static recompiler), which in turn build on [shadPS4](https://github.com/shadps4-emu/shadPS4). DS3 Recomp is a modified version of them, adapted to Dark Souls III. It is not the original, nor an official release of it. Full credits in [NOTICE.md](NOTICE.md).
+
 ![Dark Souls III on the AYN Thor: Lothric Castle from the High Wall](media/thor_lothric_castle.jpg)
 
-> **Work in progress.** It is playable on the developer's own devices, but rough edges remain. There is no public download yet.
+> **Work in progress: v0.1 preview.** Playable on the developer's own devices, with rough edges (see [Known issues](#known-issues)). Download: [Releases](https://github.com/Lazaer-YZY/ds3-recomp/releases).
 >
 > **You need your own copy of the game.** This project contains no game files and never will. You supply your own PS4 dump or PKGs of Dark Souls III (CUSA07439, version 01.00).
+
+## Install (v0.1)
+
+1. On a phone with a Snapdragon (Adreno) GPU, install the APK from [Releases](https://github.com/Lazaer-YZY/ds3-recomp/releases). Android may warn that the app "was built for an older version of Android". That is expected (it targets API 28 on purpose); tap **Install anyway**.
+2. Copy your own DS3 PKGs (base game and update) or an extracted dump folder (with `eboot.bin` and `sce_module/`) to the phone.
+3. Open the app and choose **Install from PKG…** or the dump folder.
+4. The first start builds the game's native code on the phone, once. It takes about 15-20 minutes; keep the phone charging and the app open.
+5. Play. Settings are in the in-game Menu (Back, or Select + Start).
 
 ## Only tested on Snapdragon (Adreno) GPUs
 
@@ -105,7 +115,7 @@ Found something else? [Open an issue](https://github.com/Lazaer-YZY/ds3-recomp/i
 
 - Play-tested through the opening areas (Cemetery of Ash, Firelink Shrine, High Wall of Lothric) on the AYN Thor and the Galaxy S10.
 - Current work: performance toward the goals in the table above, and Adreno 8xx stability.
-- A public test build will follow once it is ready for other people's phones.
+- v0.1 (2026-12-08) is the first public preview build.
 
 ## Legal
 
