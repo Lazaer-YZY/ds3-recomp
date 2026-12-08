@@ -63,7 +63,7 @@ On a dual-screen handheld such as the AYN Thor, the second screen becomes a live
 | | |
 |---|---|
 | ![The wyvern on the High Wall](media/thor_wyvern.jpg) | ![Iudex Gundyr](media/thor_iudex_gundyr.jpg) |
-| ![Cemetery of Ash cliffs](media/thor_cemetery_cliffs.jpg) | ![Heir of Fire Destroyed](media/thor_gundyr_defeated.jpg) |
+| ![High Wall of Lothric ramparts](media/thor_high_wall_ramparts.jpg) | ![Heir of Fire Destroyed](media/thor_gundyr_defeated.jpg) |
 | ![Firelink Shrine](media/thor_firelink_shrine.jpg) | ![The Firelink Shrine bonfire](media/thor_firelink_bonfire.jpg) |
 | ![High Wall bonfire](media/thor_high_wall_bonfire.jpg) | ![Opening cinematic: Lothric](media/thor_intro_lothric.jpg) |
 | ![Galaxy S10: opening cinematic](media/s10_intro_cinematic.jpg) | ![Galaxy S10: High Wall](media/s10_highwall.jpg) |
