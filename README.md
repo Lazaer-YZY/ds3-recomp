@@ -89,6 +89,18 @@ Every setting is in the Menu, which opens over the game and works with a control
 
 The full source of the changes is in this repository as patch series against pinned upstream commits ([`upstream/PINS.txt`](upstream/PINS.txt)). See [BUILDING.md](BUILDING.md).
 
+## Known issues
+
+The footage above shows the parts that work. These are being worked on:
+
+- [#4](https://github.com/Lazaer-YZY/ds3-recomp/issues/4) Stutter: short frame-time hitches in gameplay (1% lows of 15-17 fps at a 30 fps cap), and longer ones when entering areas.
+- [#3](https://github.com/Lazaer-YZY/ds3-recomp/issues/3) Black triangles flash when leaving the first area (Cemetery of Ash to Firelink Shrine).
+- [#2](https://github.com/Lazaer-YZY/ds3-recomp/issues/2) Menu: one frame drawn as a corrupted pattern when switching tabs; the Quit dialog is drawn over the title screen.
+- [#1](https://github.com/Lazaer-YZY/ds3-recomp/issues/1) Menu: the controller's X button does not activate Quit (touch works).
+- Adreno 8xx phones throttle under sustained load (see the GPU table above).
+
+Found something else? [Open an issue](https://github.com/Lazaer-YZY/ds3-recomp/issues/new) with your phone, GPU and what you saw.
+
 ## Status and plans
 
 - Play-tested through the opening areas (Cemetery of Ash, Firelink Shrine, High Wall of Lothric) on the AYN Thor and the Galaxy S10.
