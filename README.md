@@ -4,7 +4,7 @@ An unofficial, fan-made port of the PS4 version of Dark Souls III to Android han
 
 It is not an emulator running the game in a loop of interpretation: the game's code is compiled ahead of time, once, on the phone itself.
 
-![Dark Souls III on the AYN Thor: High Wall of Lothric rooftops](media/thor_highwall_rooftops.jpg)
+![Dark Souls III on the AYN Thor: Lothric Castle from the High Wall](media/thor_lothric_castle.jpg)
 
 > **Work in progress.** It is playable on the developer's own devices, but rough edges remain. There is no public download yet.
 >
@@ -23,28 +23,50 @@ Other Adreno phones may work. Expect bugs; reports from other devices are welcom
 
 ## Dual screen (AYN Thor and other two-screen handhelds)
 
-On a dual-screen handheld such as the AYN Thor, the second screen becomes a live companion display: health, FP and stamina with exact numbers, level, the equipped items, the Estus count and the souls, all drawn in the game's own style from the game's own art.
+On a dual-screen handheld such as the AYN Thor, the second screen becomes a live companion display: health, FP and stamina with exact numbers, level, the equipped items, the Estus count and the souls, all drawn in the game's own style from the game's own art. The game's own HUD can then be hidden, which leaves the main screen clear.
 
-![Top and bottom screens of the AYN Thor](media/thor_dual_screen.jpg)
+<p align="center">
+  <img src="media/dual_gundyr.gif" alt="Both Thor screens during the Iudex Gundyr fight" width="420">
+  <img src="media/dual_bonfire_lit.gif" alt="Both Thor screens: boss defeated, bonfire lit, health refilled on the second screen" width="420">
+</p>
+<p align="center">
+  <img src="media/dual_castle.gif" alt="Both Thor screens: Lothric Castle from the High Wall" width="420">
+  <img src="media/dual_wyvern.gif" alt="Both Thor screens: the wyvern on the High Wall" width="420">
+</p>
 
-<sub>Top: the game. Bottom: the second-screen HUD. The two images were captured at different moments, which is why the Estus and soul counts differ.</sub>
+<sub>Both screens recorded at the same moment on the AYN Thor and stacked as they sit on the device: the game on top, the second-screen HUD below.</sub>
 
-<p align="center"><img src="media/second_screen_hud.gif" alt="The second-screen HUD updating live: title, then the in-game status and equipment" width="620"></p>
+**Video:** [two-screen gameplay trailer, 2 min](media/thor_dual_screen_trailer.mp4) (intro, Cemetery of Ash, Iudex Gundyr, Firelink Shrine, High Wall of Lothric, the Menu).
+
+| | |
+|---|---|
+| ![Both screens: Lothric Castle](media/dual_castle.jpg) | ![Both screens: at the bonfire](media/dual_bonfire.jpg) |
+| ![Both screens: Iudex Gundyr](media/dual_gundyr.jpg) | ![Both screens: the wyvern](media/dual_wyvern.jpg) |
 
 ## Gameplay
 
 <p align="center">
-  <img src="media/highwall_arrival.gif" alt="Arriving at the High Wall of Lothric" width="640">
-  <img src="media/firelink_shrine.gif" alt="Firelink Shrine" width="640">
+  <img src="media/highwall_exit.gif" alt="Stepping out onto the High Wall of Lothric" width="560">
+  <img src="media/firelink_arrival.gif" alt="Arriving at Firelink Shrine" width="560">
 </p>
 
 | | |
 |---|---|
-| ![High Wall bonfire](media/thor_highwall_bonfire.jpg) | ![Firelink Shrine](media/thor_firelink_shrine.jpg) |
-| ![High Wall towers](media/thor_highwall_towers.jpg) | ![High Wall tower](media/thor_highwall_tower.jpg) |
+| ![The wyvern on the High Wall](media/thor_wyvern.jpg) | ![Iudex Gundyr](media/thor_iudex_gundyr.jpg) |
+| ![Cemetery of Ash cliffs](media/thor_cemetery_cliffs.jpg) | ![Heir of Fire Destroyed](media/thor_gundyr_defeated.jpg) |
+| ![Firelink Shrine](media/thor_firelink_shrine.jpg) | ![The Firelink Shrine bonfire](media/thor_firelink_bonfire.jpg) |
+| ![High Wall bonfire](media/thor_high_wall_bonfire.jpg) | ![Opening cinematic: Lothric](media/thor_intro_lothric.jpg) |
 | ![Galaxy S10: opening cinematic](media/s10_intro_cinematic.jpg) | ![Galaxy S10: High Wall](media/s10_highwall.jpg) |
 
-<sub>Thor screenshots at native 720p (the overlay at the top right is the optional frame-rate counter). Bottom row: the Galaxy S10 at its lower internal resolution.</sub>
+<sub>AYN Thor (Adreno 740), recorded 2026-12-08 on the Medium preset: 960x540 rendered, upscaled with Snapdragon GSR 2, 30 fps cap. Over about 7 minutes of play, the recordings average 29.6-29.8 fps against the 30 cap, with 1% lows of 15-17 fps (see Known issues). The overlay at the top right is the optional frame-rate counter. Bottom row: the Galaxy S10 (Adreno 640) at its lower internal resolution.</sub>
+
+### The in-game Menu
+
+Every setting is in the Menu, which opens over the game and works with a controller or touch.
+
+| | |
+|---|---|
+| ![Menu: Quality tab](media/menu_quality.jpg) | ![Menu: Image tab](media/menu_image.jpg) |
 
 ## Features
 
