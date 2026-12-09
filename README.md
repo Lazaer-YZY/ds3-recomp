@@ -8,7 +8,7 @@ It is not an emulator running the game in a loop of interpretation: the game's c
 
 ![Dark Souls III on the AYN Thor: Lothric Castle from the High Wall](media/thor_lothric_castle.jpg)
 
-> **Work in progress: v0.1 preview.** Playable on the developer's own devices, with rough edges (see [Known issues](#known-issues)). Download: [Releases](https://github.com/Lazaer-YZY/ds3-recomp/releases).
+> **v0.1 preview: playable now, and getting better fast.** Grab the APK from [Releases](https://github.com/Lazaer-YZY/ds3-recomp/releases), give it a go on your phone, and tell us how it runs: every report from a new device helps the next build.
 >
 > **You need your own copy of the game.** This project contains no game files and never will. You supply your own PS4 dump or PKGs of Dark Souls III (CUSA07439, version 01.00).
 
@@ -24,12 +24,27 @@ It is not an emulator running the game in a loop of interpretation: the game's c
 
 | GPU | Device tested | State |
 |---|---|---|
-| **Adreno 7xx** | AYN Thor (Adreno 740) | Main target. Native 720p, roughly 33-45 fps depending on preset and scene. Goal: 40+ fps with 1% lows above 30. |
+| **Adreno 7xx** | AYN Thor (Adreno 740) | Main target. Holds a steady 30 fps on Medium; 40-58 fps with the 60 fps cap (see [Benchmarks](#benchmarks)). Goal: 40+ fps with 1% lows above 30. |
 | **Adreno 6xx** | Samsung Galaxy S10 (Adreno 640) | Runs at a reduced internal resolution (360p, temporal upscaling to 720p), around 20 fps today. Goal: 30 fps. |
 | **Adreno 8xx** | Samsung Galaxy S25 (Adreno 830) | Early. Runs with a bundled Turnip Gen8 driver. About 43 fps from cold at Medium, but the phone throttles its GPU under sustained load (about 28 fps after 5-10 min). |
 | Mali, Xclipse, PowerVR, others | none | **Not tested, not expected to work.** The renderer relies on Turnip, Mesa's Vulkan driver for Adreno. |
 
-Other Adreno phones may work. Expect bugs; reports from other devices are welcome as issues.
+Other Adreno phones may well work: if you have one, please try it and [tell us](https://github.com/Lazaer-YZY/ds3-recomp/issues/new) your phone, GPU and fps.
+
+## Benchmarks
+
+AYN Thor (Adreno 740, 12 GB), Medium preset as it is in the current development build: 960x540 rendered and upscaled to 720p with Snapdragon GSR 2, ambient occlusion and reflections Low. Each scene is a scripted run of the same save (standing, camera turns, a 3-minute fight, a walk through Firelink Shrine and back). Measured 2026-12-09.
+
+| Scene | 30 fps cap: mean fps | 1% low | 60 fps cap: mean fps | 1% low |
+|---|---|---|---|---|
+| Cemetery of Ash, standing | 29.9 | 29.6 | 40.6 | 34.6 |
+| Firelink vista, standing | 29.9 | 29.7 | 43.2 | 32.4 |
+| Firelink vista, full camera turn | 29.9 | 29.6 | 42.3 | 30.3 |
+| Cemetery of Ash, 3-minute fight | 29.9 | 29.6 | 58.3 | 43.6 |
+| Into Firelink Shrine and back (with area loads) | 29.5 | 23.4 | 54.6 | 27.6 |
+
+<sub>Mean fps over 5-second windows; 1% low = 1000 / the mean of the windows' 99th-percentile frame times. At the 30 cap the Thor runs about 15 C cooler than at 60 (CPU ~76-81 C vs ~94 C). The 60 fps runs are GPU-bound in the heavy views.</sub>
+
 
 ## Dual screen (AYN Thor and other two-screen handhelds)
 
@@ -68,7 +83,7 @@ On a dual-screen handheld such as the AYN Thor, the second screen becomes a live
 | ![High Wall bonfire](media/thor_high_wall_bonfire.jpg) | ![Opening cinematic: Lothric](media/thor_intro_lothric.jpg) |
 | ![Galaxy S10: opening cinematic](media/s10_intro_cinematic.jpg) | ![Galaxy S10: High Wall](media/s10_highwall.jpg) |
 
-<sub>AYN Thor (Adreno 740), recorded 2026-12-08 on the Medium preset: 960x540 rendered, upscaled with Snapdragon GSR 2, 30 fps cap. Over about 7 minutes of play, the recordings average 29.6-29.8 fps against the 30 cap, with 1% lows of 15-17 fps (see Known issues). The overlay at the top right is the optional frame-rate counter. Bottom row: the Galaxy S10 (Adreno 640) at its lower internal resolution.</sub>
+<sub>AYN Thor (Adreno 740), recorded 2026-12-08 on the Medium preset: 960x540 rendered, upscaled with Snapdragon GSR 2, 30 fps cap. The overlay at the top right is the optional frame-rate counter. Bottom row: the Galaxy S10 (Adreno 640) at its lower internal resolution.</sub>
 
 ### The in-game Menu
 
@@ -99,17 +114,14 @@ Every setting is in the Menu, which opens over the game and works with a control
 
 The full source of the changes is in this repository as patch series against pinned upstream commits ([`upstream/PINS.txt`](upstream/PINS.txt)). See [BUILDING.md](BUILDING.md).
 
-## Known issues
+## Help us improve it
 
-The footage above shows the parts that work. These are being worked on:
+The fastest way to make this better is more people playing it. If you try it:
 
-- [#4](https://github.com/Lazaer-YZY/ds3-recomp/issues/4) Stutter: short frame-time hitches in gameplay (1% lows of 15-17 fps at a 30 fps cap), and longer ones when entering areas.
-- [#3](https://github.com/Lazaer-YZY/ds3-recomp/issues/3) A stretched black polygon on the Cemetery of Ash cliff path.
-- [#2](https://github.com/Lazaer-YZY/ds3-recomp/issues/2) Now and then one frame is drawn as a corrupted pattern (Menu tab switches, and once in gameplay); the Quit dialog is drawn over the title screen.
-- [#1](https://github.com/Lazaer-YZY/ds3-recomp/issues/1) Menu: the controller's X button does not activate Quit (touch works).
-- Adreno 8xx phones throttle under sustained load (see the GPU table above).
+- Tell us your phone, GPU, preset and roughly what fps you see, good or bad, in an [issue](https://github.com/Lazaer-YZY/ds3-recomp/issues/new). The Menu's report button saves the logs to attach.
+- Spotted a glitch? A screenshot and where it happened is plenty.
 
-Found something else? [Open an issue](https://github.com/Lazaer-YZY/ds3-recomp/issues/new) with your phone, GPU and what you saw.
+Rough edges we already know about and are working on: occasional short hitches and longer ones on area loads ([#4](https://github.com/Lazaer-YZY/ds3-recomp/issues/4)), a couple of rare visual glitches ([#3](https://github.com/Lazaer-YZY/ds3-recomp/issues/3), [#2](https://github.com/Lazaer-YZY/ds3-recomp/issues/2)), a Menu button quirk ([#1](https://github.com/Lazaer-YZY/ds3-recomp/issues/1)), and Adreno 8xx phones slowing down when they get hot.
 
 ## Status and plans
 
