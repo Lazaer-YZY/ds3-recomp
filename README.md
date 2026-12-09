@@ -8,17 +8,17 @@ It is not an emulator running the game in a loop of interpretation: the game's c
 
 ![Dark Souls III on the AYN Thor: Lothric Castle from the High Wall](media/thor_lothric_castle.jpg)
 
-> **v0.1 preview: playable now, and getting better fast.** Grab the APK from [Releases](https://github.com/Lazaer-YZY/ds3-recomp/releases), give it a go on your phone, and tell us how it runs: every report from a new device helps the next build.
+> **v0.2 preview: playable now, and getting better fast.** Grab the APK from [Releases](https://github.com/Lazaer-YZY/ds3-recomp/releases), give it a go on your phone, and tell us how it runs: every report from a new device helps the next build.
 >
 > **You need your own copy of the game.** This project contains no game files and never will. You supply your own PS4 dump or PKGs of Dark Souls III (CUSA07439, version 01.00).
 
-## Install (v0.1)
+## Install (v0.2)
 
 1. On a phone with a Snapdragon (Adreno) GPU, install the APK from [Releases](https://github.com/Lazaer-YZY/ds3-recomp/releases). Android may warn that the app "was built for an older version of Android". That is expected (it targets API 28 on purpose); tap **Install anyway**.
 2. Copy your own DS3 PKGs (base game and update) or an extracted dump folder (with `eboot.bin` and `sce_module/`) to the phone.
 3. Open the app and choose **Install from PKG…** or the dump folder.
 4. The first start builds the game's native code on the phone, once. It takes about 15-20 minutes; keep the phone charging and the app open.
-5. Play. Settings are in the in-game Menu (Back, or Select + Start).
+5. Pick the game's language when asked (English, German, French, Italian, Spanish, Polish or Russian; it can be changed later in Menu → Game). Then play. Settings are in the in-game Menu (Back, or Select + Start).
 
 ## Only tested on Snapdragon (Adreno) GPUs
 
@@ -33,7 +33,7 @@ Other Adreno phones may well work: if you have one, please try it and [tell us](
 
 ## Benchmarks
 
-AYN Thor (Adreno 740, 12 GB), Medium preset as it is in the current development build: 960x540 rendered and upscaled to 720p with Snapdragon GSR 2, ambient occlusion and reflections Low. Each scene is a scripted run of the same save (standing, camera turns, a 3-minute fight, a walk through Firelink Shrine and back). Measured 2026-12-09.
+AYN Thor (Adreno 740, 12 GB), Medium preset as in v0.2: 960x540 rendered and upscaled to 720p with Snapdragon GSR 2, ambient occlusion and reflections Low. Each scene is a scripted run of the same save (standing, camera turns, a 3-minute fight, a walk through Firelink Shrine and back). Measured 2026-12-09.
 
 | Scene | 30 fps cap: mean fps | 1% low | power | 60 fps cap: mean fps | 1% low | power |
 |---|---|---|---|---|---|---|
@@ -101,6 +101,7 @@ Every setting is in the Menu, which opens over the game and works with a control
 - **Controller support** with menus that follow the game's own conventions, plus an on-screen touch controller.
 - **Dual-screen companion HUD** on two-screen handhelds.
 - **Bundled GPU drivers:** Turnip builds chosen per Adreno generation, installed automatically.
+- **Game language:** the game's text in any of the seven languages on the disc, chosen at first start or in the Menu.
 - Save backup and restore, log reports for bug reports.
 
 ## How it works
@@ -127,6 +128,7 @@ Rough edges we already know about and are working on: occasional short hitches a
 
 - Play-tested through the opening areas (Cemetery of Ash, Firelink Shrine, High Wall of Lothric) on the AYN Thor and the Galaxy S10.
 - Current work: performance toward the goals in the table above, and Adreno 8xx stability.
+- v0.2 (2026-12-09): new Medium and High presets, game language choice.
 - v0.1 (2026-12-08) is the first public preview build.
 
 ## Legal
