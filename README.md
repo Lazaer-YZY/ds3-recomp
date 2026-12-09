@@ -35,15 +35,15 @@ Other Adreno phones may well work: if you have one, please try it and [tell us](
 
 AYN Thor (Adreno 740, 12 GB), Medium preset as it is in the current development build: 960x540 rendered and upscaled to 720p with Snapdragon GSR 2, ambient occlusion and reflections Low. Each scene is a scripted run of the same save (standing, camera turns, a 3-minute fight, a walk through Firelink Shrine and back). Measured 2026-12-09.
 
-| Scene | 30 fps cap: mean fps | 1% low | 60 fps cap: mean fps | 1% low |
-|---|---|---|---|---|
-| Cemetery of Ash, standing | 29.9 | 29.6 | 40.6 | 34.6 |
-| Firelink vista, standing | 29.9 | 29.7 | 43.2 | 32.4 |
-| Firelink vista, full camera turn | 29.9 | 29.6 | 42.3 | 30.3 |
-| Cemetery of Ash, 3-minute fight | 29.9 | 29.6 | 58.3 | 43.6 |
-| Into Firelink Shrine and back (with area loads) | 29.5 | 23.4 | 54.6 | 27.6 |
+| Scene | 30 fps cap: mean fps | 1% low | power | 60 fps cap: mean fps | 1% low | power |
+|---|---|---|---|---|---|---|
+| Cemetery of Ash, standing | 29.9 | 29.6 | 8.6 W | 40.6 | 34.6 | 11.8 W |
+| Firelink vista, standing | 29.9 | 29.7 | 8.6 W | 43.2 | 32.4 | 11.7 W |
+| Firelink vista, full camera turn | 29.9 | 29.6 | 8.7 W | 42.3 | 30.3 | 11.5 W |
+| Cemetery of Ash, 3-minute fight | 29.9 | 29.6 | 7.2 W | 58.3 | 43.6 | 11.1 W |
+| Into Firelink Shrine and back (with area loads) | 29.5 | 23.4 | 7.4 W | 54.6 | 27.6 | 10.5 W |
 
-<sub>Mean fps over 5-second windows; 1% low = 1000 / the mean of the windows' 99th-percentile frame times. At the 30 cap the Thor runs about 15 C cooler than at 60 (CPU ~76-81 C vs ~94 C). The 60 fps runs are GPU-bound in the heavy views.</sub>
+<sub>Mean fps over 5-second windows; 1% low = 1000 / the mean of the windows' 99th-percentile frame times. At the 30 cap the Thor runs about 15 C cooler than at 60 (CPU ~76-81 C vs ~94 C). The 60 fps runs are GPU-bound in the heavy views. Power is the whole device with the screen on, sampled every 2 s; the Thor was on its charger, so it is the charger's input minus what went into the battery (indicative, within roughly half a watt).</sub>
 
 
 ## Dual screen (AYN Thor and other two-screen handhelds)
