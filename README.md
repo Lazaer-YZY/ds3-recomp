@@ -43,7 +43,7 @@ AYN Thor (Adreno 740, 12 GB), Medium preset as it is in the current development 
 | Cemetery of Ash, 3-minute fight | 29.9 | 29.6 | 7.2 W | 58.3 | 43.6 | 11.1 W |
 | Into Firelink Shrine and back (with area loads) | 29.5 | 23.4 | 7.4 W | 54.6 | 27.6 | 10.5 W |
 
-<sub>Mean fps over 5-second windows; 1% low = 1000 / the mean of the windows' 99th-percentile frame times. At the 30 cap the Thor runs about 15 C cooler than at 60 (CPU ~76-81 C vs ~94 C). The 60 fps runs are GPU-bound in the heavy views. Power is the whole device with the screen on, sampled every 2 s; the Thor was on its charger, so it is the charger's input minus what went into the battery (indicative, within roughly half a watt).</sub>
+<sub>Mean fps over 5-second windows; 1% low = 1000 / the mean of the windows' 99th-percentile frame times. At the 30 cap the Thor runs about 15 C cooler than at 60 (CPU ~76-81 C vs ~94 C). The 60 fps runs are GPU-bound in the heavy views. Power is the whole device with the screen on, sampled every 2 s; the Thor was on its charger, so it is the charger's input minus what went into the battery (indicative: not measured on battery).</sub>
 
 
 ## Dual screen (AYN Thor and other two-screen handhelds)
