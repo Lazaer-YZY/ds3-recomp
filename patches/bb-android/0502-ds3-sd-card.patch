@@ -1,0 +1,336 @@
+bb-android 0502: the game on an SD card (the owner, 2026-12-11: "allow the game to install on SD card").
+
+What was there: the game folder picker already turned an SD card folder (tree id "1A2B-3C4D:Path") into its path, and
+the app (targetSdk 28, storage permission) reads the game by path on any volume. What failed: installing from PKG onto
+the card, because Android lets an app write to a removable card only in its own folder there
+(<card>/Android/data/com.lazaer.ds3/files); the picked folder failed at mkdirs with no explanation.
+
+This patch:
+- GameStorage (new): the mounted volumes (getExternalFilesDirs), the SD card, a write probe, the places a game is
+  looked for, and a DS3/ folder with a README in the app folder of every volume (scanned, so a PC sees it over USB).
+- MainActivity: with no game folder (or one that is gone), the game is looked for in <app folder>/DS3/<TITLE>,
+  <volume>/DS3/<TITLE> and <volume>/<TITLE> on every volume, phone storage first, and used without the picker. The
+  Game folder dialog names the SD card and those places, and says when the current folder's card is not in the phone.
+- PkgInstallFlow: "Other folder..." lists Phone storage / SD card (with free space) / Another folder when a card is in;
+  the SD card entry is the app's folder there. A picked folder the app can't write is caught at once, and on a card the
+  app's folder is offered instead. The summary says when the destination is the app's own folder (deleted on uninstall)
+  and names the SD card when the chosen place is too small and the card is not.
+- Manifest: hasFragileUserData, so Android asks on uninstall whether to keep the app's data (the game in the app's SD
+  folder, and the saves).
+
+Not done: the APK itself on the card (android:installLocation): only adoptable storage takes it, and it is small next
+to the 22 GB game. The app's own files (native code, caches, saves) stay in the phone's storage.
+
+diff --git a/tools/android/frontend/AndroidManifest.xml b/tools/android/frontend/AndroidManifest.xml
+index 1d4b368..321ef40 100644
+--- a/tools/android/frontend/AndroidManifest.xml
++++ b/tools/android/frontend/AndroidManifest.xml
+@@ -22,8 +22,10 @@
+          What is named after the application ID follows it: the files folder (getFilesDir()), the report provider's authority
+          (ReportProvider.authority), the intent actions, and getIdentifier(..., getPackageName())
+          lookups (aapt names the resource package after the manifest's). -->
++    <!-- DS3 port (0502): hasFragileUserData: Android asks on uninstall whether to keep the app's data (Android 10+), which
++         includes a game installed into the app's own folder on the SD card (GameStorage) and the saves. -->
+     <application android:debuggable="true" android:label="Dark Souls III" android:icon="@mipmap/ic_launcher"
+-        android:theme="@style/GameTheme"
++        android:theme="@style/GameTheme" android:hasFragileUserData="true"
+         android:allowBackup="false" android:extractNativeLibs="true" android:isGame="true" android:appCategory="game"
+         android:requestLegacyExternalStorage="true"
+         android:allowAudioPlaybackCapture="true"
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/GameStorage.java b/tools/android/frontend/src/com/lazaer/ds3/GameStorage.java
+new file mode 100644
+index 0000000..638f336
+--- /dev/null
++++ b/tools/android/frontend/src/com/lazaer/ds3/GameStorage.java
+@@ -0,0 +1,131 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++package com.lazaer.ds3;
++
++import android.content.Context;
++import android.media.MediaScannerConnection;
++import android.os.Environment;
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.OutputStream;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
++
++/** DS3 port (0502): the game on an SD card (or a USB drive).
++ *
++ *  Reading: the app targets API 28, so with the storage permission it reads the game by path on any mounted volume
++ *  (/storage/XXXX-XXXX/...), the SD card included; the game folder picker already turns such a folder into its path.
++ *
++ *  Writing: Android lets an app write to a removable card only inside its own folder there,
++ *  Android/data/com.lazaer.ds3/files (no permission needed). So a PKG install onto the SD card goes into
++ *  <card>/Android/data/com.lazaer.ds3/files/DS3/<TITLE ID>, and a folder elsewhere on the card is checked for writing
++ *  first. That app folder is deleted when the app is uninstalled (not on an update): the manifest's hasFragileUserData makes Android ask
++ *  whether to keep it.
++ *
++ *  Finding: when no game folder is chosen, or the chosen one is gone, the app looks for the game in the usual places on
++ *  every volume (find()), so a game copied onto a card is used without the picker. Each volume's DS3 folder is made at
++ *  setup with a README and shown to a PC over USB (prepare()). */
++final class GameStorage {
++    static final String FOLDER = "DS3";
++    static final String README = "README.txt";
++    private static final String README_TEXT =
++        "Dark Souls III: copy the game folder (CUSA07439 or another release, the folder holding eboot.bin) into this folder.\n"
++        + "The app finds it here by itself. A folder here is deleted when the app is uninstalled (not when it is updated):\n"
++        + "keep the app's data if Android asks, or copy the game elsewhere first.\n";
++
++    private GameStorage() {}
++
++    /** A volume: its root (/storage/emulated/0, /storage/1A2B-3C4D) and the app's own files folder on it. */
++    static final class Volume {
++        final File root, appFiles; final boolean removable;
++        Volume(File root, File appFiles, boolean removable) { this.root = root; this.appFiles = appFiles; this.removable = removable; }
++        /** The app's DS3 folder on this volume (always writable by the app). */
++        File appGames() { return new File(appFiles, FOLDER); }
++        String label() { return removable ? "SD card" : "Phone storage"; }
++    }
++
++    /** {@code /storage/1A2B-3C4D} for the app folder {@code /storage/1A2B-3C4D/Android/data/<package>/files}. */
++    static File volumeRoot(File appFiles) {
++        File root = appFiles;
++        for (int level = 0; level < 4 && root != null; ++level) root = root.getParentFile();
++        return root;
++    }
++
++    /** Every mounted shared-storage volume, the phone's own first (getExternalFilesDirs makes the app folders). */
++    static List<Volume> volumes(Context context) {
++        List<Volume> out = new ArrayList<>();
++        File[] dirs;
++        try { dirs = context.getExternalFilesDirs(null); } catch (RuntimeException e) { dirs = null; }
++        if (dirs == null) return out;
++        boolean first = true;
++        for (File dir : dirs) {
++            if (dir == null) { first = false; continue; } // a volume that is not mounted now
++            boolean removable;
++            try { removable = !first && Environment.isExternalStorageRemovable(dir); }
++            catch (RuntimeException e) { removable = !first; }
++            File root = volumeRoot(dir);
++            if (root != null) out.add(new Volume(root, dir, removable));
++            first = false;
++        }
++        return out;
++    }
++
++    /** The first removable volume (the SD card), or null. */
++    static Volume sdCard(Context context) {
++        for (Volume v : volumes(context)) if (v.removable) return v;
++        return null;
++    }
++
++    /** The volume that holds {@code path}, or null (a volume that is not mounted, or an unknown path). */
++    static Volume volumeOf(List<Volume> volumes, File path) {
++        String p = path.getAbsolutePath();
++        for (Volume v : volumes) {
++            String r = v.root.getAbsolutePath();
++            if (p.equals(r) || p.startsWith(r + "/")) return v;
++        }
++        return null;
++    }
++
++    /** The places a game folder is looked for on one volume, in order (no Android classes: tested on a desktop JDK). */
++    static List<File> candidates(File root, File appFiles, List<String> titles) {
++        List<File> out = new ArrayList<>();
++        for (File base : Arrays.asList(new File(appFiles, FOLDER), new File(root, FOLDER), root))
++            for (String t : titles) out.add(new File(base, t));
++        return out;
++    }
++
++    /** Is {@code dir} (or the deepest folder of it that exists) writable by this app? Tried with a file, because on
++     *  a removable card File.canWrite() may say yes where a write fails. */
++    static boolean writable(File dir) {
++        File d = dir;
++        while (d != null && !d.exists()) d = d.getParentFile();
++        if (d == null || !d.isDirectory()) return false;
++        File probe = new File(d, ".ds3_write_probe_" + android.os.Process.myPid());
++        try (OutputStream o = new FileOutputStream(probe)) { o.write(1); }
++        catch (IOException | SecurityException e) { return false; }
++        finally { //noinspection ResultOfMethodCallIgnored
++            probe.delete(); }
++        return true;
++    }
++
++    /** Makes the DS3 folder with its README in the app folder of every volume and shows the READMEs to a PC over USB
++     *  (a PC sees a new folder only after the media scanner has indexed a file in it). Off the UI thread. */
++    static void prepare(Context context) {
++        List<String> written = new ArrayList<>();
++        for (Volume v : volumes(context)) {
++            File games = v.appGames();
++            //noinspection ResultOfMethodCallIgnored
++            games.mkdirs();
++            File readme = new File(games, README);
++            if (readme.exists() || !games.isDirectory()) continue;
++            try (OutputStream o = new FileOutputStream(readme)) {
++                o.write(README_TEXT.getBytes(StandardCharsets.UTF_8));
++                written.add(readme.getAbsolutePath());
++            } catch (IOException ignored) {} // a read-only or removed card keeps its folder without the README
++        }
++        if (!written.isEmpty())
++            MediaScannerConnection.scanFile(context.getApplicationContext(), written.toArray(new String[0]), null, null);
++    }
++}
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+index 3975cc3..889dfb0 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+@@ -170,6 +170,7 @@ public final class MainActivity extends Activity {
+         AotBuildService.listen(buildListener); // a build that ends while its dialog is closed: show how it ended
+         gameDir=getSharedPreferences("bloodborne",MODE_PRIVATE).getString("game_dir",null);
+         selectGame();
++        worker.execute(() -> GameStorage.prepare(this)); // DS3 port (0502): the DS3 folder (with a README) on each volume, the SD card's too
+         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+         if (Build.VERSION.SDK_INT>=28) {
+             WindowManager.LayoutParams attrs=getWindow().getAttributes();
+@@ -666,6 +667,14 @@ public final class MainActivity extends Activity {
+     /** A Dark Souls III folder: its param.sfo names one of GameCheck.DS3_TITLES. */
+     private static boolean isDs3(File dir) { String id=NativeCpu.identity(dir)[0]; return id!=null && GameCheck.DS3_TITLES.contains(id); }
+     private static boolean isGame(File dir) { return dir!=null && new File(dir,"eboot.bin").isFile(); }
++    /** DS3 port (0502): a Dark Souls III folder in the usual places on any mounted volume (GameStorage.candidates), the
++     *  phone's own storage first, or null. A few file checks: fine on the UI thread. */
++    private File findGame() {
++        for (GameStorage.Volume v : GameStorage.volumes(this))
++            for (File dir : GameStorage.candidates(v.root,v.appFiles,java.util.Arrays.asList(SERIALS)))
++                if (isGame(dir) && isDs3(dir)) return dir;
++        return null;
++    }
+     private boolean hasGame() {
+         if (Build.VERSION.SDK_INT>=23 && checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                 !=android.content.pm.PackageManager.PERMISSION_GRANTED) return false;
+@@ -679,13 +688,29 @@ public final class MainActivity extends Activity {
+                 android.Manifest.permission.WRITE_EXTERNAL_STORAGE},REQUEST_STORAGE);
+             return;
+         }
++        if (!change) { // DS3 port (0502): a game in the usual places on any volume (the SD card too) is used without asking
++            File found=findGame();
++            if (found!=null) {
++                if (gameDir!=null) toast("Using the game in "+found.getPath());
++                useGameFolder(found);
++                return;
++            }
++        }
+         status.setText(change ? "Choose the game folder." :
+             "Choose your game folder (the folder with eboot.bin, e.g. CUSA07439 for Dark Souls III).");
+         status.setVisibility(View.VISIBLE);
++        String gone="";
++        if (gameDir!=null && !isGame(new File(gameDir))) {
++            java.util.List<GameStorage.Volume> vols=GameStorage.volumes(this);
++            gone="\n\nThe current folder can't be read: "+(gameDir.startsWith("/storage/") && !gameDir.startsWith("/storage/emulated/")
++                && GameStorage.volumeOf(vols,new File(gameDir))==null ? "its SD card is not in the phone (or not mounted)." : "it was moved or deleted.");
++        }
+         new AlertDialog.Builder(this).setTitle("Game folder")
+             .setMessage("Select the extracted Dark Souls III folder (e.g. CUSA07439, which contains eboot.bin) or the folder "
+-                +"that holds it, in your phone's storage. Its aot/ folder holds the game's native code."
+-                +(gameDir!=null ? "\n\nCurrent: "+gameDir : ""))
++                +"that holds it, in your phone's storage or on an SD card. Its aot/ folder holds the game's native code.\n\n"
++                +"A game copied into DS3/ at the top of the phone's storage or the SD card, or into the app's own folder "
++                +"Android/data/"+getPackageName()+"/files/DS3/, is found without choosing."
++                +(gameDir!=null ? "\n\nCurrent: "+gameDir : "")+gone)
+             .setPositiveButton("Choose folder",(d,w) -> {
+                 Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                 try { startActivityForResult(pick,REQUEST_FOLDER); }
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/PkgInstallFlow.java b/tools/android/frontend/src/com/lazaer/ds3/PkgInstallFlow.java
+index 34f721f..8d1dfc0 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/PkgInstallFlow.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/PkgInstallFlow.java
+@@ -93,6 +93,7 @@ final class PkgInstallFlow {
+         if (code == REQUEST_DEST) {
+             File dir = ok && data.getData() != null ? host.folderOf(data.getData()) : null;
+             if (ok && dir == null) host.toast("That folder cannot be used: choose one in the phone's storage or on the SD card.");
++            if (dir != null && !GameStorage.writable(dir)) { notWritable(dir); return; } // 0502
+             if (dir != null) dest = dir;
+             summary();
+             return;
+@@ -189,6 +190,13 @@ final class PkgInstallFlow {
+         text.append("Free space needed: ").append(gb(need)).append(shared ? " (" + gb(gameNeed) + " for the game files, "
+             + gb(nativeNeed) + " for building the native code next)" : " for the game files (the native code build needs "
+             + gb(nativeNeed) + " in the phone's storage)").append(". Free now: ").append(gb(free)).append(".\n");
++        // DS3 port (0502): the app's own folder on a volume is deleted with the app; a card with more room is named.
++        List<GameStorage.Volume> vols = GameStorage.volumes(activity);
++        GameStorage.Volume in = GameStorage.volumeOf(vols, dest);
++        if (in != null && inside(dest, in.appFiles))
++            text.append("This is the app's own folder").append(in.removable ? " on the SD card" : "")
++                .append(": Android deletes it when the app is uninstalled (not when it is updated). If Android asks on uninstall, "
++                    + "keep the app's data.\n");
+         text.append("The PKG files stay until the end: you can delete them afterwards.\n\n");
+         text.append("Time: about ").append(minutes(fast)).append(" to ").append(minutes(slow))
+             .append(" to check and unpack, depending on the phone's storage; then the native code is built on the phone "
+@@ -196,19 +204,69 @@ final class PkgInstallFlow {
+         text.append("Only PKGs you made from your own console's dump (fake-signed) can be installed. PKGs bought on the PlayStation "
+             + "Store are encrypted for one console and can't be read on a phone.");
+         boolean enough = free >= need;
+-        if (!enough) text.append("\n\nNot enough free space here: free ").append(gb(need - free)).append(" more, or choose another folder.");
++        if (!enough) {
++            text.append("\n\nNot enough free space here: free ").append(gb(need - free)).append(" more, or choose another folder.");
++            for (GameStorage.Volume v : vols)
++                if (v.removable && v != in && FsUtil.freeSpace(v.appFiles) >= gameNeed) {
++                    text.append(" The SD card has ").append(gb(FsUtil.freeSpace(v.appFiles))).append(" free: Other folder… → SD card.");
++                    break;
++                }
++        }
+         AlertDialog d = new AlertDialog.Builder(activity).setTitle(picked.size() > 1 ? "Install the game and its update" : "Install from PKG")
+             .setMessage(text.toString()).setCancelable(false)
+             .setPositiveButton("Install", (x, w) -> confirmStop(true))
+-            .setNeutralButton("Other folder…", (x, w) -> {
+-                try { host.pick(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQUEST_DEST); }
+-                catch (Exception ex) { host.toast("No folder picker: " + ex); summary(); }
+-            })
++            .setNeutralButton("Other folder…", (x, w) -> chooseDest(vols))
+             .setNegativeButton("Cancel", (x, w) -> end()).create();
+         d.show();
+         d.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(enough);
+     }
+ 
++    // ---- DS3 port (0502): installing onto the SD card ----
++    private static boolean inside(File path, File dir) {
++        String p = path.getAbsolutePath(), d = dir.getAbsolutePath();
++        return p.equals(d) || p.startsWith(d + "/");
++    }
++    private void pickFolder() {
++        try { host.pick(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQUEST_DEST); }
++        catch (Exception ex) { host.toast("No folder picker: " + ex); summary(); }
++    }
++    /** "Other folder…": with an SD card, a short list (phone storage, the SD card, any folder); without one, the picker. */
++    private void chooseDest(List<GameStorage.Volume> vols) {
++        List<File> places = new ArrayList<>();
++        List<String> labels = new ArrayList<>();
++        for (GameStorage.Volume v : vols) {
++            if (!v.removable) continue;
++            places.add(v.appGames());
++            labels.add("SD card (" + gb(FsUtil.freeSpace(v.appFiles)) + " free)");
++        }
++        if (places.isEmpty()) { pickFolder(); return; }
++        File phone = defaultDest(), phoneHas = existing(phone);
++        places.add(0, phone);
++        labels.add(0, "Phone storage (" + gb(phoneHas == null ? 0 : FsUtil.freeSpace(phoneHas)) + " free)");
++        labels.add("Another folder…");
++        new AlertDialog.Builder(activity).setTitle("Install into").setCancelable(false)
++            .setItems(labels.toArray(new String[0]), (x, which) -> {
++                if (which >= places.size()) { pickFolder(); return; }
++                dest = places.get(which);
++                summary();
++            })
++            .setNegativeButton("Back", (x, w) -> summary()).show();
++    }
++    /** A picked folder the app can't write: on an SD card, Android allows writing only in the app's own folder there. */
++    private void notWritable(File dir) {
++        GameStorage.Volume v = GameStorage.volumeOf(GameStorage.volumes(activity), dir);
++        AlertDialog.Builder b = new AlertDialog.Builder(activity).setTitle("Can't write to this folder").setCancelable(false)
++            .setNegativeButton("Choose again", (x, w) -> pickFolder())
++            .setNeutralButton("Back", (x, w) -> summary());
++        if (v != null && v.removable) {
++            File own = v.appGames();
++            b.setMessage(dir.getPath() + "\n\nAndroid lets apps write to an SD card only in their own folder there:\n" + own.getPath()
++                + "\n\nInstall into that folder instead? It is deleted when the app is uninstalled (not when it is updated).")
++             .setPositiveButton("Use it", (x, w) -> { dest = own; summary(); });
++        } else b.setMessage(dir.getPath() + "\n\nThe app can't write here. Choose a folder in the phone's storage or on the SD card.");
++        b.show();
++    }
++
+     /** A running game is stopped first (the install may replace its files). */
+     private void confirmStop(boolean check) {
+         if (!host.gameRunning()) { run(check); return; }

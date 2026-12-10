@@ -1,0 +1,365 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Fri, 11 Dec 2026 09:00:00 +0800
+Subject: [PATCH] DS3 port (0497): the Menu's Bloom and glow row (Image: Auto / On / Off; ctrl_bloom, DS3_BLOOM), Off in the Low and Medium presets (the owner, 2026-12-11): bloom and glow kept off by the game's own GPU balancer (0496's poller: ForceLevel 19, their start levels 1, the others 20; -0.89 ms of GPU on the Thor, q417t), applied while the game runs (the live file's DS3_BLOOM line; back on writes the game's levels back); needs 0496
+
+---
+diff --git a/src/probe.c b/src/probe.c
+index bb351b1..767ecae 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -1531,7 +1531,14 @@ static void ds3_quality(uint64_t image_size) {
+  *                            start levels at loads: they are kept. q413t (12-11): ForceLevel works (the scales fade
+  *                            to 0 and the passes stop), single scales do not (the game rewrites them every frame).
+  * A thread looks every 20 ms. Nothing is written unless the code bytes at the sites above are as expected, R has
+- * its vtable and every entry's name pointer is the table's (the image's own strings). */
++ * its vtable and every entry's name pointer is the table's (the image's own strings).
++ * DS3 port (0497): the Menu's "Bloom and glow" row (ctrl_bloom; the owner, 2026-12-11: Off in the Low and Medium
++ * presets, a row of its own). DS3_BLOOM=0 keeps Bloom and PostProcess Glow off by the game's own fade, as
++ * DS3_GPUB_OFF=bloom,glow does (q417t on the Thor: -0.89 ms of GPU, a little less haze); DS3_BLOOM=1 or a missing
++ * one leaves the balancer to the game. The live file's DS3_BLOOM line (DS3_CTRL_LIVE) changes it while the game runs:
++ * back on, the game's own start levels and ForceLevel are written back (the last ones the game wrote, kept while we
++ * held ours). The measurement switches above win over it. With neither set, the thread reads nothing (a 250 ms
++ * sleep). */
+ #define DS3_GPUB_AT 0x5368u
+ #define DS3_GPUB_COUNT 18
+ #define DS3_GPUB_BLENDBUF 0x4c796cau
+@@ -1547,6 +1554,10 @@ static int ds3_gpub_enable = -1; /* -1: not set */
+ static int ds3_gpub_blendbuf;    /* 1: keep the byte at 1 */
+ static int ds3_gpub_start[DS3_GPUB_COUNT]; /* DS3_GPUB_OFF: the start level to keep, 0: not kept */
+ static int ds3_gpub_scale_set[DS3_GPUB_COUNT];
++static int ds3_gpub_measure; /* 0497: a measurement switch is set (they win over DS3_BLOOM) */
++static int ds3_gpub_verbose; /* 0497: the GPUB log lines (DS3_GPUB=watch or a measurement switch) */
++static int ds3_gpub_running; /* 0497: the poller runs (the code checks passed) */
++static int ds3_bloom_off;    /* 0497: DS3_BLOOM=0 (atomic: the Menu's live file sets it) */
+ static float ds3_gpub_scale[DS3_GPUB_COUNT];
+ typedef struct {
+     uint64_t object;
+@@ -1598,13 +1609,22 @@ static void *ds3_gpub_poller(void *arg) {
+     static Ds3GpubState s, last;
+     int found = 0, waited = 0;
+     unsigned rewrites = 0, ticks = 0;
++    /* 0497: the game's own start levels and ForceLevel while DS3_BLOOM=0 holds ours, for the way back. */
++    int32_t game_start[DS3_GPUB_COUNT], game_force = -1;
++    int held = 0, known = 0;
+     for (;;) {
++        const int bloom_off = !ds3_gpub_measure && __atomic_load_n(&ds3_bloom_off, __ATOMIC_RELAXED);
++        if (!ds3_gpub_verbose && !ds3_gpub_blendbuf && !bloom_off && !held) {
++            struct timespec idle = {0, 250 * 1000 * 1000}; /* 0497: nothing to keep: no reads */
++            nanosleep(&idle, NULL);
++            continue;
++        }
+         struct timespec pause = {0, 20 * 1000 * 1000};
+         nanosleep(&pause, NULL);
+         ++ticks;
+         if (ds3_gpub_blendbuf && ds3_gpub_byte() == 0) __atomic_store_n(image + DS3_GPUB_BLENDBUF, 1, __ATOMIC_RELAXED);
+         if (!ds3_gpub_read(&s)) {
+-            if (!found && ++waited == 3000) {
++            if (!found && ++waited == 3000 && ds3_gpub_verbose) {
+                 puts("GPUB: the GPU balancer (R+0x5368) was not found in 60 s: still looking");
+                 fflush(stdout);
+             }
+@@ -1612,10 +1632,45 @@ static void *ds3_gpub_poller(void *arg) {
+         }
+         if (!found) {
+             found = 1;
+-            ds3_gpub_say(&s, "found, as the game has it", 0);
++            if (ds3_gpub_verbose) ds3_gpub_say(&s, "found, as the game has it", 0);
+             last = s;
+         }
+         int wrote = 0;
++        if (!known) { /* 0497: the game's values as first found */
++            for (int i = 0; i < DS3_GPUB_COUNT; ++i) memcpy(&game_start[i], s.raw + 0x40 + 0x18 * i, 4);
++            memcpy(&game_force, s.raw + 0x38, 4);
++            known = 1;
++        }
++        if (!ds3_gpub_measure && (bloom_off || held)) {
++            /* 0497: DS3_BLOOM. Ours: ForceLevel 19, bloom's and glow's start level 1, every other 20 (in the game's
++             * 0..20). A value that is not ours is the game's (an area load rewrote it): kept for the way back. */
++            int32_t force;
++            memcpy(&force, s.raw + 0x38, 4);
++            for (int i = 0; i < DS3_GPUB_COUNT; ++i) {
++                int32_t start, ours = i == 1 || i == 2 ? 1 : 20;
++                memcpy(&start, s.raw + 0x40 + 0x18 * i, 4);
++                if (bloom_off) {
++                    if (start != ours) {
++                        if (start >= 0 && start <= 20) game_start[i] = start;
++                        __atomic_store_n((int32_t *)(uintptr_t)(s.object + 0x40 + 0x18u * (unsigned)i), ours, __ATOMIC_RELAXED);
++                        wrote = 1;
++                    }
++                } else if (start == ours && game_start[i] >= 0 && game_start[i] <= 20)
++                    __atomic_store_n((int32_t *)(uintptr_t)(s.object + 0x40 + 0x18u * (unsigned)i), game_start[i], __ATOMIC_RELAXED);
++            }
++            if (bloom_off && force != 19) {
++                if (force >= -1 && force <= 20) game_force = force;
++                __atomic_store_n((int32_t *)(uintptr_t)(s.object + 0x38), 19, __ATOMIC_RELAXED);
++                wrote = 1;
++            } else if (!bloom_off && force == 19)
++                __atomic_store_n((int32_t *)(uintptr_t)(s.object + 0x38), game_force >= -1 && game_force <= 20 ? game_force : -1, __ATOMIC_RELAXED);
++            if (bloom_off != held) {
++                printf("Bloom: bloom and glow %s (the game's GPU balancer: %s)\n", bloom_off ? "off" : "back on",
++                       bloom_off ? "ForceLevel 19, their start levels 1, the others 20" : "the game's own levels written back");
++                fflush(stdout);
++                held = bloom_off;
++            }
++        }
+         if (ds3_gpub_level >= -1) {
+             int32_t force;
+             memcpy(&force, s.raw + 0x38, 4);
+@@ -1648,7 +1703,7 @@ static void *ds3_gpub_poller(void *arg) {
+         }
+         if (wrote) ++rewrites;
+         /* Say a change the game made (level or a scale away from ours), at most once a second. */
+-        if (ticks % 50 == 0) {
++        if (ds3_gpub_verbose && ticks % 50 == 0) {
+             int changed = memcmp(s.raw + 0x24, last.raw + 0x24, 0x18) != 0;
+             for (int i = 0; i < DS3_GPUB_COUNT && !changed; ++i)
+                 changed = memcmp(s.raw + 0x40 + 0x18 * i, last.raw + 0x40 + 0x18 * i, 4) ||
+@@ -1729,12 +1784,22 @@ static void ds3_gpu_balancer(uint64_t image_size) {
+             any = 1;
+         }
+     }
++    /* 0497: DS3_BLOOM (the Menu writes it always), and the live file's line (ds3_bloom_apply). */
++    const char *bloom = getenv("DS3_BLOOM"), *live = getenv("DS3_CTRL_LIVE");
++    ds3_gpub_measure = ds3_gpub_level >= -1 || ds3_gpub_enable >= 0;
++    for (int i = 0; i < DS3_GPUB_COUNT; ++i) ds3_gpub_measure |= ds3_gpub_start[i] || ds3_gpub_scale_set[i];
++    int product = (bloom && *bloom) || (live && *live);
++    if (bloom && !strcmp(bloom, "0")) {
++        ds3_bloom_off = 1;
++        used += (size_t)snprintf(chosen + used, sizeof(chosen) - used, " bloom and glow off");
++    }
+     if (blend && !strcmp(blend, "1")) {
+         ds3_gpub_blendbuf = 1;
+         any = 1;
+         used += (size_t)snprintf(chosen + used, sizeof(chosen) - used, " blend buffer byte 1");
+     }
+-    if (!any) return;
++    ds3_gpub_verbose = any; /* blend: a measurement too */
++    if (!any && !product) return;
+     /* The build: the constructor's byte store and R store, the draw-submit's balancer load and ScaleRender read,
+      * the blend-buffer test and its registration, and the name table's first and last rows. */
+     static const unsigned char ctor_byte[4] = {0xc6, 0x41, 0x24, 0x00};
+@@ -1747,15 +1812,33 @@ static void ds3_gpu_balancer(uint64_t image_size) {
+         memcmp(image + 0x226d424u, ctor_store, 7) || memcmp(image + 0x23fe1afu, submit_load, 7) ||
+         memcmp(image + 0x23fe1ecu, submit_scale, 8) || memcmp(image + 0x23fe577u, blend_test, 7) ||
+         memcmp(image + 0x23a2369u, blend_reg, 7)) {
+-        puts("GPUB: the balancer's code is not as expected (another build of the game?): DS3_GPUB* not applied");
++        puts("GPUB: the balancer's code is not as expected (another build of the game?): DS3_GPUB* and DS3_BLOOM not applied");
+         return;
+     }
+     pthread_t thread;
+     if (pthread_create(&thread, NULL, ds3_gpub_poller, NULL) != 0) return;
+     pthread_detach(thread);
+-    printf("GPUB: watching the GPU balancer (R+0x5368)%s%s\n", used ? "; keeping" : "", chosen);
++    __atomic_store_n(&ds3_gpub_running, 1, __ATOMIC_RELEASE);
++    if (any) printf("GPUB: watching the GPU balancer (R+0x5368)%s%s\n", used ? "; keeping" : "", chosen);
++    else printf("Bloom: bloom and glow %s (DS3_BLOOM=%s)%s\n", ds3_bloom_off ? "off" : "as the game has them",
++                bloom && *bloom ? bloom : "missing", live && *live ? "; the Menu changes it while the game runs" : "");
++    if (ds3_gpub_measure && ds3_bloom_off) puts("Bloom: a DS3_GPUB measurement switch is set: it wins over DS3_BLOOM=0");
+     fflush(stdout);
+ }
++/* DS3 port (0497): the live file's DS3_BLOOM line (from ds3_ctrl_apply): 0 off, anything else or none: the game's. */
++static void ds3_bloom_apply(const char *text) {
++    int off = 0;
++    static const char key[] = "DS3_BLOOM=";
++    for (const char *line = text; line && *line; line = strchr(line, '\n') ? strchr(line, '\n') + 1 : NULL)
++        if (!strncmp(line, key, sizeof(key) - 1)) off = line[sizeof(key) - 1] == '0';
++    if (off == __atomic_load_n(&ds3_bloom_off, __ATOMIC_RELAXED)) return;
++    if (!__atomic_load_n(&ds3_gpub_running, __ATOMIC_ACQUIRE)) {
++        printf("CTRL: bloom and glow %s: the balancer is not watched (see the Bloom or GPUB line at the start)\n", off ? "off" : "on");
++        return;
++    }
++    __atomic_store_n(&ds3_bloom_off, off, __ATOMIC_RELAXED);
++    printf("CTRL: bloom and glow %s (while the game runs)\n", off ? "off" : "on");
++}
+ /* DS3 port (0190): the CTRL menu's detail choices while the game runs. DS3_CTRL_LIVE names a small file of
+  * NAME=value lines, the variables above (the app's files/bbport/ctrl-live.state, rewritten whole when the player
+  * applies a detail choice). A thread looks at the file once a second. What it holds when the thread starts is
+@@ -1887,6 +1970,7 @@ static void ds3_ctrl_apply(const char *text) {
+             printf("CTRL: depth of field enabled byte %s (while the game runs)\n", byte == 0 ? "kept 0" : "the game's own");
+     }
+     ds3_cloth_apply(text); /* DS3 port (0483) */
++    ds3_bloom_apply(text); /* DS3 port (0497): the Bloom and glow row */
+     fflush(stdout);
+ }
+ static void *ds3_ctrl_watch(void *arg) {
+@@ -2711,7 +2795,7 @@ int main(int argc, char **argv) {
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_lod_settings(size); /* DS3 port: DS3_LOD_OVERRIDE and the biases */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_motion_blur(size); /* DS3 port (0197): DS3_MOTION_BLUR */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_quality(size); /* DS3 port (0201): DS3_Q_* and DS3_DOF_BYTE */
+-    if (runtime_game() == RUNTIME_GAME_DS3) ds3_gpu_balancer(size); /* DS3 port (0496): DS3_GPUB*, DS3_SFX_BLENDBUF */
++    if (runtime_game() == RUNTIME_GAME_DS3) ds3_gpu_balancer(size); /* DS3 port (0496): DS3_GPUB*, DS3_SFX_BLENDBUF; 0497: DS3_BLOOM */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_ctrl_live(size); /* DS3 port (0190): the CTRL menu's detail choices, live */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_spin_yield(size); /* DS3 port (0242): BB_SPIN_YIELD */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_cloth(size); /* DS3 port (0482): DS3_CLOTH */
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java b/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
+index cfaeeac..924ed6f 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
+@@ -508,6 +508,9 @@ final class CtrlDialog {
+         // DS3 port (0413): Foliage, the game's bushes and shrubs (DS3_FOLIAGE); 0422: Auto is the preset's (autoShow).
+         CtrlRows.Choice foliage = choice("Foliage", Math.max(0, indexOf(CtrlSettings.FOLIAGE_VALUES, start.foliage)),
+             "Reduced thins distant bushes, Off removes them.", CtrlSettings.FOLIAGE_NAMES.clone());
++        // DS3 port (0497): Bloom and glow (ctrl_bloom, DS3_BLOOM; at once); Auto is the preset's (autoShow).
++        CtrlRows.Choice bloom = choice("Bloom and glow", Math.max(0, indexOf(CtrlSettings.BLOOM_VALUES, start.bloom)),
++            "Off: less haze around lights and in the sky. Faster.", CtrlSettings.BLOOM_NAMES.clone());
+         CtrlRows.Toggle fullBlur = toggle("Motion blur", start.motionBlur, "");
+         CtrlRows.Toggle blur = toggle("Object motion blur", start.objectBlur, "");
+ 
+@@ -762,6 +765,8 @@ final class CtrlDialog {
+             s.lsfgFp16 = lsfgFp16.isChecked();
+             int cl = choice(cloth, CtrlSettings.CLOTH_VALUES.length); // 0483
+             if (cl >= 0) s.cloth = CtrlSettings.CLOTH_VALUES[cl];
++            int bl = choice(bloom, CtrlSettings.BLOOM_VALUES.length); // 0497: Auto is a choice of its own
++            if (bl >= 0) s.bloom = CtrlSettings.BLOOM_VALUES[bl];
+             return s;
+         };
+         refresh[0] = () -> {
+@@ -807,6 +812,7 @@ final class CtrlDialog {
+             gsr2Res.relabel(0, "Auto (" + GSR2_NAMES[Math.max(0, indexOf(CtrlSettings.GSR2_RES_VALUES, v.gsr2Res))] + ")");
+             unlock.relabel(0, "Auto (" + (v.unlock ? "On" : "Off") + ")");
+             foliage.relabel(0, "Auto (" + CtrlSettings.FOLIAGE_NAMES[Math.max(1, indexOf(CtrlSettings.FOLIAGE_VALUES, v.foliage))] + ")");
++            bloom.relabel(0, CtrlSettings.Preset.builtin(p).bloomOff ? "Auto (Off)" : "Auto (On)"); // 0497: the app's table
+             lodGen.relabel(0, v.lodGen ? "Auto (On)" : "Auto (Off)"); // its error and characters: the rows below
+             if (lodAuto[0] != null) lodAuto[0].run();
+         };
+@@ -832,7 +838,7 @@ final class CtrlDialog {
+             autoShow.run(); refresh[0].run();
+         }));
+         AdapterView.OnItemSelectedListener listChanged = onSelect(() -> refresh[0].run());
+-        for (CtrlRows.Choice c : new CtrlRows.Choice[] {scene, upscale, gsr2Res, aa, lod, memory, lodMb, lsfg, foliage, unlock, language, cloth})
++        for (CtrlRows.Choice c : new CtrlRows.Choice[] {scene, upscale, gsr2Res, aa, lod, memory, lodMb, lsfg, foliage, unlock, language, cloth, bloom})
+             c.setOnItemSelectedListener(listChanged);
+         for (CtrlRows.Choice c : quality) c.setOnItemSelectedListener(listChanged);
+         // 0221: a level sets the max error to its own; the slider fine-tunes it.
+@@ -885,6 +891,7 @@ final class CtrlDialog {
+             upscale.setSelection(0); // 0422: the preset's upscaler
+             unlock.setSelection(0);  // 0422: the preset's unlock (after the cap, whose listener may have set it)
+             presetQuality.run();     // 0480: the preset's ambient occlusion and reflections
++            bloom.setSelection(0);   // 0497: the preset's bloom and glow
+             Toast.makeText(activity, "Selected: Apply to keep.", Toast.LENGTH_SHORT).show();
+         });
+         layout.setOnClickListener(v -> { // as DS2: the controller's look applied first, so the editor shows it
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java b/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
+index 0a7ce42..aa05313 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
+@@ -29,6 +29,9 @@ import java.util.Map;
+  *   ctrl_lod            0, 2, 3: Normal, Lower (DS3_LOD_BIAS=1),
+  *                       Lowest (DS3_LOD_OVERRIDE=2): the game's own LOD statics (src/probe.c); at once
+  *   ctrl_object_blur    1 / 0: 0 is DS3_MOTION_BLUR_DIST_BIAS=-10000 (no per-object motion blur); at once
++ *   ctrl_bloom          auto / on / off (0497; the owner, 2026-12-11): the Image section's Bloom and glow, the game's
++ *                       bloom and glow passes kept off by its own GPU balancer (src/probe.c, DS3_BLOOM=1 / 0, always
++ *                       written); auto is the preset's (Off on Low and Medium); at once (probe.c follows the live file)
+  *   ctrl_cloth          full / half (0483): DS3_CLOTH, the Havok cloth step's rate (Half: every other frame, less CPU); at
+  *                       once (probe.c follows the live file); missing is full
+  *   ctrl_motion_blur    1 / 0: DS3_MOTION_BLUR=1 / 0 (0197: the scene pipeline's motion blur, full screen); at once;
+@@ -123,8 +126,9 @@ final class CtrlSettings {
+     static final String[] PRESET_NAMES = {"Auto", "Low", "Medium", "High"};
+     // 0428 (the owner: shorter): the presets in one line; rows left at Auto follow the preset.
+     // 0480 (the owner, 2026-12-09): Medium 540p and High 720p, both with GSR 2 and 30 FPS.
+-    static final String PRESET_HELP = "Low: 360p + GSR 2. Medium: 540p + GSR 2, SSAO and reflections Low. "
+-        + "High: 720p + GSR 2. All 30 FPS. Rows set to Auto follow it.";
++    // 0497 (the owner, 2026-12-11): bloom and glow off on Low and Medium.
++    static final String PRESET_HELP = "Low: 360p + GSR 2, bloom off. Medium: 540p + GSR 2, SSAO and reflections Low, "
++        + "bloom off. High: 720p + GSR 2. All 30 FPS. Rows set to Auto follow it.";
+ 
+     /** 0422: ctrl-defaults.state's ctrl_perf_preset_auto (run-bionic.sh's detection), read by {@link #defaults}. */
+     private static volatile String statePresetAuto;
+@@ -155,6 +159,8 @@ final class CtrlSettings {
+         // 0480: the preset's ambient occlusion and reflection levels (ctrl_q_ssao, ctrl_q_reflection): the quality rows
+         // take them when bbport.ini has no level of its own and when the preset is picked in the menu.
+         int qSsao = Q_DEFAULT[2], qReflection = Q_DEFAULT[9];
++        // 0497: the preset's Bloom and glow (ctrl_bloom's Auto): off on Low and Medium. The app resolves it (detailVars).
++        boolean bloomOff;
+ 
+         /** The app's copy of run-bionic.sh's table: for the scene, upscaler and unlock columns, which the app resolves
+          *  itself (it exports the upscaler, couples the unlock to the frame cap), and for the menu before the first
+@@ -164,10 +170,12 @@ final class CtrlSettings {
+             if ("low".equals(preset)) {
+                 p.scene = "640x360"; p.upscaler = "temporal"; p.gsr2Res = "fast";
+                 p.lodGen = true; p.lodGenPx = "3.00"; p.lodGenChars = true;
++                p.bloomOff = true; // 0497
+             } else if ("medium".equals(preset)) {
+                 // 0480 (the owner, 2026-12-09): 960x540 + GSR 2 at 720 lines, 30 FPS (no unlock), SSAO and reflections Low
+                 p.scene = "960x540"; p.upscaler = "temporal"; p.gsr2Res = "fast";
+                 p.qSsao = 1; p.qReflection = 1;
++                p.bloomOff = true; // 0497 (the owner, 2026-12-11): -0.89 ms of GPU on the Thor (q417t)
+             } else if ("high".equals(preset)) {
+                 p.scene = "1280x720"; p.upscaler = "temporal"; // 0480: 720p + GSR 2 (full), 30 FPS (no unlock)
+             } // other: the safe values (the game's own scene, 30 FPS pacing, no levels)
+@@ -198,6 +206,7 @@ final class CtrlSettings {
+             p.scene = scene; p.upscaler = upscaler; p.gsr2Res = gsr2Res; p.foliage = foliage; p.unlock = unlock;
+             p.lodGen = lodGen; p.lodGenPx = lodGenPx; p.lodGenChars = lodGenChars;
+             p.qSsao = qSsao; p.qReflection = qReflection;
++            p.bloomOff = bloomOff; // 0497
+             return p;
+         }
+     }
+@@ -278,6 +287,9 @@ final class CtrlSettings {
+     boolean objectBlur;
+     boolean motionBlur;  // 0197: the full-screen motion blur
+     String cloth = "full"; // DS3 port (0483): one of CLOTH_VALUES
++    String bloom = "auto"; // DS3 port (0497): one of BLOOM_VALUES (auto: the preset's)
++    static final String[] BLOOM_VALUES = {"auto", "on", "off"};
++    static final String[] BLOOM_NAMES = {"Auto", "On", "Off"};
+     static final String[] CLOTH_VALUES = {"full", "half"};
+     static final String[] CLOTH_NAMES = {"Full", "Half"};
+     String upscaler;     // 0200: one of UPSCALER_VALUES; 0422: or auto (the preset's)
+@@ -326,6 +338,8 @@ final class CtrlSettings {
+         s.objectBlur = !"0".equals(value(ini, "ctrl_object_blur"));
+         s.motionBlur = "1".equals(value(ini, "ctrl_motion_blur")); // 0199: off unless chosen
+         s.cloth = "half".equals(value(ini, "ctrl_cloth")) ? "half" : "full"; // 0483
++        String bloom = value(ini, "ctrl_bloom"); // 0497: anything else is auto
++        s.bloom = bloom != null && indexOfValue(BLOOM_VALUES, bloom) >= 0 ? bloom : "auto";
+         String upscaler = upscalerKey;
+         s.upscaler = "spatial".equals(upscaler) || "temporal".equals(upscaler) || "sharpen".equals(upscaler) ? upscaler
+             : upscaler == null || "auto".equals(upscaler) ? "auto" : "off"; // 0206, 0215; 0416b, 0422: Auto
+@@ -405,6 +419,7 @@ final class CtrlSettings {
+         s.perfPreset = perfPreset; // 0422
+         s.motionBlur = motionBlur;
+         s.cloth = cloth; // 0483
++        s.bloom = bloom; // 0497
+         s.upscaler = upscaler; s.sharpness = sharpness;
+         s.quality = quality.clone();
+         s.lodGen = lodGen; s.lodGenPx = lodGenPx; s.lodGenChars = lodGenChars; s.lodGenMb = lodGenMb; // 0221
+@@ -430,6 +445,7 @@ final class CtrlSettings {
+         m.put("ctrl_object_blur", objectBlur ? "1" : "0");
+         m.put("ctrl_motion_blur", motionBlur ? "1" : "0");
+         m.put("ctrl_cloth", cloth); // 0483
++        m.put("ctrl_bloom", bloom); // 0497
+         m.put("ds3_upscaler", upscaler);
+         m.put("sharpness", sharpnessText());
+         for (int k = 0; k < Q_ENV.length; ++k) m.put(qKey(k), String.valueOf(quality[k]));
+@@ -488,6 +504,11 @@ final class CtrlSettings {
+     /** 0422: the upscaler in effect (one of UPSCALER_VALUES): Auto is the preset's. */
+     String upscalerInEffect() { return "auto".equals(upscaler) ? Preset.builtin(presetInEffect()).upscaler : upscaler; }
+ 
++    /** DS3 port (0497): whether bloom and glow are on: Auto is the preset's (off on Low and Medium). */
++    boolean bloomInEffect() {
++        return "auto".equals(bloom) ? !Preset.builtin(presetInEffect()).bloomOff : !"off".equals(bloom);
++    }
++
+     /** 0422: whether the frame-rate unlock is on: Auto is the preset's. */
+     boolean unlockInEffect() { return "auto".equals(unlock) ? Preset.builtin(presetInEffect()).unlock : "1".equals(unlock); }
+ 
+@@ -512,7 +533,8 @@ final class CtrlSettings {
+             || lodGen != other.lodGen || lodGenPx != other.lodGenPx || lodGenChars != other.lodGenChars
+             || !lodGenMb.equals(other.lodGenMb) // 0221
+             || !aaMode.equals(other.aaMode) // 0262
+-            || !cloth.equals(other.cloth); // 0483
++            || !cloth.equals(other.cloth) // 0483
++            || bloomInEffect() != other.bloomInEffect(); // 0497
+     }
+ 
+     /** The detail choices as variables (none for the game's own values; the full-screen motion blur always, 0199). */
+@@ -543,6 +565,7 @@ final class CtrlSettings {
+         // checks it against DS3_Q_AA, which setAaMode keeps to match).
+         v.add(new String[] {"DS3_AA_MODE", aaMode});
+         v.add(new String[] {"DS3_CLOTH", cloth}); // 0483: always (probe.c: the live file's line, none = full)
++        v.add(new String[] {"DS3_BLOOM", bloomInEffect() ? "1" : "0"}); // 0497: always, Auto resolved (the preset's)
+         return v;
+     }
+ 
+-- 
+2.43.0

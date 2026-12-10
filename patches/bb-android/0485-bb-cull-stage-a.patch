@@ -1,0 +1,978 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Thu, 10 Dec 2026 08:00:00 +1100
+Subject: [PATCH] bbport (0485): BB_CULL_STAGE_A=1|2|3 (off by default): the world G-buffer cluster-cull draws' bounds inputs and validated corners decoded on GpuComm (stage A; CullBounds::PeekCorners looks only, never makes, analyses or erases a mesh) and carried in the draw packet; DrawRec (stage B) uses them where its checks pass (V#s, constant sharps, GPU-written ranges, frame, erase epoch, write notes since in its own drained copy) and otherwise computes as before; 2 verifies (compares, never uses), 3 only warms the cache lines; a "Cull stage A:" line every 600 frames (the DS3 project's docs/design/b1_cull_stage_a.md)
+
+---
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
+index a06c8ce..e24f21b 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.cpp
+@@ -245,6 +245,7 @@ CullBounds::MemoEntry& CullBounds::MemoSlot(const Key& key) noexcept {
+ }
+ 
+ void CullBounds::MemoForget(const Key& key) noexcept {
++    erase_epoch.fetch_add(1, std::memory_order_acq_rel); // 0485: every erase calls this (with or without the memo)
+     if (memo) {
+         MemoEntry& slot = MemoSlot(key);
+         if (slot.mesh && slot.key == key) {
+@@ -256,6 +257,7 @@ void CullBounds::MemoForget(const Key& key) noexcept {
+ }
+ 
+ void CullBounds::MemoForgetAll() noexcept {
++    erase_epoch.fetch_add(1, std::memory_order_acq_rel); // 0485: every clear calls this
+     ++memo_generation;
+     ++CullMemo::counts.invalidations_all;
+ }
+@@ -270,6 +272,12 @@ void CullBounds::NoteWrite(VAddr address, u64 size) noexcept {
+ }
+ 
+ void CullBounds::DrainNotes(u32 frame) {
++    DrainInto(write_frames, drained, drain_frame, frame, &stats.notes);
++}
++
++void CullBounds::DrainInto(std::vector<WriteFrame>& write_frames, u64& drained, u32& drain_frame, u32 frame,
++                           u64* notes) const {
++    // 0485: the body of DrainNotes, on any copy of the drained notes (the shared one, or stage B's NoteLog).
+     if (write_frames.empty() || frame != drain_frame) {
+         drain_frame = frame;
+         if (write_frames.size() >= KeptWriteFrames) {
+@@ -310,7 +318,9 @@ void CullBounds::DrainNotes(u32 frame) {
+             fresh.push_back({0, Everything, drained}); // overwritten or never finished: as anything
+         }
+     }
+-    stats.notes += fresh.size();
++    if (notes) {
++        *notes += fresh.size();
++    }
+     // Merged into the frame's sorted disjoint ranges (touching ones join).
+     auto& ranges = write_frames.back().ranges;
+     std::ranges::sort(fresh, {}, &WriteRange::begin);
+@@ -334,6 +344,11 @@ void CullBounds::DrainNotes(u32 frame) {
+ 
+ bool CullBounds::WrittenSince(u64 checked,
+                               std::span<const std::pair<VAddr, VAddr>> ranges) const {
++    return WrittenIn(write_frames, checked, ranges);
++}
++
++bool CullBounds::WrittenIn(const std::vector<WriteFrame>& write_frames, u64 checked,
++                           std::span<const std::pair<VAddr, VAddr>> ranges) {
+     if (write_frames.empty() || checked < write_frames.front().first) {
+         return true; // its notes are no longer kept
+     }
+@@ -1154,6 +1169,151 @@ CullResult::Status CullBounds::WorldCorners(const MeshInputs& in, const ViewInpu
+     return CullResult::Ok;
+ }
+ 
++bool CullBounds::PeekCorners(const MeshInputs& in, const ViewInputs& view, std::span<const u32> bases, u32 frame,
++                             const std::function<bool(VAddr, u64)>& gpu_written,
++                             std::vector<std::array<double, 3>>& out, std::vector<std::array<float, 12>>& matrices,
++                             Peek& peek) {
++    // DS3 port (0485, BB_CULL_STAGE_A; vk_cull_bounds.h): WorldCorners(validate, matrices) where it would be Ok, with
++    // nothing else changed: no mesh made, analysed or erased, no budget spent. Its checks in WorldCorners' order.
++    out.clear();
++    matrices.clear();
++    std::scoped_lock lock{mutex};
++    const Key key{in.index_address,
++                  in.position_address,
++                  in.matrix_index_address,
++                  in.count,
++                  in.index_size,
++                  in.vertex_offset,
++                  in.position_stride,
++                  in.matrix_index_stride,
++                  u32(in.restart),
++                  in.matrix_index_kind,
++                  0};
++    const u64 index_bytes = u64(in.count) * in.index_size;
++    MemoEntry* slot = nullptr;
++    Mesh* found = nullptr;
++    if (memo) {
++        MemoEntry& candidate = MemoSlot(key);
++        if (candidate.mesh && candidate.key == key && candidate.generation == memo_generation) {
++            slot = &candidate;
++            found = candidate.mesh;
++        }
++    }
++    if (!found) {
++        const auto it = meshes.find(key);
++        if (it == meshes.end()) {
++            return false;
++        }
++        found = it->second.get();
++        if (memo) {
++            MemoEntry& candidate = MemoSlot(key);
++            // The slot is this mesh's only where WorldCorners made it so (a lookup here does not take it over).
++            if (candidate.mesh == found && candidate.key == key && candidate.generation == memo_generation) {
++                slot = &candidate;
++            }
++        }
++    }
++    Mesh& mesh = *found;
++    if (mesh.state != Mesh::State::Ready || mesh.boxes.empty()) {
++        return false;
++    }
++    // The write notes since its last check (DrainNotes moves notes only; what a check decides is unchanged).
++    DrainNotes(frame);
++    const std::array<std::pair<VAddr, VAddr>, 3> ranges{{
++        {in.index_address, in.index_address + index_bytes},
++        {in.position_address + u64(mesh.vmin) * in.position_stride,
++         in.position_address + u64(mesh.vmax) * in.position_stride + 12},
++        {in.matrix_index_address + u64(mesh.vmin) * in.matrix_index_stride,
++         in.matrix_index_address + u64(mesh.vmax) * in.matrix_index_stride +
++             (in.matrix_index_kind == MatrixIndexHalf ? 2 : 1)},
++    }};
++    if (WrittenSince(mesh.checked, ranges)) {
++        return false; // WorldCorners: Changed (stage B erases it there)
++    }
++    const VAddr streams_begin = std::min(ranges[1].first, ranges[2].first);
++    const VAddr streams_end = std::max(ranges[1].second, ranges[2].second);
++    const bool interleaved = streams_end - streams_begin <=
++                             (ranges[1].second - ranges[1].first) + (ranges[2].second - ranges[2].first) + 4096;
++    if (gpu_written(in.index_address, index_bytes) ||
++        (interleaved ? gpu_written(streams_begin, streams_end - streams_begin)
++                     : gpu_written(ranges[1].first, ranges[1].second - ranges[1].first) ||
++                           gpu_written(ranges[2].first, ranges[2].second - ranges[2].first))) {
++        return false; // WorldCorners: GpuWritten (it also resets the sample's frame there)
++    }
++    const bool sample = sample_every <= 1 || mesh.sampled_frame == 0 || frame - mesh.sampled_frame >= sample_every;
++    if (sample && Sample(key, mesh.vmin, mesh.vmax) != mesh.hash) {
++        return false; // WorldCorners: Changed
++    }
++    // The corners (as WorldCorners; the memo's for one base and one box when the matrix is the same, bit for bit).
++    const bool one = slot && bases.size() == 1 && mesh.boxes.size() == 1;
++    bool reused = false;
++    if (one) {
++        const u64 index = u64(bases[0]) + mesh.boxes[0].matrix;
++        if (index >= view.matrix_count) {
++            return false;
++        }
++        const float* m = view.matrices + index * 12;
++        if (slot->corners_valid && std::memcmp(slot->row.data(), m, sizeof(slot->row)) == 0) {
++            matrices.push_back(slot->row);
++            out.assign(slot->corners.begin(), slot->corners.end());
++            reused = true;
++        }
++    }
++    if (!reused) {
++        out.reserve(bases.size() * mesh.boxes.size() * 8);
++        for (const u32 base : bases) {
++            for (const Box& box : mesh.boxes) {
++                const u64 index = u64(base) + box.matrix;
++                if (index >= view.matrix_count) {
++                    out.clear();
++                    matrices.clear();
++                    return false; // WorldCorners: Unusable
++                }
++                const float* m = view.matrices + index * 12;
++                std::array<float, 12> rows;
++                std::copy_n(m, 12, rows.begin());
++                matrices.push_back(rows);
++                for (u32 corner = 0; corner < 8; ++corner) {
++                    const double x = (corner & 1) ? box.high[0] : box.low[0];
++                    const double y = (corner & 2) ? box.high[1] : box.low[1];
++                    const double z = (corner & 4) ? box.high[2] : box.low[2];
++                    out.push_back({double(m[0]) * x + double(m[1]) * y + double(m[2]) * z + double(m[3]),
++                                   double(m[4]) * x + double(m[5]) * y + double(m[6]) * z + double(m[7]),
++                                   double(m[8]) * x + double(m[9]) * y + double(m[10]) * z + double(m[11])});
++                }
++            }
++        }
++    }
++    // Ok: the check recorded as WorldCorners records it.
++    ++stats.validated;
++    mesh.checked = drained;
++    if (sample) { // (CullMemo::counts are stage B's, unlocked there: the "Cull memo:" line counts stage B's calls)
++        mesh.sampled_frame = frame;
++        mesh.checked_frame = frame;
++    }
++    if (one && !reused) {
++        std::memcpy(slot->row.data(), view.matrices + (u64(bases[0]) + mesh.boxes[0].matrix) * 12,
++                    sizeof(slot->row));
++        std::copy_n(out.begin(), 8, slot->corners.begin());
++        slot->corners_valid = true;
++    }
++    peek.drained = drained;
++    peek.ranges = ranges;
++    peek.epoch = erase_epoch.load(std::memory_order_acquire);
++    peek.per_base = u32(mesh.boxes.size() * 8);
++    return true;
++}
++
++bool CullBounds::WrittenSinceB(NoteLog& log, u64 from, std::span<const std::pair<VAddr, VAddr>> ranges, u32 frame) {
++    // DS3 port (0485): stage B's half of WrittenSince(mesh.checked) for a result PeekCorners checked up to `from`: the
++    // notes from there on, from its own drained copy (no lock; the ring is read as DrainNotes reads it).
++    if (ring_head.load(std::memory_order_acquire) == from) {
++        return false; // no note since
++    }
++    DrainInto(log.frames, log.drained, log.drain_frame, frame, &log.notes);
++    return WrittenIn(log.frames, from, ranges);
++}
++
+ void CullBounds::Prefetch(const MeshInputs& in, const ViewInputs& view, std::span<const u32> bases, bool sample) {
+     // DS3 port (0265, DS3_CULL_MEMO=1): a hint only (vk_cull_bounds.h).
+     if (!memo) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
+index 0774572..337aaa3 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_cull_bounds.h
+@@ -282,6 +282,34 @@ public:
+     /// A write to guest memory the renderer heard of (any thread, never blocks).
+     void NoteWrite(VAddr address, u64 size) noexcept;
+ 
++    /// DS3 port (0485, BB_CULL_STAGE_A; the DS3 project's docs/design/b1_cull_stage_a.md): WorldCorners' validated call
++    /// done ahead on the PM4 thread (stage A) for the recording thread (stage B), without changing what CullBounds
++    /// decides: it only looks a mesh up (never makes, analyses or erases one) and is Ok only where WorldCorners' full
++    /// checks pass (write notes, `gpu_written`, the sample hash); then it records the check as WorldCorners does
++    /// (mesh.checked, the sample's frame, the memo's corners). Anything else returns false and changes nothing: stage
++    /// B's own WorldCorners finds and handles it (erase, analysis, LOD gen's Forget). `peek`: the note position checked
++    /// up to, the three validated ranges and the erase epoch, for stage B's checks before it uses the result.
++    struct Peek {
++        u64 drained = 0;
++        std::array<std::pair<VAddr, VAddr>, 3> ranges{};
++        u64 epoch = 0;
++        u32 per_base = 0;
++    };
++    bool PeekCorners(const MeshInputs& mesh, const ViewInputs& view, std::span<const u32> bases, u32 frame,
++                     const std::function<bool(VAddr, u64)>& gpu_written, std::vector<std::array<double, 3>>& out,
++                     std::vector<std::array<float, 12>>& matrices, Peek& peek);
++    /// 0485: bumped whenever a mesh is erased or all are cleared (MemoForget, MemoForgetAll).
++    [[nodiscard]] u64 EraseEpoch() const noexcept {
++        return erase_epoch.load(std::memory_order_acquire);
++    }
++    [[nodiscard]] u64 NoteHead() const noexcept {
++        return ring_head.load(std::memory_order_acquire);
++    }
++    /// 0485: stage B's own drained copy of the write notes (no lock: the ring has many readers).
++    struct NoteLog;
++    /// 0485: whether a note from `from` on may touch `ranges`, from stage B's own copy (`log`), as WrittenSince would.
++    bool WrittenSinceB(NoteLog& log, u64 from, std::span<const std::pair<VAddr, VAddr>> ranges, u32 frame);
++
+     struct Stats {
+         u64 evaluations = 0, evaluation_ns = 0;
+         u64 analysed_indices = 0, analysis_ns = 0, meshes_done = 0, meshes_unusable = 0;
+@@ -362,6 +390,11 @@ private:
+     /// 0189: moves the notes written since the last call from the ring into the frame's merged
+     /// ranges (a new frame starts a new list; the oldest go after KeptWriteFrames).
+     void DrainNotes(u32 frame);
++    /// 0485: DrainNotes into any copy (the shared one, or stage B's NoteLog).
++    struct WriteFrame;
++    void DrainInto(std::vector<WriteFrame>& frames, u64& drained_to, u32& frame_of, u32 frame, u64* notes) const;
++    static bool WrittenIn(const std::vector<WriteFrame>& frames, u64 checked,
++                          std::span<const std::pair<VAddr, VAddr>> ranges);
+     /// Whether a noted write from note `checked` on may touch the ranges.
+     bool WrittenSince(u64 checked, std::span<const std::pair<VAddr, VAddr>> ranges) const;
+ 
+@@ -415,6 +448,18 @@ private:
+     std::vector<WriteFrame> write_frames; ///< oldest first; the newest still fills
+     u64 drained = 0;                      ///< notes moved out of the ring
+     u32 drain_frame = ~0u;
++    std::atomic<u64> erase_epoch{0};      ///< 0485: see EraseEpoch
++
++public:
++    /// 0485: stage B's copy of the drained notes (WrittenSinceB).
++    struct NoteLog {
++        std::vector<WriteFrame> frames;
++        u64 drained = 0;
++        u32 drain_frame = ~0u;
++        u64 notes = 0; ///< drained into it (the statistics)
++    };
++
++private:
+     /// 0196: the last "Cull bounds: sample corners" line (one every 5 s).
+     std::chrono::steady_clock::time_point corners_logged{};
+ };
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 6c7cabc..70f03e2 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -2396,6 +2396,7 @@ struct TaskPacket {
+ };
+ struct DrawPacket {
+     PacketKind kind;
++    u32 cull_a_size; ///< DS3 port (0485, BB_CULL_STAGE_A): bytes of the carried block after the V#s (in the padding)
+     const Pipeline* pipeline;
+     const PreparedDraw* prepared;
+     u32 index_offset;
+@@ -2421,6 +2422,52 @@ struct PacketStage {
+ constexpr u32 AlignPacket(u32 size) {
+     return (size + 7) & ~7u;
+ }
++/// DS3 port (0485, BB_CULL_STAGE_A; vk_rasterizer.h): the block stage A carries for a world G-buffer cluster-cull draw:
++/// this header, then u32 bases[num_bases] (8-byte padded), the corners (3 doubles each, num_bases x per_base), the
++/// matrices (12 floats each, num_matrices).
++struct CullABlock {
++    u32 size;
++    u8 kind; ///< 1 a map piece (vs 612549bc, EvaluateCull's inputs), 2 an instanced object (vs fd44ce67)
++    u8 pad0[3];
++    u32 frame;
++    u32 per_base;
++    u32 num_bases;
++    u32 num_matrices;
++    u32 const_mask; ///< the vertex shader's constant buffers the inputs read (bit = buffer index)
++    u32 pad1;
++    u64 epoch;   ///< CullBounds::EraseEpoch after PeekCorners
++    u64 drained; ///< the write notes PeekCorners checked up to
++    u64 cycles;  ///< BbCpu::Cycles() on stage A (the line's lead)
++    CullBounds::MeshInputs mesh;
++    CullBounds::ViewInputs view;
++    std::array<std::pair<VAddr, VAddr>, 3> ranges; ///< PeekCorners' validated ranges (index, positions, matrix indices)
++    std::array<AmdGpu::Buffer, 5> consts;
++};
++const u32* CullABases(const u8* block) {
++    return reinterpret_cast<const u32*>(block + AlignPacket(sizeof(CullABlock)));
++}
++const std::array<double, 3>* CullACorners(const u8* block) {
++    const auto& h = *reinterpret_cast<const CullABlock*>(block);
++    return reinterpret_cast<const std::array<double, 3>*>(block + AlignPacket(sizeof(CullABlock)) +
++                                                          AlignPacket(h.num_bases * 4));
++}
++const std::array<float, 12>* CullAMatrices(const u8* block) {
++    const auto& h = *reinterpret_cast<const CullABlock*>(block);
++    return reinterpret_cast<const std::array<float, 12>*>(
++        reinterpret_cast<const u8*>(CullACorners(block)) + size_t(h.num_bases) * h.per_base * 24);
++}
++bool SameCullInputs(const CullBounds::MeshInputs& a, const CullBounds::ViewInputs& va,
++                    const CullBounds::MeshInputs& b, const CullBounds::ViewInputs& vb) {
++    return a.index_address == b.index_address && a.count == b.count && a.index_size == b.index_size &&
++           a.restart == b.restart && a.vertex_offset == b.vertex_offset && a.position_address == b.position_address &&
++           a.position_stride == b.position_stride && a.matrix_index_address == b.matrix_index_address &&
++           a.matrix_index_stride == b.matrix_index_stride && a.vertex_limit == b.vertex_limit &&
++           a.matrix_index_kind == b.matrix_index_kind && va.matrix_base == vb.matrix_base &&
++           va.matrices == vb.matrices && va.matrix_count == vb.matrix_count &&
++           std::memcmp(va.camera.data(), vb.camera.data(), sizeof(va.camera)) == 0 &&
++           std::memcmp(va.projection.data(), vb.projection.data(), sizeof(va.projection)) == 0 &&
++           va.minus_w_to_w == vb.minus_w_to_w && va.clips_depth == vb.clips_depth && va.view_flags == vb.view_flags;
++}
+ u32 VerifyInterval() {
+     static const u32 interval = [] {
+         const char* env = std::getenv("BB_PIPE_VERIFY");
+@@ -2864,6 +2911,15 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
+         }
+     }
+     size += AlignPacket(u32(vsharps.size() * sizeof(AmdGpu::Buffer)));
++    // DS3 port (0485, BB_CULL_STAGE_A; vk_rasterizer.h): a world G-buffer cluster-cull draw's bounds work, here.
++    thread_local std::vector<u8> cull_a;
++    cull_a.clear();
++    static const u32 cull_a_mode = CullStageAMode();
++    if (cull_a_mode != 0 && pipeline && !cs && !indirect && !pipeline->IsCompute()) [[unlikely]] {
++        Ds3CullStageA(static_cast<const GraphicsPipeline*>(pipeline), used_prepared, is_indexed, index_offset,
++                      instance_base, {vsharps.data(), vsharps.size()}, cull_a);
++        size += u32(cull_a.size());
++    }
+     const u32 interval = VerifyInterval();
+     const bool verify = interval && (draw_pipe->packets % interval) == 0;
+     if (verify) {
+@@ -2890,6 +2946,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
+     packet.ring_end = constant_ring ? constant_ring->Position() : 0;
+     packet.num_vsharps = static_cast<u32>(vsharps.size());
+     packet.instance_base = instance_base;
++    packet.cull_a_size = u32(cull_a.size()); // 0485
+     out += sizeof(DrawPacket);
+     std::memcpy(out, blocks.data(), num_blocks * sizeof(u16));
+     out += AlignPacket(num_blocks * sizeof(u16));
+@@ -2931,6 +2988,10 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
+     }
+     std::memcpy(out, vsharps.data(), vsharps.size() * sizeof(AmdGpu::Buffer));
+     out += AlignPacket(u32(vsharps.size() * sizeof(AmdGpu::Buffer)));
++    if (!cull_a.empty()) [[unlikely]] { // 0485
++        std::memcpy(out, cull_a.data(), cull_a.size());
++        out += cull_a.size();
++    }
+     if (verify) {
+         std::memcpy(out, &liverpool->regs, sizeof(AmdGpu::Regs));
+         out += sizeof(AmdGpu::Regs);
+@@ -3042,6 +3103,12 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
+     }
+     self.packet_vsharps = {reinterpret_cast<const AmdGpu::Buffer*>(in), packet.num_vsharps};
+     in += AlignPacket(u32(packet.num_vsharps * sizeof(AmdGpu::Buffer)));
++    if (packet.cull_a_size) [[unlikely]] { // DS3 port (0485, BB_CULL_STAGE_A): stage A's block for this draw
++        self.packet_cull_a = in;
++        self.cull_a_consumed = false;
++        ++self.cull_a_stats.carried;
++        in += packet.cull_a_size;
++    }
+     if (packet.verify) {
+         // The resource tables the GPU thread walked must read the same now: else a write
+         // still queued here (WriteData, DMA) changed them after that thread read them.
+@@ -3127,6 +3194,10 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
+     Shader::Info::num_ud_snapshots = 0;
+     self.num_ring_stages = 0;
+     self.packet_vsharps = {};
++    if (self.packet_cull_a) [[unlikely]] { // 0485
++        self.Ds3CullAPacketEnd();
++        self.packet_cull_a = nullptr;
++    }
+     if (self.constant_ring) {
+         self.constant_ring->Stamp(packet.ring_end);
+     }
+@@ -3442,6 +3513,7 @@ CullDraw Rasterizer::EvaluateCull(const GraphicsPipeline* pipeline, const Render
+                                   const PreparedDraw* prepared, bool is_indexed, u32 index_offset) {
+     CullDraw cull{};
+     ds3_hidden_inputs = false; // 0219: set below for a decoded map piece draw
++    cull_a_inputs = false;     // 0485: set below (or in Ds3LodDraw) when the carried inputs stand for this draw's
+     ds3_more_planes_valid = false; // 0270: set below for vs 816dc7d0
+     auto* bounds = CullBounds::Get();
+     if (!bounds) {
+@@ -3562,6 +3634,17 @@ CullDraw Rasterizer::EvaluateCull(const GraphicsPipeline* pipeline, const Render
+             return cull;
+         }
+     }
++    // DS3 port (0485, BB_CULL_STAGE_A=1; vk_rasterizer.h): a map piece's inputs as stage A decoded them from the same
++    // registers, V#s and constant sharps, where those are this draw's (Ds3CullACheckInputs); the rest below otherwise.
++    if (packet_cull_a && !want_bounds && CullStageAMode() == 1 && Ds3CullACheckInputs(pipeline, prepared, false)) {
++        const auto& h = *reinterpret_cast<const CullABlock*>(packet_cull_a);
++        cull.view_flags = h.view.view_flags;
++        ds3_hidden_mesh = h.mesh;
++        ds3_hidden_view = h.view;
++        ds3_hidden_inputs = true;
++        cull_a_inputs = true;
++        return cull;
++    }
+ 
+     // The decoded position path: vs 612549bc (vk_cull_bounds.h), indexed, its streams as bound.
+     // DS3 port (0269/0270, DS3_CLUSTER_CULL_MORE): and vs bd219c2f and b4e3f294 (the same path and buffers) and vs
+@@ -3714,6 +3797,16 @@ CullDraw Rasterizer::EvaluateCull(const GraphicsPipeline* pipeline, const Render
+         ds3_hidden_view = view;
+         ds3_hidden_inputs = true;
+     }
++    // 0485 (BB_CULL_STAGE_A=2, verify): the carried inputs against these.
++    if (packet_cull_a && CullStageAMode() == 2 && Ds3CullACheckInputs(pipeline, prepared, false)) [[unlikely]] {
++        const auto& h = *reinterpret_cast<const CullABlock*>(packet_cull_a);
++        ++cull_a_stats.v_inputs;
++        if (SameCullInputs(h.mesh, h.view, mesh, view)) {
++            cull_a_inputs = true; // its corners are compared in Ds3LodDraw
++        } else {
++            ++cull_a_stats.v_inputs_bad;
++        }
++    }
+     if (!want_bounds) {
+         return cull;
+     }
+@@ -11750,6 +11843,367 @@ bool Rasterizer::Ds3FoliageIndirect(const GraphicsPipeline* pipeline) {
+     return false;
+ }
+ 
++u32 Rasterizer::CullStageAMode() {
++    // DS3 port (0485, BB_CULL_STAGE_A; vk_rasterizer.h; the DS3 project's docs/design/b1_cull_stage_a.md).
++    static const u32 mode = [] {
++        const char* env = std::getenv("BB_CULL_STAGE_A");
++        const u32 m = env && env[0] >= '0' && env[0] <= '3' && env[1] == 0 ? u32(env[0] - '0') : 0u;
++        if (m != 0) {
++            static constexpr std::array<const char*, 4> what{
++                "", "on: stage B uses what its checks let it use",
++                "verify: carried and compared with stage B's own, never used",
++                "warm: stage A only asks for the cache lines, nothing carried"};
++            std::printf("Cull stage A: BB_CULL_STAGE_A=%u (%s): the world G-buffer cluster-cull draws' bounds inputs "
++                        "and validated corners (CullBounds::PeekCorners: no mesh made, analysed or erased there) on "
++                        "the PM4 thread, carried in the draw packet; a \"Cull stage A:\" line every 600 frames\n",
++                        m, what[m]);
++            std::fflush(stdout);
++        }
++        return m;
++    }();
++    return mode;
++}
++
++void Rasterizer::Ds3CullStageA(const GraphicsPipeline* pipeline, const PreparedDraw* prepared, bool is_indexed,
++                               u32 index_offset, u32 instance_base, std::span<const AmdGpu::Buffer> vsharps,
++                               std::vector<u8>& out) {
++    // DS3 port (0485, BB_CULL_STAGE_A; vk_rasterizer.h): on stage A (PostDraw). The decoded inputs of EvaluateCull (vs
++    // 612549bc) and Ds3InstanceInputs (vs fd44ce67), the same code on this thread's registers and user data (Regs(),
++    // GetSharp: the live ones here, which the packet copies for stage B) and the packet's V#s, then PeekCorners. Only a
++    // draw Ds3LodDraw would send to the cluster cull is looked at; stage B decides everything again. Nothing here
++    // touches stage B's members (cull_vsharps, ds3_hidden_*, ds3_instance_bases, the LOD and cluster state).
++    auto* bounds = CullBounds::Get();
++    if (!bounds || !ds3_lod || !ds3_cull || !is_indexed) {
++        return;
++    }
++    const auto& regs = liverpool->regs;
++    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
++    const bool map_piece = vs.pgm_hash == 0x612549bcull;
++    if (!map_piece && vs.pgm_hash != 0xfd44ce67ull) {
++        return;
++    }
++    auto& counts = cull_a_counts;
++    const auto& key = pipeline->GetGraphicsKey();
++    const auto stages = pipeline->GetStages();
++    const auto* ps = stages[u32(Shader::SwStage::Fragment)];
++    const auto op = LiverpoolToVK::CompareOp(regs.depth_control.depth_func);
++    bool stores = key.motion_vectors;
++    for (const auto* info : stages) {
++        if (!info) {
++            continue;
++        }
++        for (const auto& buffer : info->buffers) {
++            stores |= buffer.is_written;
++        }
++        for (const auto& image : info->images) {
++            stores |= image.is_written || image.is_atomic;
++        }
++    }
++    const u32 instances = std::max<u32>(regs.num_instances.NumInstances(), 1);
++    const auto& fetch = pipeline->GetFetchShader();
++    if (std::popcount(key.mrt_mask) != 5 || (ps && ps->pgm_hash == 0x9ff7883full) || !ds3_cull->Usable() ||
++        !regs.depth_buffer.DepthValid() || !regs.depth_control.depth_enable ||
++        !regs.depth_control.depth_write_enable || (op != vk::CompareOp::eLess && op != vk::CompareOp::eLessOrEqual) ||
++        regs.primitive_type != AmdGpu::PrimitiveType::TriangleList || regs.num_indices < ds3_lod->MinIndices() ||
++        stores || stages[u32(Shader::SwStage::Geometry)] || stages[u32(Shader::SwStage::TessellationControl)] ||
++        stages[u32(Shader::SwStage::TessellationEval)] || (!map_piece && instances > 16) || !fetch ||
++        vs.buffers.size() < (map_piece ? 3u : 5u) || vsharps.size() != fetch->attributes.size() ||
++        (map_piece && vs.loads.Get(Shader::IR::Attribute::InstanceId) && regs.num_instances.NumInstances() > 1)) {
++        counts.gated.fetch_add(1, std::memory_order_relaxed);
++        return;
++    }
++    const auto readable = [&](VAddr address, u64 bytes) {
++        return address != 0 && bytes != 0 && memory->IsValidGpuMapping(address, 0) &&
++               memory->ClampRangeSize(address, bytes) == bytes;
++    };
++    // A GPU write earlier in the stream that stage B has not recorded yet counts too (as CollectRingBindings).
++    const auto gpu_written = [this](VAddr address, u64 bytes) {
++        return buffer_cache.IsRegionGpuModified(address, bytes) || PendingWriteOverlaps(address, bytes);
++    };
++    const auto failed = [&] { counts.inputs_failed.fetch_add(1, std::memory_order_relaxed); };
++    CullABlock h{};
++    h.kind = map_piece ? 1 : 2;
++    auto& mesh = h.mesh;
++    auto& view = h.view;
++    mesh.vertex_limit = ~0u;
++    for (u32 i = 0; i < fetch->attributes.size(); ++i) {
++        const auto& attrib = fetch->attributes[i];
++        const auto& sharp = vsharps[i];
++        const u32 stride = sharp.GetStride();
++        if (attrib.GetStepRate() != Shader::Gcn::VertexAttribute::None || stride == 0 ||
++            !readable(sharp.base_address, sharp.GetSize())) {
++            return failed();
++        }
++        mesh.vertex_limit = std::min<u32>(mesh.vertex_limit, sharp.GetSize() / stride);
++        if (attrib.semantic == 0) {
++            const auto format = sharp.GetDataFmt();
++            if (sharp.GetNumberFmt() != AmdGpu::NumberFormat::Float ||
++                (format != AmdGpu::DataFormat::Format32_32_32 && format != AmdGpu::DataFormat::Format32_32_32_32) ||
++                sharp.dst_sel_x != 4 || sharp.dst_sel_y != 5 || sharp.dst_sel_z != 6 || stride < 12) {
++                return failed();
++            }
++            mesh.position_address = sharp.base_address;
++            mesh.position_stride = stride;
++        } else if (attrib.semantic == 1) {
++            if (sharp.GetDataFmt() != AmdGpu::DataFormat::Format8_8_8_8 ||
++                sharp.GetNumberFmt() != AmdGpu::NumberFormat::Uint || sharp.dst_sel_w != 7) {
++                return failed();
++            }
++            mesh.matrix_index_address = sharp.base_address + 3;
++            mesh.matrix_index_stride = stride;
++        }
++    }
++    if (mesh.position_address == 0 || mesh.matrix_index_address == 0) {
++        return failed();
++    }
++    // The constant buffers as the draw binds them (the prepared sharps if any), as EvaluateCull / Ds3InstanceInputs.
++    const PreparedStage* prepared_vs = nullptr;
++    if (prepared && !BbToggle::Disabled(BbToggle::PreparedResources)) {
++        for (u32 i = 0; i < prepared->num_stages; ++i) {
++            const auto& candidate = prepared->stages[i];
++            if (&candidate.program->info == &vs && candidate.num_images == vs.images.size() &&
++                candidate.num_samplers == vs.samplers.size() && candidate.num_buffers == vs.buffers.size()) {
++                prepared_vs = &candidate;
++            }
++        }
++    }
++    h.const_mask = map_piece ? 0b111u : 0b11101u;
++    for (u32 i = 0; i < 5; ++i) {
++        if (!(h.const_mask >> i & 1)) {
++            continue;
++        }
++        if (vs.buffers[i].IsSpecial()) {
++            return failed();
++        }
++        h.consts[i] = prepared_vs ? prepared_vs->buffer_sharps[i] : vs.buffers[i].GetSharp(vs);
++        if (!readable(h.consts[i].base_address, h.consts[i].GetSize()) ||
++            gpu_written(h.consts[i].base_address, h.consts[i].GetSize())) {
++            return failed();
++        }
++    }
++    const auto& c = h.consts;
++    if (map_piece ? (c[0].GetSize() < 21 * 4 || c[1].GetSize() < 48 || c[2].GetSize() < 112 * 4)
++                  : (c[0].GetSize() < 4 || c[2].GetSize() < 112 * 4 || c[3].GetSize() < 272 || c[4].GetSize() < 48)) {
++        return failed();
++    }
++    const u32 index_size = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16 ? 2u : 4u;
++    mesh.index_address = regs.index_base_address.Address<VAddr>() + u64(index_offset) * index_size;
++    mesh.count = regs.num_indices;
++    mesh.index_size = index_size;
++    mesh.restart = (regs.enable_primitive_restart & 1) != 0;
++    if (mesh.count < 3 || !readable(mesh.index_address, u64(mesh.count) * index_size)) {
++        return failed();
++    }
++    const auto offsets = GetDrawOffsets(regs, vs, fetch);
++    mesh.vertex_offset = offsets.first;
++    const auto& graphics_key = pipeline->GetGraphicsKey();
++    thread_local std::vector<u32> bases;
++    bases.clear();
++    if (map_piece) {
++        std::memcpy(&view.matrix_base, reinterpret_cast<const u8*>(c[0].base_address) + 20 * 4, 4);
++        view.matrices = reinterpret_cast<const float*>(c[1].base_address);
++        view.matrix_count = c[1].GetSize() / 48;
++    } else {
++        view.matrix_base = 0;
++        view.matrices = reinterpret_cast<const float*>(c[4].base_address);
++        view.matrix_count = c[4].GetSize() / 48;
++    }
++    const auto* view_words = reinterpret_cast<const float*>(c[2].base_address);
++    view.camera = {view_words[12], view_words[13], view_words[14]};
++    std::memcpy(view.projection.data(), view_words + 96, sizeof(view.projection));
++    view.minus_w_to_w = graphics_key.clip_space == AmdGpu::ClipSpace::MinusWToW;
++    view.clips_depth = bounds->DepthPlanes() &&
++                       (graphics_key.depth_clip_enable ||
++                        (!instance.IsDepthClipEnableSupported() && !graphics_key.depth_clamp_enable));
++    if (map_piece) {
++        // EvaluateCull sets these flags; Ds3InstanceInputs leaves them 0.
++        view.view_flags = u8((view.clips_depth ? CullViewClipsDepth : 0) |
++                             (graphics_key.depth_clip_enable ? CullViewKeyClip : 0) |
++                             (graphics_key.depth_clamp_enable ? CullViewKeyClamp : 0) |
++                             (view.minus_w_to_w ? CullViewMinusWToW : 0) |
++                             (instance.IsDepthClipEnableSupported() ? CullViewClipExt : 0));
++        bases.push_back(view.matrix_base);
++    } else {
++        u32 record_base = 0;
++        std::memcpy(&record_base, reinterpret_cast<const void*>(c[0].base_address), 4);
++        const u64 records = c[3].GetSize() / 272;
++        const u32 first_instance = offsets.second + instance_base;
++        for (u32 i = 0; i < instances; ++i) {
++            const u64 record = u64(record_base) + first_instance + i;
++            if (record >= records) {
++                return failed();
++            }
++            u32 base = 0;
++            std::memcpy(&base, reinterpret_cast<const u8*>(c[3].base_address) + record * 272 + 80, 4);
++            bases.push_back(base);
++        }
++    }
++    if (CullStageAMode() == 3) {
++        // Warm: the lines stage B's WorldCorners reads (memo slot, mesh, boxes, sample windows, the matrix row).
++        bounds->Prefetch(mesh, view, bases, true);
++        counts.warmed.fetch_add(1, std::memory_order_relaxed);
++        return;
++    }
++    thread_local std::vector<std::array<double, 3>> corners;
++    thread_local std::vector<std::array<float, 12>> matrices;
++    CullBounds::Peek peek{};
++    const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
++    counts.peeked.fetch_add(1, std::memory_order_relaxed);
++    if (!bounds->PeekCorners(mesh, view, bases, frame, gpu_written, corners, matrices, peek) || peek.per_base == 0 ||
++        corners.size() != size_t(bases.size()) * peek.per_base || matrices.size() * 8 != corners.size()) {
++        counts.peek_failed.fetch_add(1, std::memory_order_relaxed);
++        return;
++    }
++    h.frame = frame;
++    h.per_base = peek.per_base;
++    h.num_bases = u32(bases.size());
++    h.num_matrices = u32(matrices.size());
++    h.epoch = peek.epoch;
++    h.drained = peek.drained;
++    h.ranges = peek.ranges;
++    h.cycles = BbCpu::Cycles();
++    const u32 at_bases = AlignPacket(sizeof(CullABlock));
++    const u32 at_corners = at_bases + AlignPacket(h.num_bases * 4);
++    const u32 at_matrices = at_corners + u32(corners.size() * 24);
++    h.size = at_matrices + u32(matrices.size() * 48);
++    out.assign(h.size, 0);
++    std::memcpy(out.data(), &h, sizeof(h));
++    std::memcpy(out.data() + at_bases, bases.data(), bases.size() * 4);
++    std::memcpy(out.data() + at_corners, corners.data(), corners.size() * 24);
++    std::memcpy(out.data() + at_matrices, matrices.data(), matrices.size() * 48);
++    counts.carried.fetch_add(1, std::memory_order_relaxed);
++    counts.bytes.fetch_add(h.size, std::memory_order_relaxed);
++}
++
++bool Rasterizer::Ds3CullACheckInputs(const GraphicsPipeline* pipeline, const PreparedDraw* prepared,
++                                     bool instanced) {
++    // DS3 port (0485): on stage B. The carried inputs were decoded from the packet's V#s and constant sharps: they
++    // stand for this draw's when the V#s it bound (cull_vsharps) and the sharps it binds are the same bytes, and those
++    // constants are still not GPU-written (an image write may mark a range without a pending-write note).
++    cull_a_consumed = true;
++    auto& st = cull_a_stats;
++    const auto& h = *reinterpret_cast<const CullABlock*>(packet_cull_a);
++    st.lag_cycles += BbCpu::Cycles() - h.cycles;
++    ++st.lag_n;
++    if (h.kind != (instanced ? 2 : 1)) {
++        ++st.fb_kind;
++        return false;
++    }
++    if (cull_vsharps.size() != packet_vsharps.size() ||
++        std::memcmp(cull_vsharps.data(), packet_vsharps.data(), packet_vsharps.size_bytes()) != 0) {
++        ++st.fb_vsharps;
++        return false;
++    }
++    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
++    const PreparedStage* prepared_vs = nullptr;
++    if (prepared && !BbToggle::Disabled(BbToggle::PreparedResources)) {
++        for (u32 i = 0; i < prepared->num_stages; ++i) {
++            const auto& candidate = prepared->stages[i];
++            if (&candidate.program->info == &vs && candidate.num_images == vs.images.size() &&
++                candidate.num_samplers == vs.samplers.size() && candidate.num_buffers == vs.buffers.size()) {
++                prepared_vs = &candidate;
++            }
++        }
++    }
++    for (u32 i = 0; i < 5; ++i) {
++        if (!(h.const_mask >> i & 1)) {
++            continue;
++        }
++        if (i >= vs.buffers.size() || vs.buffers[i].IsSpecial()) {
++            ++st.fb_consts;
++            return false;
++        }
++        const AmdGpu::Buffer sharp = prepared_vs ? prepared_vs->buffer_sharps[i] : vs.buffers[i].GetSharp(vs);
++        if (std::memcmp(&sharp, &h.consts[i], sizeof(sharp)) != 0) {
++            ++st.fb_consts;
++            return false;
++        }
++    }
++    for (u32 i = 0; i < 5; ++i) {
++        if ((h.const_mask >> i & 1) &&
++            buffer_cache.IsRegionGpuModified(h.consts[i].base_address, h.consts[i].GetSize())) {
++            ++st.fb_gpu_consts;
++            return false;
++        }
++    }
++    if (CullStageAMode() == 1) {
++        ++st.inputs_used;
++    }
++    return true;
++}
++
++bool Rasterizer::Ds3CullACheckCorners(u32 frame) {
++    // DS3 port (0485): on stage B, before WorldCorners(validate) would run: what may have changed since PeekCorners.
++    auto& st = cull_a_stats;
++    const auto& h = *reinterpret_cast<const CullABlock*>(packet_cull_a);
++    auto* bounds = CullBounds::Get();
++    if (h.frame != frame) {
++        ++st.fb_frame; // the analysis budget and the note frames are per frame
++        return false;
++    }
++    if (bounds->EraseEpoch() != h.epoch) {
++        ++st.fb_epoch; // a mesh erased since (it may be this one: stage B's call finds out)
++        return false;
++    }
++    if (bounds->WrittenSinceB(cull_a_log, h.drained, h.ranges, frame)) {
++        ++st.fb_notes; // what WrittenSince(mesh.checked) would add since stage A's check
++        return false;
++    }
++    const auto& r = h.ranges;
++    const VAddr streams_begin = std::min(r[1].first, r[2].first);
++    const VAddr streams_end = std::max(r[1].second, r[2].second);
++    const bool interleaved =
++        streams_end - streams_begin <= (r[1].second - r[1].first) + (r[2].second - r[2].first) + 4096;
++    const auto written = [this](VAddr begin, VAddr end) { return buffer_cache.IsRegionGpuModified(begin, end - begin); };
++    if (written(r[0].first, r[0].second) ||
++        (interleaved ? written(streams_begin, streams_end)
++                     : written(r[1].first, r[1].second) || written(r[2].first, r[2].second))) {
++        ++st.fb_gpu_streams;
++        return false;
++    }
++    return true;
++}
++
++void Rasterizer::Ds3CullAPacketEnd() {
++    // DS3 port (0485): a carried block no check looked at (stage B gated the draw out first), and the line.
++    auto& st = cull_a_stats;
++    st.unread += cull_a_consumed ? 0 : 1;
++    const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
++    if (st.first_frame == 0) {
++        st.first_frame = frame;
++        return;
++    }
++    if (frame - st.first_frame < 600) {
++        return;
++    }
++    auto& a = cull_a_counts;
++    const double frames = double(frame - st.first_frame);
++    const auto pf = [&](u64 v) { return double(v) / frames; };
++    const u64 gated = a.gated.exchange(0), inputs_failed = a.inputs_failed.exchange(0), peeked = a.peeked.exchange(0),
++              peek_failed = a.peek_failed.exchange(0), carried = a.carried.exchange(0), bytes = a.bytes.exchange(0);
++    const double cycles_per_us = double(BbCpu::MicrosToCycles(1'000'000)) / 1e6;
++    std::printf("Cull stage A: last %.0f frames (BB_CULL_STAGE_A=%u): stage A a frame: gated %.1f, inputs failed %.1f, "
++                "peeked %.1f (not Ok %.1f), carried %.1f (%.1f KB); stage B a frame: carried %.1f, not looked at %.1f, "
++                "inputs used %.1f, corners used %.1f; fallbacks a frame: kind %.2f, V#s %.2f, constants %.2f, "
++                "GPU-written constants %.2f, not a cull candidate %.2f, frame %.2f, erase epoch %.2f, notes %.2f, "
++                "GPU-written streams %.2f; notes drained by stage B %.1f a frame; stage A ahead by %.0f us (mean); "
++                "verify: inputs compared %llu (differ %llu), corners compared %llu (stage B not Ok %llu, of them "
++                "Changed %llu; corners differ %llu, matrices differ %llu)\n",
++                frames, CullStageAMode(), pf(gated), pf(inputs_failed), pf(peeked), pf(peek_failed), pf(carried),
++                pf(bytes) / 1024.0, pf(st.carried), pf(st.unread), pf(st.inputs_used), pf(st.corners_used),
++                pf(st.fb_kind), pf(st.fb_vsharps), pf(st.fb_consts), pf(st.fb_gpu_consts), pf(st.fb_flags),
++                pf(st.fb_frame), pf(st.fb_epoch), pf(st.fb_notes), pf(st.fb_gpu_streams), pf(cull_a_log.notes),
++                st.lag_n ? double(st.lag_cycles) / double(st.lag_n) / cycles_per_us : 0.0,
++                static_cast<unsigned long long>(st.v_inputs), static_cast<unsigned long long>(st.v_inputs_bad),
++                static_cast<unsigned long long>(st.v_corners), static_cast<unsigned long long>(st.v_status_bad),
++                static_cast<unsigned long long>(st.v_changed), static_cast<unsigned long long>(st.v_corners_bad),
++                static_cast<unsigned long long>(st.v_matrices_bad));
++    std::fflush(stdout);
++    st = {};
++    st.first_frame = frame;
++    cull_a_log.notes = 0;
++}
++
+ bool Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw* prepared, u32 index_offset,
+                             u32 instance_base, const CullDraw& cull) {
+     // DS3 port (0220, DS3_LOD_GEN; vk_ds3_lod_gen.h): world G-buffer draws (5 colour targets and a depth) of the
+@@ -11873,20 +12327,61 @@ bool Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+         ds3_instance_bases.assign(1, view.matrix_base);
+     } else {
+         const auto offsets = GetDrawOffsets(regs, vs, pipeline->GetFetchShader());
+-        if (Ds3InstanceInputs(pipeline, prepared, index_offset, offsets.second + instance_base, instances, mesh,
+-                              view) != CullResult::Ok ||
+-            ds3_instance_bases.size() != instances) {
++        // DS3 port (0485, BB_CULL_STAGE_A=1): the inputs stage A decoded, where they are this draw's.
++        const bool carried =
++            packet_cull_a && CullStageAMode() == 1 && Ds3CullACheckInputs(pipeline, prepared, true);
++        if (carried) {
++            const auto& h = *reinterpret_cast<const CullABlock*>(packet_cull_a);
++            mesh = h.mesh;
++            view = h.view;
++            const u32* bases = CullABases(packet_cull_a);
++            ds3_instance_bases.assign(bases, bases + h.num_bases);
++            cull_a_inputs = true;
++        }
++        if (!carried && (Ds3InstanceInputs(pipeline, prepared, index_offset, offsets.second + instance_base, instances,
++                                           mesh, view) != CullResult::Ok ||
++                         ds3_instance_bases.size() != instances)) {
+             lod.NoteSkipped(Skip::Inputs, indices);
+             return false;
+         }
++        if (carried && ds3_instance_bases.size() != instances) {
++            lod.NoteSkipped(Skip::Inputs, indices); // not expected: the same registers on both stages
++            return false;
++        }
++        // 0485 (=2, verify): the carried inputs against these.
++        if (!carried && packet_cull_a && CullStageAMode() == 2 && Ds3CullACheckInputs(pipeline, prepared, true))
++            [[unlikely]] {
++            const auto& h = *reinterpret_cast<const CullABlock*>(packet_cull_a);
++            const u32* bases = CullABases(packet_cull_a);
++            ++cull_a_stats.v_inputs;
++            if (SameCullInputs(h.mesh, h.view, mesh, view) && h.num_bases == ds3_instance_bases.size() &&
++                std::equal(bases, bases + h.num_bases, ds3_instance_bases.begin())) {
++                cull_a_inputs = true;
++            } else {
++                ++cull_a_stats.v_inputs_bad;
++            }
++        }
+     }
+     // DS3 port (0265, DS3_CULL_MEMO=1; CullMemo in vk_cull_bounds.h): the cache lines WorldCorners will read (the
+     // sample's for a cluster candidate, a map piece's matrix row) asked for now, before Find; the memo's 5-s line.
++    // DS3 port (0485, BB_CULL_STAGE_A): the validated corners stage A carried, where they stand for WorldCorners' call
++    // below (Ds3CullACheckCorners); =1 uses them, =2 compares them with that call's.
++    bool corners_a = false;
++    if (cull_a_inputs) [[unlikely]] {
++        if (ds3_cull && ds3_cull->Usable() && targets == 5 && !character) {
++            corners_a = Ds3CullACheckCorners(BbStats::frame_number.load(std::memory_order_relaxed));
++        } else {
++            ++cull_a_stats.fb_flags;
++        }
++    }
++    const bool use_corners_a = corners_a && CullStageAMode() == 1;
+     static const bool cull_memo = CullMemo::On();
+     if (cull_memo) {
+         CullMemo::Tick(BbStats::frame_number.load(std::memory_order_relaxed));
+-        CullBounds::Get()->Prefetch(mesh, view, ds3_instance_bases,
+-                                    ds3_cull && ds3_cull->Usable() && targets == 5 && !character);
++        if (!use_corners_a) {
++            CullBounds::Get()->Prefetch(mesh, view, ds3_instance_bases,
++                                        ds3_cull && ds3_cull->Usable() && targets == 5 && !character);
++        }
+     }
+     // The mesh for the simplifier: the indices and positions as the bounds read them, the normal (attribute 1,
+     // 8_8_8_8) and the UVs (attribute 4, 16_16_16_16 sint) as bound.
+@@ -11953,9 +12448,42 @@ bool Rasterizer::Ds3LodDraw(const GraphicsPipeline* pipeline, const PreparedDraw
+     // 0226: a candidate's corners and rows from fully checked bounds (CPU and GPU writes, the sample): clusters are
+     // left out only on those, as 0219 leaves draws out. A failed check draws it whole (its source changed: the LOD
+     // worker reads it again) and the level is chosen on the cached boxes as before.
+-    CullResult::Status corner_status = CullBounds::Get()->WorldCorners(
+-        mesh, view, ds3_instance_bases, frame, cluster_candidate, gpu_written, ds3_lod_corners, per_base,
+-        lod.ClusterFrame(frame) || cluster_candidate ? &ds3_cluster_matrices : nullptr);
++    CullResult::Status corner_status = CullResult::NotDecoded;
++    if (use_corners_a) [[unlikely]] {
++        // 0485 (BB_CULL_STAGE_A=1): WorldCorners' validated Ok, as stage A's PeekCorners made it (same mesh, matrices).
++        const auto& h = *reinterpret_cast<const CullABlock*>(packet_cull_a);
++        const auto* c = CullACorners(packet_cull_a);
++        const auto* m = CullAMatrices(packet_cull_a);
++        ds3_lod_corners.assign(c, c + size_t(h.num_bases) * h.per_base);
++        per_base = h.per_base;
++        ds3_cluster_matrices.assign(m, m + h.num_matrices);
++        corner_status = CullResult::Ok;
++        ++cull_a_stats.corners_used;
++    } else {
++        corner_status = CullBounds::Get()->WorldCorners(
++            mesh, view, ds3_instance_bases, frame, cluster_candidate, gpu_written, ds3_lod_corners, per_base,
++            lod.ClusterFrame(frame) || cluster_candidate ? &ds3_cluster_matrices : nullptr);
++        if (corners_a) [[unlikely]] { // 0485 (=2, verify)
++            const auto& h = *reinterpret_cast<const CullABlock*>(packet_cull_a);
++            auto& st = cull_a_stats;
++            ++st.v_corners;
++            if (corner_status != CullResult::Ok) {
++                ++st.v_status_bad;
++                st.v_changed += corner_status == CullResult::Changed ? 1 : 0;
++            } else {
++                const size_t n = size_t(h.num_bases) * h.per_base;
++                if (per_base != h.per_base || ds3_lod_corners.size() != n ||
++                    std::memcmp(ds3_lod_corners.data(), CullACorners(packet_cull_a), n * 24) != 0) {
++                    ++st.v_corners_bad;
++                }
++                if (ds3_cluster_matrices.size() != h.num_matrices ||
++                    std::memcmp(ds3_cluster_matrices.data(), CullAMatrices(packet_cull_a), size_t(h.num_matrices) * 48) !=
++                        0) {
++                    ++st.v_matrices_bad;
++                }
++            }
++        }
++    }
+     const bool cluster_bounds = cluster_candidate && corner_status == CullResult::Ok;
+     if (cluster_candidate && corner_status != CullResult::Ok) {
+         if (corner_status == CullResult::Changed) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index d61df33..d268480 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -781,6 +781,41 @@ private:
+                     u32 instance_base, const CullDraw& cull);
+     /// 0270: whether vs 816dc7d0's validated boxes (ds3_lod_corners) lie wholly behind one of its own clip planes.
+     bool Ds3MoreClipped(const GraphicsPipeline* pipeline, const CullBounds::ViewInputs& view) const;
++    /// DS3 port (0485, BB_CULL_STAGE_A; the DS3 project's docs/design/b1_cull_stage_a.md): 0 off, 1 on, 2 verify,
++    /// 3 warm (read once). On: stage A (PostDraw) decodes a world G-buffer cluster-cull draw's bounds inputs and
++    /// CullBounds::PeekCorners its validated corners, carried in the packet; stage B (EvaluateCull, Ds3LodDraw) uses
++    /// them where its checks pass and otherwise computes as before. Verify: carried and compared, never used. Warm:
++    /// stage A only asks for the cache lines stage B's WorldCorners will read (CullBounds::Prefetch), nothing carried.
++    static u32 CullStageAMode();
++    /// Stage A: the block carried after the packet's V#s into `out` (8-byte multiple), or nothing.
++    void Ds3CullStageA(const GraphicsPipeline* pipeline, const PreparedDraw* prepared, bool is_indexed,
++                       u32 index_offset, u32 instance_base, std::span<const AmdGpu::Buffer> vsharps,
++                       std::vector<u8>& out);
++    /// Stage B: whether the carried inputs stand for this draw's own (V#s, constant sharps, GPU-written constants);
++    /// `instanced` says which decoded path asks.
++    bool Ds3CullACheckInputs(const GraphicsPipeline* pipeline, const PreparedDraw* prepared, bool instanced);
++    /// Stage B: whether the carried corners stand for WorldCorners' validated call now (frame, erase epoch, notes since
++    /// stage A's check, GPU-written index and streams).
++    bool Ds3CullACheckCorners(u32 frame);
++    /// Stage B: the line every 600 frames.
++    void Ds3CullAPacketEnd();
++    const u8* packet_cull_a = nullptr; ///< 0485: the packet's carried block (stage B; null elsewhere)
++    bool cull_a_consumed = false;      ///< 0485: this packet's block was looked at
++    bool cull_a_inputs = false;        ///< 0485: this draw's inputs are the carried ones (checked)
++    CullBounds::NoteLog cull_a_log{};  ///< 0485: stage B's own copy of the write notes
++    struct CullAStats {
++        u64 carried = 0, unread = 0, inputs_used = 0, corners_used = 0;
++        u64 fb_kind = 0, fb_vsharps = 0, fb_consts = 0, fb_gpu_consts = 0;
++        u64 fb_frame = 0, fb_epoch = 0, fb_notes = 0, fb_gpu_streams = 0, fb_flags = 0;
++        u64 lag_cycles = 0, lag_n = 0;
++        u64 v_inputs = 0, v_inputs_bad = 0, v_corners = 0, v_status_bad = 0, v_changed = 0, v_corners_bad = 0,
++            v_matrices_bad = 0;
++        u32 first_frame = 0;
++    } cull_a_stats{};
++    /// 0485: stage A's own counts (written on stage A, read for the line on stage B).
++    struct CullACounts {
++        std::atomic<u64> gated{0}, inputs_failed{0}, peeked{0}, peek_failed{0}, carried{0}, bytes{0}, warmed{0};
++    } cull_a_counts{};
+     /// DS3 port (0413, DS3_FOLIAGE=1|2; vk_ds3_foliage.h): the Foliage setting (null when Full: nothing else of it
+     /// runs). A Reduced draw's plan: runs of its kept instances in order (none: drawn whole, or left out).
+     std::unique_ptr<class Ds3Foliage> ds3_foliage;

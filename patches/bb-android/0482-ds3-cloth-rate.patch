@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Wed, 09 Dec 2026 23:00:00 +0800
+Subject: [PATCH] DS3 port (0482): DS3_CLOTH=full|half|third|4|off (unset = full, as the game): the Havok cloth steps every Nth frame with the summed time step, or never; GuestHookEx at the cloth step call +0x51ef82 (hook site data/ds3_patches_pending/hooks-ds3-cloth.txt)
+
+---
+diff --git a/src/probe.c b/src/probe.c
+index f06058b..01c075b 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -1992,6 +1992,62 @@ static void ds3_spin_yield(uint64_t image_size) {
+     printf("CPU: spin barrier yield %s (BB_SPIN_YIELD=1: sched_yield every %u spins of a thread in the barrier at +0x2133070; %d of 2 sites hooked)\n",
+            set ? "on" : "off", ds3_spin_every, set);
+ }
++/* DS3 port (0482): DS3_CLOTH, the Havok cloth step's rate (docs/analysis/havok_split_2026-12-09.md). Unset, "full" or 1: as the game
++ * (nothing hooked). "half" or 2, "third" or 3, 4: the cloth steps every 2nd/3rd/4th frame with the summed time step; "off" or 0: never.
++ * The game's cloth start (FD4 HavokCloth glue, +0x51ef40) calls its step +0x520ec0 with the frame's time step in xmm0 at +0x51ef82;
++ * that step returns at once when the step is <= 0 and keeps it at world+0x134, and the matching finish (+0x521030) does nothing when
++ * the kept step is <= 0 and clears it after. A hook at the call (data/ds3_patches_pending/hooks-ds3-cloth.txt) passes 0 on the frames
++ * to skip: start and finish both skip, nothing is left half done. Not exact: cloth moves less often (or not at all). Once a frame. */
++static const uint8_t ds3_cloth_code[] = {0xc4, 0xc1, 0x7a, 0x10, 0x46, 0x08, 0xe8, 0x39, 0x1f, 0x00, 0x00}; /* vmovss xmm0,[r14+8]; call +0x520ec0 */
++enum { DS3_CLOTH_AT = 0x51ef82, DS3_CLOTH_CODE_AT = 0x51ef7c, DS3_CLOTH_WORLDS = 8 };
++static unsigned ds3_cloth_every; /* 0: never; N: every Nth frame */
++static struct { uint64_t world; unsigned n; float dt; } ds3_cloth_w[DS3_CLOTH_WORLDS];
++static uint64_t ds3_cloth_calls, ds3_cloth_steps;
++static uint32_t ds3_cloth_hook(void *context, GuestRegsEx *regs) {
++    (void)context;
++    float dt;
++    memcpy(&dt, regs->ymm[0], sizeof dt);
++    ++ds3_cloth_calls; /* the game's frame task: one thread */
++    if (!(dt > 0.0f)) return GUEST_HOOK_CONTINUE; /* the game skips this frame itself */
++    float out = 0.0f;
++    if (ds3_cloth_every) {
++        const uint64_t world = regs->gpr[GUEST_RDI];
++        int k = -1;
++        for (int i = 0; i < DS3_CLOTH_WORLDS && k < 0; ++i)
++            if (ds3_cloth_w[i].world == world || !ds3_cloth_w[i].world) k = i;
++        if (k < 0) return GUEST_HOOK_CONTINUE; /* more cloth worlds than slots: the rest step as the game does */
++        ds3_cloth_w[k].world = world;
++        ds3_cloth_w[k].dt += dt;
++        if (++ds3_cloth_w[k].n >= ds3_cloth_every) {
++            out = ds3_cloth_w[k].dt < 0.25f ? ds3_cloth_w[k].dt : 0.25f; /* a long stall (load, pause) is not caught up */
++            ds3_cloth_w[k].n = 0;
++            ds3_cloth_w[k].dt = 0.0f;
++        }
++    }
++    if (out > 0.0f) ++ds3_cloth_steps;
++    memcpy(regs->ymm[0], &out, sizeof out);
++    if (ds3_cloth_calls == 1 || ds3_cloth_calls % 3600 == 0) {
++        printf("Cloth: DS3_CLOTH: %" PRIu64 " frames, %" PRIu64 " cloth steps\n", ds3_cloth_calls, ds3_cloth_steps);
++        fflush(stdout);
++    }
++    return GUEST_HOOK_CONTINUE;
++}
++static void ds3_cloth(uint64_t image_size) {
++    const char *env = getenv("DS3_CLOTH");
++    if (!env || !*env || !strcmp(env, "full") || !strcmp(env, "1")) return;
++    if (!strcmp(env, "off") || !strcmp(env, "0")) ds3_cloth_every = 0;
++    else if (!strcmp(env, "half") || !strcmp(env, "2")) ds3_cloth_every = 2;
++    else if (!strcmp(env, "third") || !strcmp(env, "3")) ds3_cloth_every = 3;
++    else if (!strcmp(env, "4")) ds3_cloth_every = 4;
++    else { printf("Cloth: DS3_CLOTH=%s ignored (full, half, third, 4 or off)\n", env); return; }
++    const char *how = ds3_cloth_every ? (ds3_cloth_every == 2 ? "every 2nd frame" : ds3_cloth_every == 3 ? "every 3rd frame" : "every 4th frame") : "off";
++    if (image_size < (uint64_t)DS3_CLOTH_CODE_AT + sizeof ds3_cloth_code || memcmp(image + DS3_CLOTH_CODE_AT, ds3_cloth_code, sizeof ds3_cloth_code))
++        printf("Cloth: DS3_CLOTH=%s: the cloth step call at +%#x is not the expected code (another build of the game?): cloth as the game\n", env, DS3_CLOTH_AT);
++    else if (!guest_cpu_hook_slot((uintptr_t)image + DS3_CLOTH_AT, 5, ds3_cloth_hook, NULL))
++        printf("Cloth: DS3_CLOTH=%s: no native hook slot at +%#x (the library was built without hooks-ds3-cloth.txt): cloth as the game\n", env, DS3_CLOTH_AT);
++    else
++        printf("Cloth: DS3_CLOTH=%s: the Havok cloth steps %s (hook at +%#x)\n", env, how, DS3_CLOTH_AT);
++}
+ #endif
+ /* Restarts the game through run.sh (the settings menu: a new render resolution is a patch
+  * applied at start). Descriptors are closed first so the old GPU device and its memory are
+@@ -2365,6 +2421,7 @@ int main(int argc, char **argv) {
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_quality(size); /* DS3 port (0201): DS3_Q_* and DS3_DOF_BYTE */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_ctrl_live(size); /* DS3 port (0190): the CTRL menu's detail choices, live */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_spin_yield(size); /* DS3 port (0242): BB_SPIN_YIELD */
++    if (runtime_game() == RUNTIME_GAME_DS3) ds3_cloth(size); /* DS3 port (0482): DS3_CLOTH */
+ #endif
+     if (!cpu_only) {
+         bbgpu_patch_image(image, size); /* Bloodborne's hooks and patches only (bbgpu.cpp) */
+-- 
+2.43.0

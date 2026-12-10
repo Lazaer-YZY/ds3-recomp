@@ -8,16 +8,16 @@ It is not an emulator running the game in a loop of interpretation: the game's c
 
 ![Dark Souls III on the AYN Thor: Lothric Castle from the High Wall](media/thor_lothric_castle.jpg)
 
-> **v0.2 preview: playable now, and getting better fast.** Grab the APK from [Releases](https://github.com/Lazaer-YZY/ds3-recomp/releases), give it a go on your phone, and tell us how it runs: every report from a new device helps the next build.
+> **v0.3: playable now, and getting better fast.** Grab the APK from [Releases](https://github.com/Lazaer-YZY/ds3-recomp/releases), give it a go on your phone, and tell us how it runs: every report from a new device helps the next build.
 >
 > **You need your own copy of the game.** This project contains no game files and never will. You supply your own PS4 dump or PKGs of Dark Souls III (CUSA07439, version 01.00).
 
-## Install (v0.2)
+## Install (v0.3)
 
-1. On a phone with a Snapdragon (Adreno) GPU, install the APK from [Releases](https://github.com/Lazaer-YZY/ds3-recomp/releases). Android may warn that the app "was built for an older version of Android". That is expected (it targets API 28 on purpose); tap **Install anyway**.
-2. Copy your own DS3 PKGs (base game and update) or an extracted dump folder (with `eboot.bin` and `sce_module/`) to the phone.
-3. Open the app and choose **Install from PKG…** or the dump folder.
-4. The first start builds the game's native code on the phone, once. It takes about 15-20 minutes; keep the phone charging and the app open.
+1. On a phone with a Snapdragon (Adreno) GPU, install the APK from [Releases](https://github.com/Lazaer-YZY/ds3-recomp/releases). Android may warn that the app "was built for an older version of Android". That is expected (it targets API 28 on purpose); tap **Install anyway**. Updating from an earlier version keeps your saves and settings.
+2. Copy your own DS3 PKGs (base game and update) or an extracted dump folder (with `eboot.bin` and `sce_module/`) to the phone or to an SD card. A dump in `DS3/CUSA07439` at the top of the phone storage or the card is found by itself.
+3. Open the app and choose **Install from PKG…** (it can install to the SD card) or the dump folder.
+4. The first start builds the game's native code on the phone, once. It takes about 15-20 minutes; keep the phone charging and the app open. On the AYN Thor (Adreno 740) the first game start also prepares the game's shaders in a few seconds, so far fewer stutter the first time you see an area.
 5. Pick the game's language when asked (English, German, French, Italian, Spanish, Polish or Russian; it can be changed later in Menu → Game). Then play. Settings are in the in-game Menu (Back, or Select + Start).
 
 ## Only tested on Snapdragon (Adreno) GPUs
@@ -96,8 +96,9 @@ Every setting is in the Menu, which opens over the game and works with a control
 ## Features
 
 - **Native code built on the phone:** the first start recompiles the game's code for your phone, once (about 15-20 minutes on a Galaxy S10). After that the game starts directly.
-- **Install from PKG** in the app, or point it at an extracted dump folder.
-- **Low / Medium / High presets** chosen by GPU class (Adreno 6xx / 7xx / 8xx), with every setting adjustable in the in-game Menu: resolution, temporal upscaling, frame cap, shadows, ambient occlusion, reflections and more.
+- **Install from PKG** in the app, or point it at an extracted dump folder, on the phone storage or an SD card.
+- **Shaders prepared ahead (Adreno 740):** a bundled shader recipe lets the AYN Thor build most of the game's shaders on the first start instead of mid-play (other GPUs compile them as they are needed, as before).
+- **Low / Medium / High presets** chosen by GPU class (Adreno 6xx / 7xx / 8xx), with every setting adjustable in the in-game Menu: resolution, temporal upscaling, frame cap, shadows, ambient occlusion, reflections, bloom and glow (off on Low and Medium) and more.
 - **Controller support** with menus that follow the game's own conventions, plus an on-screen touch controller.
 - **Dual-screen companion HUD** on two-screen handhelds.
 - **Bundled GPU drivers:** Turnip builds chosen per Adreno generation, installed automatically.
@@ -122,14 +123,15 @@ The fastest way to make this better is more people playing it. If you try it:
 - Tell us your phone, GPU, preset and roughly what fps you see, good or bad, in an [issue](https://github.com/Lazaer-YZY/ds3-recomp/issues/new). The Menu's report button saves the logs to attach.
 - Spotted a glitch? A screenshot and where it happened is plenty.
 
-Rough edges we already know about and are working on: occasional short hitches and longer ones on area loads ([#4](https://github.com/Lazaer-YZY/ds3-recomp/issues/4)), a couple of rare visual glitches ([#3](https://github.com/Lazaer-YZY/ds3-recomp/issues/3), [#2](https://github.com/Lazaer-YZY/ds3-recomp/issues/2)), a Menu button quirk ([#1](https://github.com/Lazaer-YZY/ds3-recomp/issues/1)), and Adreno 8xx phones slowing down when they get hot.
+Rough edges we already know about and are working on: occasional short hitches and longer ones on area loads ([#4](https://github.com/Lazaer-YZY/ds3-recomp/issues/4)), a couple of rare visual glitches ([#3](https://github.com/Lazaer-YZY/ds3-recomp/issues/3), [#2](https://github.com/Lazaer-YZY/ds3-recomp/issues/2)), and Adreno 8xx phones slowing down when they get hot.
 
 ## Status and plans
 
 - Play-tested through the opening areas (Cemetery of Ash, Firelink Shrine, High Wall of Lothric) on the AYN Thor and the Galaxy S10.
 - Current work: performance toward the goals in the table above, and Adreno 8xx stability.
+- v0.3 (2026-12-11): the game on an SD card, Bloom and glow setting (off on Low and Medium), shaders prepared ahead on the AYN Thor, FPS counter off by default, Menu fixes.
 - v0.2 (2026-12-09): new Medium and High presets, game language choice.
-- v0.1 (2026-12-08) is the first public preview build.
+- v0.1 (2026-12-08): the first public build.
 
 ## Legal
 

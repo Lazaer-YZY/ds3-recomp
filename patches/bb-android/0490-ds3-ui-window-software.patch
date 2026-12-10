@@ -1,0 +1,107 @@
+bb-android 0490: the Menu (and every window of MainActivity) drawn by the CPU straight into its own buffer when ctrl_ui_software
+is on: MainActivity is not hardware-accelerated in the manifest, and gets acceleration back in onCreate when the key is off.
+DECISIONS 2026-12-10 "Thor: in-app Menu garbled after a while of navigating"; photos docs/bugs/2026-12-10_thor_menu_garbled*.png.
+
+Why: on the Thor (Adreno 740) the Menu came out tile-scrambled as a whole now and then (1 in 80 redraws by
+tools/device/ds3_menu_garble_rate.py), and stayed so until its next redraw. With 0434 (ctrl_ui_software, Auto on for an Adreno
+7xx) the dialog draws through a software layer: the CPU rasterises it, but HWUI then uploads the result as one texture and
+draws it with the system GLES driver, and that upload/draw is what comes out scrambled while the game runs (the 12-05
+family: what HWUI samples as a GPU texture garbles; the second-screen HUD's CPU canvas, composed by the display hardware,
+stays clean). Dialogs and popups take their parent window's acceleration flag, so the activity's flag decides them all.
+
+What:
+- AndroidManifest.xml: MainActivity android:hardwareAccelerated="false". Its window, the Menu dialog, the Menu's lists and the
+  other dialogs (quit, folder, driver...) then draw with ViewRootImpl's software path: Surface.lockCanvas, Skia on the CPU into
+  the window's buffer, SurfaceFlinger composes it. The game's SurfaceView (Vulkan) is untouched.
+- MainActivity.onCreate: CtrlSettings.device() + bbport.ini ctrl_ui_software decide once per start (uiSoftwareWindow); with the
+  key off (S10's Adreno 640, Adreno 8xx, or ctrl_ui_software=0) getWindow().setFlags(FLAG_HARDWARE_ACCELERATED) before the
+  window is added, so those phones draw as before. The 0434 start log line now comes from here: "UI: second screen and Menu
+  drawn by the CPU (window not accelerated, 0490)" or "... GPU". device() was read on a thread before; it is one sysfs read and
+  a few file checks, cached for the later callers.
+- CtrlDialog: 0434's software layer only when the window is accelerated (a key turned on during a GPU-drawn start).
+Takes effect: at the next start for the windows (the Menu row's change of the key during a start: off -> on gives 0434's layer
+at the next Menu opening; on -> off stays CPU-drawn until the next start).
+Cost (estimated): the Menu redraws on the CPU only on interaction or scroll (a few ms of one core each, as 0434's layer already
+did); the FPS counter's small region a few times a second. Nothing per game frame.
+Checks: git apply on the frontend as build_play_1210a.sh's set sees it (0380 reversed), javac of all frontend sources against
+android-35. On the Thor: the start log line, and ds3_menu_garble_rate.py (0 in ~300 redraws vs 1/80).
+Applies after 0485 (build_play_1210b.sh: build_play_1210a.sh's set + 0490).
+
+diff --git a/tools/android/frontend/AndroidManifest.xml b/tools/android/frontend/AndroidManifest.xml
+index 155207f..1d4b368 100644
+--- a/tools/android/frontend/AndroidManifest.xml
++++ b/tools/android/frontend/AndroidManifest.xml
+@@ -31,7 +31,13 @@
+         <!-- A game for the OS: Game Mode (performance/battery) for game dashboards and boosters, see game_mode_config. -->
+         <meta-data android:name="android.game_mode_config" android:resource="@xml/game_mode_config" />
+         <!-- Classes keep their Java package: the present bridge (libbbpresent.so) is bound to it (JNI names). -->
++        <!-- DS3 port (0490): not hardware-accelerated here, so with ctrl_ui_software on (Auto: an Adreno 7xx) this window and its
++             dialogs and popups (the Menu, its lists, the FPS counter) are drawn by the CPU straight into their own buffers, which
++             the display hardware composes: no texture upload and no draw on the system GPU driver, which on the Thor now and then
++             scrambles a whole redraw while the game runs (DECISIONS 2026-12-10). With the key off, MainActivity.onCreate turns
++             acceleration back on for its window, and so for its dialogs (they take the parent window's flag). -->
+         <activity android:name="com.lazaer.ds3.MainActivity" android:showWhenLocked="true" android:turnScreenOn="true" android:exported="true"
++            android:hardwareAccelerated="false"
+             android:screenOrientation="sensorLandscape"
+             android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|density">
+             <intent-filter>
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java b/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
+index 6ea737e..cfaeeac 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
+@@ -702,7 +702,9 @@ final class CtrlDialog {
+         dialog.setOnDismissListener(d -> host.opened(false));
+         // DS3 port (0434): the window's views rasterised by the CPU (a software layer on the decor view) while
+         // ctrl_ui_software is on; set before show, so no frame is drawn the other way.
+-        if (uiOn && window != null) window.getDecorView().setLayerType(View.LAYER_TYPE_SOFTWARE, null);
++        // 0490: not needed when the activity's window is not accelerated (the dialog is CPU-drawn as a whole then); kept
++        // for a key turned on during a GPU-drawn start.
++        if (uiOn && window != null && !MainActivity.uiSoftwareWindow) window.getDecorView().setLayerType(View.LAYER_TYPE_SOFTWARE, null);
+ 
+         // The choices as they stand in the dialog.
+         final Runnable[] refresh = new Runnable[1];
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+index a42a194..0510960 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+@@ -192,16 +192,20 @@ public final class MainActivity extends Activity {
+         // 0433: and the main screen's HUD hide request (bbport.ini ctrl_hud_hide; CtrlSettings.setHudHide).
+         hudScreen=new HudScreen(this,new File(BASE,"hud.shm"),() -> gameDir,() -> hudEnabled(),() -> setting("ctrl_hud_host"),appNotes::add,
+             new File(BASE),() -> hudHideEnabled());
+-        // DS3 port (0434): one line at start saying how the second screen and CTRL draw (bbport.ini ctrl_ui_software;
+-        // CtrlSettings.device reads sysfs, so off the UI thread).
+-        Thread uiPath=new Thread(() -> {
+-            CtrlSettings.Device d=CtrlSettings.device();
+-            String v=setting(CtrlSettings.UI_SOFTWARE_KEY);
+-            android.util.Log.i("Bloodborne","UI: second screen and CTRL drawn by the "+(CtrlSettings.uiSoftwareOn(v,d) ? "CPU" : "GPU")
+-                +" (ctrl_ui_software="+(v==null ? "auto, missing" : v)+"; Auto is "+(CtrlSettings.uiSoftwareAuto(d) ? "on" : "off")
+-                +" for "+d.gpu+")");
+-        },"DS3 UI path");
+-        uiPath.setDaemon(true); uiPath.start();
++        // DS3 port (0490): the manifest leaves this window unaccelerated; with ctrl_ui_software off it gets acceleration
++        // back here, before the window is added (onResume), and its dialogs follow it. Decided once per start: a change
++        // of the key takes effect at the next start (CtrlDialog keeps 0434's software layer for a dialog on a GPU-drawn
++        // window meanwhile). CtrlSettings.device is one sysfs read and a few file checks, cached for the later callers.
++        CtrlSettings.Device uiDev=CtrlSettings.device();
++        String uiKey=setting(CtrlSettings.UI_SOFTWARE_KEY);
++        uiSoftwareWindow=CtrlSettings.uiSoftwareOn(uiKey,uiDev);
++        if (!uiSoftwareWindow)
++            getWindow().setFlags(android.view.WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
++                android.view.WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
++        // DS3 port (0434): one line at start saying how the second screen and the Menu draw.
++        android.util.Log.i("Bloodborne","UI: second screen and Menu drawn by the "+(uiSoftwareWindow ? "CPU (window not accelerated, 0490)" : "GPU")
++            +" (ctrl_ui_software="+(uiKey==null ? "auto, missing" : uiKey)+"; Auto is "+(CtrlSettings.uiSoftwareAuto(uiDev) ? "on" : "off")
++            +" for "+uiDev.gpu+")");
+         if (new File(BASE,"hud_preview").isFile())
+             hudPreview=HudSurface.preview(getFilesDir(),new File(BASE,"hud.shm"),gameDir,new File(BASE,"hud_preview.png"));
+         hudArtSetup(); // DS3 port (0310): the HUD art is made once, at setup (a folder chosen before this version)
+@@ -1358,6 +1362,9 @@ public final class MainActivity extends Activity {
+             .setOnDismissListener(d -> immersive()).show();
+     }
+     /** The last value of a bbport.ini setting (as run-bionic.sh reads it), or null. */
++    /** DS3 port (0490): this start's window is drawn by the CPU (not hardware-accelerated; ctrl_ui_software on). */
++    static volatile boolean uiSoftwareWindow;
++
+     private String setting(String key) {
+         String value=null;
+         try (BufferedReader r=new BufferedReader(new java.io.FileReader(new File(BASE,"bbport.ini")))) {

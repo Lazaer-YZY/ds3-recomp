@@ -1,0 +1,91 @@
+bb-android 0504: on 0502, the SD card's install folder is DS3/ at the top of the card when the app can write there.
+
+Why: q424t (Thor, Android 13, a virtual public SD card from `sm set-virtual-disk`): run as the app's uid, this targetSdk 28
+app wrote and made folders anywhere on the card (FUSE grants a legacy app with the storage permission writes on public
+volumes), not only in Android/data/com.lazaer.ds3/files. 0502 sent "SD card" installs to the app folder, which Android
+deletes on uninstall. Before Android 11 an app may not write outside that folder on a card, so the choice is probed.
+
+- GameStorage.installFolder(volume): <volume>/DS3 when a write probe there succeeds, else the app's DS3 folder.
+- PkgInstallFlow "Other folder..." -> SD card uses it (labelled "SD card, app folder" when it falls back).
+- GameStorage.prepare puts the README into that folder (phone storage: /sdcard/DS3, the PKG install's default), with a
+  README that mentions the uninstall only for the app folder.
+
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/GameStorage.java b/tools/android/frontend/src/com/lazaer/ds3/GameStorage.java
+index 638f336..0b44a43 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/GameStorage.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/GameStorage.java
+@@ -18,11 +18,12 @@ import java.util.List;
+  *  Reading: the app targets API 28, so with the storage permission it reads the game by path on any mounted volume
+  *  (/storage/XXXX-XXXX/...), the SD card included; the game folder picker already turns such a folder into its path.
+  *
+- *  Writing: Android lets an app write to a removable card only inside its own folder there,
+- *  Android/data/com.lazaer.ds3/files (no permission needed). So a PKG install onto the SD card goes into
+- *  <card>/Android/data/com.lazaer.ds3/files/DS3/<TITLE ID>, and a folder elsewhere on the card is checked for writing
+- *  first. That app folder is deleted when the app is uninstalled (not on an update): the manifest's hasFragileUserData makes Android ask
+- *  whether to keep it.
++ *  Writing: the app's own folder on a card, Android/data/com.lazaer.ds3/files, is always writable (no permission). Elsewhere
++ *  on a card it depends on the Android version: before Android 11 an app may not write there; on the Thor (Android 13,
++ *  FUSE) this targetSdk 28 app may (q424t, 0504). So a PKG install onto the SD card goes into <card>/DS3/<TITLE ID> when the
++ *  app can write there (installFolder(): it survives an uninstall), else into <card>/Android/data/com.lazaer.ds3/files/DS3,
++ *  and any picked folder is checked for writing first. The app folder is deleted when the app is uninstalled (not on an
++ *  update): the manifest's hasFragileUserData makes Android ask whether to keep it.
+  *
+  *  Finding: when no game folder is chosen, or the chosen one is gone, the app looks for the game in the usual places on
+  *  every volume (find()), so a game copied onto a card is used without the picker. Each volume's DS3 folder is made at
+@@ -34,6 +35,9 @@ final class GameStorage {
+         "Dark Souls III: copy the game folder (CUSA07439 or another release, the folder holding eboot.bin) into this folder.\n"
+         + "The app finds it here by itself. A folder here is deleted when the app is uninstalled (not when it is updated):\n"
+         + "keep the app's data if Android asks, or copy the game elsewhere first.\n";
++    private static final String README_TOP =
++        "Dark Souls III: copy the game folder (CUSA07439 or another release, the folder holding eboot.bin) into this folder.\n"
++        + "The app finds it here by itself.\n";
+ 
+     private GameStorage() {}
+ 
+@@ -110,18 +114,26 @@ final class GameStorage {
+         return true;
+     }
+ 
+-    /** Makes the DS3 folder with its README in the app folder of every volume and shows the READMEs to a PC over USB
+-     *  (a PC sees a new folder only after the media scanner has indexed a file in it). Off the UI thread. */
++    /** 0504: where games go on this volume: DS3/ at its top when the app can write there (it survives an uninstall), else
++     *  the app's own DS3 folder. Probes with a file: not on the UI thread for long (one small write). */
++    static File installFolder(Volume v) {
++        File top = new File(v.root, FOLDER);
++        return writable(top) ? top : v.appGames();
++    }
++
++    /** Makes each volume's install folder (installFolder) with a README and shows the READMEs to a PC over USB (a PC sees
++     *  a new folder only after the media scanner has indexed a file in it). Off the UI thread. */
+     static void prepare(Context context) {
+         List<String> written = new ArrayList<>();
+         for (Volume v : volumes(context)) {
+-            File games = v.appGames();
++            File games = installFolder(v);
++            boolean appFolder = games.equals(v.appGames());
+             //noinspection ResultOfMethodCallIgnored
+             games.mkdirs();
+             File readme = new File(games, README);
+             if (readme.exists() || !games.isDirectory()) continue;
+             try (OutputStream o = new FileOutputStream(readme)) {
+-                o.write(README_TEXT.getBytes(StandardCharsets.UTF_8));
++                o.write((appFolder ? README_TEXT : README_TOP).getBytes(StandardCharsets.UTF_8));
+                 written.add(readme.getAbsolutePath());
+             } catch (IOException ignored) {} // a read-only or removed card keeps its folder without the README
+         }
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/PkgInstallFlow.java b/tools/android/frontend/src/com/lazaer/ds3/PkgInstallFlow.java
+index 8d1dfc0..2a794ab 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/PkgInstallFlow.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/PkgInstallFlow.java
+@@ -236,8 +236,9 @@ final class PkgInstallFlow {
+         List<String> labels = new ArrayList<>();
+         for (GameStorage.Volume v : vols) {
+             if (!v.removable) continue;
+-            places.add(v.appGames());
+-            labels.add("SD card (" + gb(FsUtil.freeSpace(v.appFiles)) + " free)");
++            File into = GameStorage.installFolder(v); // 0504: <card>/DS3 when writable, else the app's folder there
++            places.add(into);
++            labels.add("SD card" + (into.equals(v.appGames()) ? ", app folder" : "") + " (" + gb(FsUtil.freeSpace(v.appFiles)) + " free)");
+         }
+         if (places.isEmpty()) { pickFolder(); return; }
+         File phone = defaultDest(), phoneHas = existing(phone);

@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Thu, 10 Dec 2026 23:59:00 +0800
+Subject: [PATCH] DS3 port (0495): the frame-rate unlock Auto is on above a 30 limit (a 40 cap ran at 30 on Adreno 8xx); refresh_match=1|2 (off by default) picks the slowest display mode that is a multiple of the FPS limit
+
+---
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+index 7e51867..3975cc3 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+@@ -839,13 +839,19 @@ public final class MainActivity extends Activity {
+     }
+     /** Frame generation presents 2-4 frames per game frame, spaced evenly only when the display runs at FPS limit x
+      *  frames: that mode when the display has it (30x2: 60 Hz, 30x4, 40x3, 60x2: 120 Hz), else the fastest one.
+-     *  Without frame generation (or without a Lossless.dll), the system's choice. */
++     *  Without frame generation (or without a Lossless.dll), the system's choice, unless refresh_match is set.
++     *  DS3 port (0495): refresh_match=1 (or 2), off by default (missing, 0): without frame generation, the slowest mode
++     *  whose rate is a whole multiple of the FPS limit, at least 1x (or 2x) it: on the Galaxy S25 (120/80/60/48/30 Hz)
++     *  30 -> 30 Hz (2: 60), 40 -> 80 Hz (2: 80), 60 -> 60 Hz (2: 120); no such mode, or no limit: the system's choice.
++     *  A power test (a slower panel and compositor at a cap) and even 40 FPS pacing (60 Hz shows 40 as 17/33 ms). */
+     private void pickRefreshRate() {
+         String lsfg=setting("lsfg_multiplier");
+         int frames=lsfg!=null && lsfg.matches("[234]") && losslessDll()!=null ? Integer.parseInt(lsfg) : 1;
+         String limit=setting("fps_limit"); // as run-bionic.sh: 40, 45, 60, 0 (none), else 30
+         final float target=frames*("40".equals(limit) || "45".equals(limit) || "60".equals(limit)
+             ? Integer.parseInt(limit) : "0".equals(limit) ? 1000 : 30);
++        String match=setting("refresh_match");
++        final int minMul=frames==1 && target<1000 && match!=null && match.matches("[12]") ? Integer.parseInt(match) : 0;
+         main.post(() -> {
+             if (destroyed) return;
+             android.view.Display display=Build.VERSION.SDK_INT>=30 ? getDisplay() : getWindowManager().getDefaultDisplay();
+@@ -856,7 +862,19 @@ public final class MainActivity extends Activity {
+                 if (Math.abs(mode.getRefreshRate()-target)<1) id=mode.getModeId();
+                 if (mode.getRefreshRate()>best) { best=mode.getRefreshRate(); fastest=mode.getModeId(); }
+             }
+-            if (id==0) id=fastest;
++            if (minMul>0) { // 0495
++                float slowest=Float.MAX_VALUE;
++                for (android.view.Display.Mode mode:display.getSupportedModes()) {
++                    if (mode.getPhysicalWidth()!=current.getPhysicalWidth() || mode.getPhysicalHeight()!=current.getPhysicalHeight()) continue;
++                    float k=mode.getRefreshRate()/target;
++                    if (k>=minMul-0.02f && Math.abs(k-Math.round(k))<0.02f && mode.getRefreshRate()<slowest) {
++                        slowest=mode.getRefreshRate(); id=mode.getModeId();
++                    }
++                }
++                android.util.Log.i("DS3", "refresh_match="+minMul+": FPS limit "+target+" -> display mode "+id
++                    +(id!=0 ? " ("+slowest+" Hz)" : " (none: the system's choice)"));
++            }
++            if (id==0 && frames>1) id=fastest;
+             WindowManager.LayoutParams attrs=getWindow().getAttributes();
+             if (attrs.preferredDisplayModeId!=id) { attrs.preferredDisplayModeId=id; getWindow().setAttributes(attrs); }
+         });
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index cc2ad78..f26fd10 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -907,6 +907,7 @@ if [ "$game_kind" = ds3 ]; then
+     # written as a colour attachment, which keeps the back buffer's compression. q38 at the heavy view, 640x360: the Thor
+     # FSR 1 1.175 -> 0.805 ms; the S10 FSR 1 5.95 -> 3.13 ms, Sharpen 1.65 -> 0.85 ms. DS3_UPSCALE_FRAG=0: the compute path.
+     ds3_default DS3_UPSCALE_FRAG 1
++    # DS3 port (0495): Auto is on whenever the frame limit is above 30 or none (the game's pacer holds 30 otherwise).
+     # DS3 port (0422): the frame-rate unlock's Auto is the performance preset's (ds3_p_unlock: 0480: off in every preset;
+     # 0422 to 0479 on for medium and high; before 0422, on an Adreno 7xx only, which Auto still gives). The menu's ctrl_fps_unlock (1 or
+     # 0, on any GPU) is read here too, for a start without the app's ctrl-settings.sh (which exports it).
+@@ -924,6 +925,12 @@ if [ "$game_kind" = ds3 ]; then
+         ds3_defaults="$ds3_defaults DS3_FPS_UNLOCK=1 (CTRL menu: ctrl_fps_unlock=1);"
+     elif [ "$ds3_unlock_key" = 0 ]; then
+         ds3_defaults="$ds3_defaults DS3_FPS_UNLOCK off (CTRL menu: ctrl_fps_unlock=0);"
++    elif [ "${fps_limit:-30}" != 30 ]; then
++        # DS3 port (0495): Auto with a frame limit above 30 (40, 45, 60) or none (0) is on, whatever the preset says:
++        # without the unlock the game's own pacer holds 30, so a 40 cap ran at 30 fps (the Galaxy S25, 2026-12-10:
++        # ctrl_fps_unlock=auto, fps_limit=40, preset Auto = high on Adreno 8xx). 0480's presets are 30-cap presets.
++        export DS3_FPS_UNLOCK=1
++        ds3_defaults="$ds3_defaults DS3_FPS_UNLOCK=1 (Auto: frame limit ${fps_limit:-30} is above 30, 0495);"
+     elif [ "$ds3_p_unlock" = 1 ]; then
+         export DS3_FPS_UNLOCK=1
+         ds3_defaults="$ds3_defaults DS3_FPS_UNLOCK=1 (performance preset $ds3_preset: $ds3_preset_how);"

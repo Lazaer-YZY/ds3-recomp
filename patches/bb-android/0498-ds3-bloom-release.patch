@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Fri, 11 Dec 2026 08:30:00 +0800
+Subject: [PATCH] DS3 port (0498): Bloom and glow back on goes through the game's ForceLevel 0 (after q422t): 0497 handed ForceLevel -1 back at once, leaving CurrentLevel 19, which the game walks down one level at a time (~25 s) with every feature whose start level it passes (AA, SSAO, DOF, motion blur, light shafts) off on the way; now the start levels go back with ForceLevel 0 and -1 follows once CurrentLevel reads 0 (2 s at most); needs 0497
+
+---
+diff --git a/src/probe.c b/src/probe.c
+index 767ecae..c175dee 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -1536,8 +1536,10 @@ static void ds3_quality(uint64_t image_size) {
+  * presets, a row of its own). DS3_BLOOM=0 keeps Bloom and PostProcess Glow off by the game's own fade, as
+  * DS3_GPUB_OFF=bloom,glow does (q417t on the Thor: -0.89 ms of GPU, a little less haze); DS3_BLOOM=1 or a missing
+  * one leaves the balancer to the game. The live file's DS3_BLOOM line (DS3_CTRL_LIVE) changes it while the game runs:
+- * back on, the game's own start levels and ForceLevel are written back (the last ones the game wrote, kept while we
+- * held ours). The measurement switches above win over it. With neither set, the thread reads nothing (a 250 ms
++ * back on, the game's own start levels are written back (the last ones the game wrote, kept while we held ours) with
++ * ForceLevel 0, and ForceLevel goes back to the game's (-1) once CurrentLevel reads 0. q422t: handing back -1 at once
++ * left CurrentLevel at 19, which the game walks down one level at a time (~25 s), every feature whose start level it
++ * passes (AA, SSAO, DOF, motion blur, light shafts) off on the way. The measurement switches above win over it. With neither set, the thread reads nothing (a 250 ms
+  * sleep). */
+ #define DS3_GPUB_AT 0x5368u
+ #define DS3_GPUB_COUNT 18
+@@ -1611,10 +1613,10 @@ static void *ds3_gpub_poller(void *arg) {
+     unsigned rewrites = 0, ticks = 0;
+     /* 0497: the game's own start levels and ForceLevel while DS3_BLOOM=0 holds ours, for the way back. */
+     int32_t game_start[DS3_GPUB_COUNT], game_force = -1;
+-    int held = 0, known = 0;
++    int held = 0, known = 0, releasing = 0;
+     for (;;) {
+         const int bloom_off = !ds3_gpub_measure && __atomic_load_n(&ds3_bloom_off, __ATOMIC_RELAXED);
+-        if (!ds3_gpub_verbose && !ds3_gpub_blendbuf && !bloom_off && !held) {
++        if (!ds3_gpub_verbose && !ds3_gpub_blendbuf && !bloom_off && !held && !releasing) {
+             struct timespec idle = {0, 250 * 1000 * 1000}; /* 0497: nothing to keep: no reads */
+             nanosleep(&idle, NULL);
+             continue;
+@@ -1641,7 +1643,17 @@ static void *ds3_gpub_poller(void *arg) {
+             memcpy(&game_force, s.raw + 0x38, 4);
+             known = 1;
+         }
+-        if (!ds3_gpub_measure && (bloom_off || held)) {
++        if (!ds3_gpub_measure && releasing && !bloom_off) {
++            /* 0497: back on, step 2: CurrentLevel is 0 (forced): the game's ForceLevel back (or after 2 s anyway). */
++            int32_t current;
++            memcpy(&current, s.raw + 0x28, 4);
++            if (current == 0 || ++releasing > 100) {
++                __atomic_store_n((int32_t *)(uintptr_t)(s.object + 0x38), game_force >= -1 && game_force <= 20 ? game_force : -1, __ATOMIC_RELAXED);
++                printf("Bloom: the game's ForceLevel %d back (current level %d)\n", (int)game_force, (int)current);
++                fflush(stdout);
++                releasing = 0;
++            }
++        } else if (!ds3_gpub_measure && (bloom_off || held)) {
+             /* 0497: DS3_BLOOM. Ours: ForceLevel 19, bloom's and glow's start level 1, every other 20 (in the game's
+              * 0..20). A value that is not ours is the game's (an area load rewrote it): kept for the way back. */
+             int32_t force;
+@@ -1659,14 +1671,17 @@ static void *ds3_gpub_poller(void *arg) {
+                     __atomic_store_n((int32_t *)(uintptr_t)(s.object + 0x40 + 0x18u * (unsigned)i), game_start[i], __ATOMIC_RELAXED);
+             }
+             if (bloom_off && force != 19) {
+-                if (force >= -1 && force <= 20) game_force = force;
++                if (!held && !releasing && force >= -1 && force <= 20) game_force = force; /* the game's, not ours */
++                releasing = 0;
+                 __atomic_store_n((int32_t *)(uintptr_t)(s.object + 0x38), 19, __ATOMIC_RELAXED);
+                 wrote = 1;
+-            } else if (!bloom_off && force == 19)
+-                __atomic_store_n((int32_t *)(uintptr_t)(s.object + 0x38), game_force >= -1 && game_force <= 20 ? game_force : -1, __ATOMIC_RELAXED);
++            } else if (!bloom_off) { /* back on, step 1: CurrentLevel to 0 by the game's own ForceLevel */
++                __atomic_store_n((int32_t *)(uintptr_t)(s.object + 0x38), 0, __ATOMIC_RELAXED);
++                releasing = 1;
++            }
+             if (bloom_off != held) {
+                 printf("Bloom: bloom and glow %s (the game's GPU balancer: %s)\n", bloom_off ? "off" : "back on",
+-                       bloom_off ? "ForceLevel 19, their start levels 1, the others 20" : "the game's own levels written back");
++                       bloom_off ? "ForceLevel 19, their start levels 1, the others 20" : "the game's own start levels written back, ForceLevel 0 until its level is 0");
+                 fflush(stdout);
+                 held = bloom_off;
+             }
+-- 
+2.43.0

@@ -1,0 +1,1049 @@
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Fri, 11 Dec 2026 01:00:00 +0800
+Subject: [PATCH] DS3 port (0500): A1 shader recipe pre-build (issue #10), on top
+ of 0375; off unless a seed is imported (DS3_PIPELINE_SEED=1). Meta v9 records
+ each vertex attribute's V# (base address zeroed) and a hull/domain stage's
+ tessellation constants; Info::RecipeInputs lets the translator take those and
+ the stored flat user-data buffer instead of guest memory (RefreshFlatBuf,
+ ParseFetchShader, VertexAttribute::GetSharp, ReadTessConstantBuffer). A seed
+ entry without its .spv is translated from the player's game files (eboot.bin
+ and dvdroot_ps4/shader/*.dcx, indexed in memory by OrbShdr hash; our embedded
+ full-screen VS from gnmdriver.cpp); DS3_RECIPE_VERIFY=1 translates the ones
+ with a .spv too and byte-compares (gate 2). docs/design/a1_recipe_prebuild.md.
+ Step 6: DS3_RECIPE_EXPORT=1 (with DS3_RECIPE_VERIFY=1) writes every verified
+ permutation as a recipe meta to <cache>/recipe-export: Info stripped to its
+ stages and hash, no SRT walker, the flat buffer masked to the words the
+ translated program's resources read with base addresses replaced. A verify
+ match is used like a recipe translation; a mismatch is left to the game.
+ Geometry shaders are not translated from a recipe (v2).
+ Step 7: a recipe the runtime ships (bbport/bionic/recipes/<name>/, 0501)
+ whose profile.bin matches this device is used when the cache has no
+ pipeline-seed folder, and DS3_PIPELINE_SEED / DS3_PIPELINE_PREBUILD then
+ default to on (=0 turns them off); no matching recipe: both off as before.
+
+diff --git a/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp b/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp
+index 17318aa..276ad88 100644
+--- a/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp
++++ b/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp
+@@ -1773,6 +1773,41 @@ s32 PS4_SYSV_ABI sceGnmSetEmbeddedPsShader(u32* cmdbuf, u32 size, u32 shader_id,
+     return ORBIS_OK;
+ }
+ 
++namespace {
++// A fullscreen triangle with one uv set
++// clang-format off
++alignas(256) constexpr std::array embedded_vs_code = {
++    0xbeeb03ffu, 0x00000007u, // s_mov_b32     vcc_hi, $0x00000007
++    0x36020081u,              // v_and_b32     v1, 1, v0
++    0x34020281u,              // v_lshlrev_b32 v1, 1, v1
++    0x360000c2u,              // v_and_b32     v0, -2, v0
++    0x4a0202c1u,              // v_add_i32     v1, vcc, -1, v1
++    0x4a0000c1u,              // v_add_i32     v0, vcc, -1, v0
++    0x7e020b01u,              // v_cvt_f32_i32 v1, v1
++    0x7e000b00U,              // v_cvt_f32_i32 v0, v0
++    0x7e040280u,              // v_mov_b32     v2, 0
++    0x7e0602f2u,              // v_mov_b32     v3, 1.0
++    0xf80008cfu, 0x03020001u, // exp           pos0, v1, v0, v2, v3 done
++    0xf800020fu, 0x03030303u, // exp           param0, v3, v3, v3, v3
++    0xbf810000u,              // s_endpgm
++
++    // Binary header
++    0x5362724fu, 0x07726468u, 0x00004047u, 0u, 0x47f8c29fu, 0x9b2da5cfu, 0xff7c5b7du, 0x00000017u,
++    // VS regs
++    0x0fe000f1u, 0u, 0x000c0000u, 4u, 0u, 4u, 0u, 7u,
++};
++// clang-format on
++} // namespace
++
++// DS3 port (A1 recipe pre-build): the code of our own embedded programs by shader hash (their OrbShdr
++// headers), for translating them at setup as the game's own come from its files.
++std::span<const u32> EmbeddedShaderProgram(u64 hash) {
++    if (hash == 0x9b2da5cf47f8c29full) {
++        return {embedded_vs_code.data(), 16}; // the header's length: 0x40 bytes
++    }
++    return {};
++}
++
+ s32 PS4_SYSV_ABI sceGnmSetEmbeddedVsShader(u32* cmdbuf, u32 size, u32 shader_id,
+                                            u32 shader_modifier) {
+     LOG_TRACE(Lib_GnmDriver, "called");
+@@ -1782,29 +1817,7 @@ s32 PS4_SYSV_ABI sceGnmSetEmbeddedVsShader(u32* cmdbuf, u32 size, u32 shader_id,
+         return ORBIS_GNM_ERROR_FAILURE;
+     }
+ 
+-    // A fullscreen triangle with one uv set
+-    // clang-format off
+-    constexpr static std::array shader_code alignas(256) = {
+-        0xbeeb03ffu, 0x00000007u, // s_mov_b32     vcc_hi, $0x00000007
+-        0x36020081u,              // v_and_b32     v1, 1, v0
+-        0x34020281u,              // v_lshlrev_b32 v1, 1, v1
+-        0x360000c2u,              // v_and_b32     v0, -2, v0
+-        0x4a0202c1u,              // v_add_i32     v1, vcc, -1, v1
+-        0x4a0000c1u,              // v_add_i32     v0, vcc, -1, v0
+-        0x7e020b01u,              // v_cvt_f32_i32 v1, v1
+-        0x7e000b00U,              // v_cvt_f32_i32 v0, v0
+-        0x7e040280u,              // v_mov_b32     v2, 0
+-        0x7e0602f2u,              // v_mov_b32     v3, 1.0
+-        0xf80008cfu, 0x03020001u, // exp           pos0, v1, v0, v2, v3 done
+-        0xf800020fu, 0x03030303u, // exp           param0, v3, v3, v3, v3
+-        0xbf810000u,              // s_endpgm
+-
+-        // Binary header
+-        0x5362724fu, 0x07726468u, 0x00004047u, 0u, 0x47f8c29fu, 0x9b2da5cfu, 0xff7c5b7du, 0x00000017u,
+-        // VS regs
+-        0x0fe000f1u, 0u, 0x000c0000u, 4u, 0u, 4u, 0u, 7u,
+-    };
+-    // clang-format on
++    const auto& shader_code = embedded_vs_code; // DS3 port (A1): at namespace scope
+ 
+     const auto shader_addr = uintptr_t(shader_code.data()); // Original address is 0xfe000f10
+     const static u32 vs_regs[] = {
+diff --git a/gpu/shadps4/shader_recompiler/frontend/fetch_shader.cpp b/gpu/shadps4/shader_recompiler/frontend/fetch_shader.cpp
+index 08804e3..4a0f051 100644
+--- a/gpu/shadps4/shader_recompiler/frontend/fetch_shader.cpp
++++ b/gpu/shadps4/shader_recompiler/frontend/fetch_shader.cpp
+@@ -92,6 +92,14 @@ std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
+         return std::nullopt;
+     }
+ 
++    if (info.recipe) { // DS3 port (A1): as the recipe recorded it
++        if (!info.recipe->fetch_data) {
++            info.recipe->missed = true;
++            return std::nullopt;
++        }
++        return *info.recipe->fetch_data;
++    }
++
+     const auto* code = GetFetchShaderCode(info, info.fetch_shader_sgpr_base);
+ 
+     // bbport: the pipeline cache parses the fetch shader on every draw. Results are cached
+diff --git a/gpu/shadps4/shader_recompiler/frontend/fetch_shader.h b/gpu/shadps4/shader_recompiler/frontend/fetch_shader.h
+index ad4ddd6..2f21b73 100644
+--- a/gpu/shadps4/shader_recompiler/frontend/fetch_shader.h
++++ b/gpu/shadps4/shader_recompiler/frontend/fetch_shader.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <cstring>
+ #include <optional>
+ #include <vector>
+ #include "common/types.h"
+@@ -37,7 +38,8 @@ struct VertexAttribute {
+     }
+ 
+     constexpr AmdGpu::Buffer GetSharp(const Shader::Info& info) const noexcept {
+-        auto buffer = info.ReadUdReg<AmdGpu::Buffer>(sgpr_base, dword_offset);
++        auto buffer = info.recipe ? RecipeSharp(info) // DS3 port (A1)
++                                  : info.ReadUdReg<AmdGpu::Buffer>(sgpr_base, dword_offset);
+         buffer.base_address += inst_offset;
+         if (data_format) {
+             buffer.data_format = data_format;
+@@ -46,6 +48,20 @@ struct VertexAttribute {
+         return buffer;
+     }
+ 
++    /// DS3 port (A1): the V# a recipe recorded for this attribute (an empty one, noted, if none).
++    AmdGpu::Buffer RecipeSharp(const Shader::Info& info) const noexcept {
++        AmdGpu::Buffer buffer{};
++        for (const auto& v : info.recipe->vsharps) {
++            if (v.sgpr_base == sgpr_base && v.dword_offset == dword_offset) {
++                static_assert(sizeof(buffer) == sizeof(v.words));
++                std::memcpy(&buffer, v.words.data(), sizeof(buffer));
++                return buffer;
++            }
++        }
++        info.recipe->missed = true;
++        return buffer;
++    }
++
+     bool operator==(const VertexAttribute& other) const {
+         return semantic == other.semantic && dest_vgpr == other.dest_vgpr &&
+                num_elements == other.num_elements && sgpr_base == other.sgpr_base &&
+diff --git a/gpu/shadps4/shader_recompiler/info.h b/gpu/shadps4/shader_recompiler/info.h
+index 6fd445f..90d270a 100644
+--- a/gpu/shadps4/shader_recompiler/info.h
++++ b/gpu/shadps4/shader_recompiler/info.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <span>
+ #include <vector>
+ #include <boost/container/static_vector.hpp>
+@@ -24,6 +25,9 @@ struct Archive;
+ }
+ 
+ namespace Shader {
++namespace Gcn {
++struct FetchShaderData;
++}
+ 
+ enum class Qualifier : u8 {
+     None,
+@@ -160,6 +164,23 @@ struct Info : InfoPersistent {
+     /// permutation's), whose uniform block decisions this one takes (MarkUniformBuffers).
+     const Info* ubo_reference{};
+ 
++    /// DS3 port (A1 recipe pre-build): what a translation otherwise reads from guest memory through the
++    /// user data, as a shader cache entry recorded it (vk_pipeline_serialization.cpp). Set only while a
++    /// program is translated from the game files at setup; null everywhere else.
++    struct RecipeInputs {
++        struct VSharp {
++            u8 sgpr_base;
++            u8 dword_offset;
++            std::array<u32, 4> words; ///< the attribute's V# as read, its base address zeroed
++        };
++        std::span<const u32> flat;                       ///< flattened_ud_buf (user data + SRT walk)
++        const Gcn::FetchShaderData* fetch_data{};        ///< the stage's parsed fetch shader
++        std::span<const VSharp> vsharps;                 ///< vertex attribute V#s
++        const TessellationDataConstantBuffer* tess{};    ///< hull/domain stages
++        mutable bool missed{};                           ///< an input the recipe lacks was asked for
++    };
++    const RecipeInputs* recipe{};
++
+     Info() = default;
+     Info(HwStage stage_, SwStage l_stage_, ShaderParams params)
+         : InfoPersistent(stage_, l_stage_, params.hash), pgm_base{params.Base()},
+@@ -257,6 +278,11 @@ struct Info : InfoPersistent {
+     }
+ 
+     void RefreshFlatBuf() {
++        if (recipe) { // DS3 port (A1): the walk's result as recorded
++            ASSERT_MSG(recipe->flat.size() == srt_info.flattened_bufsize_dw, "recipe flat buffer size");
++            flattened_ud_buf.assign(recipe->flat.begin(), recipe->flat.end());
++            return;
++        }
+         flattened_ud_buf.resize(srt_info.flattened_bufsize_dw);
+         ASSERT(user_data.size() <= NUM_USER_DATA_REGS);
+         std::memcpy(flattened_ud_buf.data(), user_data.data(), user_data.size_bytes());
+@@ -267,6 +293,11 @@ struct Info : InfoPersistent {
+ 
+     void ReadTessConstantBuffer(TessellationDataConstantBuffer& tess_constants) const {
+         ASSERT(tess_consts_dword_offset >= 0); // We've already tracked the V# UD
++        if (recipe) { // DS3 port (A1)
++            ASSERT_MSG(recipe->tess, "recipe without tessellation constants");
++            tess_constants = *recipe->tess;
++            return;
++        }
+         auto buf = ReadUdReg<AmdGpu::Buffer>(static_cast<u32>(tess_consts_ptr_base),
+                                              static_cast<u32>(tess_consts_dword_offset));
+         VAddr tess_constants_addr = buf.base_address;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 669795a..5e8b549 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -353,16 +353,20 @@ private:
+ 
+ namespace {
+ /// DS3 port (0375): the pre-build's switches (vk_pipeline_cache.h, PipelineCache::JobKind), read once.
+-bool EnvOn(const char* name) {
++bool EnvOn(const char* name, bool unset = false) {
+     const char* v = std::getenv(name);
+-    return v != nullptr && v[0] == '1';
++    return v == nullptr || v[0] == 0 ? unset : v[0] == '1';
+ }
++/// DS3 port (A1 step 7): 1 when the runtime ships a recipe for this device's translator and GPU profile (set by the
++/// PipelineCache constructor before either switch is first read): the seed import and the background pre-build are
++/// then on unless DS3_PIPELINE_SEED / DS3_PIPELINE_PREBUILD say 0. Any other device: off, as before.
++std::atomic<int> g_recipe_default{0};
+ bool PrebuildOn() {
+-    static const bool on = EnvOn("DS3_PIPELINE_PREBUILD");
++    static const bool on = EnvOn("DS3_PIPELINE_PREBUILD", g_recipe_default.load() == 1);
+     return on;
+ }
+ bool SeedOn() {
+-    static const bool on = EnvOn("DS3_PIPELINE_SEED");
++    static const bool on = EnvOn("DS3_PIPELINE_SEED", g_recipe_default.load() == 1);
+     return on;
+ }
+ bool FullScreenAsyncOn() {
+@@ -710,6 +714,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+     g_background_cancel = false;
+     // Always in the background when on (Fable review: a driver cache saved part-way through an earlier pre-build
+     // would otherwise make this start compile the rest synchronously); with a warm driver cache each is ~0.6 ms.
++    g_recipe_default = BundledRecipeDir().empty() ? 0 : 1; // DS3 port (A1 step 7)
+     background_build = PrebuildOn();
+     background_start = std::chrono::steady_clock::now();
+     const auto warm_start = std::chrono::steady_clock::now();
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.h b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.h
+index 857aebe..ff64cb0 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.h
+@@ -8,6 +8,7 @@
+ #include <functional>
+ #include <memory>
+ #include <mutex>
++#include <span>
+ #include <string>
+ #include <unordered_map>
+ #include <unordered_set>
+@@ -78,6 +79,8 @@ struct Program {
+     }
+ };
+ 
++struct RecipeExtras; // DS3 port (A1): vk_pipeline_serialization.cpp
++
+ struct DrawIndirectParams {
+     u16 vertex_sgpr_offset;
+     u32 instance_sgpr_offset;
+@@ -268,6 +271,16 @@ private:
+                            u64& perm_hash);
+     [[nodiscard]] std::vector<u8> ProfileBlob() const;
+     static std::filesystem::path SeedStampPath();
++    /// DS3 port (A1 step 7): the recipe shipped in the runtime (bbport/bionic/recipes/<name>/) made with this
++    /// translator and GPU profile, if any (else empty).
++    [[nodiscard]] std::filesystem::path BundledRecipeDir() const;
++    /// DS3 port (A1 recipe pre-build): one (program, permutation) of a seed translated from the code in the game
++    /// files (or our embedded programs) and the inputs its meta recorded (vk_pipeline_serialization.cpp). False
++    /// when it cannot be: no code, a translation abort, an input the meta lacks.
++    bool RecipeTranslate(u64 pgm_hash, Shader::HwStage hw_stage, Shader::SwStage sw_stage,
++                         const Shader::StageSpecialization& spec, std::span<const u32> flat,
++                         const RecipeExtras& extras, const Shader::Info* ubo_reference, Shader::Info& out_info,
++                         std::vector<u32>& out_spv, std::string& why);
+     std::unordered_set<u64> seed_programs; ///< programs the running seed import brought (ImportSeed only)
+     bool background_build = false; ///< DS3_PIPELINE_PREBUILD=1 (WarmUp)
+     /// Finished background jobs (guarded by background_mutex); the job identifies it (a key may get a new job).
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+index 4ed939d..51eeeba 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+@@ -9,6 +9,10 @@
+ #include <filesystem>
+ #include <span>
+ #include <string>
++#include <cstdlib>
++#include <memory>
++#include <optional>
++#include <unordered_map>
+ #include <unordered_set>
+ #include "common/elf_info.h"
+ #include "common/hash.h"
+@@ -22,6 +26,16 @@
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+ #include "video_core/renderer_vulkan/vk_shader_util.h"
++#include <miniz.h>
++#include "bbport_gaps.h"
++#include "shader_recompiler/backend/spirv/emit_spirv.h"
++#include "shader_recompiler/recompiler.h"
++
++// DS3 port (A1): the runtime's guest path translation (runtime_file.c) and our embedded programs (gnmdriver.cpp).
++extern "C" int runtime_file_translate(const char* guest, char* out, size_t size);
++namespace Libraries::GnmDriver {
++std::span<const u32> EmbeddedShaderProgram(u64 hash);
++}
+ 
+ namespace Serialization {
+ /* You should increment versions below once corresponding serialization scheme is changed. */
+@@ -30,7 +44,8 @@ namespace Serialization {
+ // passes and a cache saved before it would read a padding byte as the field: rebuilt once.
+ // DS3 port: 13 / 8 / 6 for Profile::max_ubo_size and BufferResource::ubo_dwords (BB_CBUF_UBO).
+ static constexpr u32 ShaderBinaryVersion = 13u;
+-static constexpr u32 ShaderMetaVersion = 8u; // bbport: ImageResource::needs_native
++// DS3 port (A1): 9 for the recipe inputs after the Info (vertex attribute V#s, tessellation constants).
++static constexpr u32 ShaderMetaVersion = 9u; // bbport: ImageResource::needs_native
+ static constexpr u32 PipelineKeyVersion = 6u; // bbport: Info layout (ImageResource::needs_native)
+ } // namespace Serialization
+ 
+@@ -79,6 +94,75 @@ void RegisterPipelineData(const GraphicsPipelineKey& key, u64 hash,
+                                        fmt::format("g_{:#018x}", hash), ar.TakeOff());
+ }
+ 
++// DS3 port (A1 recipe pre-build, meta v9): what a translation reads from guest memory besides the flattened user
++// data the Info already stores: the V# of each vertex attribute (base address zeroed; GetNumberConversion,
++// DstSelect, GetNumberFmt) and a hull or domain stage's tessellation constants. With these and the code (from the
++// game files) a translation needs no guest memory (Info::RecipeInputs).
++struct RecipeExtras {
++    std::vector<Shader::Info::RecipeInputs::VSharp> vsharps;
++    u8 has_tess = 0;
++    Shader::TessellationDataConstantBuffer tess{};
++};
++
++namespace {
++RecipeExtras MakeRecipeExtras(const Shader::Info& info,
++                              const std::optional<Shader::Gcn::FetchShaderData>& fetch_shader_data) {
++    RecipeExtras extras;
++    if (fetch_shader_data) {
++        for (const auto& attrib : fetch_shader_data->attributes) {
++            const bool known = std::ranges::any_of(extras.vsharps, [&](const auto& v) {
++                return v.sgpr_base == attrib.sgpr_base && v.dword_offset == attrib.dword_offset;
++            });
++            if (known) {
++                continue;
++            }
++            auto buffer = info.ReadUdReg<AmdGpu::Buffer>(attrib.sgpr_base, attrib.dword_offset);
++            buffer.base_address = 0;
++            Shader::Info::RecipeInputs::VSharp v{};
++            v.sgpr_base = attrib.sgpr_base;
++            v.dword_offset = attrib.dword_offset;
++            std::memcpy(v.words.data(), &buffer, sizeof(v.words));
++            extras.vsharps.push_back(v);
++        }
++    }
++    if (info.tess_consts_dword_offset >= 0) {
++        const auto buffer = info.ReadUdReg<AmdGpu::Buffer>(static_cast<u32>(info.tess_consts_ptr_base),
++                                                           static_cast<u32>(info.tess_consts_dword_offset));
++        if (buffer.base_address) {
++            info.ReadTessConstantBuffer(extras.tess);
++            extras.has_tess = 1;
++        }
++    }
++    return extras;
++}
++
++void WriteRecipeExtras(Serialization::Archive& ar, const RecipeExtras& extras) {
++    Serialization::Writer w{ar};
++    const u32 count = u32(extras.vsharps.size());
++    w.Write(count);
++    if (count) {
++        w.Write(extras.vsharps.data(), count * sizeof(extras.vsharps[0]));
++    }
++    w.Write(extras.has_tess);
++    w.Write(extras.tess);
++}
++
++void ReadRecipeExtras(Serialization::Archive& ar, RecipeExtras& extras) {
++    Serialization::Reader r{ar};
++    u32 count{};
++    r.Read(count);
++    if (count > 256) {
++        throw Serialization::CorruptData{"recipe: too many vertex attributes"};
++    }
++    extras.vsharps.resize(count);
++    if (count) {
++        r.Read(extras.vsharps.data(), count * sizeof(extras.vsharps[0]));
++    }
++    r.Read(extras.has_tess);
++    r.Read(extras.tess);
++}
++} // namespace
++
+ void RegisterShaderMeta(const Shader::Info& info,
+                         const std::optional<Shader::Gcn::FetchShaderData>& fetch_shader_data,
+                         const Shader::StageSpecialization& spec, size_t perm_hash,
+@@ -98,6 +182,7 @@ void RegisterShaderMeta(const Shader::Info& info,
+ 
+     spec.Serialize(ar);
+     info.Serialize(ar);
++    WriteRecipeExtras(ar, MakeRecipeExtras(info, fetch_shader_data)); // DS3 port (A1, meta v9)
+ 
+     Storage::DataBase::Instance().Save(Storage::BlobType::ShaderMeta,
+                                        fmt::format("{:#018x}", perm_hash), ar.TakeOff());
+@@ -115,7 +200,7 @@ void RegisterShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx)
+ 
+ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
+                     std::optional<Shader::Gcn::FetchShaderData>& fetch_shader_data,
+-                    Shader::StageSpecialization& spec, size_t& perm_idx) {
++                    Shader::StageSpecialization& spec, size_t& perm_idx, RecipeExtras* extras = nullptr) {
+     Serialization::Reader meta{ar};
+ 
+     u32 meta_version{};
+@@ -139,6 +224,13 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
+     if (!info.Deserialize(ar)) {
+         return false;
+     }
++    {
++        RecipeExtras read; // DS3 port (A1, meta v9)
++        ReadRecipeExtras(ar, read);
++        if (extras) {
++            *extras = std::move(read);
++        }
++    }
+ 
+     // Motion vertex shaders embed session-local buffer device addresses. They must be
+     // recompiled for the current allocation, never loaded from a previous process.
+@@ -449,8 +541,322 @@ std::vector<u8> ReadWholeFile(const std::filesystem::path& path) {
+ // The meta blob starts with two u32 versions, then the permutation's hash and index (RegisterShaderMeta).
+ constexpr size_t MetaPermHashOffset = 2 * sizeof(u32);
+ constexpr size_t MetaPermIdxOffset = MetaPermHashOffset + sizeof(size_t);
++
++// ---- DS3 port (A1 recipe pre-build): the code of the programs a seed names, from the player's own game files ----
++// eboot.bin and dvdroot_ps4/shader/*.dcx (DCX: a zlib stream after "DCA"; the *debug archives left out). Each
++// program has an OrbShdr header (regs_shader.h BinaryInfo); its code starts at the word s with
++// word[s] == 0xBEEB03FF (s_mov_b32 vcc_hi) and s + (word[s+1] + 1) * 8 == the header (SearchBinaryInfo reversed),
++// its length is the header's. Built once per seed import, in memory; programs with differing copies left out.
++struct RecipeIndex {
++    std::unordered_map<u64, std::vector<u32>> code;
++    std::unordered_set<u64> ambiguous;
++    u32 files = 0, embedded = 0;
++    double ms = 0;
++};
++std::unique_ptr<RecipeIndex> recipe_index; ///< during ImportSeed only
++// Counters of the running import (ImportSeed prints them).
++u32 recipe_translated = 0, recipe_failed = 0, verify_same = 0, verify_differ = 0, verify_failed = 0;
++double recipe_ms = 0;
++u32 recipe_reports = 0;
++u32 recipe_exported = 0;
++std::filesystem::path recipe_export_dir; ///< DS3_RECIPE_EXPORT=1 during a verify import: <cache>/recipe-export
++
++bool VerifyOn() {
++    static const bool on = [] {
++        const char* v = std::getenv("DS3_RECIPE_VERIFY");
++        return v && v[0] == '1';
++    }();
++    return on;
++}
++
++// DS3_RECIPE_EXPORT=1 (with DS3_RECIPE_VERIFY=1): every permutation whose re-translation matched the seed's SPIR-V is
++// written as a recipe meta (RecipeMeta) to <cache>/recipe-export, named as the seed's meta.
++bool ExportOn() {
++    static const bool on = [] {
++        const char* v = std::getenv("DS3_RECIPE_EXPORT");
++        return v && v[0] == '1';
++    }();
++    return on;
++}
++
++// The shipped form of a meta (A1 step 6, docs/design/a1_recipe_prebuild.md section 2): the spec and the extras as
++// stored; the Info stripped to its stages and program hash (the resource lists, masks and the SRT walker are the
++// translator's output, made again on the phone); the flat user-data buffer with only the words a resource of the
++// translated program reads, the others zeroed, and the descriptors' base addresses replaced by a fixed one (their
++// low 12 bits kept, so any alignment the translation looks at stays the same).
++std::vector<u8> RecipeMeta(size_t perm_hash, size_t perm_idx, const Shader::StageSpecialization& spec,
++                           const Shader::Info& made, std::span<const u32> flat, const RecipeExtras& extras) {
++    std::vector<u32> masked(flat.size(), 0);
++    const auto keep = [&](u32 at) {
++        if (at < flat.size()) {
++            masked[at] = flat[at];
++        }
++    };
++    const auto loaded = [&](u8 mask, u32 i) { return ((mask >> i) & 1) != 0; };
++    for (const auto& b : made.buffers) {
++        for (u32 i = 0; i < 4; ++i) {
++            if (loaded(b.sharp_fetch.load_mask, i) && b.sharp_fetch.offsets[i] != Shader::UNKNOWN_LOCATION) {
++                keep(b.sharp_fetch.offsets[i]);
++            }
++        }
++    }
++    for (const auto& im : made.images) {
++        for (u32 i = 0; i < (im.is_r128 ? 4u : 8u); ++i) {
++            if (loaded(im.sharp_fetch.load_mask, i) && im.sharp_fetch.offsets[i] != Shader::UNKNOWN_LOCATION) {
++                keep(im.sharp_fetch.offsets[i]);
++            }
++        }
++    }
++    for (const auto& sm : made.samplers) {
++        for (u32 i = 0; i < 4; ++i) {
++            if (loaded(sm.sharp_fetch.load_mask, i) && sm.sharp_fetch.offsets[i] != Shader::UNKNOWN_LOCATION) {
++                keep(sm.sharp_fetch.offsets[i]);
++            }
++        }
++        if (sm.post_op == Shader::SharpFetchPostOp::DisableAnisoIfSingleLod) {
++            keep(sm.post_op_tsharp_dw3_off);
++        }
++    }
++    for (const auto& fm : made.fmasks) {
++        for (u32 i = 0; i < 8; ++i) {
++            keep(u32(fm.sharp_idx) + i);
++        }
++    }
++    // Base addresses, from the original words: a buffer's 48 bits (dw0, dw1 bits 0-15), an image's 40 bits in
++    // 256-byte units (dw0, dw1 bits 0-7).
++    const auto rebase = [&](u32 lo, u32 hi, u32 hi_bits, u32 keep_bits, u64 fixed) {
++        if (lo >= flat.size() || hi >= flat.size()) {
++            return;
++        }
++        const u64 hi_mask = (u64(1) << hi_bits) - 1;
++        const u64 base = u64(flat[lo]) | ((u64(flat[hi]) & hi_mask) << 32);
++        if (base == 0) {
++            return;
++        }
++        const u64 dummy = fixed | (base & ((u64(1) << keep_bits) - 1));
++        masked[lo] = u32(dummy);
++        masked[hi] = u32((flat[hi] & ~u32(hi_mask)) | u32((dummy >> 32) & hi_mask));
++    };
++    for (const auto& b : made.buffers) {
++        const auto& f = b.sharp_fetch;
++        if (loaded(f.load_mask, 0) && loaded(f.load_mask, 1)) {
++            rebase(f.offsets[0], f.offsets[1], 16, 12, u64(1) << 32);
++        }
++    }
++    for (const auto& im : made.images) {
++        const auto& f = im.sharp_fetch;
++        if (loaded(f.load_mask, 0) && loaded(f.load_mask, 1)) {
++            rebase(f.offsets[0], f.offsets[1], 8, 4, u64(1) << 24);
++        }
++    }
++    for (const auto& fm : made.fmasks) {
++        rebase(u32(fm.sharp_idx), u32(fm.sharp_idx) + 1, 8, 4, u64(1) << 24);
++    }
++
++    // The Info: zero bytes but the stages and the program hash (no padding bytes of this process).
++    const Shader::InfoPersistent fields{made.hw_stage, made.sw_stage, made.pgm_hash};
++    std::vector<u8> info_bytes(sizeof(Shader::InfoPersistent), 0);
++    const auto put = [&](const auto& field) {
++        const size_t at = size_t(reinterpret_cast<const u8*>(&field) - reinterpret_cast<const u8*>(&fields));
++        std::memcpy(info_bytes.data() + at, &field, sizeof(field));
++    };
++    put(fields.hw_stage);
++    put(fields.sw_stage);
++    put(fields.pgm_hash);
++    const std::vector<u8> srt_bytes(sizeof(Shader::PersistentSrtInfo), 0); // no walker
++
++    Serialization::Archive ar;
++    Serialization::Writer meta{ar};
++    meta.Write(Serialization::ShaderMetaVersion);
++    meta.Write(Serialization::ShaderBinaryVersion);
++    meta.Write(perm_hash);
++    meta.Write(perm_idx);
++    spec.Serialize(ar);
++    meta.Write(info_bytes.data(), info_bytes.size());
++    meta.Write(masked);
++    meta.Write(srt_bytes.data(), srt_bytes.size());
++    WriteRecipeExtras(ar, extras);
++    return ar.TakeOff();
++}
++
++std::string GuestToHost(const char* guest) {
++    char host[4096];
++    if (runtime_file_translate(guest, host, sizeof(host)) != 0) {
++        return {};
++    }
++    return host;
++}
++
++void IndexBuffer(const u8* data, size_t size, const std::unordered_set<u64>& wanted, RecipeIndex& index) {
++    static constexpr u8 sig[7] = {'O', 'r', 'b', 'S', 'h', 'd', 'r'};
++    for (size_t p = 0; p + 28 <= size;) {
++        const void* hit = std::memchr(data + p, 'O', size - p);
++        if (!hit) {
++            break;
++        }
++        p = size_t(static_cast<const u8*>(hit) - data);
++        if (p + 28 > size || std::memcmp(data + p, sig, sizeof(sig)) != 0) {
++            ++p;
++            continue;
++        }
++        const size_t header = p;
++        p += sizeof(sig);
++        u64 hash;
++        u32 bits;
++        std::memcpy(&hash, data + header + 16, sizeof(hash));
++        std::memcpy(&bits, data + header + 8, sizeof(bits));
++        if (!wanted.contains(hash) || index.ambiguous.contains(hash)) {
++            continue;
++        }
++        const size_t length = bits >> 8; // BinaryInfo::length, bytes
++        if (length < 8 || length > header || (length % 4) != 0) {
++            continue;
++        }
++        // The code start: at most 4 KiB of padding between the code's end and its header.
++        size_t start = SIZE_MAX;
++        const size_t last = header - length;
++        const size_t first = last > 4096 ? last - 4096 : 0;
++        for (size_t s = last + 1; s-- > first;) {
++            u32 w[2];
++            std::memcpy(w, data + s, sizeof(w));
++            if (w[0] == 0xBEEB03FFu && s + (size_t(w[1]) + 1) * 8 == header) {
++                start = s;
++                break;
++            }
++        }
++        if (start == SIZE_MAX) {
++            continue;
++        }
++        std::vector<u32> code(length / 4);
++        std::memcpy(code.data(), data + start, length);
++        const auto [it, added] = index.code.try_emplace(hash, std::move(code));
++        if (!added && it->second.size() * 4 == length && std::memcmp(it->second.data(), data + start, length) != 0) {
++            index.ambiguous.insert(hash);
++            index.code.erase(it);
++        }
++    }
++}
++
++std::unique_ptr<RecipeIndex> BuildRecipeIndex(const std::unordered_set<u64>& wanted) {
++    using namespace std::chrono;
++    const auto t0 = steady_clock::now();
++    auto index = std::make_unique<RecipeIndex>();
++    for (const u64 hash : wanted) {
++        if (const auto code = Libraries::GnmDriver::EmbeddedShaderProgram(hash); !code.empty()) {
++            index->code.emplace(hash, std::vector<u32>(code.begin(), code.end()));
++            ++index->embedded;
++        }
++    }
++    std::vector<std::filesystem::path> files;
++    if (const std::string eboot = GuestToHost("/app0/eboot.bin"); !eboot.empty()) {
++        files.emplace_back(eboot);
++    }
++    if (const std::string dir = GuestToHost("/app0/dvdroot_ps4/shader"); !dir.empty()) {
++        std::error_code ec;
++        std::vector<std::filesystem::path> archives;
++        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
++            const std::string name = entry.path().filename().string();
++            if (entry.path().extension() == ".dcx" && name.find("debug") == std::string::npos) {
++                archives.push_back(entry.path());
++            }
++        }
++        std::sort(archives.begin(), archives.end());
++        files.insert(files.end(), archives.begin(), archives.end());
++    }
++    for (const auto& path : files) {
++        std::vector<u8> raw = ReadWholeFile(path);
++        if (raw.empty()) {
++            continue;
++        }
++        ++index->files;
++        if (path.extension() != ".dcx") {
++            IndexBuffer(raw.data(), raw.size(), wanted, *index);
++            continue;
++        }
++        // DCX: "DCX\0" ... "DFLT" ... "DCA\0" <size>, then the zlib stream (0x78 ..).
++        const u8 dca[4] = {'D', 'C', 'A', 0};
++        const auto it = std::search(raw.begin(), raw.end(), dca, dca + 4);
++        if (raw.size() < 4 || std::memcmp(raw.data(), "DCX", 4) != 0 || it == raw.end()) {
++            continue;
++        }
++        for (size_t z = size_t(it - raw.begin()) + 4; z < raw.size() && z < size_t(it - raw.begin()) + 64; ++z) {
++            if (raw[z] != 0x78) {
++                continue;
++            }
++            size_t out_len = 0;
++            void* out = tinfl_decompress_mem_to_heap(raw.data() + z, raw.size() - z, &out_len,
++                                                     TINFL_FLAG_PARSE_ZLIB_HEADER);
++            if (!out) {
++                continue;
++            }
++            IndexBuffer(static_cast<const u8*>(out), out_len, wanted, *index);
++            mz_free(out);
++            break;
++        }
++    }
++    index->ms = duration<double, std::milli>(steady_clock::now() - t0).count();
++    return index;
++}
+ } // namespace
+ 
++bool PipelineCache::RecipeTranslate(u64 pgm_hash, Shader::HwStage hw_stage, Shader::SwStage sw_stage,
++                                    const Shader::StageSpecialization& spec, std::span<const u32> flat,
++                                    const RecipeExtras& extras, const Shader::Info* ubo_reference,
++                                    Shader::Info& out_info, std::vector<u32>& out_spv, std::string& why) {
++    using namespace std::chrono;
++    if (!recipe_index) {
++        why = "no index";
++        return false;
++    }
++    const auto found = recipe_index->code.find(pgm_hash);
++    if (found == recipe_index->code.end()) {
++        why = recipe_index->ambiguous.contains(pgm_hash) ? "copies in the game files differ" : "not in the game files";
++        return false;
++    }
++    if (flat.size() < Shader::ShaderParams::NumShaderUserData) {
++        why = "flat buffer shorter than the user data";
++        return false;
++    }
++    if (hw_stage == Shader::HwStage::Geometry) {
++        why = "a geometry shader (its copy shader is not in the recipe: v2)";
++        return false;
++    }
++    const auto t0 = steady_clock::now();
++    std::array<u32, Shader::ShaderParams::NumShaderUserData> user_data;
++    std::copy_n(flat.begin(), user_data.size(), user_data.begin());
++    const std::span<const u32> code{found->second};
++    const Shader::ShaderParams params{.user_data = user_data, .code = code, .hash = pgm_hash};
++    out_info = Shader::Info(hw_stage, sw_stage, params);
++    const Shader::Info::RecipeInputs inputs{
++        .flat = flat,
++        .fetch_data = spec.fetch_shader_data ? &*spec.fetch_shader_data : nullptr,
++        .vsharps = extras.vsharps,
++        .tess = extras.has_tess ? &extras.tess : nullptr,
++    };
++    out_info.recipe = &inputs;
++    out_info.ubo_reference = ubo_reference;
++    Shader::RuntimeInfo runtime_info = spec.runtime_info;
++    Shader::Backend::Bindings binding = spec.start;
++    bool ok = true;
++    try {
++        BbCompileGuard::Scope guard;
++        const auto ir_program = Shader::TranslateProgram(code, pools, out_info, runtime_info, profile);
++        out_spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
++    } catch (const std::exception& e) {
++        why = fmt::format("translation stopped: {}", e.what());
++        ok = false;
++    }
++    out_info.recipe = nullptr;
++    out_info.ubo_reference = nullptr;
++    out_info.user_data = {};
++    if (ok && inputs.missed) {
++        why = "an input the meta does not hold (fetch shader or vertex V#)";
++        ok = false;
++    }
++    recipe_ms += duration<double, std::milli>(steady_clock::now() - t0).count();
++    return ok;
++}
++
+ bool PipelineCache::SeedPipelineStage(std::vector<u8>&& meta_blob, size_t stage,
+                                       const std::filesystem::path& seed_dir, u64& perm_hash) {
+     if (meta_blob.size() < MetaPermIdxOffset + sizeof(size_t)) {
+@@ -462,10 +868,30 @@ bool PipelineCache::SeedPipelineStage(std::vector<u8>&& meta_blob, size_t stage,
+     Shader::StageSpecialization spec{};
+     spec.info = &program->info;
+     size_t seed_perm{};
+-    if (!LoadShaderMeta(ar, program->info, sel.fetch_shader, spec, seed_perm)) {
++    RecipeExtras extras;
++    if (!LoadShaderMeta(ar, program->info, sel.fetch_shader, spec, seed_perm, &extras)) {
+         return false;
+     }
+     const u64 pgm_hash = program->info.pgm_hash;
++    // DS3 port (A1): a seed without this permutation's SPIR-V (a recipe) translates it from the game files; a later
++    // permutation needs the program's first one (its uniform block decisions, ubo_reference) translated before it.
++    const auto spv_path = seed_dir / fmt::format("{:#018x}_{}.spv", pgm_hash, seed_perm);
++    std::error_code spv_ec;
++    const bool recipe_only = !std::filesystem::exists(spv_path, spv_ec);
++    // A recipe meta (stripped Info) has no Info of its own: with DS3_RECIPE_VERIFY=1 too, the program's Info comes
++    // from its first permutation's translation (q419t: a later permutation imported first kept the stripped Info,
++    // and the driver faulted on its pipeline).
++    if ((recipe_only || VerifyOn()) && seed_perm > 0 && !program_cache.contains(pgm_hash)) {
++        u64 first_hash = 0;
++        if (!SeedPipelineStage(ReadWholeFile(seed_dir / fmt::format("{:#018x}.meta", HashCombine(pgm_hash, u64(0)))),
++                               stage, seed_dir, first_hash) ||
++            !program_cache.contains(pgm_hash)) {
++            return false;
++        }
++        if (spec.fetch_shader_data) {
++            sel.fetch_shader = spec.fetch_shader_data;
++        }
++    }
+     // This cache's permutation with the same specialization, else a new one at the end of its list.
+     const auto it_pgm = program_cache.find(pgm_hash);
+     size_t idx = 0;
+@@ -488,14 +914,85 @@ bool PipelineCache::SeedPipelineStage(std::vector<u8>&& meta_blob, size_t stage,
+         }
+         idx = modules.size();
+     }
+-    std::vector<u8> spv_bytes = ReadWholeFile(seed_dir / fmt::format("{:#018x}_{}.spv", pgm_hash, seed_perm));
+-    if (spv_bytes.size() < 20 || (spv_bytes.size() % 4) != 0) {
+-        return false;
++    std::vector<u32> spv;
++    if (!recipe_only) {
++        std::vector<u8> spv_bytes = ReadWholeFile(spv_path);
++        if (spv_bytes.size() < 20 || (spv_bytes.size() % 4) != 0) {
++            return false;
++        }
++        spv.resize(spv_bytes.size() / 4);
++        std::memcpy(spv.data(), spv_bytes.data(), spv_bytes.size());
++        if (spv[0] != 0x07230203u) {
++            return false;
++        }
+     }
+-    std::vector<u32> spv(spv_bytes.size() / 4);
+-    std::memcpy(spv.data(), spv_bytes.data(), spv_bytes.size());
+-    if (spv[0] != 0x07230203u) {
+-        return false;
++    // DS3 port (A1): translated here from the game files when the seed has no SPIR-V for it, and with
++    // DS3_RECIPE_VERIFY=1 also when it has, to compare (gate 2: the same words, or the recipe is not used).
++    std::optional<Shader::Info> translated_info;
++    bool use_made = false; // the Info and meta are made from this translation (recipe, or a verified match)
++    if (recipe_only || VerifyOn()) {
++        const Shader::Info* ubo_reference = nullptr;
++        if (seed_perm > 0) {
++            ubo_reference = it_pgm != program_cache.end() ? &it_pgm.value()->info : &program->info;
++        }
++        Shader::Info made_info;
++        std::vector<u32> made;
++        std::string why;
++        const bool made_ok = RecipeTranslate(pgm_hash, program->info.hw_stage, program->info.sw_stage, spec,
++                                             program->info.flattened_ud_buf, extras, ubo_reference, made_info,
++                                             made, why);
++        const auto report = [&](const char* what) {
++            if (recipe_reports++ < 24) {
++                std::printf("Pipeline seed: recipe %s: %s shader %#llx perm %zu: %s\n", what,
++                            fmt::format("{}", program->info.hw_stage).c_str(),
++                            static_cast<unsigned long long>(pgm_hash), seed_perm, why.c_str());
++            }
++        };
++        if (!recipe_only) {
++            if (!made_ok) {
++                ++verify_failed;
++                report("untranslatable");
++                return false;
++            } else if (made == spv) {
++                ++verify_same;
++                if (!recipe_export_dir.empty() && program->info.hw_stage != Shader::HwStage::Geometry) {
++                    const u64 seed_name = HashCombine(pgm_hash, u64(seed_perm));
++                    const auto blob = RecipeMeta(size_t(seed_name), seed_perm, spec, made_info,
++                                                 program->info.flattened_ud_buf, extras);
++                    if (std::FILE* f = std::fopen(
++                            (recipe_export_dir / fmt::format("{:#018x}.meta", seed_name)).string().c_str(), "wb")) {
++                        std::fwrite(blob.data(), 1, blob.size(), f);
++                        std::fclose(f);
++                        ++recipe_exported;
++                    }
++                }
++                use_made = true;
++                if (seed_perm == 0) {
++                    translated_info = std::move(made_info);
++                }
++            } else {
++                ++verify_differ;
++                size_t at = 0;
++                while (at < made.size() && at < spv.size() && made[at] == spv[at]) {
++                    ++at;
++                }
++                why = fmt::format("{} words against the seed's {}, first difference at word {}", made.size(),
++                                  spv.size(), at);
++                report("differs");
++                return false;
++            }
++        } else if (!made_ok) {
++            ++recipe_failed;
++            report("not usable");
++            return false;
++        } else {
++            ++recipe_translated;
++            use_made = true;
++            spv = std::move(made);
++            if (seed_perm == 0) {
++                translated_info = std::move(made_info);
++            }
++        }
+     }
+     std::vector<u32> edited;
+     const std::span<const u32> code = Ds3ShaderTests::ApplyGeometryTest(spv, pgm_hash, edited)
+@@ -514,10 +1011,28 @@ bool PipelineCache::SeedPipelineStage(std::vector<u8>&& meta_blob, size_t stage,
+     const size_t perm_hash_sz = size_t(perm_hash), idx_sz = idx;
+     std::memcpy(stored.data() + MetaPermHashOffset, &perm_hash_sz, sizeof(size_t));
+     std::memcpy(stored.data() + MetaPermIdxOffset, &idx_sz, sizeof(size_t));
++    if (use_made) {
++        if (translated_info) {
++            translated_info->flattened_ud_buf = program->info.flattened_ud_buf;
++            program->info = std::move(*translated_info);
++        }
++        const Shader::Info& meta_info = it_pgm != program_cache.end() ? it_pgm.value()->info : program->info;
++        spec.info = &meta_info;
++        Serialization::Archive meta_ar;
++        Serialization::Writer meta{meta_ar};
++        meta.Write(Serialization::ShaderMetaVersion);
++        meta.Write(Serialization::ShaderBinaryVersion);
++        meta.Write(perm_hash_sz);
++        meta.Write(idx_sz);
++        spec.Serialize(meta_ar);
++        meta_info.Serialize(meta_ar);
++        WriteRecipeExtras(meta_ar, extras);
++        stored = meta_ar.TakeOff();
++    }
+     Storage::DataBase::Instance().Save(Storage::BlobType::ShaderMeta, fmt::format("{:#018x}", perm_hash),
+                                        std::move(stored));
+     Storage::DataBase::Instance().Save(Storage::BlobType::ShaderBinary, fmt::format("{:#018x}_{}", pgm_hash, idx),
+-                                       std::move(spv));
++                                       std::vector<u32>(spv));
+     Program* target = nullptr;
+     {
+         std::unique_lock lk{programs_mutex};
+@@ -550,16 +1065,49 @@ std::filesystem::path PipelineCache::SeedStampPath() {
+     return Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / name / "pipeline-seed-imported.txt";
+ }
+ 
++std::filesystem::path PipelineCache::BundledRecipeDir() const {
++    // <files>/bbport/user/cache -> <files>/bbport/bionic/recipes (build_release_runtime.py, 0501).
++    auto cache_dir = Common::FS::GetUserPath(Common::FS::PathType::CacheDir);
++    if (!cache_dir.has_filename()) {
++        cache_dir = cache_dir.parent_path();
++    }
++    const auto recipes = cache_dir.parent_path().parent_path() / "bionic" / "recipes";
++    std::error_code ec;
++    if (!std::filesystem::is_directory(recipes, ec)) {
++        return {};
++    }
++    std::vector<std::filesystem::path> dirs;
++    for (const auto& entry : std::filesystem::directory_iterator(recipes, ec)) {
++        if (entry.is_directory(ec)) {
++            dirs.push_back(entry.path());
++        }
++    }
++    std::sort(dirs.begin(), dirs.end());
++    const std::vector<u8> mine = ProfileBlob();
++    for (const auto& dir : dirs) {
++        if (ReadWholeFile(dir / "profile.bin") == mine) {
++            return dir;
++        }
++    }
++    return {};
++}
++
+ void PipelineCache::ImportSeed() {
+     using namespace std::chrono;
+     const auto t0 = steady_clock::now();
+     const auto cache_dir = Common::FS::GetUserPath(Common::FS::PathType::CacheDir);
+-    const auto seed_dir = cache_dir / "pipeline-seed";
++    auto seed_dir = cache_dir / "pipeline-seed";
+     seed_programs.clear();
+     std::error_code ec;
+     if (!std::filesystem::is_directory(seed_dir, ec)) {
+-        std::printf("Pipeline seed: none (%s)\n", seed_dir.string().c_str());
+-        return;
++        // DS3 port (A1 step 7): no seed of a test: the recipe the runtime ships for this device, if any.
++        const auto bundled = BundledRecipeDir();
++        if (bundled.empty()) {
++            std::printf("Pipeline seed: none (%s; no bundled recipe for this GPU profile)\n", seed_dir.string().c_str());
++            return;
++        }
++        seed_dir = bundled;
++        std::printf("Pipeline seed: the bundled recipe %s\n", seed_dir.filename().string().c_str());
+     }
+     // Only a seed made with this translator and this GPU profile: its shaders are what this device would make.
+     if (ReadWholeFile(seed_dir / "profile.bin") != ProfileBlob()) {
+@@ -606,6 +1154,46 @@ void PipelineCache::ImportSeed() {
+             return;
+         }
+     }
++    // DS3 port (A1): the programs a recipe names (programs.txt, one hex hash a line) and, with DS3_RECIPE_VERIFY=1,
++    // those the seed has SPIR-V for: their code from the game files, once, in memory.
++    recipe_translated = recipe_failed = verify_same = verify_differ = verify_failed = recipe_reports = 0;
++    recipe_ms = 0;
++    {
++        std::unordered_set<u64> wanted;
++        {
++            const std::vector<u8> raw = ReadWholeFile(seed_dir / "programs.txt");
++            const std::string text(raw.begin(), raw.end());
++            size_t pos = 0;
++            while (pos < text.size()) {
++                const size_t end = std::min(text.find('\n', pos), text.size());
++                const std::string line = text.substr(pos, end - pos);
++                if (!line.empty()) {
++                    wanted.insert(std::strtoull(line.c_str(), nullptr, 16));
++                }
++                pos = end + 1;
++            }
++        }
++        if (VerifyOn()) {
++            for (const auto& entry : std::filesystem::directory_iterator(seed_dir, ec)) {
++                const std::string name = entry.path().filename().string();
++                if (entry.path().extension() == ".spv" && name.size() > 18) {
++                    wanted.insert(std::strtoull(name.substr(0, 18).c_str(), nullptr, 16));
++                }
++            }
++        }
++        if (VerifyOn() && ExportOn()) {
++            recipe_export_dir = cache_dir / "recipe-export";
++            std::filesystem::remove_all(recipe_export_dir, ec);
++            std::filesystem::create_directories(recipe_export_dir, ec);
++        }
++        if (!wanted.empty()) {
++            recipe_index = BuildRecipeIndex(wanted);
++            std::printf("Pipeline seed: recipe index: %zu of %zu programs found in %u game files (%u embedded, %zu with "
++                        "differing copies) (%.0f ms)\n",
++                        recipe_index->code.size(), wanted.size(), recipe_index->files, recipe_index->embedded,
++                        recipe_index->ambiguous.size(), recipe_index->ms);
++        }
++    }
+     u32 queued = 0, present = 0, unusable = 0, computes = 0, damaged = 0;
+     for (const auto& path : keys) {
+         sel.infos.fill(nullptr);
+@@ -688,6 +1276,14 @@ void PipelineCache::ImportSeed() {
+     sel.modules.fill(nullptr);
+     sel.fetch_shader.reset();
+     seed_programs.clear();
++    if (recipe_index) {
++        std::printf("Pipeline seed: recipe: %u translated from the game files, %u not usable (%.0f ms); verify: %u same, "
++                    "%u differ, %u untranslatable; %u exported\n",
++                    recipe_translated, recipe_failed, recipe_ms, verify_same, verify_differ, verify_failed,
++                    recipe_exported);
++        recipe_export_dir.clear();
++        recipe_index.reset();
++    }
+     std::printf("Pipeline seed: %s: %zu pipelines; %u new graphics pipelines queued for the compile threads, %u "
+                 "compute built, %u already in this cache, %u not usable, %u damaged (%.0f ms)\n",
+                 id.c_str(), keys.size(), queued, computes, present, unusable, damaged,

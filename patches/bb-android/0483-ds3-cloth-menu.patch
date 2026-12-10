@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Thu, 10 Dec 2026 00:30:00 +0800
+Subject: [PATCH] DS3 port (0483): the Menu's Cloth physics row (Advanced: Full / Half; ctrl_cloth, DS3_CLOTH), applied while the game runs: the cloth hook is set at the start whenever DS3_CLOTH or the live file is there (full passes the step through), and ds3_ctrl_apply follows the live file's DS3_CLOTH line
+
+---
+diff --git a/src/probe.c b/src/probe.c
+index 01c075b..b6fa7fa 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -1575,6 +1575,7 @@ static int ds3_ctrl_value(const Ds3CtrlStatic *s, const char *text, uint32_t *bi
+     }
+     return 1;
+ }
++static void ds3_cloth_apply(const char *text); /* DS3 port (0483): the Cloth physics row */
+ static void ds3_ctrl_apply(const char *text) {
+     pthread_mutex_lock(&ds3_lod_lock);
+     for (int i = 0; i < DS3_CTRL_STATICS; ++i) {
+@@ -1634,6 +1635,7 @@ static void ds3_ctrl_apply(const char *text) {
+         if (byte != __atomic_exchange_n(&ds3_q_dof_byte, byte, __ATOMIC_RELAXED))
+             printf("CTRL: depth of field enabled byte %s (while the game runs)\n", byte == 0 ? "kept 0" : "the game's own");
+     }
++    ds3_cloth_apply(text); /* DS3 port (0483) */
+     fflush(stdout);
+ }
+ static void *ds3_ctrl_watch(void *arg) {
+@@ -1992,25 +1994,34 @@ static void ds3_spin_yield(uint64_t image_size) {
+     printf("CPU: spin barrier yield %s (BB_SPIN_YIELD=1: sched_yield every %u spins of a thread in the barrier at +0x2133070; %d of 2 sites hooked)\n",
+            set ? "on" : "off", ds3_spin_every, set);
+ }
+-/* DS3 port (0482): DS3_CLOTH, the Havok cloth step's rate (docs/analysis/havok_split_2026-12-09.md). Unset, "full" or 1: as the game
+- * (nothing hooked). "half" or 2, "third" or 3, 4: the cloth steps every 2nd/3rd/4th frame with the summed time step; "off" or 0: never.
+- * The game's cloth start (FD4 HavokCloth glue, +0x51ef40) calls its step +0x520ec0 with the frame's time step in xmm0 at +0x51ef82;
+- * that step returns at once when the step is <= 0 and keeps it at world+0x134, and the matching finish (+0x521030) does nothing when
+- * the kept step is <= 0 and clears it after. A hook at the call (data/ds3_patches_pending/hooks-ds3-cloth.txt) passes 0 on the frames
+- * to skip: start and finish both skip, nothing is left half done. Not exact: cloth moves less often (or not at all). Once a frame. */
++/* DS3 port (0482): DS3_CLOTH, the Havok cloth step's rate (docs/analysis/havok_split_2026-12-09.md). "full" or 1: as the game.
++ * "half" or 2, "third" or 3, 4: the cloth steps every 2nd/3rd/4th frame with the summed time step; "off" or 0: never (cloth meshes
++ * disappear, q379s: diagnostic only). The game's cloth start (FD4 HavokCloth glue, +0x51ef40) calls its step +0x520ec0 with the
++ * frame's time step in xmm0 at +0x51ef82; that step returns at once when the step is <= 0 and keeps it at world+0x134, and the
++ * matching finish (+0x521030) does nothing when the kept step is <= 0 and clears it after. A hook at the call
++ * (data/ds3_patches_pending/hooks-ds3-cloth.txt) passes 0 on the frames to skip: start and finish both skip, nothing is left half
++ * done. Not exact: cloth moves less often. Once a frame.
++ * 0483: live. The hook is set at the start when DS3_CLOTH is set or the Menu's live file is (DS3_CTRL_LIVE), "full" passing the
++ * step through, and the Menu's "Cloth physics" row (a DS3_CLOTH line in the live file; none: full) changes the rate while the
++ * game runs (ds3_cloth_apply, from ds3_ctrl_apply). Without DS3_CLOTH and DS3_CTRL_LIVE nothing is hooked. */
+ static const uint8_t ds3_cloth_code[] = {0xc4, 0xc1, 0x7a, 0x10, 0x46, 0x08, 0xe8, 0x39, 0x1f, 0x00, 0x00}; /* vmovss xmm0,[r14+8]; call +0x520ec0 */
+ enum { DS3_CLOTH_AT = 0x51ef82, DS3_CLOTH_CODE_AT = 0x51ef7c, DS3_CLOTH_WORLDS = 8 };
+-static unsigned ds3_cloth_every; /* 0: never; N: every Nth frame */
++static unsigned ds3_cloth_every = 1; /* 0: never; N: every Nth frame (1: as the game) */
++static int ds3_cloth_hooked;
+ static struct { uint64_t world; unsigned n; float dt; } ds3_cloth_w[DS3_CLOTH_WORLDS];
+ static uint64_t ds3_cloth_calls, ds3_cloth_steps;
+ static uint32_t ds3_cloth_hook(void *context, GuestRegsEx *regs) {
+     (void)context;
++    static unsigned last = 1;
++    const unsigned every = __atomic_load_n(&ds3_cloth_every, __ATOMIC_RELAXED);
++    if (every != last) { memset(ds3_cloth_w, 0, sizeof ds3_cloth_w); last = every; } /* a new rate starts afresh */
++    ++ds3_cloth_calls; /* the game's frame task: one thread */
++    if (every == 1) { ++ds3_cloth_steps; return GUEST_HOOK_CONTINUE; } /* as the game */
+     float dt;
+     memcpy(&dt, regs->ymm[0], sizeof dt);
+-    ++ds3_cloth_calls; /* the game's frame task: one thread */
+     if (!(dt > 0.0f)) return GUEST_HOOK_CONTINUE; /* the game skips this frame itself */
+     float out = 0.0f;
+-    if (ds3_cloth_every) {
++    if (every) {
+         const uint64_t world = regs->gpr[GUEST_RDI];
+         int k = -1;
+         for (int i = 0; i < DS3_CLOTH_WORLDS && k < 0; ++i)
+@@ -2018,7 +2029,7 @@ static uint32_t ds3_cloth_hook(void *context, GuestRegsEx *regs) {
+         if (k < 0) return GUEST_HOOK_CONTINUE; /* more cloth worlds than slots: the rest step as the game does */
+         ds3_cloth_w[k].world = world;
+         ds3_cloth_w[k].dt += dt;
+-        if (++ds3_cloth_w[k].n >= ds3_cloth_every) {
++        if (++ds3_cloth_w[k].n >= every) {
+             out = ds3_cloth_w[k].dt < 0.25f ? ds3_cloth_w[k].dt : 0.25f; /* a long stall (load, pause) is not caught up */
+             ds3_cloth_w[k].n = 0;
+             ds3_cloth_w[k].dt = 0.0f;
+@@ -2026,27 +2037,57 @@ static uint32_t ds3_cloth_hook(void *context, GuestRegsEx *regs) {
+     }
+     if (out > 0.0f) ++ds3_cloth_steps;
+     memcpy(regs->ymm[0], &out, sizeof out);
+-    if (ds3_cloth_calls == 1 || ds3_cloth_calls % 3600 == 0) {
++    if (ds3_cloth_calls % 3600 == 0) {
+         printf("Cloth: DS3_CLOTH: %" PRIu64 " frames, %" PRIu64 " cloth steps\n", ds3_cloth_calls, ds3_cloth_steps);
+         fflush(stdout);
+     }
+     return GUEST_HOOK_CONTINUE;
+ }
++/* The rate of a DS3_CLOTH value (the value may end at a line end), or -1. */
++static int ds3_cloth_parse(const char *v) {
++    size_t n = strcspn(v, "\r\n");
++    static const struct { const char *name; int every; } names[] = {
++        {"full", 1}, {"1", 1}, {"half", 2}, {"2", 2}, {"third", 3}, {"3", 3}, {"4", 4}, {"off", 0}, {"0", 0}};
++    for (size_t i = 0; i < sizeof names / sizeof *names; ++i)
++        if (strlen(names[i].name) == n && !strncmp(v, names[i].name, n)) return names[i].every;
++    return -1;
++}
++static const char *ds3_cloth_name(unsigned every) {
++    return every == 1 ? "full" : every == 2 ? "half (every 2nd frame)" : every == 3 ? "every 3rd frame" : every == 4 ? "every 4th frame" : "off";
++}
++/* 0483: the Menu's live file changed (ds3_ctrl_apply): its DS3_CLOTH line, none = full. */
++static void ds3_cloth_apply(const char *text) {
++    int want = 1;
++    static const char key[] = "DS3_CLOTH=";
++    for (const char *line = text; line && *line; line = strchr(line, '\n') ? strchr(line, '\n') + 1 : NULL) {
++        if (strncmp(line, key, sizeof(key) - 1)) continue;
++        const int every = ds3_cloth_parse(line + sizeof(key) - 1);
++        if (every < 0) printf("CTRL: DS3_CLOTH: the value in the live file is not full, half, third, 4 or off: full\n");
++        else want = every;
++    }
++    if ((unsigned)want == __atomic_load_n(&ds3_cloth_every, __ATOMIC_RELAXED)) return;
++    if (!ds3_cloth_hooked) { printf("CTRL: cloth physics %s: not hooked (see the Cloth line at the start): applies only with the cloth hook\n", ds3_cloth_name((unsigned)want)); return; }
++    __atomic_store_n(&ds3_cloth_every, (unsigned)want, __ATOMIC_RELAXED);
++    printf("CTRL: cloth physics %s (while the game runs)\n", ds3_cloth_name((unsigned)want));
++}
+ static void ds3_cloth(uint64_t image_size) {
+     const char *env = getenv("DS3_CLOTH");
+-    if (!env || !*env || !strcmp(env, "full") || !strcmp(env, "1")) return;
+-    if (!strcmp(env, "off") || !strcmp(env, "0")) ds3_cloth_every = 0;
+-    else if (!strcmp(env, "half") || !strcmp(env, "2")) ds3_cloth_every = 2;
+-    else if (!strcmp(env, "third") || !strcmp(env, "3")) ds3_cloth_every = 3;
+-    else if (!strcmp(env, "4")) ds3_cloth_every = 4;
+-    else { printf("Cloth: DS3_CLOTH=%s ignored (full, half, third, 4 or off)\n", env); return; }
+-    const char *how = ds3_cloth_every ? (ds3_cloth_every == 2 ? "every 2nd frame" : ds3_cloth_every == 3 ? "every 3rd frame" : "every 4th frame") : "off";
++    const char *live = getenv("DS3_CTRL_LIVE");
++    if ((!env || !*env) && (!live || !*live)) return;
++    int every = env && *env ? ds3_cloth_parse(env) : 1;
++    if (every < 0) { printf("Cloth: DS3_CLOTH=%s ignored (full, half, third, 4 or off): full\n", env); every = 1; }
++    ds3_cloth_every = (unsigned)every;
++    const char *shown = env && *env ? env : "full (the Menu's live file)";
+     if (image_size < (uint64_t)DS3_CLOTH_CODE_AT + sizeof ds3_cloth_code || memcmp(image + DS3_CLOTH_CODE_AT, ds3_cloth_code, sizeof ds3_cloth_code))
+-        printf("Cloth: DS3_CLOTH=%s: the cloth step call at +%#x is not the expected code (another build of the game?): cloth as the game\n", env, DS3_CLOTH_AT);
++        printf("Cloth: DS3_CLOTH=%s: the cloth step call at +%#x is not the expected code (another build of the game?): cloth as the game\n", shown, DS3_CLOTH_AT);
+     else if (!guest_cpu_hook_slot((uintptr_t)image + DS3_CLOTH_AT, 5, ds3_cloth_hook, NULL))
+-        printf("Cloth: DS3_CLOTH=%s: no native hook slot at +%#x (the library was built without hooks-ds3-cloth.txt): cloth as the game\n", env, DS3_CLOTH_AT);
+-    else
+-        printf("Cloth: DS3_CLOTH=%s: the Havok cloth steps %s (hook at +%#x)\n", env, how, DS3_CLOTH_AT);
++        printf("Cloth: DS3_CLOTH=%s: no native hook slot at +%#x (the library was built without hooks-ds3-cloth.txt): cloth as the game\n", shown, DS3_CLOTH_AT);
++    else {
++        ds3_cloth_hooked = 1;
++        printf("Cloth: DS3_CLOTH=%s: the Havok cloth steps %s (hook at +%#x%s)\n", shown, ds3_cloth_name(ds3_cloth_every), DS3_CLOTH_AT,
++               live && *live ? "; the Menu changes it while the game runs" : "");
++    }
++    fflush(stdout);
+ }
+ #endif
+ /* Restarts the game through run.sh (the settings menu: a new render resolution is a patch
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java b/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
+index edad182..6ea737e 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
+@@ -590,6 +590,9 @@ final class CtrlDialog {
+         // DS3 port (0410): the lean set at a 30 fps cap (BB_CAP_LEAN=auto), on by default.
+         CtrlRows.Toggle capLean = toggle("Power saving at 30 FPS", CtrlSettings.on(start.capLean, defaults.capLean),
+             "Cooler at a 30 FPS cap. Off: slightly steadier 1% lows.");
++        // DS3 port (0483): the Havok cloth step's rate (ctrl_cloth, DS3_CLOTH; at once).
++        CtrlRows.Choice cloth = choice("Cloth physics", Math.max(0, indexOf(CtrlSettings.CLOTH_VALUES, start.cloth)),
++            "Half: capes and cloth move every other frame. Less CPU.", CtrlSettings.CLOTH_NAMES);
+         // DS3 port (0434): ctrl_ui_software (auto / 1 / 0; anything else reads as auto).
+         final String uiRaw = ini.get(CtrlSettings.UI_SOFTWARE_KEY);
+         final String uiWas = "1".equals(uiRaw) || "0".equals(uiRaw) ? uiRaw : "auto";
+@@ -755,6 +758,8 @@ final class CtrlDialog {
+             s.lsfgFlow = 0.25f + flow.getProgress() * 0.05f;
+             s.lsfgPerf = lsfgPerf.isChecked();
+             s.lsfgFp16 = lsfgFp16.isChecked();
++            int cl = choice(cloth, CtrlSettings.CLOTH_VALUES.length); // 0483
++            if (cl >= 0) s.cloth = CtrlSettings.CLOTH_VALUES[cl];
+             return s;
+         };
+         refresh[0] = () -> {
+@@ -825,7 +830,7 @@ final class CtrlDialog {
+             autoShow.run(); refresh[0].run();
+         }));
+         AdapterView.OnItemSelectedListener listChanged = onSelect(() -> refresh[0].run());
+-        for (CtrlRows.Choice c : new CtrlRows.Choice[] {scene, upscale, gsr2Res, aa, lod, memory, lodMb, lsfg, foliage, unlock, language})
++        for (CtrlRows.Choice c : new CtrlRows.Choice[] {scene, upscale, gsr2Res, aa, lod, memory, lodMb, lsfg, foliage, unlock, language, cloth})
+             c.setOnItemSelectedListener(listChanged);
+         for (CtrlRows.Choice c : quality) c.setOnItemSelectedListener(listChanged);
+         // 0221: a level sets the max error to its own; the slider fine-tunes it.
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java b/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
+index 3f50f05..0a7ce42 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
+@@ -29,6 +29,8 @@ import java.util.Map;
+  *   ctrl_lod            0, 2, 3: Normal, Lower (DS3_LOD_BIAS=1),
+  *                       Lowest (DS3_LOD_OVERRIDE=2): the game's own LOD statics (src/probe.c); at once
+  *   ctrl_object_blur    1 / 0: 0 is DS3_MOTION_BLUR_DIST_BIAS=-10000 (no per-object motion blur); at once
++ *   ctrl_cloth          full / half (0483): DS3_CLOTH, the Havok cloth step's rate (Half: every other frame, less CPU); at
++ *                       once (probe.c follows the live file); missing is full
+  *   ctrl_motion_blur    1 / 0: DS3_MOTION_BLUR=1 / 0 (0197: the scene pipeline's motion blur, full screen); at once;
+  *                       0199: off when missing (run-bionic.sh's DS3 default is DS3_MOTION_BLUR=0, +19% walking on
+  *                       the AYN Thor), so both values are always written: a missing line in ctrl-live.state would
+@@ -275,6 +277,9 @@ final class CtrlSettings {
+     boolean lodRemoved;  // 0370: bbport.ini held ctrl_lod=1, read as 0
+     boolean objectBlur;
+     boolean motionBlur;  // 0197: the full-screen motion blur
++    String cloth = "full"; // DS3 port (0483): one of CLOTH_VALUES
++    static final String[] CLOTH_VALUES = {"full", "half"};
++    static final String[] CLOTH_NAMES = {"Full", "Half"};
+     String upscaler;     // 0200: one of UPSCALER_VALUES; 0422: or auto (the preset's)
+     float sharpness;     // 0200: bbport.ini's sharpness (0..2 there; 0..1 matters)
+     int[] quality = Q_DEFAULT.clone(); // 0201: a level 0..4 per Q_ENV setting (0202: the port's defaults)
+@@ -320,6 +325,7 @@ final class CtrlSettings {
+         if (s.lod == 1) { s.lod = 0; s.lodRemoved = true; } // 0370: Medium was removed (issue #19): High
+         s.objectBlur = !"0".equals(value(ini, "ctrl_object_blur"));
+         s.motionBlur = "1".equals(value(ini, "ctrl_motion_blur")); // 0199: off unless chosen
++        s.cloth = "half".equals(value(ini, "ctrl_cloth")) ? "half" : "full"; // 0483
+         String upscaler = upscalerKey;
+         s.upscaler = "spatial".equals(upscaler) || "temporal".equals(upscaler) || "sharpen".equals(upscaler) ? upscaler
+             : upscaler == null || "auto".equals(upscaler) ? "auto" : "off"; // 0206, 0215; 0416b, 0422: Auto
+@@ -398,6 +404,7 @@ final class CtrlSettings {
+         s.fps = fps; s.scene = scene; s.unlock = unlock; s.overlay = overlay; s.lod = lod; s.objectBlur = objectBlur;
+         s.perfPreset = perfPreset; // 0422
+         s.motionBlur = motionBlur;
++        s.cloth = cloth; // 0483
+         s.upscaler = upscaler; s.sharpness = sharpness;
+         s.quality = quality.clone();
+         s.lodGen = lodGen; s.lodGenPx = lodGenPx; s.lodGenChars = lodGenChars; s.lodGenMb = lodGenMb; // 0221
+@@ -422,6 +429,7 @@ final class CtrlSettings {
+         m.put("ctrl_lod", String.valueOf(lod));
+         m.put("ctrl_object_blur", objectBlur ? "1" : "0");
+         m.put("ctrl_motion_blur", motionBlur ? "1" : "0");
++        m.put("ctrl_cloth", cloth); // 0483
+         m.put("ds3_upscaler", upscaler);
+         m.put("sharpness", sharpnessText());
+         for (int k = 0; k < Q_ENV.length; ++k) m.put(qKey(k), String.valueOf(quality[k]));
+@@ -503,7 +511,8 @@ final class CtrlSettings {
+             || !java.util.Arrays.equals(quality, other.quality)
+             || lodGen != other.lodGen || lodGenPx != other.lodGenPx || lodGenChars != other.lodGenChars
+             || !lodGenMb.equals(other.lodGenMb) // 0221
+-            || !aaMode.equals(other.aaMode); // 0262
++            || !aaMode.equals(other.aaMode) // 0262
++            || !cloth.equals(other.cloth); // 0483
+     }
+ 
+     /** The detail choices as variables (none for the game's own values; the full-screen motion blur always, 0199). */
+@@ -533,6 +542,7 @@ final class CtrlSettings {
+         // 0262: Anti-aliasing, always (the renderer reads it at the start and from ctrl-live.state; run-bionic.sh
+         // checks it against DS3_Q_AA, which setAaMode keeps to match).
+         v.add(new String[] {"DS3_AA_MODE", aaMode});
++        v.add(new String[] {"DS3_CLOTH", cloth}); // 0483: always (probe.c: the live file's line, none = full)
+         return v;
+     }
+ 
+-- 
+2.43.0

@@ -1,0 +1,270 @@
+diff --git a/src/probe.c b/src/probe.c
+index 47d0118..b137fbb 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -1505,6 +1505,257 @@ static void ds3_quality(uint64_t image_size) {
+     if (any) printf("Quality:%s: written once the game's renderer exists (the PS4: High, the texture filter Middle)\n", chosen);
+     else puts("Quality: the PS4's levels; the CTRL menu can change them while the game runs");
+ }
++/* DS3 port (0496): the game's GPU load balancer and the effects' blend buffer (measurement switches, off unless set).
++ * The renderer R (+0x4c791a0, 0201) holds at R+0x5368 a GPU balancer built at +0x226d3ec: +0x24 a byte (0 at init),
++ * +0x28 CurrentLevel, +0x38 ForceLevel (-1, the debug editor's range -1..20, +0x2274e56), and from +0x40 one 0x18-byte
++ * entry per feature i = 0..17: +0x40 its level (int, from the table at +0x4937de0), +0x48 its name, +0x50 its scale
++ * (float, 1.0 at init: the passes read it, a scale <= 0 turns the feature off for the frame), +0x54 a byte (1). The
++ * features, in order: PostProcess LightShaft, Bloom, PostProcess Glow, AntiAliating, SSAO, DOF, Motion Blur, Motion
++ * Blur Iteration, Shadow ResolutionHalf, Shadow Blur, Sfx Emittion, Sfx ScaleRender, Reflection Sfx, Water
++ * Interaction, Glow Sfx, Distortion Sfx, SoftSprite Sfx, LightShaft Sfx. The effects' draw-submit (+0x23fe1af..)
++ * reads Sfx ScaleRender (+0x158) into its size threshold: thr = s(+0x170) * (2 - s(+0x158)) * C+0x64 (the Effect
++ * row's last float). The debug byte "Force-Render BlendBuffer" (+0x4c796ca, registered at +0x23a2369 beside
++ * "SFX-OFF") turns the effects' buckets 0x21/0x29 into 0x31 (+0x23fe577, +0x23a1cff). Whether a level or a scale is
++ * applied by the game, and whether bucket 0x31 is the 640x360 ScaleRender pass, is what these switches measure:
++ *   DS3_GPUB=watch           log the balancer once found and whenever its level or a scale changes (also on with
++ *                            any switch below);
++ *   DS3_GPUB_LEVEL=0..20     keep ForceLevel at that level;
++ *   DS3_GPUB_ENABLE=0|1      keep the +0x24 byte at that value;
++ *   DS3_GPUB_SCALE=i:v,...   keep entry i's scale at v (for example 11:0 = Sfx ScaleRender, 8:0 = Shadow
++ *                            ResolutionHalf); the game may rewrite it every frame: the log counts our rewrites;
++ *   DS3_SFX_BLENDBUF=1       keep the "Force-Render BlendBuffer" byte at 1.
++ *   DS3_GPUB_OFF=f,...       only these features off, by the game's own fade: ForceLevel 19, their start levels
++ *                            1 and every other feature's 20 (the game clamps start levels to 0..20 and indexes a
++ *                            per-level table with them, so nothing outside is written); f = an index 0..17 or a short name
++ *                            (bloom, glow, aa, ssao, dof, ...; see ds3_gpub_short). The area's parameters rewrite the
++ *                            start levels at loads: they are kept. q413t (12-11): ForceLevel works (the scales fade
++ *                            to 0 and the passes stop), single scales do not (the game rewrites them every frame).
++ * A thread looks every 20 ms. Nothing is written unless the code bytes at the sites above are as expected, R has
++ * its vtable and every entry's name pointer is the table's (the image's own strings). */
++#define DS3_GPUB_AT 0x5368u
++#define DS3_GPUB_COUNT 18
++#define DS3_GPUB_BLENDBUF 0x4c796cau
++static const uint32_t ds3_gpub_names[DS3_GPUB_COUNT] = {
++    0x4156ac2u, 0x4156af0u, 0x4156afcu, 0x4156b1eu, 0x4156b38u, 0x4156b42u, 0x4156b4au, 0x4156b62u, 0x4156b8eu,
++    0x4156bbau, 0x4156bd2u, 0x4156becu, 0x4156c0cu, 0x4156c2au, 0x4156c4eu, 0x4156c60u, 0x4156c7eu, 0x4156c9cu};
++static const char *const ds3_gpub_short[DS3_GPUB_COUNT] = {
++    "lightshaft", "bloom", "glow", "aa", "ssao", "dof", "mblur", "mblur_iter", "shadow_half", "shadow_blur",
++    "sfx_emit", "sfx_scalerender", "sfx_reflection", "water", "sfx_glow", "sfx_distortion", "sfx_softsprite",
++    "sfx_lightshaft"};
++static int ds3_gpub_level = -2;  /* -2: not set */
++static int ds3_gpub_enable = -1; /* -1: not set */
++static int ds3_gpub_blendbuf;    /* 1: keep the byte at 1 */
++static int ds3_gpub_start[DS3_GPUB_COUNT]; /* DS3_GPUB_OFF: the start level to keep, 0: not kept */
++static int ds3_gpub_scale_set[DS3_GPUB_COUNT];
++static float ds3_gpub_scale[DS3_GPUB_COUNT];
++typedef struct {
++    uint64_t object;
++    unsigned char raw[0x40 + DS3_GPUB_COUNT * 0x18];
++} Ds3GpubState;
++static int ds3_gpub_read(Ds3GpubState *s) {
++    uint64_t renderer = 0;
++    /* Not a plain read: the poller starts while the loader may still be mapping the image (q414t/q415t faulted
++     * here, image + DS3_RENDERER, before the title). */
++    if (!ds3_lod_read((uint64_t)(uintptr_t)(image + DS3_RENDERER), &renderer, 8)) return 0;
++    if (!ds3_q_renderer_ok(renderer) || !ds3_lod_read(renderer + DS3_GPUB_AT, &s->object, 8) || !s->object ||
++        (s->object & 7) || !ds3_lod_read(s->object, s->raw, sizeof(s->raw)))
++        return 0;
++    for (int i = 0; i < DS3_GPUB_COUNT; ++i) {
++        uint64_t name = 0;
++        memcpy(&name, s->raw + 0x48 + 0x18 * i, 8);
++        if (name != (uint64_t)(uintptr_t)image + ds3_gpub_names[i]) return 0;
++    }
++    return 1;
++}
++/* The blend-buffer byte read without faulting: 0 or 1, -1 when the page cannot be read (yet). */
++static int ds3_gpub_byte(void) {
++    unsigned char byte = 0;
++    return ds3_lod_read((uint64_t)(uintptr_t)(image + DS3_GPUB_BLENDBUF), &byte, 1) ? byte : -1;
++}
++static void ds3_gpub_say(const Ds3GpubState *s, const char *why, unsigned rewrites) {
++    int32_t current = 0, force = 0;
++    memcpy(&current, s->raw + 0x28, 4);
++    memcpy(&force, s->raw + 0x38, 4);
++    char line[DS3_GPUB_COUNT * 40 + 64];
++    size_t used = 0;
++    line[0] = 0;
++    for (int i = 0; i < DS3_GPUB_COUNT && used + 48 < sizeof(line); ++i) {
++        float scale;
++        int32_t level;
++        memcpy(&scale, s->raw + 0x50 + 0x18 * i, 4);
++        memcpy(&level, s->raw + 0x40 + 0x18 * i, 4);
++        used += (size_t)snprintf(line + used, sizeof(line) - used, " %s(L%d)=%.3g%s", ds3_gpub_short[i], (int)level,
++                                 (double)scale, s->raw[0x54 + 0x18 * i] ? "" : "/off");
++    }
++    printf("GPUB: %s: byte+0x24 %u, current level %d, force level %d, blend buffer byte %d, our rewrites %u;%s\n", why,
++           (unsigned)s->raw[0x24], (int)current, (int)force, ds3_gpub_byte(), rewrites, line);
++    fflush(stdout);
++}
++static void *ds3_gpub_poller(void *arg) {
++    (void)arg;
++    struct timespec settle = {1, 0}; /* as 0201: the image is mapped by then */
++    nanosleep(&settle, NULL);
++    static Ds3GpubState s, last;
++    int found = 0, waited = 0;
++    unsigned rewrites = 0, ticks = 0;
++    for (;;) {
++        struct timespec pause = {0, 20 * 1000 * 1000};
++        nanosleep(&pause, NULL);
++        ++ticks;
++        if (ds3_gpub_blendbuf && ds3_gpub_byte() == 0) __atomic_store_n(image + DS3_GPUB_BLENDBUF, 1, __ATOMIC_RELAXED);
++        if (!ds3_gpub_read(&s)) {
++            if (!found && ++waited == 3000) {
++                puts("GPUB: the GPU balancer (R+0x5368) was not found in 60 s: still looking");
++                fflush(stdout);
++            }
++            continue;
++        }
++        if (!found) {
++            found = 1;
++            ds3_gpub_say(&s, "found, as the game has it", 0);
++            last = s;
++        }
++        int wrote = 0;
++        if (ds3_gpub_level >= -1) {
++            int32_t force;
++            memcpy(&force, s.raw + 0x38, 4);
++            if (force != ds3_gpub_level) {
++                __atomic_store_n((int32_t *)(uintptr_t)(s.object + 0x38), (int32_t)ds3_gpub_level, __ATOMIC_RELAXED);
++                wrote = 1;
++            }
++        }
++        if (ds3_gpub_enable >= 0 && s.raw[0x24] != (unsigned char)ds3_gpub_enable) {
++            __atomic_store_n((unsigned char *)(uintptr_t)(s.object + 0x24), (unsigned char)ds3_gpub_enable, __ATOMIC_RELAXED);
++            wrote = 1;
++        }
++        for (int i = 0; i < DS3_GPUB_COUNT; ++i) {
++            int32_t start;
++            memcpy(&start, s.raw + 0x40 + 0x18 * i, 4);
++            if (ds3_gpub_start[i] && start != ds3_gpub_start[i]) {
++                __atomic_store_n((int32_t *)(uintptr_t)(s.object + 0x40 + 0x18u * (unsigned)i), (int32_t)ds3_gpub_start[i], __ATOMIC_RELAXED);
++                wrote = 1;
++            }
++        }
++        for (int i = 0; i < DS3_GPUB_COUNT; ++i) {
++            float scale;
++            memcpy(&scale, s.raw + 0x50 + 0x18 * i, 4);
++            if (ds3_gpub_scale_set[i] && scale != ds3_gpub_scale[i]) {
++                uint32_t bits;
++                memcpy(&bits, &ds3_gpub_scale[i], 4);
++                __atomic_store_n((uint32_t *)(uintptr_t)(s.object + 0x50 + 0x18u * (unsigned)i), bits, __ATOMIC_RELAXED);
++                wrote = 1;
++            }
++        }
++        if (wrote) ++rewrites;
++        /* Say a change the game made (level or a scale away from ours), at most once a second. */
++        if (ticks % 50 == 0) {
++            int changed = memcmp(s.raw + 0x24, last.raw + 0x24, 0x18) != 0;
++            for (int i = 0; i < DS3_GPUB_COUNT && !changed; ++i)
++                changed = memcmp(s.raw + 0x40 + 0x18 * i, last.raw + 0x40 + 0x18 * i, 4) ||
++                          memcmp(s.raw + 0x50 + 0x18 * i, last.raw + 0x50 + 0x18 * i, 5);
++            if (changed || ticks % 3000 == 0) {
++                ds3_gpub_say(&s, changed ? "changed" : "each minute", rewrites);
++                last = s;
++            }
++        }
++    }
++    return NULL;
++}
++static void ds3_gpu_balancer(uint64_t image_size) {
++    const char *watch = getenv("DS3_GPUB"), *level = getenv("DS3_GPUB_LEVEL"), *enable = getenv("DS3_GPUB_ENABLE");
++    const char *scales = getenv("DS3_GPUB_SCALE"), *blend = getenv("DS3_SFX_BLENDBUF");
++    int any = watch && !strcmp(watch, "watch");
++    char chosen[512];
++    size_t used = 0;
++    chosen[0] = 0;
++    if (level && *level) {
++        char *end = NULL;
++        long v = strtol(level, &end, 10);
++        if (end != level && !*end && v >= -1 && v <= 20) {
++            ds3_gpub_level = (int)v;
++            any = 1;
++            used += (size_t)snprintf(chosen + used, sizeof(chosen) - used, " force level %ld", v);
++        } else printf("GPUB: DS3_GPUB_LEVEL=%s is not -1..20: not used\n", level);
++    }
++    if (enable && (!strcmp(enable, "0") || !strcmp(enable, "1"))) {
++        ds3_gpub_enable = enable[0] - '0';
++        any = 1;
++        used += (size_t)snprintf(chosen + used, sizeof(chosen) - used, " byte+0x24 %d", ds3_gpub_enable);
++    }
++    if (scales && *scales) {
++        const char *p = scales;
++        while (*p) {
++            char *end = NULL;
++            long i = strtol(p, &end, 10);
++            if (end == p || *end != ':' || i < 0 || i >= DS3_GPUB_COUNT) break;
++            p = end + 1;
++            float v = strtof(p, &end);
++            if (end == p) break;
++            ds3_gpub_scale_set[i] = 1;
++            ds3_gpub_scale[i] = v;
++            any = 1;
++            used += (size_t)snprintf(chosen + used, sizeof(chosen) - used, " %s=%g", ds3_gpub_short[i], (double)v);
++            p = end;
++            if (*p == ',') ++p;
++            else if (*p) break;
++        }
++        if (*p) printf("GPUB: DS3_GPUB_SCALE=%s: stopped reading at '%s' (i:v,... with i 0..17)\n", scales, p);
++    }
++    const char *off = getenv("DS3_GPUB_OFF");
++    if (off && *off) {
++        int listed[DS3_GPUB_COUNT] = {0}, count = 0;
++        const char *p = off;
++        while (*p) {
++            size_t length = strcspn(p, ",");
++            int found = -1;
++            for (int i = 0; i < DS3_GPUB_COUNT && found < 0; ++i)
++                if (strlen(ds3_gpub_short[i]) == length && !strncmp(p, ds3_gpub_short[i], length)) found = i;
++            if (found < 0 && length && length <= 2 && p[0] >= '0' && p[0] <= '9') {
++                found = atoi(p);
++                if (found >= DS3_GPUB_COUNT) found = -1;
++            }
++            if (found < 0) printf("GPUB: DS3_GPUB_OFF: '%.*s' is not a feature: skipped\n", (int)length, p);
++            else if (!listed[found]) {
++                listed[found] = 1;
++                ++count;
++                used += (size_t)snprintf(chosen + used, sizeof(chosen) - used, " %s off", ds3_gpub_short[found]);
++            }
++            p += length;
++            if (*p == ',') ++p;
++        }
++        if (count) {
++            for (int i = 0; i < DS3_GPUB_COUNT; ++i) ds3_gpub_start[i] = listed[i] ? 1 : 20;
++            ds3_gpub_level = 19;
++            any = 1;
++        }
++    }
++    if (blend && !strcmp(blend, "1")) {
++        ds3_gpub_blendbuf = 1;
++        any = 1;
++        used += (size_t)snprintf(chosen + used, sizeof(chosen) - used, " blend buffer byte 1");
++    }
++    if (!any) return;
++    /* The build: the constructor's byte store and R store, the draw-submit's balancer load and ScaleRender read,
++     * the blend-buffer test and its registration, and the name table's first and last rows. */
++    static const unsigned char ctor_byte[4] = {0xc6, 0x41, 0x24, 0x00};
++    static const unsigned char ctor_store[7] = {0x49, 0x89, 0x8f, 0x68, 0x53, 0x00, 0x00};
++    static const unsigned char submit_load[7] = {0x48, 0x8b, 0x80, 0x68, 0x53, 0x00, 0x00};
++    static const unsigned char submit_scale[8] = {0xc5, 0xfa, 0x5c, 0x80, 0x58, 0x01, 0x00, 0x00};
++    static const unsigned char blend_test[7] = {0x80, 0x3d, 0x4c, 0xb1, 0x87, 0x02, 0x00};
++    static const unsigned char blend_reg[7] = {0x48, 0x8d, 0x15, 0x5a, 0x73, 0x8d, 0x02};
++    if (image_size < DS3_GPUB_BLENDBUF + 1 || memcmp(image + 0x226d3ecu, ctor_byte, 4) ||
++        memcmp(image + 0x226d424u, ctor_store, 7) || memcmp(image + 0x23fe1afu, submit_load, 7) ||
++        memcmp(image + 0x23fe1ecu, submit_scale, 8) || memcmp(image + 0x23fe577u, blend_test, 7) ||
++        memcmp(image + 0x23a2369u, blend_reg, 7)) {
++        puts("GPUB: the balancer's code is not as expected (another build of the game?): DS3_GPUB* not applied");
++        return;
++    }
++    pthread_t thread;
++    if (pthread_create(&thread, NULL, ds3_gpub_poller, NULL) != 0) return;
++    pthread_detach(thread);
++    printf("GPUB: watching the GPU balancer (R+0x5368)%s%s\n", used ? "; keeping" : "", chosen);
++    fflush(stdout);
++}
+ /* DS3 port (0190): the CTRL menu's detail choices while the game runs. DS3_CTRL_LIVE names a small file of
+  * NAME=value lines, the variables above (the app's files/bbport/ctrl-live.state, rewritten whole when the player
+  * applies a detail choice). A thread looks at the file once a second. What it holds when the thread starts is
+@@ -2500,6 +2751,7 @@ int main(int argc, char **argv) {
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_lod_settings(size); /* DS3 port: DS3_LOD_OVERRIDE and the biases */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_motion_blur(size); /* DS3 port (0197): DS3_MOTION_BLUR */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_quality(size); /* DS3 port (0201): DS3_Q_* and DS3_DOF_BYTE */
++    if (runtime_game() == RUNTIME_GAME_DS3) ds3_gpu_balancer(size); /* DS3 port (0496): DS3_GPUB*, DS3_SFX_BLENDBUF */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_ctrl_live(size); /* DS3 port (0190): the CTRL menu's detail choices, live */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_spin_yield(size); /* DS3 port (0242): BB_SPIN_YIELD */
+     if (runtime_game() == RUNTIME_GAME_DS3) ds3_cloth(size); /* DS3 port (0482): DS3_CLOTH */
