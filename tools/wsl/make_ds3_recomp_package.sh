@@ -35,8 +35,31 @@ echo "$cat" > "$pkg/variants/CATALOG_HASH"
 cp "$EE" "$pkg/ds3/extra_entries.txt"
 cp "$GUARDS" "$pkg/ds3/dispatch_guards.tsv"
 cp "$PROF" "$pkg/ds3/profile.profdata"
+# 0522: other builds of the game the port maps (data/builds/<build>/, tools/sig/make_build_data.py + make_runtime_map.py), under the
+# app's image hash (GameCheck.imageSha256, the folder's IMAGE_SHA256): their moved catalogs with their own CATALOG_HASH, extra
+# entries and guard list (01.00's profile is keyed to 01.00's functions: the build's moved one, below, if any) and the runtime's map (DS3_BUILD_MAP).
+builds=""
+for bd in "$D"/builds/*/; do
+  [ -s "$bd/IMAGE_SHA256" ] && [ -s "$bd/runtime.map" ] || continue
+  sha=$(tr -d '\r\n ' < "$bd/IMAGE_SHA256"); out="$pkg/builds/$sha"
+  mkdir -p "$out/variants" "$out/ds3"
+  cp "$bd"/variants/*.txt "$out/variants/"
+  "$T" --print-catalog-hash --variants "$out/variants" | tr -d '\r\n' > "$out/variants/CATALOG_HASH"; echo >> "$out/variants/CATALOG_HASH"
+  cp "$bd/extra_entries.txt" "$out/ds3/extra_entries.txt"; cp "$bd/dispatch_guards.tsv" "$out/ds3/dispatch_guards.tsv"
+  cp "$bd/runtime.map" "$out/runtime.map"
+  # 2026-12-11 (release v0.4): the build's own PGO profile when there is one (01.00's profile moved to the build's functions by
+  # tools/sig/map_profile.py, out/pgo/q233t_<build tail>.profdata; 1.03: q233t_0103). Without it a phone build runs ~6% slower (q449t).
+  bprof=${BUILD_PROF_DIR:-/mnt/c/ds3/out/pgo}/q233t_$(basename "$bd" | sed 's/.*-//').profdata
+  if [ -s "$bprof" ]; then cp "$bprof" "$out/ds3/profile.profdata"; echo "build $(basename "$bd"): profile $(basename "$bprof")"; fi
+  builds="$builds $(basename "$bd"):$(head -c 12 "$out/variants/CATALOG_HASH")"
+  # The profile's hash in VERSION too: RecompAssets re-copies the package only when VERSION changes (q464t: an update that added
+  # only the profile left the phone's copy without it, and its 1.15 build had no PGO).
+  [ -s "$out/ds3/profile.profdata" ] && builds="$builds:profile-$(sha256sum "$out/ds3/profile.profdata" | cut -c1-12)"
+  echo "build $(basename "$bd"): image $sha, catalog $(cat "$out/variants/CATALOG_HASH")"
+done
 printf 'ds3 catalog %s profile %s guards %s entries %s\n' "$cat" "$(sha256sum "$PROF" | cut -c1-12)" "$(sha256sum "$GUARDS" | cut -c1-12)" \
   "$(sha256sum "$EE" | cut -c1-12)" >> "$pkg/VERSION"
+if [ -n "$builds" ]; then printf 'ds3 builds%s\n' "$builds" >> "$pkg/VERSION"; fi
 mkdir -p "$OUT"
 tar -C "$st" -cJf "$OUT/ds3-recomp-android-aarch64.tar.xz" android
 (cd "$OUT" && sha256sum ds3-recomp-android-aarch64.tar.xz | tee ds3-recomp-android-aarch64.tar.xz.sha256)

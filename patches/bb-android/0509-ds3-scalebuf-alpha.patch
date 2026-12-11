@@ -1,0 +1,177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Fri, 11 Dec 2026 18:00:00 +0800
+Subject: [PATCH] DS3 port (0509): BB_SCALEBUF_ALPHA=1 (off unless set): draws into the game's half-size effects buffer (640x360 RGBA16F + depth) blend alpha as the buffer's coverage (A' = 0*S + Fd*A, Fd the colour's destination factor), as the game's own buffer materials do; the 720p materials that DS3_SFX_BLENDBUF=1 sends there wrote their alpha over the coverage (q413t/q417t black smoke). Revised 0509b (q438t: no draw matched the colour size alone): the buffer is told by its colour or depth size, any colour slot, "Scalebuf probe" logs every blended RGBA16F target with depth once per size pair; the game's own coverage blend needs alpha dst == colour dst (Fable review). 0509c (q439t probe: colour 640x384, depth 768x384): sizes up to 128 wider and 64 taller match. 0509d (Fable review item 1): the buffer is the RGBA16F image the composite (BB_SCALEBUF_COMPOSITE_PS, default ps 513fb653) samples, learned from its key; draws into that address are the buffer's; BB_SCALEBUF_MATCH=size keeps the size rule
+
+---
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 5e8b549..290f3aa 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -13,6 +13,7 @@
+ #include <mutex>
+ #include <ranges>
+ #include <string>
++#include <string_view>
+ #include <thread>
+ #include <unordered_map>
+ #include <unordered_set>
+@@ -1446,6 +1447,36 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
+     return it->second.get();
+ }
+ 
++// DS3 port (0509d, BB_SCALEBUF_ALPHA=1): the game's half-size effects buffer is the RGBA16F image its composite
++// (BB_SCALEBUF_COMPOSITE_PS, default ps 513fb653, "ScaleRender : Bilateral UpScale") samples; its address is learned
++// when the composite's key is made and draws into that address are the buffer's (Fable review of 0509, item 1: a size
++// rule would take the S10's own 640x360 scene). Until the first composite, no draw is treated as the buffer's.
++// BB_SCALEBUF_MATCH=size keeps 0509c's size rule instead.
++namespace {
++std::atomic<u64> g_ds3_scalebuf_addr{0};
++bool Ds3ScalebufAlphaOn() {
++    static const bool on = [] {
++        const char* v = std::getenv("BB_SCALEBUF_ALPHA");
++        return v && v[0] == '1';
++    }();
++    return on;
++}
++bool Ds3ScalebufBySize() {
++    static const bool on = [] {
++        const char* v = std::getenv("BB_SCALEBUF_MATCH");
++        return v && std::string_view{v} == "size";
++    }();
++    return on;
++}
++u64 Ds3ScalebufCompositePs() {
++    static const u64 hash = [] {
++        const char* v = std::getenv("BB_SCALEBUF_COMPOSITE_PS");
++        return v ? std::strtoull(v, nullptr, 16) : 0x513fb653ull;
++    }();
++    return hash;
++}
++} // namespace
++
+ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
+     std::memset(&sel.graphics_key, 0, sizeof(GraphicsPipelineKey));
+     const auto& regs = (*sel.regs);
+@@ -1539,6 +1570,26 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
+     if (!RefreshGraphicsStages(sel)) {
+         return false;
+     }
++    // DS3 port (0509d): the composite's RGBA16F source is the effects buffer.
++    if (Ds3ScalebufAlphaOn()) {
++        const auto* ps = sel.infos[static_cast<u32>(Shader::SwStage::Fragment)];
++        if (ps && ps->pgm_hash == Ds3ScalebufCompositePs()) {
++            for (const auto& res : ps->images) {
++                const auto img = res.GetSharp(*ps);
++                if (!img.Valid() || img.GetDataFmt() != AmdGpu::DataFormat::Format16_16_16_16 ||
++                    img.GetNumberFmt() != AmdGpu::NumberFormat::Float) {
++                    continue;
++                }
++                const u64 addr = img.Address();
++                if (g_ds3_scalebuf_addr.exchange(addr, std::memory_order_relaxed) != addr) {
++                    std::printf("Scalebuf: the composite ps %08llx samples %llx (RGBA16F %ux%u): the effects buffer\n",
++                                static_cast<unsigned long long>(ps->pgm_hash), static_cast<unsigned long long>(addr),
++                                u32(img.width) + 1, u32(img.height) + 1);
++                }
++                break;
++            }
++        }
++    }
+     if (motion_possible) {
+         const auto* vs = sel.infos[static_cast<u32>(Shader::SwStage::Vertex)];
+         if (vs) {
+@@ -1607,6 +1658,94 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
+         // Fill color blending information
+         if (regs.blend_control[cb].enable && !col_buf.info.blend_bypass) {
+             key.blend_controls[cb] = regs.blend_control[cb];
++            // DS3 port (0509, BB_SCALEBUF_ALPHA=1; off unless set): the game's half-size effects buffer
++            // ("ScaleRenderTarget", 640x360 RGBA16F + depth at 720p) keeps how much of the scene shows through in its
++            // alpha: the composite (ps 513fb653) is C = S + Sa*D, A kept. The game's own buffer materials blend alpha as
++            // A' = 0*S + Fd*A, Fd being the colour's destination factor (1 for additive, 1-Sa for alpha blending). With
++            // DS3_SFX_BLENDBUF=1 the 720p materials land there too with their 720p alpha blend (A' = 1*S + 0*D: the
++            // HDR target's alpha), which writes the sprite's alpha over the coverage, so a faint smoke card wipes the
++            // scene behind it to black (q413t/q417t). Rewritten here to the buffer's rule, exact whenever the colour
++            // blend is a source term plus Fd*D with Fd independent of the destination (add or reverse subtract):
++            // final = Fs*src (+/-) Fd*(S + A*D) = (Fs*src (+/-) Fd*S) + (Fd*A)*D. Other blends are logged and kept.
++            // BB_SCALEBUF_SIZE (default 640x360) names the buffer's size; every rewrite is logged once per program.
++            const bool scalebuf_alpha = Ds3ScalebufAlphaOn();
++            if (scalebuf_alpha && regs.depth_buffer.DepthValid()) {
++                static const std::pair<u32, u32> scalebuf_size = [] {
++                    u32 w = 640, h = 360;
++                    if (const char* v = std::getenv("BB_SCALEBUF_SIZE")) {
++                        std::sscanf(v, "%ux%u", &w, &h);
++                    }
++                    return std::pair<u32, u32>{w, h};
++                }();
++                const u32 pitch = col_buf.Pitch();
++                const u32 height = col_buf.Height();
++                const u32 d_pitch = regs.depth_buffer.Pitch();
++                const u32 d_height = regs.depth_buffer.Height();
++                // 0509c (q439t's probe: colour 640x384, depth 768x384 for the 640x360 buffer; registers hold tile-padded
++                // sizes): up to 128 wider and 64 taller than the size named. The 720p targets (1280x768) stay out.
++                const auto near_size = [&](u32 w, u32 h) {
++                    return w >= scalebuf_size.first && w < scalebuf_size.first + 128 && h >= scalebuf_size.second &&
++                           h < scalebuf_size.second + 64;
++                };
++                const bool rgba16f = col_buf.GetDataFmt() == AmdGpu::DataFormat::Format16_16_16_16 &&
++                                     col_buf.GetNumberFmt() == AmdGpu::NumberFormat::Float;
++                // 0509b (q438t: no draw matched the colour size alone): the buffer is told by its colour or its depth
++                // size; every blended RGBA16F target with depth is logged once per size pair (BB_SCALEBUF_ALPHA=1).
++                const u64 buf_addr = g_ds3_scalebuf_addr.load(std::memory_order_relaxed);
++                const bool is_scalebuf =
++                    rgba16f && (Ds3ScalebufBySize() ? (near_size(pitch, height) || near_size(d_pitch, d_height))
++                                                    : (buf_addr != 0 && col_buf.Address() == buf_addr));
++                if (rgba16f) {
++                    static std::mutex probe_mutex;
++                    static std::unordered_set<u64> probe_seen;
++                    const u64 probe_key = (u64(pitch) << 48) ^ (u64(height) << 32) ^ (u64(d_pitch) << 16) ^ d_height ^
++                                          (u64(cb) << 60);
++                    std::scoped_lock lock{probe_mutex};
++                    if (probe_seen.size() < 64 && probe_seen.insert(probe_key).second) {
++                        std::printf("Scalebuf probe: cb %d colour %ux%u at %llx depth %ux%u -> %s\n", cb, pitch, height,
++                                    static_cast<unsigned long long>(col_buf.Address()),
++                                    d_pitch, d_height, is_scalebuf ? "buffer" : "not the buffer");
++                    }
++                }
++                using BF = AmdGpu::BlendControl::BlendFactor;
++                using BO = AmdGpu::BlendControl::BlendFunc;
++                auto& bc = key.blend_controls[cb];
++                // Fable's review (2026-12-11): the game's own buffer keys always have alpha dst == colour dst.
++                const bool alpha_is_coverage = bc.separate_alpha_blend && bc.alpha_src_factor == BF::Zero &&
++                                               bc.alpha_func == BO::Add && bc.alpha_dst_factor == bc.color_dst_factor;
++                if (is_scalebuf && !alpha_is_coverage) {
++                    const auto fs = bc.color_src_factor;
++                    const auto fd = bc.color_dst_factor;
++                    const bool fs_ok = fs != BF::DstAlpha && fs != BF::OneMinusDstAlpha && fs != BF::DstColor &&
++                                       fs != BF::OneMinusDstColor && fs != BF::SrcAlphaSaturate;
++                    const bool fd_ok = fd == BF::Zero || fd == BF::One || fd == BF::SrcAlpha ||
++                                       fd == BF::OneMinusSrcAlpha || fd == BF::ConstantAlpha ||
++                                       fd == BF::OneMinusConstantAlpha;
++                    const bool op_ok = bc.color_func == BO::Add || bc.color_func == BO::ReverseSubtract ||
++                                       (bc.color_func == BO::Subtract && fd == BF::Zero);
++                    const bool ok = fs_ok && fd_ok && op_ok;
++                    const auto before = bc;
++                    if (ok) {
++                        bc.separate_alpha_blend = 1;
++                        bc.alpha_src_factor = BF::Zero;
++                        bc.alpha_func = BO::Add;
++                        bc.alpha_dst_factor = fd;
++                    }
++                    const auto* ps = sel.infos[static_cast<u32>(Shader::SwStage::Fragment)];
++                    const u64 ps_hash = ps ? ps->pgm_hash : 0;
++                    u32 before_raw, after_raw;
++                    std::memcpy(&before_raw, &before, sizeof(u32));
++                    std::memcpy(&after_raw, &bc, sizeof(u32));
++                    static std::mutex scalebuf_log_mutex;
++                    static std::unordered_set<u64> scalebuf_logged;
++                    std::scoped_lock lock{scalebuf_log_mutex};
++                    if (scalebuf_logged.insert(ps_hash ^ (u64(before_raw) << 32)).second) {
++                        std::printf("Scalebuf alpha: %s ps %08llx blend %08x -> %08x (target %ux%u)\n",
++                                    ok ? "rewrote" : "KEPT (not representable)",
++                                    static_cast<unsigned long long>(ps_hash), before_raw, after_raw, pitch, height);
++                    }
++                }
++            }
+         }
+ 
+         // Apply swizzle to target mask

@@ -1,0 +1,212 @@
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Fri, 11 Dec 2026 20:00:00 +0800
+Subject: [PATCH] DS3 port (0522): the app supports the 01.03 update (game
+ 1.15) through its map. GameCheck.DS3_MAPPED_BUILDS names it by its image hash
+ (0b1b913d...); the recomp package's builds/<hash>/ (make_ds3_recomp_package.sh
+ from the DS3 repo's data/builds/) holds its moved catalogs and their
+ CATALOG_HASH, extra entries, guard list and the runtime's runtime.map.
+ RecompAssets copies builds/ and gives a build's folder and catalog hash; the
+ phone's native code build (AotBuildService) takes that build's catalogs,
+ entries and guards (no PGO profile: 01.00's is keyed to 01.00's functions);
+ the game start passes DS3_BUILD_MAP (bb-android 0521); the "Native code
+ update available" check compares with the build's catalog; the 0520 warning
+ counts a mapped build as supported. build_frontend.sh copies the package's builds/
+ into the APK's assets/recomp/.
+
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/AotBuild.java b/tools/android/frontend/src/com/lazaer/ds3/AotBuild.java
+index 5dd5846..c26dff1 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/AotBuild.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/AotBuild.java
+@@ -55,9 +55,11 @@ final class AotBuild {
+     /** DS3 port (0456): the options of the PC build of the play library (tools/wsl/aot_ds3_o2_pgo_use.sh + aot_ds3_o2_pgo_guard.sh), when the APK
+      *  carries the DS3 package's ds3/ folder: ARMv8.2 code (every supported phone, the S10's Cortex-A76 included; the same as the Thor's library),
+      *  the TSO level the ARM devices were validated with, and the extra entry points. The profile and guard list go through env (ds3Env). */
+-    static List<String> ds3Args(File recompRoot) {
++    static List<String> ds3Args(File recompRoot) { return ds3Args(recompRoot, null); }
++    /** 0522: buildDir (RecompAssets.buildDir) for another build of the game: its own extra entries. */
++    static List<String> ds3Args(File recompRoot, File buildDir) {
+         List<String> c = new ArrayList<>();
+-        File ds3 = new File(recompRoot, "ds3");
++        File ds3 = new File(buildDir != null ? buildDir : recompRoot, "ds3");
+         if (!ds3.isDirectory()) return c;
+         c.addAll(Arrays.asList("--host", "armv8.2", "--tso=mono"));
+         File extra = new File(ds3, "extra_entries.txt");
+@@ -66,8 +68,10 @@ final class AotBuild {
+     }
+ 
+     /** DS3 port (0456): the PGO profile and the dispatch guard list of the PC build (BBR_PGO_USE, BBR_DISPATCH_GUARDS, base "reuse"). */
+-    static void ds3Env(File recompRoot, java.util.Map<String, String> env) {
+-        File ds3 = new File(recompRoot, "ds3");
++    static void ds3Env(File recompRoot, java.util.Map<String, String> env) { ds3Env(recompRoot, null, env); }
++    /** 0522: buildDir for another build: its guard list, and no profile (01.00's is keyed to 01.00's functions). */
++    static void ds3Env(File recompRoot, File buildDir, java.util.Map<String, String> env) {
++        File ds3 = new File(buildDir != null ? buildDir : recompRoot, "ds3");
+         File prof = new File(ds3, "profile.profdata"), guards = new File(ds3, "dispatch_guards.tsv");
+         if (prof.isFile()) env.put("BBR_PGO_USE", prof.getPath());
+         if (guards.isFile()) { env.put("BBR_DISPATCH_GUARDS", guards.getPath()); env.put("BBR_DISPATCH_GUARD_BASE", "reuse"); }
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/AotBuildService.java b/tools/android/frontend/src/com/lazaer/ds3/AotBuildService.java
+index 1746e2d..b97ebaa 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/AotBuildService.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/AotBuildService.java
+@@ -277,10 +277,15 @@ public final class AotBuildService extends Service {
+         } catch (IOException e) { fail("The game files could not be copied: " + e.getMessage()); return; }
+         if (cancelRequested) { update(s -> s.phase = Phase.CANCELLED); return; }
+ 
++        // 0522: another build of the game the APK has inputs for (GameCheck.DS3_MAPPED_BUILDS): its moved catalogs, entries and guards.
++        String sha = null;
++        try { sha = GameCheck.imageSha256(gameDir); } catch (Exception e) { say(log, "game build: eboot.bin not hashed (" + e.getMessage() + "): the 01.00 inputs"); }
++        final File build = RecompAssets.buildDir(recomp, sha);
++        if (build != null) say(log, "game build: " + GameCheck.ds3BuildName(sha) + ": its inputs " + build);
+         List<String> cmd = AotBuild.command(program.getPath(), NativeCpu.bootImage(base).getPath(), gameCopy.getPath(),
+-            new File(recomp, "bundle").getPath(), new File(recomp, "variants").getPath(), work.getPath(), jobs, keepWork,
++            new File(recomp, "bundle").getPath(), new File(build != null ? build : recomp, "variants").getPath(), work.getPath(), jobs, keepWork,
+             RecompAssets.manifest(recomp) == null ? null : RecompAssets.manifest(recomp).getPath());
+-        cmd.addAll(AotBuild.ds3Args(recomp)); // 0456: the PC build's DS3 options
++        cmd.addAll(AotBuild.ds3Args(recomp, build)); // 0456: the PC build's DS3 options (0522: the build's)
+         say(log, String.join(" ", cmd) + (resuming ? "  (resuming: " + AotBuild.shardsDone(work) + " shards)" : ""));
+         ProcessBuilder pb = new ProcessBuilder(cmd).directory(work).redirectErrorStream(true);
+         Map<String, String> env = pb.environment(); env.clear();
+@@ -288,7 +293,7 @@ public final class AotBuildService extends Service {
+         new File(files, "tmp").mkdirs(); env.put("TMPDIR", files + "/tmp");
+         // The program is a static glibc one: the app's seccomp policy may not know rseq (glibc 2.35 registers it at start); this turns it off.
+         env.put("GLIBC_TUNABLES", "glibc.pthread.rseq=0");
+-        AotBuild.ds3Env(recomp, env); // 0456: profile and guard list
++        AotBuild.ds3Env(recomp, build, env); // 0456: profile and guard list (0522: the build's)
+         env.put("BB_SKIP_GAME_CHECK", "1"); // 0456: as the PC build (aot_ds3_o2_pgo_use.sh) and run-bionic.sh run the tools for DS3
+         if (env.containsKey("BBR_PGO_USE")) say(log, "DS3 inputs: " + env.get("BBR_PGO_USE") + " " + env.getOrDefault("BBR_DISPATCH_GUARDS", "(no guards)"));
+ 
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/GameCheck.java b/tools/android/frontend/src/com/lazaer/ds3/GameCheck.java
+index 3045132..795611d 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/GameCheck.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/GameCheck.java
+@@ -61,6 +61,19 @@ final class GameCheck {
+      *  whatever tool dumped it). Another build (another edition, a backport, a 60 fps or resolution mod baked in) runs,
+      *  but the runtime refuses the patches whose code differs: render size, quality, game speed, camera, ... */
+     static final String DS3_SUPPORTED_IMAGE = "e09944fc0c88400165ecb690ef61397d8331a10f0a6a9bdd0e6a9aa8d44489c4";
++    /** DS3 port (0522): other builds the port supports through a map of their places (the recomp package's builds/<image hash>/:
++     *  the moved catalogs, extra entries, guard list and the runtime's runtime.map; the DS3 repo's data/builds/). The 01.03
++     *  update (game 1.15, regulation 1.35) is 01.00's code at other addresses. */
++    static final String[][] DS3_MAPPED_BUILDS = {
++        {"0b1b913d716014f5eab596a5c0ae6b5db1361c53a557575487f27ccd83bb3c1e", "CUSA07439 01.03 (game 1.15)"},
++    };
++    /** The supported build an image hash is (01.00, or one of DS3_MAPPED_BUILDS), or null. */
++    static String ds3BuildName(String imageHash) {
++        if (imageHash == null) return null;
++        if (DS3_SUPPORTED_IMAGE.equals(imageHash)) return "CUSA07439 01.00";
++        for (String[] b : DS3_MAPPED_BUILDS) if (b[0].equals(imageHash)) return b[1];
++        return null;
++    }
+     /** The game loads these first; a broken extraction damages most files, these among them. */
+     static final String CHECKED_FOLDER = "dvdroot_ps4/shader";
+ 
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+index a864b6d..651d0ff 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+@@ -135,7 +135,8 @@ public final class MainActivity extends Activity {
+     private volatile boolean nativeUpdateOffered;
+     /** The low-spec / Mali notice: shown once per run at the game start, never again after "Don't show again". */
+     private volatile boolean deviceWarned;
+-    private volatile boolean buildWarned; // DS3 port (0520): the game-build warning, once per run
++    private volatile boolean buildWarned;
++    private volatile String ds3ImageHash; // 0522: the game's eboot image hash (warnGameBuild), for its build's inputs // DS3 port (0520): the game-build warning, once per run
+     private final java.util.Set<String> neededShown=new java.util.HashSet<>();
+     private NativeRequiredView nativeRequired;
+     private boolean startingDisplay, hadError;
+@@ -1343,8 +1344,10 @@ public final class MainActivity extends Activity {
+             catch (Exception e) { return "Game build: eboot.bin's image could not be hashed ("+e.getMessage()+")"; }
+             prefs.edit().putString("ds3_image_stamp",stamp).putString("ds3_image_hash",hash).apply();
+         }
+-        final boolean supported=GameCheck.DS3_SUPPORTED_IMAGE.equals(hash);
+-        final String line="Game build: eboot.bin image "+hash+(supported ? " (the supported CUSA07439 01.00)"
++        ds3ImageHash=hash;
++        final String known=GameCheck.ds3BuildName(hash); // 0522: 01.00, or a build the port maps
++        final boolean supported=known!=null;
++        final String line="Game build: eboot.bin image "+hash+(supported ? " (the supported "+known+")"
+             : " (not the supported CUSA07439 01.00 image: the runtime refuses the patches whose code differs)");
+         if (supported || buildWarned || hash.equals(prefs.getString("ds3_build_warning_off",null))) return line;
+         buildWarned=true;
+@@ -1526,7 +1529,7 @@ public final class MainActivity extends Activity {
+         warnDevice();
+         final String buildLine=warnGameBuild(); // DS3 port (0520)
+         // A library that works but was built with older catalogs: a non-blocking offer, once per run, not again after "Later" for the same catalogs.
+-        final String bundledCatalog=RecompAssets.catalogHash(this);
++        final String bundledCatalog=RecompAssets.catalogHash(this,ds3ImageHash); // 0522: the game build's catalogs
+         final boolean offerUpdate=!nativeUpdateOffered && !native_.manualOverride && native_.info!=null && NativeCpu.outdated(native_.info.catalogHash,bundledCatalog)
+             && !bundledCatalog.equals(getSharedPreferences("bloodborne",MODE_PRIVATE).getString(RebuildDialog.LATER_KEY,null));
+         final boolean offerQuick=offerUpdate && AotBuild.keptShards(new File(BASE))>0;
+@@ -1542,6 +1545,14 @@ public final class MainActivity extends Activity {
+             if (buildLine!=null) modsLog.add(buildLine);
+             java.util.List<String> extra=new java.util.ArrayList<>();
+             if (gameDir!=null) extra.add("BB_APP0_DIR="+gameDir);
++            // 0522: another build of the game the APK maps (GameCheck.DS3_MAPPED_BUILDS): the runtime's map of its places.
++            if (GameCheck.selectedIsDs3() && ds3ImageHash!=null && !GameCheck.DS3_SUPPORTED_IMAGE.equals(ds3ImageHash)) {
++                try {
++                    File build=RecompAssets.buildDir(RecompAssets.ensure(this,new File(BASE)),ds3ImageHash);
++                    File map=build==null ? null : new File(build,"runtime.map");
++                    if (map!=null && map.isFile()) { extra.add("DS3_BUILD_MAP="+map.getPath()); modsLog.add("Game build: the map of "+GameCheck.ds3BuildName(ds3ImageHash)+": "+map); }
++                } catch (java.io.IOException e) { modsLog.add("Game build: no map ("+e.getMessage()+")"); }
++            }
+             // Automatic GPU driver: the bundled one for this GPU (installed from the APK on first use) or the phone's own.
+             if (gpuSetting().equals("auto")) {
+                 AutoDriver.Result auto=AutoDriver.resolve(this,drivers,gpu(),Build.VERSION.SDK_INT,
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/RecompAssets.java b/tools/android/frontend/src/com/lazaer/ds3/RecompAssets.java
+index 32156eb..4f2a02f 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/RecompAssets.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/RecompAssets.java
+@@ -80,10 +80,43 @@ final class RecompAssets {
+             if (!out.isDirectory() && !out.mkdirs()) throw new IOException("Cannot create " + out);
+             for (String name : ds3) copy(am, ASSET + "/ds3/" + name, new File(out, name));
+         }
++        copyTree(am, ASSET + "/builds", new File(root, "builds")); // 0522, optional: other builds' inputs (GameCheck.DS3_MAPPED_BUILDS)
+         SafeWrite.write(marker, text);
+         return root;
+     }
+ 
++    /** 0522: a folder of the APK's assets, with its subfolders (AssetManager.list gives a file no entries). */
++    private static void copyTree(AssetManager am, String asset, File dst) throws IOException {
++        String[] names = am.list(asset);
++        if (names == null || names.length == 0) return;
++        if (!dst.isDirectory() && !dst.mkdirs()) throw new IOException("Cannot create " + dst);
++        for (String name : names) {
++            String[] sub = am.list(asset + "/" + name);
++            if (sub != null && sub.length > 0) copyTree(am, asset + "/" + name, new File(dst, name));
++            else copy(am, asset + "/" + name, new File(dst, name));
++        }
++    }
++
++    /** 0522: the inputs of another build of the game (builds/<image hash>/ beside bundle/), or null for 01.00 or a build without them. */
++    static File buildDir(File recompRoot, String imageHash) {
++        if (imageHash == null || !imageHash.matches("[0-9a-f]{64}")) return null;
++        File d = new File(new File(recompRoot, "builds"), imageHash);
++        return new File(d, "variants").isDirectory() ? d : null;
++    }
++
++    /** 0522: the catalog hash the APK ships for this game image: its build's (builds/<hash>/variants/CATALOG_HASH) or the 01.00 one. */
++    static String catalogHash(Context c, String imageHash) {
++        if (imageHash != null && imageHash.matches("[0-9a-f]{64}")) {
++            try (InputStream in = c.getAssets().open(ASSET + "/builds/" + imageHash + "/variants/CATALOG_HASH")) {
++                String t = new String(readAll(in), StandardCharsets.UTF_8).trim();
++                int nl = t.indexOf('\n');
++                if (nl >= 0) t = t.substring(0, nl).trim();
++                if (t.matches("[0-9A-Fa-f]+")) return t.toLowerCase(java.util.Locale.ROOT);
++            } catch (IOException none) { /* not a mapped build: the 01.00 catalogs */ }
++        }
++        return catalogHash(c);
++    }
++
+     private static boolean complete(AssetManager am, File root) {
+         try {
+             for (String dir : new String[]{"bundle", "variants"}) {
+diff --git a/tools/android/build_frontend.sh b/tools/android/build_frontend.sh
+index 8426093..698383c 100644
+--- a/tools/android/build_frontend.sh
++++ b/tools/android/build_frontend.sh
+@@ -67,6 +67,7 @@ if [[ ${BB_SKIP_RECOMP:-} != 1 ]]; then
+     # DS3 port (0456): the DS3 package (DS3 repo tools/wsl/make_ds3_recomp_package.sh) adds ds3/: the inputs of the PC build of the native code
+     # (extra entries, dispatch guard list, PGO profile; no game bytes), which AotBuildService passes as the PC build does.
+     [[ -d $recomp/ds3 ]] && cp -r "$recomp/ds3" "$out/assets/recomp/"
++    [[ -d $recomp/builds ]] && cp -r "$recomp/builds" "$out/assets/recomp/" # 0522: other builds of the game by their image hash (RecompAssets.buildDir)
+     # The PC-made shard manifest (bb-recomp --manifest-out; hashes and keys only, no game bytes) of Bloodborne 1.09 (CUSA03173), bundled as manifest/<name>.json
+     # (RecompAssets picks the first *.json): tools/android/recomp-manifest/CUSA03173-01.09.json, written by the release tool. BB_RECOMP_MANIFEST=<file> bundles another one.
+     manifest=${BB_RECOMP_MANIFEST:-$PWD/tools/android/recomp-manifest/CUSA03173-01.09.json}

@@ -1,0 +1,90 @@
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Fri, 11 Dec 2026 22:00:00 +0800
+Subject: [PATCH] DS3 port (0523): a library in the game folder's aot/ is not
+ judged against a stale prepared image. NativeCpu.deviceImageHash(base,
+ compute, gameDir) returns null (unknown) also when the folder's eboot.bin is
+ not the file the image was prepared from (bb-prepare's data/game-source.json:
+ its size and time), and the folder import (syncFromGame) and the picker use
+ it: an update laid over the folder (01.00 -> 01.03) imports the update's
+ library at the first start instead of keeping the old one and stopping with
+ "built from another build of the game" (q446t). With the image unknown the
+ game version decides; the runtime checks the units against the new image.
+
+---
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/NativeCpu.java b/tools/android/frontend/src/com/lazaer/ds3/NativeCpu.java
+index c287061..5c6b814 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/NativeCpu.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/NativeCpu.java
+@@ -153,7 +153,10 @@ final class NativeCpu {
+ 
+     /** deviceImageHash for the game folder `gameDir`: null as well when the image was prepared from another folder
+      *  (data/game-source.json, bb-prepare's marker: its "path"), as after switching between Bloodborne and Dark Souls III: the
+-     *  game's start prepares it again, and the runtime checks the library against it then. `gameDir` null: any image. */
++     *  game's start prepares it again, and the runtime checks the library against it then. Null too when the folder's eboot.bin
++     *  is not the one the image was prepared from (the marker's size and time: an update laid over the folder, another dump
++     *  copied in): the image is stale until the next start prepares it (0523; q446t refused the 01.03 library against the 01.00
++     *  image). `gameDir` null: any image. */
+     static String deviceImageHash(File base, boolean compute, String gameDir) {
+         if (gameDir != null) {
+             try {
+@@ -161,11 +164,23 @@ final class NativeCpu {
+                 Object root = marker == null ? null : MiniJson.parse(marker);
+                 Object path = root instanceof Map ? ((Map<?, ?>) root).get("path") : null;
+                 if (path instanceof String && !path.equals(new File(gameDir).getCanonicalPath())) return null;
++                if (root instanceof Map && ebootChanged(((Map<?, ?>) root).get("eboot.bin"), new File(gameDir, "eboot.bin"))) return null;
+             } catch (IOException | MiniJson.ParseException | RuntimeException ignored) {}
+         }
+         return deviceImageHash(base, compute);
+     }
+ 
++    /** Whether `eboot` differs from the marker's [size, mtime in ns] for it. A marker without the entry: unknown, not changed.
++     *  The time is compared to the second (the marker's is whole seconds, File.lastModified milliseconds). */
++    static boolean ebootChanged(Object entry, File eboot) {
++        if (!(entry instanceof java.util.List) || ((java.util.List<?>) entry).size() < 2) return false;
++        Object size = ((java.util.List<?>) entry).get(0), time = ((java.util.List<?>) entry).get(1);
++        if (!(size instanceof Number) || !(time instanceof Number) || !eboot.isFile()) return false;
++        if (eboot.length() != ((Number) size).longValue()) return true;
++        long sec = (long) (((Number) time).doubleValue() / 1e9);
++        return Math.abs(eboot.lastModified() / 1000 - sec) > 1;
++    }
++
+     /** The image hash, from its cache when the image file is the one the cache was made for (size and time), else computed
+      *  and cached. Null when there is no image yet (the game was not prepared). */
+     static String deviceImageHash(File base, boolean compute) {
+@@ -302,8 +317,13 @@ final class NativeCpu {
+      *  @throws Problem the reason it was refused; nothing is changed then */
+     static Info install(File base, String jsonText, InputStream soIn, long soSizeHint, String gameId, String gameVersion, Progress progress)
+             throws Problem, IOException {
++        return install(base, null, jsonText, soIn, soSizeHint, gameId, gameVersion, progress);
++    }
++    /** As above for the game folder `gameDir`: a prepared image of another folder or another eboot.bin does not decide (0523). */
++    static Info install(File base, String gameDir, String jsonText, InputStream soIn, long soSizeHint, String gameId, String gameVersion,
++                        Progress progress) throws Problem, IOException {
+         Info info = parse(jsonText);
+-        String why = mismatch(info, deviceImageHash(base, true), gameId, gameVersion);
++        String why = mismatch(info, deviceImageHash(base, true, gameDir), gameId, gameVersion);
+         if (why != null) throw new Problem(why, Need.GAME);
+         File dir = dir(base);
+         if (!dir.isDirectory() && !dir.mkdirs()) throw new Problem("Cannot create " + dir + ".");
+@@ -363,7 +383,7 @@ final class NativeCpu {
+                 result.kind = SyncKind.UNCHANGED; result.info = info; return result;
+             }
+             try (InputStream in = new java.io.FileInputStream(srcSo)) {
+-                result.info = install(base, jsonText, in, srcSo.length(), gameId, gameVersion, progress);
++                result.info = install(base, gameDir.getPath(), jsonText, in, srcSo.length(), gameId, gameVersion, progress);
+             }
+             result.kind = SyncKind.IMPORTED;
+         } catch (Problem p) { result.kind = SyncKind.FAILED; result.problem = "The native CPU files in the game folder were not used: " + p.getMessage(); result.need = p.need; }
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/NativeCpuDialog.java b/tools/android/frontend/src/com/lazaer/ds3/NativeCpuDialog.java
+index 25d3b11..e20494c 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/NativeCpuDialog.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/NativeCpuDialog.java
+@@ -326,7 +326,7 @@ final class NativeCpuDialog {
+                 String jsonText;
+                 try (InputStream in = host.open(jsonUri)) { jsonText = new String(readAll(in, 1 << 20), StandardCharsets.UTF_8); }
+                 try (InputStream in = host.open(soUri)) {
+-                    info = NativeCpu.install(host.base(), jsonText, in, 0, id[0], id[1], (done, total) -> {
++                    info = NativeCpu.install(host.base(), host.gameDir(), jsonText, in, 0, id[0], id[1], (done, total) -> {
+                         final String p = String.format(Locale.ROOT, "Copying libbbaot.so… %d of %d MB", done >> 20, total >> 20);
+                         main.post(() -> { if (!closed && busy) { progressText = p; updateProgress(); } });
+                     });

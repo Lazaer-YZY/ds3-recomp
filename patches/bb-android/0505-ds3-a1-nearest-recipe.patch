@@ -1,0 +1,239 @@
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Fri, 11 Dec 2026 12:00:00 +0800
+Subject: [PATCH] DS3 port (0505): A1 nearest-recipe fallback (backlog, owner OK
+ 2026-12-11). On top of 0375 + 0500 (step 7). A device whose GPU profile matches
+ no bundled recipe takes the recipe made with the same shader translator (the
+ profile blob's 16 version bytes equal) whose profile differs in the fewest
+ bytes, and translates every permutation of it here, from the game files, with
+ its own profile (never a seed's SPIR-V); DS3_PIPELINE_SEED / PREBUILD then
+ default to on as for an exact match. A permutation or pipeline key this device
+ never makes is built but never asked for. On a device without vertex input
+ dynamic state the keys' vertex formats are made from each vertex permutation's
+ recorded V#s, as RefreshGraphicsKey makes them. DS3_RECIPE_NEAREST=0 turns the
+ fallback off. Pushed test seeds still need an exact profile.
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.h b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.h
+index ff64cb0..2f91aa2 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.h
+@@ -272,8 +272,9 @@ private:
+     [[nodiscard]] std::vector<u8> ProfileBlob() const;
+     static std::filesystem::path SeedStampPath();
+     /// DS3 port (A1 step 7): the recipe shipped in the runtime (bbport/bionic/recipes/<name>/) made with this
+-    /// translator and GPU profile, if any (else empty).
+-    [[nodiscard]] std::filesystem::path BundledRecipeDir() const;
++    /// translator and GPU profile, if any; else (0505, DS3_RECIPE_NEAREST, on unless 0) the one made with this
++    /// translator whose GPU profile differs from this device's in the fewest bytes (*exact = false); else empty.
++    [[nodiscard]] std::filesystem::path BundledRecipeDir(bool* exact = nullptr, u32* profile_diff = nullptr) const;
+     /// DS3 port (A1 recipe pre-build): one (program, permutation) of a seed translated from the code in the game
+     /// files (or our embedded programs) and the inputs its meta recorded (vk_pipeline_serialization.cpp). False
+     /// when it cannot be: no code, a translation abort, an input the meta lacks.
+@@ -282,6 +283,13 @@ private:
+                          const RecipeExtras& extras, const Shader::Info* ubo_reference, Shader::Info& out_info,
+                          std::vector<u32>& out_spv, std::string& why);
+     std::unordered_set<u64> seed_programs; ///< programs the running seed import brought (ImportSeed only)
++    /// DS3 port (0505): the running import is another GPU profile's recipe: every permutation is translated here,
++    /// with this device's profile, from the game files (never a seed's SPIR-V).
++    bool seed_other_profile = false;
++    /// DS3 port (0505): the vertex formats the running key's vertex permutation gives (its recipe V#s), for a device
++    /// without vertex input dynamic state; valid only when seed_vertex_formats_set.
++    std::array<vk::Format, MaxVertexBufferCount> seed_vertex_formats{};
++    bool seed_vertex_formats_set = false;
+     bool background_build = false; ///< DS3_PIPELINE_PREBUILD=1 (WarmUp)
+     /// Finished background jobs (guarded by background_mutex); the job identifies it (a key may get a new job).
+     std::vector<std::pair<GraphicsPipelineKey, const PendingPipeline*>> background_done;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+index 51eeeba..69fc77a 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+@@ -23,6 +23,7 @@
+ #include "shader_recompiler/info.h"
+ #include "video_core/cache_storage.h"
+ #include "video_core/renderer_vulkan/vk_ds3_shader_tests.h"
++#include "video_core/renderer_vulkan/liverpool_to_vk.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+ #include "video_core/renderer_vulkan/vk_shader_util.h"
+@@ -569,6 +570,19 @@ bool VerifyOn() {
+     return on;
+ }
+ 
++// DS3 port (0505): DS3_RECIPE_NEAREST=0 turns off the nearest-recipe fallback (a device with no exact recipe then
++// compiles in play, as 1211d).
++bool NearestOn() {
++    static const bool on = [] {
++        const char* v = std::getenv("DS3_RECIPE_NEAREST");
++        return !(v && v[0] == '0');
++    }();
++    return on;
++}
++
++// The first 16 bytes of a profile blob: the cache and translator versions (ProfileBlob).
++constexpr size_t ProfileVersionBytes = 16;
++
+ // DS3_RECIPE_EXPORT=1 (with DS3_RECIPE_VERIFY=1): every permutation whose re-translation matched the seed's SPIR-V is
+ // written as a recipe meta (RecipeMeta) to <cache>/recipe-export, named as the seed's meta.
+ bool ExportOn() {
+@@ -877,7 +891,8 @@ bool PipelineCache::SeedPipelineStage(std::vector<u8>&& meta_blob, size_t stage,
+     // permutation needs the program's first one (its uniform block decisions, ubo_reference) translated before it.
+     const auto spv_path = seed_dir / fmt::format("{:#018x}_{}.spv", pgm_hash, seed_perm);
+     std::error_code spv_ec;
+-    const bool recipe_only = !std::filesystem::exists(spv_path, spv_ec);
++    // DS3 port (0505): another profile's recipe is always translated here (its SPIR-V, if any, is not this device's).
++    const bool recipe_only = seed_other_profile || !std::filesystem::exists(spv_path, spv_ec);
+     // A recipe meta (stripped Info) has no Info of its own: with DS3_RECIPE_VERIFY=1 too, the program's Info comes
+     // from its first permutation's translation (q419t: a later permutation imported first kept the stripped Info,
+     // and the driver faulted on its pipeline).
+@@ -892,6 +907,29 @@ bool PipelineCache::SeedPipelineStage(std::vector<u8>&& meta_blob, size_t stage,
+             sel.fetch_shader = spec.fetch_shader_data;
+         }
+     }
++    // DS3 port (0505): another profile's recipe on a device without vertex input dynamic state: this vertex
++    // permutation's formats, made as a draw makes them (RefreshGraphicsKey) from the V#s this meta recorded.
++    if (seed_other_profile && program->info.sw_stage == Shader::SwStage::Vertex && sel.fetch_shader &&
++        !instance.IsVertexInputDynamicState()) {
++        Shader::Info::RecipeInputs inputs{};
++        inputs.vsharps = extras.vsharps;
++        Shader::Info probe{};
++        probe.recipe = &inputs;
++        seed_vertex_formats.fill(vk::Format::eUndefined);
++        u32 vertex_binding = 0;
++        for (const auto& attrib : sel.fetch_shader->attributes) {
++            if (vertex_binding >= MaxVertexBufferCount) {
++                return false;
++            }
++            const auto buffer = attrib.GetSharp(probe);
++            seed_vertex_formats[vertex_binding++] =
++                Vulkan::LiverpoolToVK::SurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt());
++        }
++        if (inputs.missed) {
++            return false; // a V# the recipe lacks: the key would be a guess
++        }
++        seed_vertex_formats_set = true;
++    }
+     // This cache's permutation with the same specialization, else a new one at the end of its list.
+     const auto it_pgm = program_cache.find(pgm_hash);
+     size_t idx = 0;
+@@ -1065,7 +1103,13 @@ std::filesystem::path PipelineCache::SeedStampPath() {
+     return Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / name / "pipeline-seed-imported.txt";
+ }
+ 
+-std::filesystem::path PipelineCache::BundledRecipeDir() const {
++std::filesystem::path PipelineCache::BundledRecipeDir(bool* exact, u32* profile_diff) const {
++    if (exact) {
++        *exact = false;
++    }
++    if (profile_diff) {
++        *profile_diff = 0;
++    }
+     // <files>/bbport/user/cache -> <files>/bbport/bionic/recipes (build_release_runtime.py, 0501).
+     auto cache_dir = Common::FS::GetUserPath(Common::FS::PathType::CacheDir);
+     if (!cache_dir.has_filename()) {
+@@ -1086,10 +1130,40 @@ std::filesystem::path PipelineCache::BundledRecipeDir() const {
+     const std::vector<u8> mine = ProfileBlob();
+     for (const auto& dir : dirs) {
+         if (ReadWholeFile(dir / "profile.bin") == mine) {
++            if (exact) {
++                *exact = true;
++            }
+             return dir;
+         }
+     }
+-    return {};
++    // DS3 port (0505): no exact match: the recipe made with this translator (the same version words) whose GPU
++    // profile is nearest, counted in differing bytes. Its programs are translated here with this device's profile
++    // (a module depends on the program, its specialisation, the guest data its resources read, which the recipe
++    // keeps, and the profile); a permutation or pipeline key this device never makes is never asked for.
++    if (!NearestOn()) {
++        return {};
++    }
++    std::filesystem::path best;
++    u32 best_diff = ~0u;
++    for (const auto& dir : dirs) {
++        const std::vector<u8> theirs = ReadWholeFile(dir / "profile.bin");
++        if (theirs.size() != mine.size() ||
++            !std::equal(mine.begin(), mine.begin() + ProfileVersionBytes, theirs.begin())) {
++            continue;
++        }
++        u32 diff = 0;
++        for (size_t i = ProfileVersionBytes; i < mine.size(); ++i) {
++            diff += mine[i] != theirs[i];
++        }
++        if (diff < best_diff) {
++            best_diff = diff;
++            best = dir;
++        }
++    }
++    if (!best.empty() && profile_diff) {
++        *profile_diff = best_diff;
++    }
++    return best;
+ }
+ 
+ void PipelineCache::ImportSeed() {
+@@ -1098,19 +1172,31 @@ void PipelineCache::ImportSeed() {
+     const auto cache_dir = Common::FS::GetUserPath(Common::FS::PathType::CacheDir);
+     auto seed_dir = cache_dir / "pipeline-seed";
+     seed_programs.clear();
++    seed_other_profile = false;
+     std::error_code ec;
+     if (!std::filesystem::is_directory(seed_dir, ec)) {
+         // DS3 port (A1 step 7): no seed of a test: the recipe the runtime ships for this device, if any.
+-        const auto bundled = BundledRecipeDir();
++        bool exact = false;
++        u32 profile_diff = 0;
++        const auto bundled = BundledRecipeDir(&exact, &profile_diff);
+         if (bundled.empty()) {
+-            std::printf("Pipeline seed: none (%s; no bundled recipe for this GPU profile)\n", seed_dir.string().c_str());
++            std::printf("Pipeline seed: none (%s; no bundled recipe for this shader translator%s)\n",
++                        seed_dir.string().c_str(), NearestOn() ? "" : " and GPU profile; DS3_RECIPE_NEAREST=0");
+             return;
+         }
+         seed_dir = bundled;
+-        std::printf("Pipeline seed: the bundled recipe %s\n", seed_dir.filename().string().c_str());
++        if (exact) {
++            std::printf("Pipeline seed: the bundled recipe %s\n", seed_dir.filename().string().c_str());
++        } else {
++            seed_other_profile = true;
++            std::printf("Pipeline seed: the nearest bundled recipe %s (%u of %zu GPU profile bytes differ: translated "
++                        "here with this device's profile; DS3_RECIPE_NEAREST=0 turns this off)\n",
++                        seed_dir.filename().string().c_str(), profile_diff, ProfileBlob().size() - ProfileVersionBytes);
++        }
+     }
+     // Only a seed made with this translator and this GPU profile: its shaders are what this device would make.
+-    if (ReadWholeFile(seed_dir / "profile.bin") != ProfileBlob()) {
++    // DS3 port (0505): or the nearest bundled recipe, which is translated here (same translator checked above).
++    if (!seed_other_profile && ReadWholeFile(seed_dir / "profile.bin") != ProfileBlob()) {
+         std::printf("Pipeline seed: made with another shader translator version or GPU profile: not used\n");
+         return;
+     }
+@@ -1243,6 +1329,7 @@ void PipelineCache::ImportSeed() {
+                 continue;
+             }
+             sel.graphics_key.Deserialize(ar);
++            seed_vertex_formats_set = false;
+             GraphicsPipeline::SerializationSupport sdata{};
+             sdata.Deserialize(ar);
+             bool ok = true;
+@@ -1260,6 +1347,13 @@ void PipelineCache::ImportSeed() {
+                 ++unusable;
+                 continue;
+             }
++            // DS3 port (0505): a recipe recorded with vertex input dynamic state has no vertex formats in its keys; a
++            // device without it specialises its pipelines on them (SeedPipelineStage made them from the recipe's V#s).
++            if (seed_vertex_formats_set &&
++                std::ranges::all_of(sel.graphics_key.vertex_buffer_formats,
++                                    [](vk::Format f) { return f == vk::Format::eUndefined; })) {
++                sel.graphics_key.vertex_buffer_formats = seed_vertex_formats;
++            }
+             if (graphics_pipelines.contains(sel.graphics_key) || pending_graphics.contains(sel.graphics_key)) {
+                 ++present;
+                 continue;
+@@ -1276,6 +1370,7 @@ void PipelineCache::ImportSeed() {
+     sel.modules.fill(nullptr);
+     sel.fetch_shader.reset();
+     seed_programs.clear();
++    seed_other_profile = false;
+     if (recipe_index) {
+         std::printf("Pipeline seed: recipe: %u translated from the game files, %u not usable (%.0f ms); verify: %u same, "
+                     "%u differ, %u untranslatable; %u exported\n",

@@ -1,0 +1,96 @@
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Fri, 11 Dec 2026 14:00:00 +0800
+Subject: [PATCH] DS3 port (0507): the staging throttle's load budget is 256 MiB a
+ frame with memory to spare (backlog F5/F6 lows and stutter). On top of 0506.
+ q433t (Thor, 1211f): with the pacer floored, the Firelink route's last long
+ frame (250-316 ms) was the 64 MiB load budget's waits after a "224 MiB staged
+ in a frame" load; BB_LOAD_UPLOAD_MB_PER_FRAME=256 left 2 waits and no frame
+ over 100 ms. Now the budget is BB_LOAD_UPLOAD_SPARE_MB (256) while MemAvailable
+ is at least BB_LOAD_PACE_FLOOR_MB plus that (0506's test), else 64 as before
+ (the S10 plays with 600-800 MiB available). The ring cap stays. 0 = off. The
+ "Staging throttle" line counts the frames that took it.
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+index 2dbd0fa..e32b9a0 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+@@ -159,6 +159,13 @@ StagingBufferPool::StagingBufferPool(const Instance& instance_, Scheduler& sched
+     // it, and when /proc/meminfo cannot be read, the pacer sleeps as before (the S10 plays with
+     // 600-800 MiB available). 0: always pace (0133/0136). Bloodborne: 0 unless set.
+     pace_floor = env_number("BB_LOAD_PACE_FLOOR_MB", bloodborne ? 0 : 1536) * 1_MB;
++    // DS3 port (0507): with memory to spare the staging throttle's load budget is
++    // BB_LOAD_UPLOAD_SPARE_MB (256) MiB a frame instead of BB_LOAD_UPLOAD_MB_PER_FRAME (64). q433t
++    // (Thor, 0506): the route's last long frame (250-316 ms) was the 64 MiB budget's waits after
++    // a "224 MiB staged in a frame" load (25 waits, 426 ms in the run); 256 left 2 waits and no
++    // frame over 100 ms. "Spare" is the pacer's test: MemAvailable at least BB_LOAD_PACE_FLOOR_MB
++    // plus the larger budget (the S10, 600-800 MiB available, keeps 64). 0: off; Bloodborne: 0.
++    load_upload_spare = env_number("BB_LOAD_UPLOAD_SPARE_MB", bloodborne ? 0 : 256) * 1_MB;
+     std::printf("Load pacer: new GPU memory (images, arena residency) at most %llu MiB/s after a "
+                 "burst of %llu MiB (0: off), images paced before they are made; a load: ",
+                 (unsigned long long)(pace_rate >> 20), (unsigned long long)(pace_burst >> 20));
+@@ -190,6 +197,12 @@ StagingBufferPool::StagingBufferPool(const Instance& instance_, Scheduler& sched
+                     "(BB_LOAD_PACE_FLOOR_MB; 0: always)\n",
+                     (unsigned long long)(pace_floor >> 20));
+     }
++    if (load_upload_budget != 0 && load_upload_spare > load_upload_budget && pace_floor != 0) {
++        std::printf("Staging throttle: %llu MiB a frame while loading when MemAvailable is at least "
++                    "%llu MiB plus that (BB_LOAD_UPLOAD_SPARE_MB; 0: off)\n",
++                    (unsigned long long)(load_upload_spare >> 20),
++                    (unsigned long long)(pace_floor >> 20));
++    }
+     Ring& ring = rings[u32(MemoryType::HostUncached)];
+     for (u64 i = 0; i < PREWARM_BLOCKS; ++i) {
+         auto& block = ring.blocks.emplace_back(Block{
+@@ -418,13 +431,14 @@ void StagingBufferPool::LogDedicated() {
+                 "%llu waits in the last 10 s, %llu overall (%llu for the load budget of "
+                 "%llu MiB a frame, %llu for the ring cap of %llu MiB), %.1f ms waited, %llu ring "
+                 "blocks freed after them; rings %llu MiB; pacer: %llu sleeps, %.1f ms, new GPU "
+-                "memory %llu MiB so far",
++                "memory %llu MiB so far; the spare budget of %llu MiB taken %llu times",
+                 Loading() ? "loading" : "not loading", mib(frame_peak),
+                 mib(std::max(frame_staged_peak, frame_staged)), mib(between_peak),
+                 mib(std::max(throttle_staged_max, between_peak)), n(waits - window_waits_logged),
+                 n(waits), n(throttle_waits), mib(load_upload_budget), n(ring_cap_waits), mib(ring_max),
+                 double(throttle_wait_ns) / 1e6, n(throttle_blocks_freed), mib(RingBytes()),
+-                n(pace_sleeps), double(pace_sleep_ns) / 1e6, mib(new_memory_total));
++                n(pace_sleeps), double(pace_sleep_ns) / 1e6, mib(new_memory_total),
++                mib(load_upload_spare), n(throttle_spare_uses));
+     // DS3 port (0136): the checks ahead, the pacer before images, and the load test's turns: how
+     // often it turned on and why, off, how long file reads held it, and the last on and off.
+     if (pace_active) {
+@@ -1230,9 +1244,19 @@ void StagingBufferPool::Throttle(u64 upcoming) {
+     // 0136: checked ahead: what is staged since the last wait plus what the caller is about to
+     // stage. With nothing staged a wait would free nothing, so an upload over the budget alone
+     // goes ahead (the next one waits).
+-    const bool over = throttle_staged >= load_upload_budget;
++    // DS3 port (0507): the larger budget with memory to spare, looked at only when the small one
++    // would wait (MemAvailable read at most every 100 ms).
++    u64 frame_budget = load_upload_budget;
++    if (load_upload_budget != 0 && load_upload_spare > load_upload_budget &&
++        (loading || (weak_anchor && staged_frame)) &&
++        throttle_staged + std::max<u64>(upcoming, 1) > load_upload_budget &&
++        PaceRoom(load_upload_spare, now != Clock::time_point{} ? now : Clock::now())) {
++        frame_budget = load_upload_spare;
++        ++throttle_spare_uses;
++    }
++    const bool over = throttle_staged >= frame_budget;
+     const bool ahead =
+-        !over && throttle_staged != 0 && throttle_staged + upcoming > load_upload_budget;
++        !over && throttle_staged != 0 && throttle_staged + upcoming > frame_budget;
+     const bool budget = load_upload_budget != 0 && (loading || (weak_anchor && staged_frame)) &&
+                         (over || ahead);
+     throttle_ahead_waits += budget && ahead;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+index 318fe1c..4e7cbef 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+@@ -296,6 +296,9 @@ private:
+     u64 pace_avail = 0;                   ///< MemAvailable at pace_avail_time (bytes; 0: unread)
+     Clock::time_point pace_avail_time{};
+     u64 pace_waived = 0, pace_waived_bytes = 0; ///< debts and image sleeps waived, so far
++    /// DS3 port (0507): the load budget with memory to spare (0: off), and how often it was taken.
++    u64 load_upload_spare = 0;
++    u64 throttle_spare_uses = 0;
+     /// DS3 port (0360, DS3_LOAD_WEAK_ANCHOR=1; off by default until measured). Before, a frame staging
+     /// BB_LOAD_STAGED_MB in play (hot-page and image-refresh re-uploads) started a load, and its
+     /// signal anchored the file-read hold, so gameplay's file streaming (10-40 MiB/s) held it: the

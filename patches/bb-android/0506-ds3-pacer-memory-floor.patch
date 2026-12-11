@@ -1,0 +1,138 @@
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Fri, 11 Dec 2026 13:00:00 +0800
+Subject: [PATCH] DS3 port (0506): the load pacer sleeps only while memory is
+ short (backlog F5/F6 lows and stutter). q430t (Thor, frame statistics off,
+ SurfaceFlinger present times and the guest stack sampler): every long frame of
+ the Firelink route's area streaming was a pacer sleep (833, 850 and 541 ms;
+ 144 ms) with 3.3-4 GiB of MemAvailable, the game's render thread inside
+ sceGnmSubmitCommandBuffers and its main thread waiting on it. The pacer
+ (0133/0136) now waives its debt while MemAvailable is at least
+ BB_LOAD_PACE_FLOOR_MB (1536) MiB plus the debt, read at most every 100 ms;
+ under it, or with /proc/meminfo unreadable, it sleeps as before (the S10 plays
+ with 600-800 MiB available). 0 = always pace. The "Load memory" line counts the
+ waivers.
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+index 2b3fc19..2dbd0fa 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+@@ -151,6 +151,14 @@ StagingBufferPool::StagingBufferPool(const Instance& instance_, Scheduler& sched
+     pace_tokens = pace_burst;
+     pace_active =
+         load_by_new_memory || pace_rate != 0 || load_staged_bytes != 0 || load_file_rate != 0;
++    // DS3 port (0506): the pacer sleeps only while the system is short of memory. On the Thor
++    // (q430t, frame statistics off) every long frame of the Firelink route's area streaming was a
++    // pacer sleep (833, 850 and 541 ms; 144 ms) with 3.3-4 GiB of MemAvailable, the game's render
++    // thread blocked in sceGnmSubmitCommandBuffers meanwhile. Now debt is waived while MemAvailable
++    // is at least BB_LOAD_PACE_FLOOR_MB (1536) MiB plus the debt (read at most every 100 ms); under
++    // it, and when /proc/meminfo cannot be read, the pacer sleeps as before (the S10 plays with
++    // 600-800 MiB available). 0: always pace (0133/0136). Bloodborne: 0 unless set.
++    pace_floor = env_number("BB_LOAD_PACE_FLOOR_MB", bloodborne ? 0 : 1536) * 1_MB;
+     std::printf("Load pacer: new GPU memory (images, arena residency) at most %llu MiB/s after a "
+                 "burst of %llu MiB (0: off), images paced before they are made; a load: ",
+                 (unsigned long long)(pace_rate >> 20), (unsigned long long)(pace_burst >> 20));
+@@ -177,6 +185,11 @@ StagingBufferPool::StagingBufferPool(const Instance& instance_, Scheduler& sched
+                     (unsigned long long)LOAD_FRAMES, (unsigned long long)(load_staged_bytes >> 20),
+                     (unsigned long long)(load_file_rate >> 20), seconds_of(load_file_within));
+     }
++    if (pace_rate != 0) {
++        std::printf("Load pacer: sleeps only while MemAvailable is under %llu MiB plus its debt "
++                    "(BB_LOAD_PACE_FLOOR_MB; 0: always)\n",
++                    (unsigned long long)(pace_floor >> 20));
++    }
+     Ring& ring = rings[u32(MemoryType::HostUncached)];
+     for (u64 i = 0; i < PREWARM_BLOCKS; ++i) {
+         auto& block = ring.blocks.emplace_back(Block{
+@@ -881,6 +894,12 @@ StagingBufferPool::Clock::time_point StagingBufferPool::PaceAt(Clock::time_point
+         return now;
+     }
+     NoteNewMemory(now);
++    if (pace_rate != 0 && pace_tokens < 0 && PaceRoom(static_cast<u64>(-pace_tokens), now)) {
++        // DS3 port (0506): memory to spare: the debt is waived, nothing sleeps.
++        ++pace_waived;
++        pace_waived_bytes += static_cast<u64>(-pace_tokens);
++        pace_tokens = 0;
++    }
+     if (pace_rate != 0 && pace_tokens < 0) {
+         // In debt: sleep until it is paid, at most 1 s a call (the next call sleeps on). Nothing
+         // is submitted or waited for: the caller holds nothing the GPU or another thread needs
+@@ -910,9 +929,40 @@ double StagingBufferPool::PaceAheadSeconds(u64 bytes) {
+     if (pace_tokens >= need) {
+         return 0.0;
+     }
++    // DS3 port (0506): memory to spare: no sleep (the image's memory still takes the tokens when
++    // NoteNewMemory sees it; PaceAt then waives that debt while there is room).
++    if (PaceRoom(static_cast<u64>(need - pace_tokens), Clock::now())) {
++        ++pace_waived;
++        pace_waived_bytes += static_cast<u64>(need - std::max<s64>(pace_tokens, 0));
++        return 0.0;
++    }
+     return std::min(double(need - pace_tokens) / double(pace_rate), 1.0);
+ }
+ 
++bool StagingBufferPool::PaceRoom(u64 bytes, Clock::time_point now) {
++    if (pace_floor == 0) {
++        return false;
++    }
++    if (pace_avail_time == Clock::time_point{} ||
++        now - pace_avail_time >= std::chrono::milliseconds(100)) {
++        pace_avail = 0;
++        if (FILE* meminfo = std::fopen("/proc/meminfo", "r")) {
++            char line[160];
++            unsigned long long kib;
++            while (std::fgets(line, sizeof(line), meminfo)) {
++                if (std::sscanf(line, "MemAvailable: %llu", &kib) == 1) {
++                    pace_avail = static_cast<u64>(kib) << 10;
++                    break;
++                }
++            }
++            std::fclose(meminfo);
++        }
++        pace_avail_time = now;
++    }
++    // The debt may already be out of MemAvailable (made before the read) or not: count it again.
++    return pace_avail != 0 && pace_avail >= pace_floor + bytes;
++}
++
+ void StagingBufferPool::PaceSleep(double seconds) {
+     if (seconds <= 0.0) {
+         return;
+@@ -1042,8 +1092,8 @@ void StagingBufferPool::LogLoadMemory(Clock::time_point now) {
+         "Load memory (%s, %.1f s since the last line): process Rss %llu MiB (anon %llu, file %llu, "
+         "shmem %llu: the game's memory), swap %llu MiB; GPU images %llu, arena residency %llu, "
+         "staging %llu MiB (%llu staged in this frame), %llu MiB new (%llu within the last second, "
+-        "%llu so far); pacer slept %llu times, %.0f ms (%.0f so far), tokens %lld MiB; the game "
+-        "read %llu MiB of files (%llu MiB/s); copies skipped %llu MiB of never-written guest "
++        "%llu so far); pacer slept %llu times, %.0f ms (%.0f so far), tokens %lld MiB, waived %llu "
++        "times (%llu MiB) so far with memory to spare; the game read %llu MiB of files (%llu MiB/s); copies skipped %llu MiB of never-written guest "
+         "memory (%llu so far); system MemAvailable %llu, MemFree %llu, SwapFree %llu MiB; PSI "
+         "memory %s\n",
+         state, seconds, rss >> 10, anon >> 10, file >> 10, shmem >> 10, swap >> 10,
+@@ -1053,7 +1103,8 @@ void StagingBufferPool::LogLoadMemory(Clock::time_point now) {
+         mib(memory_window.Add(now, 0)), mib(new_memory_total),
+         static_cast<unsigned long long>(pace_sleeps - load_log_sleeps),
+         double(pace_sleep_ns - load_log_sleep_ns) / 1e6, double(pace_sleep_ns) / 1e6,
+-        static_cast<long long>(pace_tokens / s64(1_MB)), mib(read), read_rate,
++        static_cast<long long>(pace_tokens / s64(1_MB)),
++        static_cast<unsigned long long>(pace_waived), mib(pace_waived_bytes), mib(read), read_rate,
+         mib(holes - load_log_holes), mib(holes), mem_available >> 10, mem_free >> 10,
+         swap_free >> 10, psi);
+     std::fflush(stdout);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+index b42dc3c..318fe1c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+@@ -289,6 +289,13 @@ private:
+     Clock::duration file_hold{};          ///< how much file reads pushed the end of loads, in all
+     u64 throttle_ahead_waits = 0;         ///< budget waits only for the upcoming staging
+     u64 pace_image_sleeps = 0, pace_image_sleep_ns = 0; ///< PaceSleep's (before images)
++    /// DS3 port (0506): the pacer sleeps only while MemAvailable is under pace_floor plus `bytes`
++    /// (MemAvailable read at most every 100 ms; 0 floor or an unreadable /proc/meminfo: always).
++    bool PaceRoom(u64 bytes, Clock::time_point now);
++    u64 pace_floor = 0;                   ///< BB_LOAD_PACE_FLOOR_MB in bytes (0: always pace)
++    u64 pace_avail = 0;                   ///< MemAvailable at pace_avail_time (bytes; 0: unread)
++    Clock::time_point pace_avail_time{};
++    u64 pace_waived = 0, pace_waived_bytes = 0; ///< debts and image sleeps waived, so far
+     /// DS3 port (0360, DS3_LOAD_WEAK_ANCHOR=1; off by default until measured). Before, a frame staging
+     /// BB_LOAD_STAGED_MB in play (hot-page and image-refresh re-uploads) started a load, and its
+     /// signal anchored the file-read hold, so gameplay's file streaming (10-40 MiB/s) held it: the

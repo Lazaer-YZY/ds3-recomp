@@ -1,0 +1,292 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Fri, 11 Dec 2026 21:00:00 +0800
+Subject: [PATCH] DS3 port (0511): the Menu's Particles row (Image: Auto / Full / Half; ctrl_particles, DS3_PARTICLES), Half in the Low and Medium presets (the owner, 2026-12-11): bb-probe keeps the game's Force-Render BlendBuffer byte at 1 (every effect drawn into its own 640x360 effects buffer; q440t on the Thor -1.31 ms of GPU), applied while the game runs (the live file's DS3_PARTICLES line; back to full writes 0); run-bionic.sh turns the renderer's 0509 alpha rule on for DS3 (BB_SCALEBUF_ALPHA=1); needs 0496, 0497, 0509d
+
+---
+diff --git a/src/probe.c b/src/probe.c
+index c175dee..f87d2f2 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -1560,6 +1560,12 @@ static int ds3_gpub_measure; /* 0497: a measurement switch is set (they win over
+ static int ds3_gpub_verbose; /* 0497: the GPUB log lines (DS3_GPUB=watch or a measurement switch) */
+ static int ds3_gpub_running; /* 0497: the poller runs (the code checks passed) */
+ static int ds3_bloom_off;    /* 0497: DS3_BLOOM=0 (atomic: the Menu's live file sets it) */
++/* DS3 port (0511): the Menu's Particles row (ctrl_particles; the owner, 2026-12-11: Half on the Low and Medium presets).
++ * DS3_PARTICLES=half keeps the game's "Force-Render BlendBuffer" byte at 1: every effect is drawn into the game's own
++ * 640x360 effects buffer and its composite (q440t on the Thor: -1.31 ms of GPU at owner_1204b; the renderer's 0509 alpha
++ * rule, BB_SCALEBUF_ALPHA, keeps the lit smoke cards from turning black). full (or none) gives the byte back to the game
++ * (0) once we held it. The live file's DS3_PARTICLES line changes it while the game runs. */
++static int ds3_particles_half;
+ static float ds3_gpub_scale[DS3_GPUB_COUNT];
+ typedef struct {
+     uint64_t object;
+@@ -1613,10 +1619,12 @@ static void *ds3_gpub_poller(void *arg) {
+     unsigned rewrites = 0, ticks = 0;
+     /* 0497: the game's own start levels and ForceLevel while DS3_BLOOM=0 holds ours, for the way back. */
+     int32_t game_start[DS3_GPUB_COUNT], game_force = -1;
+-    int held = 0, known = 0, releasing = 0;
++    int held = 0, known = 0, releasing = 0, particles_held = 0; /* 0511 */
+     for (;;) {
+         const int bloom_off = !ds3_gpub_measure && __atomic_load_n(&ds3_bloom_off, __ATOMIC_RELAXED);
+-        if (!ds3_gpub_verbose && !ds3_gpub_blendbuf && !bloom_off && !held && !releasing) {
++        const int particles_half = __atomic_load_n(&ds3_particles_half, __ATOMIC_RELAXED); /* 0511 */
++        if (!ds3_gpub_verbose && !ds3_gpub_blendbuf && !bloom_off && !held && !releasing && !particles_half &&
++            !particles_held) {
+             struct timespec idle = {0, 250 * 1000 * 1000}; /* 0497: nothing to keep: no reads */
+             nanosleep(&idle, NULL);
+             continue;
+@@ -1625,6 +1633,19 @@ static void *ds3_gpub_poller(void *arg) {
+         nanosleep(&pause, NULL);
+         ++ticks;
+         if (ds3_gpub_blendbuf && ds3_gpub_byte() == 0) __atomic_store_n(image + DS3_GPUB_BLENDBUF, 1, __ATOMIC_RELAXED);
++        /* 0511: the Particles row. Half: the byte kept at 1; back to full: 0 (the game's own), unless the measurement
++         * switch DS3_SFX_BLENDBUF holds it. */
++        if (particles_half && ds3_gpub_byte() == 0) {
++            __atomic_store_n(image + DS3_GPUB_BLENDBUF, 1, __ATOMIC_RELAXED);
++        } else if (!particles_half && particles_held && !ds3_gpub_blendbuf && ds3_gpub_byte() == 1) {
++            __atomic_store_n(image + DS3_GPUB_BLENDBUF, 0, __ATOMIC_RELAXED);
++        }
++        if (particles_half != particles_held) {
++            printf("Particles: %s (the game's effects buffer byte %d)\n", particles_half ? "half resolution" : "full resolution",
++                   particles_half);
++            fflush(stdout);
++            particles_held = particles_half;
++        }
+         if (!ds3_gpub_read(&s)) {
+             if (!found && ++waited == 3000 && ds3_gpub_verbose) {
+                 puts("GPUB: the GPU balancer (R+0x5368) was not found in 60 s: still looking");
+@@ -1803,7 +1824,12 @@ static void ds3_gpu_balancer(uint64_t image_size) {
+     const char *bloom = getenv("DS3_BLOOM"), *live = getenv("DS3_CTRL_LIVE");
+     ds3_gpub_measure = ds3_gpub_level >= -1 || ds3_gpub_enable >= 0;
+     for (int i = 0; i < DS3_GPUB_COUNT; ++i) ds3_gpub_measure |= ds3_gpub_start[i] || ds3_gpub_scale_set[i];
+-    int product = (bloom && *bloom) || (live && *live);
++    const char *particles = getenv("DS3_PARTICLES"); /* 0511: the Menu writes it always */
++    int product = (bloom && *bloom) || (live && *live) || (particles && *particles);
++    if (particles && !strcmp(particles, "half")) {
++        ds3_particles_half = 1;
++        used += (size_t)snprintf(chosen + used, sizeof(chosen) - used, " half-resolution particles");
++    }
+     if (bloom && !strcmp(bloom, "0")) {
+         ds3_bloom_off = 1;
+         used += (size_t)snprintf(chosen + used, sizeof(chosen) - used, " bloom and glow off");
+@@ -1838,8 +1864,25 @@ static void ds3_gpu_balancer(uint64_t image_size) {
+     else printf("Bloom: bloom and glow %s (DS3_BLOOM=%s)%s\n", ds3_bloom_off ? "off" : "as the game has them",
+                 bloom && *bloom ? bloom : "missing", live && *live ? "; the Menu changes it while the game runs" : "");
+     if (ds3_gpub_measure && ds3_bloom_off) puts("Bloom: a DS3_GPUB measurement switch is set: it wins over DS3_BLOOM=0");
++    if (!any) printf("Particles: %s (DS3_PARTICLES=%s)\n", ds3_particles_half ? "half resolution" : "full resolution",
++                     particles && *particles ? particles : "missing");
+     fflush(stdout);
+ }
++/* DS3 port (0511): the live file's DS3_PARTICLES line (from ds3_ctrl_apply): half, anything else or none: full. */
++static void ds3_particles_apply(const char *text) {
++    int half = 0;
++    static const char key[] = "DS3_PARTICLES=";
++    for (const char *line = text; line && *line; line = strchr(line, '\n') ? strchr(line, '\n') + 1 : NULL)
++        if (!strncmp(line, key, sizeof(key) - 1)) half = !strncmp(line + sizeof(key) - 1, "half", 4);
++    if (half == __atomic_load_n(&ds3_particles_half, __ATOMIC_RELAXED)) return;
++    if (!__atomic_load_n(&ds3_gpub_running, __ATOMIC_ACQUIRE)) {
++        printf("CTRL: particles %s: the balancer is not watched (see the Particles or GPUB line at the start)\n",
++               half ? "half" : "full");
++        return;
++    }
++    __atomic_store_n(&ds3_particles_half, half, __ATOMIC_RELAXED);
++    printf("CTRL: particles %s resolution (while the game runs)\n", half ? "half" : "full");
++}
+ /* DS3 port (0497): the live file's DS3_BLOOM line (from ds3_ctrl_apply): 0 off, anything else or none: the game's. */
+ static void ds3_bloom_apply(const char *text) {
+     int off = 0;
+@@ -1986,6 +2029,7 @@ static void ds3_ctrl_apply(const char *text) {
+     }
+     ds3_cloth_apply(text); /* DS3 port (0483) */
+     ds3_bloom_apply(text); /* DS3 port (0497): the Bloom and glow row */
++    ds3_particles_apply(text); /* DS3 port (0511): the Particles row */
+     fflush(stdout);
+ }
+ static void *ds3_ctrl_watch(void *arg) {
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java b/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
+index 924ed6f..14aa08e 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
+@@ -511,6 +511,9 @@ final class CtrlDialog {
+         // DS3 port (0497): Bloom and glow (ctrl_bloom, DS3_BLOOM; at once); Auto is the preset's (autoShow).
+         CtrlRows.Choice bloom = choice("Bloom and glow", Math.max(0, indexOf(CtrlSettings.BLOOM_VALUES, start.bloom)),
+             "Off: less haze around lights and in the sky. Faster.", CtrlSettings.BLOOM_NAMES.clone());
++        // DS3 port (0511): Particles (ctrl_particles, DS3_PARTICLES; at once); Auto is the preset's (autoShow).
++        CtrlRows.Choice particles = choice("Particles", Math.max(0, indexOf(CtrlSettings.PARTICLES_VALUES, start.particles)),
++            "Half: smoke, fire and sparks at half resolution, a little softer. Faster.", CtrlSettings.PARTICLES_NAMES.clone());
+         CtrlRows.Toggle fullBlur = toggle("Motion blur", start.motionBlur, "");
+         CtrlRows.Toggle blur = toggle("Object motion blur", start.objectBlur, "");
+ 
+@@ -767,6 +770,8 @@ final class CtrlDialog {
+             if (cl >= 0) s.cloth = CtrlSettings.CLOTH_VALUES[cl];
+             int bl = choice(bloom, CtrlSettings.BLOOM_VALUES.length); // 0497: Auto is a choice of its own
+             if (bl >= 0) s.bloom = CtrlSettings.BLOOM_VALUES[bl];
++            int pt = choice(particles, CtrlSettings.PARTICLES_VALUES.length); // 0511
++            if (pt >= 0) s.particles = CtrlSettings.PARTICLES_VALUES[pt];
+             return s;
+         };
+         refresh[0] = () -> {
+@@ -813,6 +818,7 @@ final class CtrlDialog {
+             unlock.relabel(0, "Auto (" + (v.unlock ? "On" : "Off") + ")");
+             foliage.relabel(0, "Auto (" + CtrlSettings.FOLIAGE_NAMES[Math.max(1, indexOf(CtrlSettings.FOLIAGE_VALUES, v.foliage))] + ")");
+             bloom.relabel(0, CtrlSettings.Preset.builtin(p).bloomOff ? "Auto (Off)" : "Auto (On)"); // 0497: the app's table
++            particles.relabel(0, CtrlSettings.Preset.builtin(p).particlesHalf ? "Auto (Half)" : "Auto (Full)"); // 0511
+             lodGen.relabel(0, v.lodGen ? "Auto (On)" : "Auto (Off)"); // its error and characters: the rows below
+             if (lodAuto[0] != null) lodAuto[0].run();
+         };
+@@ -838,7 +844,7 @@ final class CtrlDialog {
+             autoShow.run(); refresh[0].run();
+         }));
+         AdapterView.OnItemSelectedListener listChanged = onSelect(() -> refresh[0].run());
+-        for (CtrlRows.Choice c : new CtrlRows.Choice[] {scene, upscale, gsr2Res, aa, lod, memory, lodMb, lsfg, foliage, unlock, language, cloth, bloom})
++        for (CtrlRows.Choice c : new CtrlRows.Choice[] {scene, upscale, gsr2Res, aa, lod, memory, lodMb, lsfg, foliage, unlock, language, cloth, bloom, particles})
+             c.setOnItemSelectedListener(listChanged);
+         for (CtrlRows.Choice c : quality) c.setOnItemSelectedListener(listChanged);
+         // 0221: a level sets the max error to its own; the slider fine-tunes it.
+@@ -892,6 +898,7 @@ final class CtrlDialog {
+             unlock.setSelection(0);  // 0422: the preset's unlock (after the cap, whose listener may have set it)
+             presetQuality.run();     // 0480: the preset's ambient occlusion and reflections
+             bloom.setSelection(0);   // 0497: the preset's bloom and glow
++            particles.setSelection(0); // 0511: the preset's particles
+             Toast.makeText(activity, "Selected: Apply to keep.", Toast.LENGTH_SHORT).show();
+         });
+         layout.setOnClickListener(v -> { // as DS2: the controller's look applied first, so the editor shows it
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java b/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
+index aa05313..7c938fd 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
+@@ -32,6 +32,9 @@ import java.util.Map;
+  *   ctrl_bloom          auto / on / off (0497; the owner, 2026-12-11): the Image section's Bloom and glow, the game's
+  *                       bloom and glow passes kept off by its own GPU balancer (src/probe.c, DS3_BLOOM=1 / 0, always
+  *                       written); auto is the preset's (Off on Low and Medium); at once (probe.c follows the live file)
++ *   ctrl_particles      auto / full / half (0511; the owner, 2026-12-11): the Image section's Particles, half = smoke,
++ *                       fire and sparks drawn into the game's own 640x360 effects buffer (src/probe.c, DS3_PARTICLES=full /
++ *                       half, always written); auto is the preset's (Half on Low and Medium); at once (the live file)
+  *   ctrl_cloth          full / half (0483): DS3_CLOTH, the Havok cloth step's rate (Half: every other frame, less CPU); at
+  *                       once (probe.c follows the live file); missing is full
+  *   ctrl_motion_blur    1 / 0: DS3_MOTION_BLUR=1 / 0 (0197: the scene pipeline's motion blur, full screen); at once;
+@@ -127,8 +130,9 @@ final class CtrlSettings {
+     // 0428 (the owner: shorter): the presets in one line; rows left at Auto follow the preset.
+     // 0480 (the owner, 2026-12-09): Medium 540p and High 720p, both with GSR 2 and 30 FPS.
+     // 0497 (the owner, 2026-12-11): bloom and glow off on Low and Medium.
+-    static final String PRESET_HELP = "Low: 360p + GSR 2, bloom off. Medium: 540p + GSR 2, SSAO and reflections Low, "
+-        + "bloom off. High: 720p + GSR 2. All 30 FPS. Rows set to Auto follow it.";
++    // 0511 (the owner, 2026-12-11): particles at half resolution on Low and Medium.
++    static final String PRESET_HELP = "Low: 360p + GSR 2, bloom off, half-res particles. Medium: 540p + GSR 2, SSAO and "
++        + "reflections Low, bloom off, half-res particles. High: 720p + GSR 2. All 30 FPS. Rows set to Auto follow it.";
+ 
+     /** 0422: ctrl-defaults.state's ctrl_perf_preset_auto (run-bionic.sh's detection), read by {@link #defaults}. */
+     private static volatile String statePresetAuto;
+@@ -161,6 +165,8 @@ final class CtrlSettings {
+         int qSsao = Q_DEFAULT[2], qReflection = Q_DEFAULT[9];
+         // 0497: the preset's Bloom and glow (ctrl_bloom's Auto): off on Low and Medium. The app resolves it (detailVars).
+         boolean bloomOff;
++        // 0511: the preset's Particles (ctrl_particles' Auto): half on Low and Medium (detailVars).
++        boolean particlesHalf;
+ 
+         /** The app's copy of run-bionic.sh's table: for the scene, upscaler and unlock columns, which the app resolves
+          *  itself (it exports the upscaler, couples the unlock to the frame cap), and for the menu before the first
+@@ -171,11 +177,13 @@ final class CtrlSettings {
+                 p.scene = "640x360"; p.upscaler = "temporal"; p.gsr2Res = "fast";
+                 p.lodGen = true; p.lodGenPx = "3.00"; p.lodGenChars = true;
+                 p.bloomOff = true; // 0497
++                p.particlesHalf = true; // 0511
+             } else if ("medium".equals(preset)) {
+                 // 0480 (the owner, 2026-12-09): 960x540 + GSR 2 at 720 lines, 30 FPS (no unlock), SSAO and reflections Low
+                 p.scene = "960x540"; p.upscaler = "temporal"; p.gsr2Res = "fast";
+                 p.qSsao = 1; p.qReflection = 1;
+                 p.bloomOff = true; // 0497 (the owner, 2026-12-11): -0.89 ms of GPU on the Thor (q417t)
++                p.particlesHalf = true; // 0511 (the owner, 2026-12-11): -1.31 ms of GPU on the Thor (q440t)
+             } else if ("high".equals(preset)) {
+                 p.scene = "1280x720"; p.upscaler = "temporal"; // 0480: 720p + GSR 2 (full), 30 FPS (no unlock)
+             } // other: the safe values (the game's own scene, 30 FPS pacing, no levels)
+@@ -207,6 +215,7 @@ final class CtrlSettings {
+             p.lodGen = lodGen; p.lodGenPx = lodGenPx; p.lodGenChars = lodGenChars;
+             p.qSsao = qSsao; p.qReflection = qReflection;
+             p.bloomOff = bloomOff; // 0497
++            p.particlesHalf = particlesHalf; // 0511
+             return p;
+         }
+     }
+@@ -290,6 +299,9 @@ final class CtrlSettings {
+     String bloom = "auto"; // DS3 port (0497): one of BLOOM_VALUES (auto: the preset's)
+     static final String[] BLOOM_VALUES = {"auto", "on", "off"};
+     static final String[] BLOOM_NAMES = {"Auto", "On", "Off"};
++    String particles = "auto"; // DS3 port (0511): one of PARTICLES_VALUES (auto: the preset's)
++    static final String[] PARTICLES_VALUES = {"auto", "full", "half"};
++    static final String[] PARTICLES_NAMES = {"Auto", "Full", "Half"};
+     static final String[] CLOTH_VALUES = {"full", "half"};
+     static final String[] CLOTH_NAMES = {"Full", "Half"};
+     String upscaler;     // 0200: one of UPSCALER_VALUES; 0422: or auto (the preset's)
+@@ -340,6 +352,8 @@ final class CtrlSettings {
+         s.cloth = "half".equals(value(ini, "ctrl_cloth")) ? "half" : "full"; // 0483
+         String bloom = value(ini, "ctrl_bloom"); // 0497: anything else is auto
+         s.bloom = bloom != null && indexOfValue(BLOOM_VALUES, bloom) >= 0 ? bloom : "auto";
++        String particles = value(ini, "ctrl_particles"); // 0511: anything else is auto
++        s.particles = particles != null && indexOfValue(PARTICLES_VALUES, particles) >= 0 ? particles : "auto";
+         String upscaler = upscalerKey;
+         s.upscaler = "spatial".equals(upscaler) || "temporal".equals(upscaler) || "sharpen".equals(upscaler) ? upscaler
+             : upscaler == null || "auto".equals(upscaler) ? "auto" : "off"; // 0206, 0215; 0416b, 0422: Auto
+@@ -420,6 +434,7 @@ final class CtrlSettings {
+         s.motionBlur = motionBlur;
+         s.cloth = cloth; // 0483
+         s.bloom = bloom; // 0497
++        s.particles = particles; // 0511
+         s.upscaler = upscaler; s.sharpness = sharpness;
+         s.quality = quality.clone();
+         s.lodGen = lodGen; s.lodGenPx = lodGenPx; s.lodGenChars = lodGenChars; s.lodGenMb = lodGenMb; // 0221
+@@ -446,6 +461,7 @@ final class CtrlSettings {
+         m.put("ctrl_motion_blur", motionBlur ? "1" : "0");
+         m.put("ctrl_cloth", cloth); // 0483
+         m.put("ctrl_bloom", bloom); // 0497
++        m.put("ctrl_particles", particles); // 0511
+         m.put("ds3_upscaler", upscaler);
+         m.put("sharpness", sharpnessText());
+         for (int k = 0; k < Q_ENV.length; ++k) m.put(qKey(k), String.valueOf(quality[k]));
+@@ -504,6 +520,11 @@ final class CtrlSettings {
+     /** 0422: the upscaler in effect (one of UPSCALER_VALUES): Auto is the preset's. */
+     String upscalerInEffect() { return "auto".equals(upscaler) ? Preset.builtin(presetInEffect()).upscaler : upscaler; }
+ 
++    /** DS3 port (0511): whether particles are at half resolution: Auto is the preset's (half on Low and Medium). */
++    boolean particlesHalfInEffect() {
++        return "auto".equals(particles) ? Preset.builtin(presetInEffect()).particlesHalf : "half".equals(particles);
++    }
++
+     /** DS3 port (0497): whether bloom and glow are on: Auto is the preset's (off on Low and Medium). */
+     boolean bloomInEffect() {
+         return "auto".equals(bloom) ? !Preset.builtin(presetInEffect()).bloomOff : !"off".equals(bloom);
+@@ -534,7 +555,8 @@ final class CtrlSettings {
+             || !lodGenMb.equals(other.lodGenMb) // 0221
+             || !aaMode.equals(other.aaMode) // 0262
+             || !cloth.equals(other.cloth) // 0483
+-            || bloomInEffect() != other.bloomInEffect(); // 0497
++            || bloomInEffect() != other.bloomInEffect() // 0497
++            || particlesHalfInEffect() != other.particlesHalfInEffect(); // 0511
+     }
+ 
+     /** The detail choices as variables (none for the game's own values; the full-screen motion blur always, 0199). */
+@@ -566,6 +588,7 @@ final class CtrlSettings {
+         v.add(new String[] {"DS3_AA_MODE", aaMode});
+         v.add(new String[] {"DS3_CLOTH", cloth}); // 0483: always (probe.c: the live file's line, none = full)
+         v.add(new String[] {"DS3_BLOOM", bloomInEffect() ? "1" : "0"}); // 0497: always, Auto resolved (the preset's)
++        v.add(new String[] {"DS3_PARTICLES", particlesHalfInEffect() ? "half" : "full"}); // 0511: likewise
+         return v;
+     }
+ 
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index a239a00..e011168 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -1385,6 +1385,11 @@ if [ "$game_kind" = ds3 ]; then
+             ds3_set BB_LOAD_UPLOAD_SPARE_MB 0 ;; # 0508
+     esac
+     echo "Memory profile: $ds3_memory ($ds3_mem_from;$ds3_set_text)"
++    # DS3 port (0511): the Menu's Particles row (DS3_PARTICLES=half: the game's own 640x360 effects buffer, src/probe.c)
++    # needs the renderer's 0509 alpha rule (BB_SCALEBUF_ALPHA=1): draws into that buffer from 720p materials blend alpha
++    # as its coverage. It changes no draw the game sends there itself (their alpha is already coverage), so it is on for
++    # DS3 whatever the row says (the row changes while the game runs); set by hand, the hand's value wins.
++    if [ -z "${BB_SCALEBUF_ALPHA+x}" ]; then export BB_SCALEBUF_ALPHA=1; fi
+     export BB_DS3_DEVICE_DEFAULTS="${BB_DS3_DEVICE_DEFAULTS:-1}"
+     echo "Defaults:$ds3_defaults the renderer picks BB_IMAGE_FORMAT_LIST and BB_CBUF_UBO by its GPU (BB_DS3_DEVICE_DEFAULTS=$BB_DS3_DEVICE_DEFAULTS)"
+ else
