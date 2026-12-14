@@ -1,0 +1,172 @@
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/AutoDriver.java b/tools/android/frontend/src/com/lazaer/ds3/AutoDriver.java
+index 2e9193d..fac3e31 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/AutoDriver.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/AutoDriver.java
+@@ -29,6 +29,8 @@ final class AutoDriver {
+     static String describe(GpuFamily gpu,int sdk) {
+         if (gpu==null) return "detecting the GPU…";
+         BundledDrivers.Spec spec=BundledDrivers.forFamily(gpu.family);
++        if (spec==null && GpuFamily.XCLIPSE.equals(gpu.family))
++            return "Phone's own driver (Xclipse: no bundled driver; install a RADV Xclipse driver zip, Menu \u2192 Advanced \u2192 GPU driver)";
+         if (spec==null) return "Phone's own driver (GPU not recognised)";
+         if (sdk<spec.minApi) return "Phone's own driver ("+spec.label.replaceAll(" .*","")+" needs Android "+androidRelease(spec.minApi)+")";
+         return spec.label;
+@@ -40,7 +42,7 @@ final class AutoDriver {
+     static Result resolve(Context context,DriverManager drivers,GpuFamily gpu,int sdk,Consumer<String> progress) {
+         BundledDrivers.Spec spec=gpu==null ? null : BundledDrivers.forFamily(gpu.family);
+         if (spec==null)
+-            return new Result(null,"GPU driver auto: phone's own driver (GPU "+(gpu==null ? "not detected" : "not recognised")+")",null);
++            return new Result(null,"GPU driver auto: phone's own driver ("+(gpu==null ? "GPU not detected" : GpuFamily.XCLIPSE.equals(gpu.family) ? "Xclipse: no bundled driver" : "GPU not recognised")+")",null);
+         if (sdk<spec.minApi) {
+             String why=spec.label+" needs Android "+androidRelease(spec.minApi)+" or newer (this is API "+sdk+")";
+             return new Result(null,"GPU driver auto: phone's own driver ("+why+")","Using the phone's own GPU driver: "+why+".");
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java b/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
+index fbd051c..87d3e1a 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
+@@ -595,19 +595,21 @@ final class CtrlSettings {
+         }
+         // DS3 port (0463): the Adreno number from the kgsl model, else from the SoC (run-bionic.sh's table, the DS2 port's);
+         // classes and preset Auto as run-bionic.sh picks them: 600-699 low (class 6), 700-722 low, other 7xx medium,
+-        // 8xx high; a Mali or PowerVR low; anything else other.
++        // 8xx high; a Mali, PowerVR or Xclipse low (0527); anything else other.
+         int num = adrenoNumber(model, soc);
+         boolean class6 = num >= 600 && num < 700;
+         boolean noKgsl = !new File("/dev/kgsl-3d0").exists();
+         boolean mali = num == 0 && noKgsl && new File("/dev/mali0").exists();
+         boolean powervr = num == 0 && noKgsl && !mali && (new File("/dev/pvrsrvkm").exists() || soc.startsWith("MT"));
++        boolean xclipse = num == 0 && noKgsl && !mali && !powervr && GpuFamily.isXclipseSoc(soc); // 0527: an Exynos with an Xclipse GPU (public issue #15)
+         if (num >= 700 && num < 800) series = 7; else if (num >= 800 && num < 900) series = 8; else if (class6) series = 6;
+         if (name.equals("this GPU") || name.startsWith("SoC ")) {
+             if (num > 0) name = "Adreno " + num + (soc.isEmpty() ? "" : " (" + soc + ")");
+             else if (mali) name = "Mali";
+             else if (powervr) name = "PowerVR";
++            else if (xclipse) name = "Xclipse (" + soc + ")";
+         }
+-        String presetAuto = class6 || (series == 7 && num > 0 && num <= 722) || mali || powervr ? "low"
++        String presetAuto = class6 || (series == 7 && num > 0 && num <= 722) || mali || powervr || xclipse ? "low"
+             : series == 7 ? "medium" : series == 8 ? "high" : "other";
+         d = new Device(name, series, class6, presetAuto);
+         device = d;
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/GpuFamily.java b/tools/android/frontend/src/com/lazaer/ds3/GpuFamily.java
+index b251208..d95063c 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/GpuFamily.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/GpuFamily.java
+@@ -8,11 +8,13 @@ import java.io.File;
+  *    Adreno 8xx ("gen8"); any other chip id it reports is "main" (Adreno 6xx/7xx, and the drivers' default).
+  *  - Mali (/dev/mali0, no KGSL): "mali". A Qualcomm phone (Build.HARDWARE qcom, or a Qualcomm/QTI SoC
+  *    manufacturer) is never taken for Mali.
++ *  - Xclipse (Samsung Exynos with an AMD GPU, no KGSL and no Mali node; DS3 port 0527, public issue #15):
++ *    "xclipse". No bundled driver (Turnip is Adreno-only); AutoDriver names the phone's own driver with the reason.
+  *  - Anything else, or an Adreno whose chip id cannot be read: unknown (family null), which uses the phone's own driver. */
+ final class GpuFamily {
+-    static final String MAIN="main", GEN8="gen8", MALI="mali";
++    static final String MAIN="main", GEN8="gen8", MALI="mali", XCLIPSE="xclipse";
+ 
+-    /** "main", "gen8", "mali", or null when unknown. */
++    /** "main", "gen8", "mali", "xclipse", or null when unknown. */
+     final String family;
+     /** kgsl-chip-id's first line (e.g. "0x44050001"), or null. */
+     final String chip;
+@@ -20,13 +22,25 @@ final class GpuFamily {
+     private GpuFamily(String family,String chip) { this.family=family; this.chip=chip; }
+ 
+     /** The decision itself, from what was observed. chip: kgsl-chip-id's line or null; qualcomm: the phone is
+-     *  a Qualcomm one by its hardware / SoC manufacturer. */
+-    static GpuFamily classify(String chip,boolean kgslNode,boolean maliNode,boolean qualcomm) {
++     *  a Qualcomm one by its hardware / SoC manufacturer; xclipse: an Exynos SoC with an Xclipse GPU (0527). */
++    static GpuFamily classify(String chip,boolean kgslNode,boolean maliNode,boolean qualcomm,boolean xclipse) {
+         if (chip!=null && chip.startsWith("0x")) return new GpuFamily(chip.startsWith("0x44") ? GEN8 : MAIN,chip);
+         if (maliNode && !kgslNode && !qualcomm) return new GpuFamily(MALI,null);
++        if (xclipse && !kgslNode && !maliNode) return new GpuFamily(XCLIPSE,null);
+         return new GpuFamily(null,chip);
+     }
+ 
++    /** DS3 port (0527, public issue #15): whether a hardware / SoC string set names a Samsung Exynos with an
++     *  Xclipse GPU: Exynos 2200 (Xclipse 920, Galaxy S22 and S23 FE), 2400 and 2400e (940), 2500 (950), or a string
++     *  that says Xclipse outright. The strings are matched with spaces and punctuation removed, so "Exynos 2400",
++     *  "Exynos2400" and "Exynos2400e" all match. CtrlSettings.Device uses the same test for the SoC model. */
++    static boolean isXclipseSoc(String... texts) {
++        StringBuilder b=new StringBuilder();
++        for (String t:texts) if (t!=null) b.append(t).append(' ');
++        String s=b.toString().toLowerCase(java.util.Locale.ROOT).replaceAll("[^a-z0-9]","");
++        return s.contains("xclipse") || s.contains("exynos2200") || s.contains("exynos2400") || s.contains("exynos2500");
++    }
++
+     /** Looks at the phone. Blocks (it runs kgsl-chip-id, up to 5 s): not for the UI thread. base: files/bbport. */
+     static GpuFamily detect(String base) {
+         String chip=LogReport.chipId(base);
+@@ -35,14 +49,19 @@ final class GpuFamily {
+         String soc=android.os.Build.VERSION.SDK_INT>=31 && android.os.Build.SOC_MANUFACTURER!=null
+             ? android.os.Build.SOC_MANUFACTURER.toLowerCase(java.util.Locale.ROOT) : "";
+         boolean qualcomm=hardware.equals("qcom") || soc.contains("qualcomm") || soc.equals("qti");
+-        return classify(chip,kgsl,mali,qualcomm);
++        String socModel=android.os.Build.VERSION.SDK_INT>=31 && android.os.Build.SOC_MODEL!=null
++            ? android.os.Build.SOC_MODEL : "";
++        return classify(chip,kgsl,mali,qualcomm,isXclipseSoc(socModel,soc,hardware));
+     }
+ 
+     boolean adreno() { return MAIN.equals(family) || GEN8.equals(family); }
+ 
+-    /** "Adreno 8xx", "Adreno 6xx/7xx", "Mali" or "unknown". */
++    /** DS3 port (0527): an Xclipse GPU (a Samsung Exynos phone's AMD GPU). */
++    boolean xclipse() { return XCLIPSE.equals(family); }
++
++    /** "Adreno 8xx", "Adreno 6xx/7xx", "Mali", "Xclipse" or "unknown". */
+     String label() {
+-        return GEN8.equals(family) ? "Adreno 8xx" : MAIN.equals(family) ? "Adreno 6xx/7xx" : MALI.equals(family) ? "Mali" : "unknown";
++        return GEN8.equals(family) ? "Adreno 8xx" : MAIN.equals(family) ? "Adreno 6xx/7xx" : MALI.equals(family) ? "Mali" : XCLIPSE.equals(family) ? "Xclipse" : "unknown";
+     }
+     /** For report.txt: the label with the chip id when there is one. */
+     String describe() { return chip==null ? label() : label()+" ("+chip+")"; }
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+index de1138c..5443fc4 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+@@ -1328,6 +1328,7 @@ public final class MainActivity extends Activity {
+         double gib=mem.totalMem/(1024.0*1024*1024);
+         java.util.List<String> why=new java.util.ArrayList<>();
+         if (GpuFamily.MALI.equals(g.family)) why.add("Mali GPU: not supported. Do not expect the game to run on this phone.");
++        else if (GpuFamily.XCLIPSE.equals(g.family)) why.add("Xclipse GPU: Samsung's own driver cannot draw the game's BC4, BC5, BC6H and BC7 textures (flat or purple colours, missing menus and HUD). A RADV Xclipse driver installed from a zip (Menu \u2192 Advanced \u2192 GPU driver) draws them correctly. (DS3 port 0527, public issue #15.)");
+         else if (g.chip!=null && g.chip.startsWith("0x06")) why.add("Adreno 6xx GPU: older than the phones the game is tuned for. Expect low frame rates.");
+         if (mem.totalMem>0 && gib<10.0) why.add(String.format(java.util.Locale.ROOT,"%.1f GB of RAM: 12 GB or more is recommended. The game may run out of memory and close.",gib));
+         if (why.isEmpty()) return;
+diff --git a/tools/android/run-bionic.sh b/tools/android/run-bionic.sh
+index 9070bec..51e5190 100644
+--- a/tools/android/run-bionic.sh
++++ b/tools/android/run-bionic.sh
+@@ -15,16 +15,22 @@ if [ "$game_kind" = ds3 ]; then
+     fi
+     # 0463: a Mali (/dev/mali0 and no KGSL) or a PowerVR (/dev/pvrsrvkm, or a MediaTek SoC without /dev/mali0) is told
+     # apart for the preset's Auto below (DS2: the kbase gpuinfo node is unreadable, so the device node decides).
++    # 0527 (public issue #15): an Exynos 2200/2400/2500 (an Xclipse GPU: no KGSL and no Mali node, and no Adreno
++    # number above) is xclipse, told apart the same way below; the app's GpuFamily.isXclipseSoc has the same list.
+     ds3_gpu_kind=
+     if [ -z "$ds3_gpu_num" ] && [ ! -e /dev/kgsl-3d0 ]; then
+         if [ -e /dev/mali0 ]; then ds3_gpu_kind=mali
+         elif [ -e /dev/pvrsrvkm ]; then ds3_gpu_kind=powervr
+-        else case $ds3_soc in MT*) ds3_gpu_kind=powervr ;; esac
++        else case $ds3_soc in
++            MT*) ds3_gpu_kind=powervr ;;
++            Exynos2200*|Exynos2400*|Exynos2500*|"Exynos 2200"*|"Exynos 2400"*|"Exynos 2500"*|*Xclipse*|*xclipse*) ds3_gpu_kind=xclipse ;;
++        esac
+         fi
+     fi
+     case $ds3_gpu_kind in
+         mali) ds3_how="Mali: /dev/mali0${ds3_soc:+, $ds3_soc}" ;;
+         powervr) ds3_how="PowerVR: ${ds3_soc:-/dev/pvrsrvkm}" ;;
++        xclipse) ds3_how="Xclipse (Exynos): $ds3_soc" ;;
+     esac
+     if [ -n "$ds3_gpu_num" ] && [ "$ds3_gpu_num" -ge 600 ] && [ "$ds3_gpu_num" -lt 700 ]; then
+         ds3_class=6; ds3_class_how="Adreno 6xx: ${ds3_gpu:+kgsl gpu_model $ds3_gpu}${ds3_gpu:-$ds3_how}"
+@@ -42,7 +48,8 @@ if [ "$game_kind" = ds3 ]; then
+         *) ds3_preset_auto=other ;;
+     esac
+     # 0463 (the DS2 port's first-start profiles: Adreno 700-722 540p/30, Mali 360-540p/30, PowerVR 360p/30): the weaker
+-    # Adreno 7xx (700-722) and any Mali or PowerVR get low's Auto (640x360 + GSR 2, 30 FPS pacing).
++    # Adreno 7xx (700-722) and any Mali, PowerVR or Xclipse (0527, public issue #15: the S23 FE's Xclipse 920) get
++    # low's Auto (640x360 + GSR 2, 30 FPS pacing).
+     if [ "$ds3_class" = 7 ] && [ -n "$ds3_gpu_num" ] && [ "$ds3_gpu_num" -le 722 ]; then ds3_preset_auto=low; fi
+-    case $ds3_gpu_kind in mali|powervr) ds3_preset_auto=low ;; esac
++    case $ds3_gpu_kind in mali|powervr|xclipse) ds3_preset_auto=low ;; esac
+ fi
