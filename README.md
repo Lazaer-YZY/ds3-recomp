@@ -8,11 +8,11 @@ It is not an emulator running the game in a loop of interpretation: the game's c
 
 ![Dark Souls III on the AYN Thor: Lothric Castle from the High Wall](media/thor_lothric_castle.jpg)
 
-> **v0.4: playable now, and getting better fast.** Grab the APK from [Releases](https://github.com/Lazaer-YZY/ds3-recomp/releases), give it a go on your phone, and tell us how it runs: every report from a new device helps the next build.
+> **v0.5: playable now, and getting better fast.** Grab the APK from [Releases](https://github.com/Lazaer-YZY/ds3-recomp/releases), give it a go on your phone, and tell us how it runs: every report from a new device helps the next build.
 >
 > **You need your own copy of the game.** This project contains no game files and never will. You supply your own PS4 dump or PKGs of Dark Souls III (CUSA07439, version 01.00, or 1.15 with the 01.03 update).
 
-## Install (v0.4)
+## Install (v0.5)
 
 1. On a phone with a Snapdragon (Adreno) GPU, install the APK from [Releases](https://github.com/Lazaer-YZY/ds3-recomp/releases). Android may warn that the app "was built for an older version of Android". That is expected (it targets API 28 on purpose); tap **Install anyway**. Updating from an earlier version keeps your saves and settings.
 2. Copy your own DS3 PKGs (base game, and the 01.03 update for game 1.15 if you want it) or an extracted dump folder (with `eboot.bin` and `sce_module/`) to the phone or to an SD card. A dump in `DS3/CUSA07439` at the top of the phone storage or the card is found by itself.
@@ -132,6 +132,7 @@ Rough edges we already know about and are working on: occasional short hitches a
 
 - Play-tested through the opening areas (Cemetery of Ash, Firelink Shrine, High Wall of Lothric) on the AYN Thor and the Galaxy S10.
 - Current work: performance toward the goals in the table above, and Adreno 8xx stability.
+- v0.5 (2026-12-22): the right buttons on more controllers, our own app icon, Medium as the Auto preset on Adreno 8xx, optional drag-to-look camera, Fill screen on by default.
 - v0.4 (2026-12-12): game 1.15 (the 01.03 update) supported, fewer stutters while the game streams, half-resolution particles, shader recipes for Adreno 6xx too.
 - v0.3 (2026-12-11): the game on an SD card, Bloom and glow setting (off on Low and Medium), shaders prepared ahead on the AYN Thor, FPS counter off by default, Menu fixes.
 - v0.2 (2026-12-09): new Medium and High presets, game language choice.

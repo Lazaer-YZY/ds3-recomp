@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launcher icon resources from the square icon image (tools/branding/make_ds3_icon.py, original artwork), for bb_apk_rebuild.sh (WSL, python3-pil).
+"""Launcher icon resources from the square icon image (tools/branding/ds3_icon.png, our own drawing), for bb_apk_rebuild.sh (WSL, python3-pil).
 
 Usage: python3 -I ds3_icon.py <art.png> <frontend res dir>     write the generated resources
        python3 -I ds3_icon.py --clean <frontend res dir>        remove them (the build keeps the drawable icon)
@@ -9,8 +9,8 @@ Writes, beside the tree's own resources (bb-android patch 0113: res/mipmap/ic_la
   mipmap-{m,h,xh,xxh,xxxh}dpi/ic_launcher_foreground.png the art in the adaptive icon's safe zone, 108 to 432 px
   mipmap-anydpi-v26/ic_launcher.xml                      the adaptive icon: that foreground on a background colour
   values/ds3_icon.xml                                     the background: the art's border colour
-The art is copyrighted: these files stay out of git (bb_apk_rebuild.sh lists them in .git/info/exclude) and out of
-the patches.
+These files are generated, so they stay out of git (bb_apk_rebuild.sh lists them in .git/info/exclude) and out of the
+patches. Use only art we made: no game or fan artwork may be in an APK (public issue #24; tools/release/check_apk_icons.py).
 """
 import os
 import sys
@@ -79,7 +79,7 @@ def main(argv):
     os.makedirs(os.path.join(res, "mipmap-anydpi-v26"), exist_ok=True)
     with open(os.path.join(res, "mipmap-anydpi-v26", "ic_launcher.xml"), "w", encoding="utf-8", newline="") as f:
         f.write('<?xml version="1.0" encoding="utf-8"?>\n'
-                '<!-- Generated at build time from the owner\'s art (DS3 repo tools/wsl/ds3_icon.py); not in git. -->\n'
+                '<!-- Generated at build time (DS3 repo tools/wsl/ds3_icon.py); not in git. -->\n'
                 '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
                 '    <background android:drawable="@color/ds3_icon_background" />\n'
                 '    <foreground android:drawable="@mipmap/ic_launcher_foreground" />\n'

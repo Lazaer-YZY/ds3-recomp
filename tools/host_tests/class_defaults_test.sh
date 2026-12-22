@@ -47,6 +47,9 @@ extract() {
     echo 'set -eu'
     echo 'game_kind=ds3'
     echo 'BB_AOT=/nonexistent/libbbaot.so'
+    # bb-android 0528 (Fill screen on by default) runs the fill block, which reads the output size the full script sets
+    # first: a 16:9 output here, so nothing to fill (as before 0528, when the block was skipped).
+    echo 'output=1920x1080 output_w=1920 output_h=1080'
     echo 'cat() { if [ "$1" = /sys/class/kgsl/kgsl-3d0/gpu_model ]; then [ -n "$FAKE_GPU" ] && printf "%s\n" "$FAKE_GPU"; return 0; fi; command cat "$@"; }'
     echo 'getprop() { printf "%s\n" "$FAKE_SOC"; }'
     echo 'meminfo_mb() { echo "$FAKE_MEM_MB"; }'
@@ -73,6 +76,9 @@ HAS0463=0; grep -q 'ds3_gpu_kind' "$RB" && HAS0463=1
 # unlocked. The cases below are written for 0458-0479; with 0480 in the script check() turns their medium/high Autos
 # into 0480's (a scene, upscaler, GSR 2 scale or unlock given in the case's bbport.ini or environment stays).
 HAS0480=0; grep -q 'medium) ds3_p_scene=960x540 ds3_p_upscaler=temporal' "$RB" && HAS0480=1
+# bb-android 0527 (the owner, 2026-12-12): an Adreno 8xx's Auto is medium, not high (the 8 Elite's sustained GPU clock,
+# s25pw_1211e). check() turns the 8xx cases' high Auto into medium before 0480's rewrite gives medium's values.
+HAS0527=0; grep -q '8) ds3_preset_auto=medium' "$RB" && HAS0527=1
 OLD_OTHER="SCENE=unset UPSCALER=off CULL_MORE=unset LOD_GEN=unset PX=unset CHARS=unset LOD_CULL=unset LOD_MB=32 GSR2=unset FOLIAGE=unset ARENA=8 UNLOCK=unset COPY_DEST=unset PRESET=other"
 
 # run SCRIPT NAME GPU SOC MEM INI ENVS: the case's output in $T/NAME.SCRIPT.out, the exit status returned.
@@ -102,6 +108,12 @@ check() {
       case $want in *PRESET=medium|*PRESET=high) want=$(printf '%s' "$want" | sed 's/^SCENE=1280x720 /SCENE=unset /') ;; esac ;;
     esac
     state=$(printf '%s' "$state" | sed 's/ctrl_preset_medium=scene:1280x720,/ctrl_preset_medium=scene:native,/; s/ctrl_preset_high=scene:1280x720,/ctrl_preset_high=scene:native,/')
+  fi
+  if [ $HAS0527 = 1 ]; then
+    case $name in adreno830_12gb|soc_only_sm8750)
+      want=$(printf '%s' "$want" | sed 's/ PRESET=high$/ PRESET=medium/')
+      state=$(printf '%s' "$state" | sed 's/ctrl_perf_preset_auto=high ctrl_perf_preset_active=high /ctrl_perf_preset_auto=medium ctrl_perf_preset_active=medium /') ;;
+    esac
   fi
   if [ $HAS0480 = 1 ]; then
     case $want in

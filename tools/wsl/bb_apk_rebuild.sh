@@ -8,7 +8,7 @@
 #   3. bb-probe: build_bionic.sh's compile line (all of src/, about a minute); bb-prepare only when
 #      tools/android/prepare/ is newer than it;
 #   4. out/bionic/lib refreshed, the runtime archive (build_release_runtime.py: strips, compiles the patch parts);
-#      then the launcher icon from the owner's art, when out/branding/ds3_icon_512.png exists (ds3_icon.py);
+#      then the launcher icon from our own art, tools/branding/ds3_icon.png (ds3_icon.py; DS3_ICON=<png> overrides);
 #   5. the APK (build_frontend.sh, with build_bb_android.sh's s_frontend settings), copied with its SHA-256 to
 #      /mnt/c/ds3/out/bb-android/, and checked: the runtime archive inside it holds the bb-probe and libbbgpu.so
 #      just built.
@@ -99,22 +99,18 @@ log "runtime archive"
 python3 tools/android/build_release_runtime.py | tail -1
 [ "$STOP_AFTER" = runtime ] && { log "STOP_AFTER=runtime"; exit 0; }
 
-# 4b. The launcher icon (bb-android patch 0113): from the owner's art when $DS3_ICON (default
-#     out/branding/ds3_icon_512.png) exists, scaled by ds3_icon.py into the tree's launcher icon resources (every
-#     mipmap density and an adaptive icon). The art is copyrighted: the generated files are listed in the tree's
-#     .git/info/exclude and never reach git or a patch. Without the file they are removed: the drawable icon.
-ICON=${DS3_ICON:-/mnt/c/ds3/out/branding/ds3_icon_512.png}
+# 4b. The app's icon (bb-android patch 0113): $DS3_ICON, by default tools/branding/ds3_icon.png, which we drew
+#     (tools/branding/make_ds3_icon.py): no game or fan art in an APK (public issue #24). ds3_icon.py scales it into the
+#     tree's launcher icon resources (every mipmap density and an adaptive icon; generated, so listed in the tree's
+#     .git/info/exclude). bb-android 0538 takes the same file for res/drawable/icon.png. A missing file stops the build.
+ICON=${DS3_ICON:-$PROJ/tools/branding/ds3_icon.png}
+[ -f "$ICON" ] || { log "no icon $ICON"; exit 1; }
 res=tools/android/frontend/res
 mkdir -p .git/info
 for pattern in "/$res/mipmap-*dpi/" "/$res/mipmap-anydpi-v26/" "/$res/values/ds3_icon.xml"; do
   grep -qxF "$pattern" .git/info/exclude 2>/dev/null || echo "$pattern" >> .git/info/exclude
 done
-if [ -f "$ICON" ]; then
-  python3 -I "$PROJ/tools/wsl/ds3_icon.py" "$ICON" "$res"
-else
-  python3 -I "$PROJ/tools/wsl/ds3_icon.py" --clean "$res"
-  log "launcher icon: no $ICON, the drawable icon"
-fi
+python3 -I "$PROJ/tools/wsl/ds3_icon.py" "$ICON" "$res"
 
 # 5. The APK (build_bb_android.sh s_frontend), copied and checked.
 log "APK"
@@ -127,7 +123,7 @@ if [ -n "${DS3_RECOMP_TARBALL:-}" ]; then
   rm -rf .local-deps/android/recomp/android   # unpacked again from this package
   log "Rebuild Tool package: $DS3_RECOMP_TARBALL"
 fi
-env "${recomp_env[@]}" BB_RUNTIME_ARCHIVE=$PWD/out/release/runtime.tar.gz BB_SKIP_MAKO=1 \
+env "${recomp_env[@]}" BB_RUNTIME_ARCHIVE=$PWD/out/release/runtime.tar.gz BB_SKIP_MAKO=1 DS3_APP_ICON="$ICON" \
   BB_KEYSTORE=$KEYS/ks.p12 BB_KEYSTORE_PASS_FILE=$KEYS/pass.txt bash tools/android/build_frontend.sh > "$WORK/bb-frontend.log" 2>&1 \
   || { tail -30 "$WORK/bb-frontend.log"; exit 1; }
 mkdir -p "$OUT"
@@ -147,6 +143,8 @@ ok=1
 cmp -s "$check/bb-probe.built" "$check/bbport/bionic/bin/bb-probe" || { log "the APK's bb-probe is not the one just built"; ok=0; }
 cmp -s "$check/libbbgpu.built" "$check/bbport/bionic/lib/libbbgpu.so" || { log "the APK's libbbgpu.so is not the one just built"; ok=0; }
 cmp -s tools/android/run-bionic.sh "$check/bbport/run-bionic.sh" || { log "the APK's run-bionic.sh is not the tree's"; ok=0; }
+# A stack without 0538 still packs the inherited Bloodborne art: fine for our own tests, never for a release.
+python3 -I "$PROJ/tools/release/check_apk_icons.py" "$apk" "$ICON" || log "WARNING: the APK's icons are not all ours: do not publish it (bb-android 0538)"
 [ "$ok" = 1 ] && log "APK checked: bb-probe, libbbgpu.so and run-bionic.sh are the ones just built"
 ls -la "$apk"
 [ "$ok" = 1 ]

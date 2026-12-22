@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Tue, 22 Dec 2026 00:00:00 +0000
+Subject: [PATCH] DS3 port (0540): a controller's buttons by Android's key layout, not by the Thor's scancodes (public issue #18)
+
+---
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/ButtonRemapDialog.java b/tools/android/frontend/src/com/lazaer/ds3/ButtonRemapDialog.java
+index f378586..2fa1429 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/ButtonRemapDialog.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/ButtonRemapDialog.java
+@@ -81,11 +81,11 @@ final class ButtonRemapDialog {
+     /** B closes it, A taps the focused control, like the drawer. */
+     private static void padKeys(AlertDialog dialog) {
+         dialog.setOnKeyListener((d,code,e) -> {
+-            if (code==KeyEvent.KEYCODE_BUTTON_B || e.getScanCode()==305) {
++            if ("circle".equals(PadBridge.reported(e))) {
+                 if (e.getAction()==KeyEvent.ACTION_UP) dialog.dismiss();
+                 return true;
+             }
+-            if (code==KeyEvent.KEYCODE_BUTTON_A || e.getScanCode()==304) {
++            if ("cross".equals(PadBridge.reported(e))) {
+                 View f=dialog.getCurrentFocus();
+                 if (e.getAction()==KeyEvent.ACTION_UP && f!=null) f.performClick();
+                 return true;
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+index 95c0c61..b5b1afc 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+@@ -182,6 +182,8 @@ public final class MainActivity extends Activity {
+         pad=new PadBridge(new File(BASE,"android-pad.state"));
+         pad.remap(ButtonRemapDialog.load(getSharedPreferences("bloodborne",MODE_PRIVATE)));
+         pad.setFaceSwap(FaceButtonCheck.swapped(getSharedPreferences("bloodborne",MODE_PRIVATE))); // DS3 port (0192)
++        padsSaved=getSharedPreferences("bloodborne",MODE_PRIVATE).getStringSet("pad_labelled",new java.util.HashSet<>());
++        PadBridge.labelledPads(padsSaved); // DS3 port (0540)
+         rumble=new RumbleBridge(this,new File(BASE,"android-rumble.state"));
+         rumble.setEnabled(vibrationEnabled()); rumble.start();
+         audio=new AudioBridge(new File(BASE,"audio.fifo")); audio.start();
+@@ -384,9 +386,18 @@ public final class MainActivity extends Activity {
+         if (userPaused) // no pad input reaches the stopped game; volume and other system keys still work
+             return e.isFromSource(android.view.InputDevice.SOURCE_GAMEPAD) || super.dispatchKeyEvent(e);
+         if (ctrlCombo(e)) return true;
+-        if (pad.key(e)) return true;
+-        return super.dispatchKeyEvent(e);
++        boolean taken=pad.key(e);
++        if (taken && e.getAction()==KeyEvent.ACTION_DOWN && PadBridge.isFace(PadBridge.reported(e))) { // DS3 port (0540)
++            java.util.Set<String> pads=PadBridge.labelledPads();
++            if (!pads.equals(padsSaved)) {
++                padsSaved=pads;
++                getSharedPreferences("bloodborne",MODE_PRIVATE).edit().putStringSet("pad_labelled",pads).apply();
++            }
++        }
++        return taken || super.dispatchKeyEvent(e);
+     }
++    /** DS3 port (0540): the pads with Nintendo-labelled key layouts, as last saved (PadBridge.labelledPads). */
++    private java.util.Set<String> padsSaved=new java.util.HashSet<>();
+     // DS3 port (0441, the owner 2026-12-06: "Back button or select+start"): Select and Start held together open CTRL.
+     // The first of the two has reached the game: it gets its release then; the second, down and up, does not.
+     private KeyEvent comboFirst;
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/NativeCpuDialog.java b/tools/android/frontend/src/com/lazaer/ds3/NativeCpuDialog.java
+index e20494c..d398e69 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/NativeCpuDialog.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/NativeCpuDialog.java
+@@ -110,11 +110,11 @@ final class NativeCpuDialog {
+             .setPositiveButton("Choose game folder", null).setNeutralButton("Import libbbaot.so…", null)
+             .setNegativeButton("Close", null).create();
+         dialog.setOnKeyListener((d, code, e) -> { // B closes it, A taps the focused control, like the drawer
+-            if (code == KeyEvent.KEYCODE_BUTTON_B || e.getScanCode() == 305) {
++            if ("circle".equals(PadBridge.reported(e))) {
+                 if (e.getAction() == KeyEvent.ACTION_UP && !busy) dialog.dismiss();
+                 return true;
+             }
+-            if (code == KeyEvent.KEYCODE_BUTTON_A || e.getScanCode() == 304) {
++            if ("cross".equals(PadBridge.reported(e))) {
+                 View f = dialog.getCurrentFocus();
+                 if (e.getAction() == KeyEvent.ACTION_UP && f != null) f.performClick();
+                 return true;
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/PadBridge.java b/tools/android/frontend/src/com/lazaer/ds3/PadBridge.java
+index a0ab23b..1c79637 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/PadBridge.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/PadBridge.java
+@@ -84,18 +84,43 @@ final class PadBridge {
+ 
+     private String name(KeyEvent e) { String n=reported(e); return faceSwap ? swapFace(n) : n; }
+ 
+-    /** The button as the device reports it (scancode first, then key code), before the face order and the remap. */
++    /** The button as the device reports it, before the face order and the remap. DS3 port (0540, public issue #18): Android's
++     *  key code first, which knows each controller's own layout. The raw scancode came first before, by the numbers checked on
++     *  the Thor, but they mean other buttons elsewhere: an Xbox pad over Bluetooth (045e:02e0) sends Start as 311, which came
++     *  out as R1, and a DualSense sends triangle as 307, which came out as square. The scancode only fills in for a key that
++     *  Android does not know. */
+     static String reported(KeyEvent e) {
+-        // Thor's Linux scancodes were verified against its printed Nintendo positions (the system mode that reports positions).
+-        switch (e.getScanCode()) {
++        InputDevice d=e.getDevice();
++        String pad=d==null ? "" : d.getVendorId()+":"+d.getProductId();
++        return button(e.getScanCode(),e.getKeyCode(),pad);
++    }
++
++    /** Pads ("vendor:product") whose key layout names the face buttons by their Nintendo labels (scancode 304, the bottom
++     *  button, is B: 8BitDo 2dc8:6101). Seen at the first press of that button; the app keeps them (labelledPads) for the next start. */
++    private static final Set<String> labelled=new java.util.concurrent.ConcurrentSkipListSet<>();
++    static void labelledPads(Set<String> pads) { labelled.addAll(pads); }
++    static Set<String> labelledPads() { return new java.util.HashSet<>(labelled); }
++
++    static String button(int scan,int code,String pad) {
++        if (code==KeyEvent.KEYCODE_UNKNOWN) return byScancode(scan);
++        String name=byKeyCode(code);
++        // Only the bottom button tells: a DualShock 4 (054c:09cc) also has A at 305, but X at 304.
++        if (scan==304) { if ("circle".equals(name)) labelled.add(pad); else labelled.remove(pad); }
++        return labelled.contains(pad) ? swapFace(name) : name;
++    }
++    private static String byScancode(int scan) {
++        switch (scan) { // the Linux numbers, checked on the Thor (the system mode that reports positions)
+             case 304: return "cross"; case 305: return "circle";
+             case 307: return "square"; case 308: return "triangle";
+             case 310: return "l1"; case 311: return "r1";
+             case 312: return "l2"; case 313: return "r2";
+             case 314: return "touchpad"; case 315: return "options";
+             case 317: return "l3"; case 318: return "r3";
++            default: return null;
+         }
+-        switch (e.getKeyCode()) {
++    }
++    private static String byKeyCode(int code) {
++        switch (code) {
+             case KeyEvent.KEYCODE_BUTTON_A: return "cross";
+             case KeyEvent.KEYCODE_BUTTON_B: return "circle";
+             case KeyEvent.KEYCODE_BUTTON_X: return "square";
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/PkgProgressDialog.java b/tools/android/frontend/src/com/lazaer/ds3/PkgProgressDialog.java
+index c5e0580..0e7f48b 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/PkgProgressDialog.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/PkgProgressDialog.java
+@@ -36,7 +36,7 @@ final class PkgProgressDialog {
+         stop=dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
+         stop.setOnClickListener(v -> { cancel.set(true); stop.setEnabled(false); message.setText("Cancelling…"); });
+         dialog.setOnKeyListener((d,code,e) -> {
+-            if (code==KeyEvent.KEYCODE_BUTTON_A || e.getScanCode()==304) {
++            if ("cross".equals(PadBridge.reported(e))) {
+                 if (e.getAction()==KeyEvent.ACTION_UP) stop.performClick();
+                 return true;
+             }
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/RebuildDialog.java b/tools/android/frontend/src/com/lazaer/ds3/RebuildDialog.java
+index 7b59260..d111e1d 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/RebuildDialog.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/RebuildDialog.java
+@@ -127,11 +127,11 @@ final class RebuildDialog {
+         dialog = new AlertDialog.Builder(activity).setTitle(update ? "Native code update" : NativeCpu.NEEDED_TITLE).setView(scroll).create();
+         dialog.setCanceledOnTouchOutside(false);
+         dialog.setOnKeyListener((d, code, e) -> { // B goes back or closes, A taps the focused control, like the other dialogs
+-            if (code == KeyEvent.KEYCODE_BUTTON_B || e.getScanCode() == 305) {
++            if ("circle".equals(PadBridge.reported(e))) {
+                 if (e.getAction() == KeyEvent.ACTION_UP) back();
+                 return true;
+             }
+-            if (code == KeyEvent.KEYCODE_BUTTON_A || e.getScanCode() == 304) {
++            if ("cross".equals(PadBridge.reported(e))) {
+                 View f = dialog.getCurrentFocus();
+                 if (e.getAction() == KeyEvent.ACTION_UP && f != null) f.performClick();
+                 return true;

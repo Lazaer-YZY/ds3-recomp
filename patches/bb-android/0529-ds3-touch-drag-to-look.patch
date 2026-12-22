@@ -1,0 +1,222 @@
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java b/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
+index 7f1cfee..3522fdb 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
+@@ -83,6 +83,10 @@ final class CtrlDialog {
+         float controlSize();
+         float controlOpacity();
+         void setControlLook(float size, float opacity);
++        /** DS3 port (0529): DS2's drag-to-look on the on-screen controller, and its speed (0.25-3). */
++        boolean lookDrag();
++        float lookSpeed();
++        void setLookDrag(boolean on, float speed);
+         void remapButtons();
+         /** DS3 port (0275): pause (freezes the game and its sound) and vibration. */
+         boolean paused();
+@@ -548,6 +552,11 @@ final class CtrlDialog {
+         CtrlRows.Action layout = action("Edit layout", "", "");
+         final CtrlRows.Slider size = slider("Size", 80, Math.round(host.controlSize() * 100f) - 60, p -> (p + 60) + "%", "");
+         final CtrlRows.Slider opacity = slider("Opacity", 75, Math.round(host.controlOpacity() * 100f) - 25, p -> (p + 25) + "%", "");
++        // DS3 port (0529; the owner, 2026-12-12): DS2's drag-to-look, off by default as there (the right stick stays).
++        CtrlRows.Toggle look = toggle("Drag to look", host.lookDrag(),
++            "Drag on the right side of the screen, away from the buttons, to turn the camera.");
++        final CtrlRows.Slider lookSpeed = slider("Drag speed", 275, Math.round(host.lookSpeed() * 100f) - 25,
++            p -> (p + 25) + "%", "How far the camera turns for a drag.");
+         CtrlRows.Choice handle = choice("Menu button", host.ctrlHidden() ? 1 : 0,
+             "Back or Select+Start also open the menu.", "Slides away", "Hidden"); // 0452: "Menu" (was CTRL)
+         heading("Controller");
+@@ -947,6 +956,7 @@ final class CtrlDialog {
+             host.setController(pad.isChecked());
+             host.setControlLook((size.getProgress() + 60) / 100f, (opacity.getProgress() + 25) / 100f);
+             host.setCtrlHidden(choice(handle, 2) == 1);
++            host.setLookDrag(look.isChecked(), (lookSpeed.getProgress() + 25) / 100f); // 0529
+             if (vibration.isChecked() != host.vibrationOn()) host.setVibration(vibration.isChecked());
+             if (hudBox != null && hudBox.isChecked() != host.hudOn() && !host.setHud(hudBox.isChecked()))
+                 Toast.makeText(activity, "Second screen: from the next start of the game.", Toast.LENGTH_SHORT).show();
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/Ds3TouchControls.java b/tools/android/frontend/src/com/lazaer/ds3/Ds3TouchControls.java
+index 7171a7f..7615252 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/Ds3TouchControls.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/Ds3TouchControls.java
+@@ -19,7 +19,8 @@ import java.util.Set;
+  * for Dark Souls III, in place of the Bloodborne port's overlay (the owner: "use the DS2 implementation and standard
+  * layouts"). The pad state goes to PadBridge.virtual, as the Bloodborne overlay's does; the buttons carry PlayStation
+  * names and symbols. CTRL is CtrlButtonView, its settings the CTRL menu (On-screen controller, Edit controller layout);
+- * DS2's drag-to-look and its own settings dialog are not carried over.
++ * DS2's own settings dialog is not carried over. 0529 (the owner, 2026-12-12): DS2's drag-to-look (a drag on the right
++ * part of the screen, away from the controls, turns the camera; the Menu's "Drag to look", off by default as in DS2).
+  */
+ final class Ds3TouchControls extends View {
+     private static final String[] NAMES = {
+@@ -53,11 +54,35 @@ final class Ds3TouchControls extends View {
+     private float shownLx, shownLy, shownRx, shownRy;
+     private boolean dpadUp, dpadDown, dpadLeft, dpadRight;
+ 
++    // DS3 port (0529; the DS2 port's drag-to-look, TouchControlsView): a touch on the right part of the screen, away
++    // from the controls, turns the camera. The finger's speed becomes a right-stick deflection, sampled once per
++    // display frame (onLookTick), so the camera stops when the finger stops. The right stick itself stays.
++    /** Touches that start left of this share of the width never look (the left stick's side). */
++    private static final float LOOK_MIN_X = .35f;
++    /** Finger speed (units per second) that gives a full deflection at 100 % drag speed (DS2's value). */
++    private static final float LOOK_FULL_RATE = 8f;
++    /** Slower than this (units per second) counts as a still finger. */
++    private static final float LOOK_MIN_RATE = .35f;
++    /** Smallest deflection sent while the finger moves: past PadBridge's own dead zone (axis(): .12) and DS2's game's
++     *  (~0.35); DS3's own dead zone is not measured yet, so DS2's value. */
++    private static final float LOOK_FLOOR = .36f;
++    /** A drag axis slower than this share of the other one is left out (a sideways drag does not tilt the view). */
++    private static final float LOOK_MINOR_AXIS = .35f;
++    private boolean lookDrag;
++    private float lookSpeed = 1f;
++    private int lookPointer = -1;
++    private float lookLastX, lookLastY, lookAccX, lookAccY, lookVelX, lookVelY;
++    private long lookTickNanos;
++    private boolean lookTickPosted;
++    private final Runnable lookTick = this::onLookTick;
++
+     Ds3TouchControls(Context context, PadBridge pad) {
+         super(context);
+         this.pad = pad;
+         preferences = context.getSharedPreferences("ds3_touch", Context.MODE_PRIVATE);
+         customLayout = preferences.getInt("layout_version", 0) == 1;
++        lookDrag = preferences.getBoolean("look_drag", false); // 0529
++        lookSpeed = bounded(preferences.getFloat("look_speed", 1f), .25f, 3f, 1f);
+         setContentDescription("Touch controller");
+     }
+ 
+@@ -93,7 +118,17 @@ final class Ds3TouchControls extends View {
+ 
+     // ---- what MainActivity uses ----
+ 
+-    void release() { pointers.clear(); dragPointer = toolbarPointer = toolbarPressed = -1; publish(); }
++    void release() { pointers.clear(); dragPointer = toolbarPointer = toolbarPressed = -1; endLook(); publish(); }
++
++    /** 0529: drag-to-look on or off, and its speed (0.25-3, 1 = DS2's). */
++    boolean lookDrag() { return lookDrag; }
++    float lookSpeed() { return lookSpeed; }
++    void setLookDrag(boolean on, float speed) {
++        lookDrag = on;
++        lookSpeed = bounded(speed, .25f, 3f, 1f);
++        preferences.edit().putBoolean("look_drag", on).putFloat("look_speed", lookSpeed).apply();
++        if (!on) { endLook(); publish(); }
++    }
+ 
+     void edit(Runnable done) {
+         if (layout == null) return;
+@@ -191,6 +226,17 @@ final class Ds3TouchControls extends View {
+                 }
+             }
+         }
++        if (!right && lookPointer != -1 && !editing && getVisibility() == VISIBLE) {
++            // 0529 (DS2's): like a mouse, a drag to the right turns right, a drag up looks up (y is down here). Per
++            // axis, because a game's dead zone is per axis; a much slower second axis is dropped so a sideways drag
++            // stays level.
++            float speedX = Math.abs(lookVelX), speedY = Math.abs(lookVelY);
++            if (speedY < speedX * LOOK_MINOR_AXIS) speedY = 0f;
++            if (speedX < speedY * LOOK_MINOR_AXIS) speedX = 0f;
++            rx = Math.signum(lookVelX) * lookDeflection(speedX);
++            ry = Math.signum(lookVelY) * lookDeflection(speedY);
++            right = rx != 0f || ry != 0f;
++        }
+         if (dpadUp) buttons.add("up"); if (dpadDown) buttons.add("down");
+         if (dpadLeft) buttons.add("left"); if (dpadRight) buttons.add("right");
+         shownLx = lx; shownLy = ly; shownRx = rx; shownRy = ry;
+@@ -198,6 +244,40 @@ final class Ds3TouchControls extends View {
+         invalidate();
+     }
+ 
++    /** 0529: stick deflection (0..1) for a finger speed along one axis, in units per second. */
++    private float lookDeflection(float speed) {
++        if (speed < LOOK_MIN_RATE) return 0f;
++        return LOOK_FLOOR + (1f - LOOK_FLOOR) * Math.min(1f, speed * lookSpeed / LOOK_FULL_RATE);
++    }
++
++    /** 0529: once per display frame while a look drag is down: the finger's movement since the last frame becomes its
++     *  speed (units per second, smoothed over about two frames), which publish() turns into a right-stick deflection. */
++    private void onLookTick() {
++        lookTickPosted = false;
++        if (lookPointer == -1) { lookVelX = lookVelY = 0f; return; }
++        long now = System.nanoTime();
++        float seconds = Math.max(1e-3f, (now - lookTickNanos) / 1e9f);
++        lookTickNanos = now;
++        float unit = Math.max(1f, unit());
++        float rateX = lookAccX / unit / seconds, rateY = lookAccY / unit / seconds;
++        lookAccX = lookAccY = 0f;
++        lookVelX = lookVelX * .5f + rateX * .5f;
++        lookVelY = lookVelY * .5f + rateY * .5f;
++        publish();
++        postLookTick();
++    }
++
++    private void postLookTick() {
++        if (lookTickPosted || lookPointer == -1) return;
++        lookTickPosted = true;
++        postOnAnimation(lookTick);
++    }
++
++    private void endLook() {
++        lookPointer = -1;
++        lookAccX = lookAccY = lookVelX = lookVelY = 0f;
++    }
++
+     @Override public void setVisibility(int visibility) {
+         super.setVisibility(visibility);
+         if (visibility != VISIBLE && pointers.size() > 0) release();
+@@ -214,20 +294,41 @@ final class Ds3TouchControls extends View {
+         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+             float x = event.getX(index), y = event.getY(index);
+             int element = elementAt(x, y, false);
+-            if (element < 0) return action == MotionEvent.ACTION_POINTER_DOWN;
++            if (element < 0) {
++                if (lookDrag && lookPointer == -1 && x >= getWidth() * LOOK_MIN_X) { // 0529: a look drag starts
++                    lookPointer = id;
++                    lookLastX = x;
++                    lookLastY = y;
++                    lookAccX = lookAccY = lookVelX = lookVelY = 0f;
++                    lookTickNanos = System.nanoTime();
++                    postLookTick();
++                    return true;
++                }
++                return action == MotionEvent.ACTION_POINTER_DOWN;
++            }
+             pointers.put(id, new Pointer(element, x, y));
+             publish();
+             return true;
+         }
+         if (action == MotionEvent.ACTION_MOVE) {
+             for (int i = 0; i < event.getPointerCount(); ++i) {
+-                Pointer pointer = pointers.get(event.getPointerId(i));
++                int pointerId = event.getPointerId(i);
++                if (pointerId == lookPointer) { // 0529: the look finger's movement, turned into speed per frame
++                    float x = event.getX(i), y = event.getY(i);
++                    lookAccX += x - lookLastX;
++                    lookAccY += y - lookLastY;
++                    lookLastX = x;
++                    lookLastY = y;
++                    continue;
++                }
++                Pointer pointer = pointers.get(pointerId);
+                 if (pointer != null) { pointer.x = event.getX(i); pointer.y = event.getY(i); }
+             }
+             publish();
+             return true;
+         }
+         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
++            if (id == lookPointer) endLook(); // 0529
+             pointers.remove(id);
+             publish();
+             return true;
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+index 651d0ff..95c0c61 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/MainActivity.java
+@@ -969,6 +969,10 @@ public final class MainActivity extends Activity {
+             @Override public float controlSize() { return controllerOverlay.lookSize(); }
+             @Override public float controlOpacity() { return controllerOverlay.lookOpacity(); }
+             @Override public void setControlLook(float size,float opacity) { controllerOverlay.setLook(size,opacity); }
++            // DS3 port (0529): DS2's drag-to-look.
++            @Override public boolean lookDrag() { return controllerOverlay.lookDrag(); }
++            @Override public float lookSpeed() { return controllerOverlay.lookSpeed(); }
++            @Override public void setLookDrag(boolean on,float speed) { controllerOverlay.setLookDrag(on,speed); }
+             // DS3 port (0275): the drawer's pause and vibration rows, now in CTRL.
+             @Override public boolean paused() { synchronized (pauseLock) { return userPaused; } }
+             @Override public void togglePause() { MainActivity.this.togglePause(); }

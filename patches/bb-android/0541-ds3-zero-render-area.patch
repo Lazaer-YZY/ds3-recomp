@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Tue, 22 Dec 2026 00:00:00 +0000
+Subject: [PATCH] DS3 port (0541): a 65536 framebuffer limit no longer becomes a 0x0 render area (public issue #29); logs any zero area left
+
+---
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 6b1b78a..a8fb5ba 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -8672,8 +8672,10 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
+         BbStats::scene_draws.fetch_add(scene_started, std::memory_order_relaxed);
+     }
+     RenderState state;
+-    state.width = instance.GetMaxFramebufferWidth();
+-    state.height = instance.GetMaxFramebufferHeight();
++    // DS3 port (0541, public issue #29): width and height are 16 bits. PanVK reports a largest framebuffer of 65536 on the
++    // newer Mali GPUs (arch 11 up), which became 0 here, and the attachments only ever make it smaller: 0x0 passes.
++    state.width = u16(std::min<u32>(instance.GetMaxFramebufferWidth(), 0xffff));
++    state.height = u16(std::min<u32>(instance.GetMaxFramebufferHeight(), 0xffff));
+     state.num_layers = std::numeric_limits<u16>::max();
+     state.num_color_attachments = std::bit_width(key.mrt_mask);
+     // DS3 port (0257, DS3_DISPLAY_DIRECT=1): the game's display pass (ps e87c9e42), in a direct draw.
+@@ -9007,6 +9009,32 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
+     if (key.motion_vectors) {
+         object_motion->Attach(state, state.width, state.height);
+     }
++    if (state.width == 0 || state.height == 0) [[unlikely]] { // DS3 port (0541): should not happen; the first few
++        static u32 logged = 0;
++        if (logged < 8) {
++            ++logged;
++            std::string text = fmt::format(
++                "Zero render area {}x{}: mrt {:#x} vs {:016x} ps {:016x}, reduced {} redirected c{} d{}, limit {}x{}",
++                state.width, state.height, u32(key.mrt_mask), pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
++                key.mrt_mask ? pipeline->GetStage(Shader::SwStage::Fragment).pgm_hash : 0, reduced, color_redirected,
++                depth_redirected, instance.GetMaxFramebufferWidth(), instance.GetMaxFramebufferHeight());
++            const auto add = [&](const char* what, VideoCore::ImageId id, u32 mip, bool clear) {
++                const auto& info = texture_cache.GetImage(id).info;
++                text += fmt::format("; {} {}x{} mip {} {}{}", what, info.size.width, info.size.height, mip,
++                                    vk::to_string(info.pixel_format), clear ? " clear" : "");
++            };
++            for (u32 cb = 0; cb < state.num_color_attachments; ++cb) {
++                if (cb_descs[cb].first) {
++                    add("color", cb_descs[cb].first, cb_descs[cb].second.view_info.range.base.level,
++                        state.color_attachments[cb].is_clear != 0);
++                }
++            }
++            if (db_desc.first) {
++                add("depth", db_desc.first, 0, state.depth_stencil_attachment.depth_clear != 0);
++            }
++            std::printf("%s\n", text.c_str());
++        }
++    }
+     return state;
+ }
+ 
