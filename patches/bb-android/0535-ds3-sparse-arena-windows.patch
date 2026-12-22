@@ -1,0 +1,328 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Thu, 17 Dec 2026 12:00:00 +0900
+Subject: [PATCH] DS3 port (0535): sparse arenas on a driver whose largest sparse buffer is 2 GiB
+ (radv-xclipse, Xclipse 940): where a merge would pass that size (the game stopped: "Merged arena of 3072 MiB
+ exceeds the 2048 MiB sparse buffers the driver takes"), GetArena makes a window arena over the request's pages,
+ bound to the same memory. Not reached where the merge fits. Keeps sparse arenas, so unified memory stays on.
+
+---
+diff --git a/gpu/shadps4/video_core/buffer_cache/arena_windows.h b/gpu/shadps4/video_core/buffer_cache/arena_windows.h
+new file mode 100644
+index 0000000..4666fe6
+--- /dev/null
++++ b/gpu/shadps4/video_core/buffer_cache/arena_windows.h
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <mutex>
++#include "common/types.h"
++
++/// DS3 port (0535): sparse arenas on a driver whose largest sparse buffer is small (radv-xclipse on the Xclipse
++/// 940: 2 GiB). Where a merge of two arenas would pass that size, BufferCache::GetArena makes a window instead: a
++/// sparse buffer over just the pages of the request, bound to the same memory as the arenas under it. The same
++/// bytes then have two buffer handles, so whatever compares buffer ranges by handle (the hoist windows of the
++/// scheduler, the copy plan's overlap test) compares guest addresses here instead.
++namespace VideoCore::ArenaWindows {
++
++struct Entry {
++    const void* handle;
++    VAddr cpu_addr;
++    u64 size_bytes;
++};
++
++inline std::array<Entry, 256> entries{};
++inline std::atomic<u32> count{0};
++inline std::mutex add_mutex;
++
++/// Every sparse arena, from the first one on (none with arenas that own their memory: Canonical then changes
++/// nothing). False: the table is full.
++inline bool Note(const void* handle, VAddr cpu_addr, u64 size_bytes) {
++    std::scoped_lock lock{add_mutex};
++    const u32 index = count.load(std::memory_order_relaxed);
++    if (index == entries.size()) {
++        return false;
++    }
++    entries[index] = {handle, cpu_addr, size_bytes};
++    count.store(index + 1, std::memory_order_release);
++    return true;
++}
++
++/// A range of an arena as guest addresses under one common key; any other buffer's range is left as it is.
++inline void Canonical(const void*& buffer, u64& start, u64& end) {
++    const u32 num = count.load(std::memory_order_acquire);
++    for (u32 i = 0; i < num; ++i) {
++        const Entry& entry = entries[i];
++        if (entry.handle == buffer) {
++            buffer = &entries;
++            start += entry.cpu_addr;
++            end = end > ~u64{0} - entry.cpu_addr ? ~u64{0} : end + entry.cpu_addr; // (to the end: a whole range)
++            return;
++        }
++    }
++}
++
++} // namespace VideoCore::ArenaWindows
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index b4d818b..2ceff91 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -24,6 +24,7 @@
+ #include "core/emulator_settings.h"
+ #include "core/memory.h"
+ #include "video_core/amdgpu/liverpool.h"
++#include "video_core/buffer_cache/arena_windows.h"
+ #include "video_core/buffer_cache/buffer.h"
+ #include "video_core/buffer_cache/buffer_cache.h"
+ #include "ds3_range_watch.h" // DS3 port (0322)
+@@ -2586,10 +2587,15 @@ void BufferCache::SynchronizeDmaBuffers() {
+     // are not returned in it (ReturnQueuedCopies, CompactResidency).
+     dma_tick = scheduler.CurrentTick();
+     for (const auto& range : resident_ranges) {
+-        const u64 page = range.start >> (arena_page_bits - block_shift);
+-        const VAddr device_addr = range.start << block_shift;
+-        const u64 size = (range.end - range.start) << block_shift;
+-        SynchronizeMemory(address_space[page], device_addr, size, false, false);
++        // DS3 port (0535): page by page with windows: a range bound through one may cross pages of two arenas.
++        const VAddr range_end = range.end << block_shift;
++        for (VAddr device_addr = range.start << block_shift; device_addr < range_end;) {
++            const u64 page = device_addr >> arena_page_bits;
++            const VAddr stop =
++                arena_windows.empty() ? range_end : std::min<VAddr>(range_end, (page + 1) << arena_page_bits);
++            SynchronizeMemory(address_space[page], device_addr, stop - device_addr, false, false);
++            device_addr = stop;
++        }
+     }
+ }
+ 
+@@ -2619,20 +2625,25 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
+                 &arenas.emplace_back(instance, base_block << block_shift,
+                                      num_pages << arena_page_bits,
+                                      non_sparse_arenas ? MemoryType::Backed : MemoryType::Sparse);
++            NoteSparseArena(new_arena); // 0535
+             address_space[first_page] = new_arena;
+             address_space[last_page] = new_arena;
+         }
+         return address_space[first_page];
+     }
+ 
+-    LOG_WARNING(Render, "Migrating arena");
+-
+     const u64 first_addr = first_arena ? first_arena->cpu_addr : (first_page << arena_page_bits);
+     const u64 first_size = first_arena ? first_arena->size_bytes : arena_page_size;
+     const u64 last_size = last_arena ? last_arena->size_bytes : arena_page_size;
+ 
+     const u64 base_block = first_addr >> block_shift;
+     const u64 total_size = first_size + last_size;
++    // DS3 port (0535): a merge past the largest sparse buffer the driver takes (it stopped the game below): a window
++    // over the request's pages instead. Never reached where the merge fits.
++    if (total_size > max_arena_bytes && ((last_page - first_page + 1) << arena_page_bits) <= max_arena_bytes) {
++        return GetArenaWindow(first_page, last_page);
++    }
++    LOG_WARNING(Render, "Migrating arena");
+     // Arenas only grow by merging; one the driver may refuse cannot be made (a request this wide
+     // needs a driver with larger sparse buffers; the game's bindings are far below a page).
+     ASSERT_MSG(total_size <= max_arena_bytes,
+@@ -2642,20 +2653,11 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
+     auto* new_arena = &arenas.emplace_back(instance, first_addr, total_size,
+                                            non_sparse_arenas ? MemoryType::Backed
+                                                              : MemoryType::Sparse);
++    NoteSparseArena(new_arena); // 0535
+     if (non_sparse_arenas) {
+         MigrateBackedArenas(new_arena, base_block, end_block);
+     } else {
+-        auto* bind = BindsForArena(new_arena);
+-        resident_ranges.ForEachInRange(base_block, end_block, [&](const Backing& backing) {
+-            const u64 start = std::max(base_block, backing.start);
+-            const u64 end = std::min(end_block, backing.end);
+-            bind->binds.push_back(vk::SparseMemoryBind{
+-                .resourceOffset = (start - base_block) << block_shift,
+-                .size = (end - start) << block_shift,
+-                .memory = backing.memory,
+-                .memoryOffset = (backing.offset + (start - backing.start)) << block_shift,
+-            });
+-        });
++        BindResidentInto(new_arena, base_block, end_block);
+     }
+ 
+     u64 base_page = first_addr >> arena_page_bits;
+@@ -2669,6 +2671,62 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
+     return new_arena;
+ }
+ 
++void BufferCache::BindResidentInto(const Buffer* arena, u64 base_block, u64 end_block) {
++    const u64 arena_block = arena->cpu_addr >> block_shift;
++    resident_ranges.ForEachInRange(base_block, end_block, [&](const Backing& backing) {
++        const u64 start = std::max(base_block, backing.start);
++        const u64 end = std::min(end_block, backing.end);
++        BindsForArena(arena)->binds.push_back(vk::SparseMemoryBind{
++            .resourceOffset = (start - arena_block) << block_shift,
++            .size = (end - start) << block_shift,
++            .memory = backing.memory,
++            .memoryOffset = (backing.offset + (start - backing.start)) << block_shift,
++        });
++    });
++}
++
++void BufferCache::NoteSparseArena(const Buffer* arena) {
++    // DS3 port (0535): from the first arena on (arena_windows.h): a render pass may hold ranges noted before the
++    // first window. Arenas that own their memory have no windows.
++    if (non_sparse_arenas) {
++        return;
++    }
++    const bool noted = ArenaWindows::Note(static_cast<VkBuffer>(arena->Handle()), arena->cpu_addr, arena->size_bytes);
++    ASSERT_MSG(noted, "More than {} sparse arenas", ArenaWindows::entries.size());
++}
++
++// DS3 port (0535): an arena over the request's pages only, beside the arenas that hold these pages in address_space
++// (those stay: nothing is merged). It is bound to the memory of every block resident there now, and from the first
++// window on EnsureResident binds new blocks into every arena over them, as each site that moves a block already
++// did; so any window and any arena in address_space always has all the resident blocks it covers. At most one
++// window per pair of pages. Sparse arenas are never freed: their device addresses and bindings stay valid.
++const Buffer* BufferCache::GetArenaWindow(u64 first_page, u64 last_page) {
++    const VAddr lo = first_page << arena_page_bits;
++    const VAddr hi = (last_page + 1) << arena_page_bits;
++    for (const Buffer* window : arena_windows) {
++        if (window->cpu_addr <= lo && hi <= window->cpu_addr + window->size_bytes) {
++            return window;
++        }
++    }
++    // The pages' own arenas exist from here on: the walks over address_space expect one under every resident block.
++    for (u64 page = first_page; page <= last_page; ++page) {
++        if (!address_space[page]) {
++            address_space[page] =
++                &arenas.emplace_back(instance, page << arena_page_bits, arena_page_size, MemoryType::Sparse);
++            NoteSparseArena(address_space[page]);
++        }
++    }
++    const auto* window = &arenas.emplace_back(instance, lo, hi - lo, MemoryType::Sparse);
++    NoteSparseArena(window);
++    arena_windows.push_back(window);
++    BindResidentInto(window, lo >> block_shift, hi >> block_shift);
++    std::printf("Arena window %zu: %llu MiB at %#llx beside the arenas under it (0535: merged they would pass the "
++                "driver's largest sparse buffer, %llu MiB)\n",
++                arena_windows.size(), (unsigned long long)((hi - lo) >> 20), (unsigned long long)lo,
++                (unsigned long long)(max_arena_bytes >> 20));
++    return window;
++}
++
+ // DS3 port (S10 memory, docs/design/s10_memory.md step 2): arenas that own their memory, over any number
+ // of pages. A request whose pages hold several arenas (or none for some) gets one arena over their union:
+ // the resident blocks are copied into it (MigrateBackedArenas) and the replaced arenas are retired, then
+@@ -3010,7 +3068,9 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
+     boost::container::small_vector<vk::BufferCopy, 8> copies;
+     const auto staging =
+         staging_pool.Request(total_blocks * sizeof(vk::DeviceAddress), MemoryType::HostUncached);
+-    ArenaBinds* arena_binds = non_sparse_arenas ? nullptr : BindsForArena(arena);
++    // DS3 port (0535): with windows every arena over a block is bound (below), not only this one.
++    const bool bind_all = !arena_windows.empty();
++    ArenaBinds* arena_binds = non_sparse_arenas || bind_all ? nullptr : BindsForArena(arena);
+     auto* bda_addrs = reinterpret_cast<vk::DeviceAddress*>(staging.mapped);
+     u64 offset = staging.offset;
+     for (const auto& bind : binds) {
+@@ -3039,6 +3099,20 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
+                 .memory = bind.memory,
+                 .memoryOffset = bind.offset,
+             });
++        } else if (bind_all) {
++            const VAddr from = bind.start << block_shift, to = bind.end << block_shift;
++            for (const auto& covering : arenas) {
++                const VAddr a = std::max<VAddr>(from, covering.cpu_addr);
++                const VAddr b = std::min<VAddr>(to, covering.cpu_addr + covering.size_bytes);
++                if (a < b) {
++                    BindsForArena(&covering)->binds.emplace_back(vk::SparseMemoryBind{
++                        .resourceOffset = a - covering.cpu_addr,
++                        .size = b - a,
++                        .memory = bind.memory,
++                        .memoryOffset = bind.offset + (a - from),
++                    });
++                }
++            }
+         }
+         for (u64 block = 0; block < bind_size; block += block_size) {
+             *(bda_addrs++) = arena->BufferDeviceAddress() + resource_offset + block;
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.h b/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
+index c5a89df..224707c 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
+@@ -440,6 +440,12 @@ private:
+     }
+ 
+     const Buffer* GetArena(u64 first_block, u64 last_block);
++    /// DS3 port (0535): for a request over pages of two sparse arenas that cannot merge (the driver's largest sparse
++    /// buffer): an arena over its pages beside them, bound to the same memory.
++    const Buffer* GetArenaWindow(u64 first_page, u64 last_page);
++    /// The resident blocks of [base_block, end_block) bound into the sparse arena.
++    void BindResidentInto(const Buffer* arena, u64 base_block, u64 end_block);
++    void NoteSparseArena(const Buffer* arena);
+     /// DS3 port: GetArena for arenas that own their memory, over any number of pages.
+     const Buffer* GetArenaOwned(u64 first_page, u64 last_page);
+     /// DS3 port: frees the arenas replaced by a merge that the GPU is done with. An arena replaced
+@@ -783,6 +789,7 @@ private:
+     std::vector<const Buffer*> address_space; ///< num_arena_pages entries
+     /// DS3 port: a list, so an arena replaced by a merge can be freed without moving the others.
+     std::list<Buffer> arenas;
++    std::vector<const Buffer*> arena_windows; ///< DS3 port (0535): those of `arenas` made by GetArenaWindow
+     /// DS3 port: an arena that owns its memory, replaced by a merge. The packet that replaced it
+     /// may still record commands with it after a submission inside the packet (a scheduler Finish
+     /// in a readback or a texture home's rebuild between two bindings): the tick taken at the merge
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 6b1b78a..2c22f80 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -13,6 +13,7 @@
+ #include <map>
+ #include <unordered_set>
+ #include <xxhash.h>
++#include "video_core/buffer_cache/arena_windows.h"
+ #include "video_core/renderer_vulkan/vk_ds3_pass_audit.h"
+ #include "video_core/renderer_vulkan/ui_composition.h"
+ #include "bbport_timeline.h"
+@@ -672,8 +673,14 @@ Ds3CopyPlan Ds3PlanCopy(const Shader::Info& cs, const AmdGpu::ComputeProgram& pr
+         words * 4 + push.buf_offsets[dst_index] > infos[dst_index].range) {
+         return leave(Range);
+     }
+-    if (infos[src_index].buffer == infos[dst_index].buffer && src_offset < dst_offset + words * 4 &&
+-        dst_offset < src_offset + src_words * 4) {
++    // DS3 port (0535): by guest address where one arena range can have two handles (arena_windows.h).
++    const void* src_key = static_cast<VkBuffer>(infos[src_index].buffer);
++    const void* dst_key = static_cast<VkBuffer>(infos[dst_index].buffer);
++    u64 src_from = src_offset, src_to = src_offset + src_words * 4;
++    u64 dst_from = dst_offset, dst_to = dst_offset + words * 4;
++    VideoCore::ArenaWindows::Canonical(src_key, src_from, src_to);
++    VideoCore::ArenaWindows::Canonical(dst_key, dst_from, dst_to);
++    if (src_key == dst_key && src_from < dst_to && dst_from < src_to) {
+         return leave(Overlap);
+     }
+     // (0185, DS3_COPY_HLE2_CLEAR) The fill's guest range, and the 8 bytes it repeats as the copy
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+index 967c7df..5bc55f3 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -20,6 +20,7 @@
+ #include "bbport_wait.h"
+ #include "bbport_cpu_relief.h" // DS3 port (0374)
+ #include "bbport_frames.h"     // DS3 port (0402)
++#include "video_core/buffer_cache/arena_windows.h"
+ #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+ #include "bbport_toggles.h"
+ #include "ds3_perdraw.h"
+@@ -806,6 +807,7 @@ constexpr vk::AccessFlags2 AllAccess =
+ } // namespace
+ 
+ bool Scheduler::HoistRanges::Overlaps(const void* buffer, u64 start, u64 end) {
++    VideoCore::ArenaWindows::Canonical(buffer, start, end); // DS3 port (0535)
+     Settle(); // DS3 port (0253): lazy, as the eager path would stand now
+     for (const Range& range : tail) {
+         if (range.buffer == buffer && range.start < end && start < range.end) {
+@@ -826,6 +828,7 @@ bool Scheduler::HoistRanges::Overlaps(const void* buffer, u64 start, u64 end) {
+ }
+ 
+ bool Scheduler::HoistRanges::Add(const void* buffer, u64 start, u64 end) {
++    VideoCore::ArenaWindows::Canonical(buffer, start, end); // DS3 port (0535)
+     // Neighbours of one binding stream (ring allocations, a draw's buffers in turn) merge.
+     // DS3 port (0253): lazy, among the eager tail's last four (`recent`), as the eager path.
+     const size_t eager = lazy ? recent : tail.size();
