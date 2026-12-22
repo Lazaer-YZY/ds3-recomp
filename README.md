@@ -31,6 +31,8 @@ It is not an emulator running the game in a loop of interpretation: the game's c
 
 Other Adreno phones may well work: if you have one, please try it and [tell us](https://github.com/Lazaer-YZY/ds3-recomp/issues/new) your phone, GPU and fps.
 
+**Mali-G720 (community project):** [DS3 Recomp for Mali-G720](https://github.com/Grintustop/ds3-recomp-mali-g720/tree/g720-stable) by Grintustop is an experimental driver pack for the POCO X7 Pro. It is not part of this project and we have not tested it; please report problems with it there.
+
 ## Benchmarks
 
 AYN Thor (Adreno 740, 12 GB), Medium preset as in v0.2: 960x540 rendered and upscaled to 720p with Snapdragon GSR 2, ambient occlusion and reflections Low. Each scene is a scripted run of the same save (standing, camera turns, a 3-minute fight, a walk through Firelink Shrine and back). Measured 2026-12-09.
