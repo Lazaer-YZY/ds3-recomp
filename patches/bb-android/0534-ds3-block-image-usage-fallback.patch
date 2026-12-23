@@ -1,39 +1,15 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: DS3 Recomp <ds3recomp@users.invalid>
-Date: Thu, 17 Dec 2026 12:00:00 +0900
+Date: Wed, 23 Dec 2026 12:00:00 +0900
 Subject: [PATCH] DS3 port (0534): a block-compressed image the driver refuses with the full usage is asked
- for with less, in steps: Storage, ExtendedUsage, BlockTexelViewCompatible, MutableFormat. radv-xclipse takes BC4,
- BC6H and BC7 without the first three. Nothing changes where the full usage is supported.
+ for with less, in steps: Storage, ExtendedUsage, BlockTexelViewCompatible (radv-xclipse takes BC4, BC5, BC6H and
+ BC7 without all three). Asked only after a refusal and remembered per format and type. Such an image has no
+ uncompressed views and no storage: a binding of its memory in an uncompressed format gets an image of its own.
+ Nothing changes where the full usage is supported.
 
 ---
-diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 2c22f80..6fc16c4 100644
---- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
-+++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
-@@ -8241,6 +8241,21 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
-             }
- 
-             auto& image = texture_cache.GetImage(image_id);
-+            // DS3 port (0534): a block image the driver only takes without Storage cannot be written by a shader:
-+            // a null descriptor (the write is dropped), and the image is not marked GPU-written.
-+            if (is_storage && image.info.props.is_block &&
-+                !(image.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
-+                static std::once_flag once;
-+                std::call_once(once, [&] {
-+                    std::printf("Block image: a shader writes a %s image made without Storage: bound as null "
-+                                "(0534, first one: %ux%u at %#llx)\n",
-+                                vk::to_string(image.info.pixel_format).c_str(), image.info.size.width,
-+                                image.info.size.height, static_cast<unsigned long long>(image.info.guest_address));
-+                });
-+                image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
-+                set_ok = false;
-+                continue;
-+            }
-             auto& image_view = texture_cache.FindTexture(
-                 image_id, desc, memo_entry ? &memo_entry->view_memo : nullptr, !on_helper);
-             const auto binding = image.binding;
 diff --git a/gpu/shadps4/video_core/texture_cache/image.cpp b/gpu/shadps4/video_core/texture_cache/image.cpp
-index 5381e90..1bdac13 100644
+index 5381e90..e6495aa 100644
 --- a/gpu/shadps4/video_core/texture_cache/image.cpp
 +++ b/gpu/shadps4/video_core/texture_cache/image.cpp
 @@ -2,6 +2,7 @@
@@ -44,117 +20,160 @@ index 5381e90..1bdac13 100644
  #include <cstdio>
  #include <cstdlib>
  #include <mutex>
-@@ -404,6 +405,71 @@ bool ViewFormatListed(const UniqueImage& image, vk::Format view_format) {
+@@ -404,6 +405,63 @@ bool ViewFormatListed(const UniqueImage& image, vk::Format view_format) {
      }
  }
  
 +namespace {
-+/// DS3 port (0534): a block-compressed image the driver refuses with the full usage and flags (radv-xclipse
-+/// emulates BC7 and takes it as a sampled texture only) is asked for again with less, one step at a time;
-+/// the first combination it takes is kept in `usage` and `flags`. Nothing is asked or changed when the full
-+/// request is supported, and when no step is, both stay as they were (the caller logs that as before).
-+/// Without Storage a storage binding of the image is bound as a null descriptor (Rasterizer::BindTextures);
-+/// without MutableFormat its views take the image's own format (ImageView).
-+void ReduceBlockImage(const Vulkan::Instance& instance, vk::Format format, vk::ImageType type,
++/// DS3 port (0534): the driver refused a block-compressed image with the full usage and flags (radv-xclipse emulates
++/// some BC formats and takes them as sampled textures only): asked again with less, one step at a time. The first step
++/// it takes is kept in `usage` and `flags`, and remembered per format and type. False: it takes none, and both stay as
++/// they were. Called only after a refusal, so a driver that takes the full request is asked nothing more.
++bool ReduceBlockImage(const Vulkan::Instance& instance, const vk::PhysicalDeviceImageFormatInfo2& refused,
 +                      vk::ImageUsageFlags& usage, vk::ImageCreateFlags& flags) {
 +    using Flag = vk::ImageCreateFlagBits;
-+    const auto supported = [&](vk::ImageUsageFlags try_usage, vk::ImageCreateFlags try_flags) {
-+        const vk::PhysicalDeviceImageFormatInfo2 query{
-+            .format = format,
-+            .type = type,
-+            .tiling = vk::ImageTiling::eOptimal,
-+            .usage = try_usage,
-+            .flags = try_flags,
-+        };
-+        return instance.GetPhysicalDevice().getImageFormatProperties2(query).result !=
-+               vk::Result::eErrorFormatNotSupported;
-+    };
-+    if (supported(usage, flags)) {
-+        return;
-+    }
-+    const vk::ImageUsageFlags sampled = usage & ~vk::ImageUsageFlags{vk::ImageUsageFlagBits::eStorage};
 +    struct Step {
-+        const char* name;
++        const char* dropped_names;
 +        vk::ImageCreateFlags dropped;
 +    };
-+    const std::array steps{
++    static const std::array steps{
 +        Step{"Storage", {}},
 +        Step{"Storage, ExtendedUsage", Flag::eExtendedUsage},
 +        Step{"Storage, ExtendedUsage, BlockTexelViewCompatible",
 +             Flag::eExtendedUsage | Flag::eBlockTexelViewCompatible},
-+        Step{"Storage, ExtendedUsage, BlockTexelViewCompatible, MutableFormat",
-+             Flag::eExtendedUsage | Flag::eBlockTexelViewCompatible | Flag::eMutableFormat},
 +    };
-+    const char* kept = nullptr;
-+    for (const Step& step : steps) {
-+        const vk::ImageCreateFlags try_flags = flags & ~step.dropped;
-+        if (supported(sampled, try_flags)) {
-+            usage = sampled;
-+            flags = try_flags;
-+            kept = step.name;
-+            break;
-+        }
-+    }
++    struct Answer {
++        vk::Format format;
++        vk::ImageType type;
++        const Step* step; ///< null: the driver takes none of them
++    };
 +    static std::mutex mutex;
-+    static std::vector<std::pair<vk::Format, const char*>> seen;
++    static std::vector<Answer> answers;
++
++    const vk::ImageUsageFlags sampled = usage & ~vk::ImageUsageFlags{vk::ImageUsageFlagBits::eStorage};
 +    std::scoped_lock lock{mutex};
-+    const std::pair pair{format, kept};
-+    if (std::ranges::find(seen, pair) != seen.end()) {
-+        return;
++    auto it = std::ranges::find_if(answers, [&](const Answer& answer) {
++        return answer.format == refused.format && answer.type == refused.type;
++    });
++    if (it == answers.end()) {
++        const Step* kept = nullptr;
++        for (const Step& step : steps) {
++            auto query = refused;
++            query.usage = sampled;
++            query.flags = flags & ~step.dropped;
++            if (instance.GetPhysicalDevice().getImageFormatProperties2(query).result == vk::Result::eSuccess) {
++                kept = &step;
++                break;
++            }
++        }
++        it = answers.insert(answers.end(), Answer{refused.format, refused.type, kept});
++        std::printf("Block image: %s %s images: the driver refuses the full usage, %s%s (0534)\n",
++                    vk::to_string(refused.format).c_str(), vk::to_string(refused.type).c_str(),
++                    kept ? "made without " : "and every smaller one",
++                    kept ? kept->dropped_names : "");
 +    }
-+    seen.push_back(pair);
-+    if (kept) {
-+        std::printf("Block image: %s %s images are made without %s (0534: the driver refuses the full usage)\n",
-+                    vk::to_string(format).c_str(), vk::to_string(type).c_str(), kept);
-+    } else {
-+        std::printf("Block image: the driver refuses %s %s images even as plain sampled textures (0534)\n",
-+                    vk::to_string(format).c_str(), vk::to_string(type).c_str());
++    if (!it->step) {
++        return false;
 +    }
++    usage = sampled;
++    flags &= ~it->step->dropped;
++    return true;
 +}
 +} // namespace
 +
  Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
               Common::SlotVector<ImageView>& slot_image_views_, const ImageInfo& info_)
      : guest_begin{info_.guest_address}, guest_end{info_.guest_address + info_.guest_size},
-@@ -438,6 +504,9 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
- 
-     constexpr auto tiling = vk::ImageTiling::eOptimal;
-     const auto supported_format = instance.GetSupportedFormat(info.pixel_format, format_features);
-+    if (info.props.is_block) {
-+        ReduceBlockImage(instance, supported_format, ConvertImageType(info.type), usage_flags, flags); // 0534
+@@ -447,7 +505,10 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
+     };
+     const auto image_format_properties =
+         instance.GetPhysicalDevice().getImageFormatProperties2(format_info);
+-    if (image_format_properties.result == vk::Result::eErrorFormatNotSupported) {
++    if (image_format_properties.result == vk::Result::eErrorFormatNotSupported && info.props.is_block) {
++        block_reduced = ReduceBlockImage(instance, format_info, usage_flags, flags); // DS3 port (0534)
 +    }
-     const vk::PhysicalDeviceImageFormatInfo2 format_info{
-         .format = supported_format,
-         .type = ConvertImageType(info.type),
-diff --git a/gpu/shadps4/video_core/texture_cache/image_view.cpp b/gpu/shadps4/video_core/texture_cache/image_view.cpp
-index 42f91df..9289406 100644
---- a/gpu/shadps4/video_core/texture_cache/image_view.cpp
-+++ b/gpu/shadps4/video_core/texture_cache/image_view.cpp
-@@ -1,6 +1,8 @@
- // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
- // SPDX-License-Identifier: GPL-2.0-or-later
++    if (image_format_properties.result == vk::Result::eErrorFormatNotSupported && !block_reduced) {
+         LOG_ERROR(Render_Vulkan, "image format {} type {} is not supported (flags {}, usage {})",
+                   vk::to_string(supported_format), vk::to_string(format_info.type),
+                   vk::to_string(format_info.flags), vk::to_string(format_info.usage));
+diff --git a/gpu/shadps4/video_core/texture_cache/image.h b/gpu/shadps4/video_core/texture_cache/image.h
+index 9f3f0c7..d6d4df8 100644
+--- a/gpu/shadps4/video_core/texture_cache/image.h
++++ b/gpu/shadps4/video_core/texture_cache/image.h
+@@ -194,6 +194,9 @@ public:
+         u32 depth_target : 1;
+         u32 vo_surface : 1;
+     } usage{};
++    /// DS3 port (0534): a block image made with less than the full usage, because the driver refuses that: it has no
++    /// uncompressed views and no storage. A binding of its memory in another format gets an image of its own.
++    bool block_reduced = false;
+     bool scene_proxy = false; ///< bbport: SceneTargets holds a reduced-size proxy of it
+     /// DS3 port (0257, DS3_DISPLAY_DIRECT): its content is in a presentation frame, not in it
+     /// (Runtime::Transit copies it back first; vk_ds3_display_direct.h).
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index 059703f..7fd9d3d 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -1160,6 +1160,18 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
+     return cache_image_id;
+ }
  
-+#include <cstdio>
-+#include <mutex>
- #include "common/logging/log.h"
- #include "shader_recompiler/resource.h"
- #include "video_core/renderer_vulkan/liverpool_to_vk.h"
-@@ -135,6 +137,18 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
-         image_view_ci.format = ListedViewFormat(image.backing->image, image_view_ci.format,
-                                                 image_view_ci.components);
++/// DS3 port (0534): says once per outcome that a binding in an uncompressed format met a reduced block image.
++static void NoteOwnImage(const ImageInfo& info, const Image& block, bool replaced) {
++    static std::array<std::once_flag, 2> once;
++    std::call_once(once[replaced], [&] {
++        std::printf("Block image: a %s binding of a %s image's memory gets its own image, %s "
++                    "(0534, first one: %ux%u at %#llx)\n",
++                    vk::to_string(info.pixel_format).c_str(), vk::to_string(block.info.pixel_format).c_str(),
++                    replaced ? "which takes its place" : "beside it", info.size.width, info.size.height,
++                    static_cast<unsigned long long>(info.guest_address));
++    });
++}
++
+ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& image_info,
+                                                            BindingType binding,
+                                                            ImageId cache_image_id,
+@@ -1190,6 +1202,22 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
+             return {ExpandImage(image_info, cache_image_id), -1, -1};
+         }
+ 
++        // DS3 port (0534): the other way round, where the driver has no uncompressed views of the block image: an
++        // image of its own takes its place, with its data (the rule above turns it back, writes included). Beside
++        // it instead, from the game's memory, where that copy cannot be made: the block image is bound by this very
++        // draw, or the extents are not whole blocks.
++        if (cache_image.block_reduced && !image_info.props.is_block) {
++            const bool replace = !merged_image_id && !cache_image.binding.is_bound &&
++                                 !cache_image.binding.is_target && image_info.type == cache_image.info.type &&
++                                 image_info.num_samples == 1 && image_info.resources.levels == 1 &&
++                                 cache_image.info.skip_levels == 0 && cache_image.info.size.width % 4 == 0 &&
++                                 cache_image.info.size.height % 4 == 0 &&
++                                 image_info.size.width == cache_image.info.size.width / 4 &&
++                                 image_info.size.height == cache_image.info.size.height / 4;
++            NoteOwnImage(image_info, cache_image, replace);
++            return {replace ? ExpandImage(image_info, cache_image_id) : merged_image_id, -1, -1};
++        }
++
+         if (image_info.guest_size == cache_image.info.guest_size &&
+             (image_info.type == AmdGpu::ImageType::Color3D ||
+              cache_image.info.type == AmdGpu::ImageType::Color3D)) {
+@@ -1351,6 +1379,10 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
+     if (image_info.guest_address > cache_image.info.guest_address) {
+         if (auto mip = image_info.MipOf(cache_image.info); mip >= 0) {
+             if (auto slice = image_info.SliceOf(cache_image.info, mip); slice >= 0) {
++                if (cache_image.block_reduced && !image_info.props.is_block) { // DS3 port (0534): no such view
++                    NoteOwnImage(image_info, cache_image, false);
++                    return {{}, -1, -1};
++                }
+                 return {cache_image_id, mip, slice};
+             }
+         }
+@@ -1583,6 +1615,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt, bool may_pace)
+         if (exact_fmt && info.pixel_format != cached_info.pixel_format) {
+             continue;
+         }
++        if (cache_image.block_reduced && !info.props.is_block) {
++            continue; // DS3 port (0534): no uncompressed view of it
++        }
+         image_id = cache_id;
      }
-+    // DS3 port (0534): a block image the driver only takes without MutableFormat has views of its own format only.
-+    if (const auto& ci = image.backing->image.image_ci;
-+        image.info.props.is_block && !(ci.flags & vk::ImageCreateFlagBits::eMutableFormat) &&
-+        image_view_ci.format != ci.format) {
-+        static std::once_flag once;
-+        std::call_once(once, [&] {
-+            std::printf("Block image: a %s view of a %s image without MutableFormat takes the image's format "
-+                        "(0534, first one)\n",
-+                        vk::to_string(image_view_ci.format).c_str(), vk::to_string(ci.format).c_str());
-+        });
-+        image_view_ci.format = ci.format;
-+    }
-     if (!IsViewTypeCompatible(info.type, image.info.type)) {
-         LOG_ERROR(Render_Vulkan, "image view type {} is incompatible with image type {}",
-                   magic_enum::enum_name(info.type), magic_enum::enum_name(image.info.type));
+ 
