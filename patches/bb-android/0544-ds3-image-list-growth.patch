@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Sun, 27 Dec 2026 00:00:00 +0000
+Subject: [PATCH] DS3 port (0544): no image reference is kept over an insert into the image list, which moves when it grows (host fault in FindDepthTarget, public issue #37); room for 8192 images from the start; the image count in the log
+
+---
+diff --git a/gpu/shadps4/common/slot_vector.h b/gpu/shadps4/common/slot_vector.h
+index 56b9d14..4582af8 100644
+--- a/gpu/shadps4/common/slot_vector.h
++++ b/gpu/shadps4/common/slot_vector.h
+@@ -88,8 +88,12 @@ public:
+     using reverse_iterator = std::reverse_iterator<iterator>;
+     using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+ 
+-    SlotVector() {
+-        Reserve(InitialCapacity);
++    SlotVector() : SlotVector(InitialCapacity) {}
++
++    /// DS3 port (0544): room for `initial` values from the start. Growing moves every value: a reference taken
++    /// before an insert() is gone after it.
++    explicit SlotVector(std::size_t initial) {
++        Reserve(initial);
+     }
+ 
+     ~SlotVector() noexcept {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index a8fb5ba..f8d91b1 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -9065,8 +9065,11 @@ void Rasterizer::Resolve() {
+     const auto& mrt1_hint = CbExtent(1);
+     VideoCore::TextureCache::ImageDesc mrt0_desc{Regs().color_buffers[0], mrt0_hint};
+     VideoCore::TextureCache::ImageDesc mrt1_desc{Regs().color_buffers[1], mrt1_hint};
+-    auto& mrt0_image = texture_cache.GetImage(texture_cache.FindImage(mrt0_desc, true));
+-    auto& mrt1_image = texture_cache.GetImage(texture_cache.FindImage(mrt1_desc, true));
++    // DS3 port (0544): both looked up before either reference is taken (a lookup may move the images).
++    const auto mrt0_id = texture_cache.FindImage(mrt0_desc, true);
++    const auto mrt1_id = texture_cache.FindImage(mrt1_desc, true);
++    auto& mrt0_image = texture_cache.GetImage(mrt0_id);
++    auto& mrt1_image = texture_cache.GetImage(mrt1_id);
+ 
+     ScopeMarkerBegin(fmt::format("Resolve:MRT0={:#x}:MRT1={:#x}",
+                                  Regs().color_buffers[0].Address(),
+@@ -9088,8 +9091,10 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
+         regs.depth_buffer, regs.depth_view, regs.depth_control,
+         regs.depth_htile_data_base.GetAddress(), DbExtent(), true);
+ 
+-    auto& read_image = texture_cache.GetImage(texture_cache.FindImage(read_desc));
+-    auto& write_image = texture_cache.GetImage(texture_cache.FindImage(write_desc));
++    const auto read_id = texture_cache.FindImage(read_desc); // DS3 port (0544): as in Resolve
++    const auto write_id = texture_cache.FindImage(write_desc);
++    auto& read_image = texture_cache.GetImage(read_id);
++    auto& write_image = texture_cache.GetImage(write_id);
+ 
+     VideoCore::SubresourceRange sub_range;
+     sub_range.base.layer = Regs().depth_view.slice_start;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+index e32b9a0..adf288c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+@@ -1104,7 +1104,7 @@ void StagingBufferPool::LogLoadMemory(Clock::time_point now) {
+         seconds > 0.05 ? double(read) / double(1_MB) / seconds : 0.0);
+     std::printf(
+         "Load memory (%s, %.1f s since the last line): process Rss %llu MiB (anon %llu, file %llu, "
+-        "shmem %llu: the game's memory), swap %llu MiB; GPU images %llu, arena residency %llu, "
++        "shmem %llu: the game's memory), swap %llu MiB; GPU images %llu MiB in %llu, arena residency %llu, "
+         "staging %llu MiB (%llu staged in this frame), %llu MiB new (%llu within the last second, "
+         "%llu so far); pacer slept %llu times, %.0f ms (%.0f so far), tokens %lld MiB, waived %llu "
+         "times (%llu MiB) so far with memory to spare; the game read %llu MiB of files (%llu MiB/s); copies skipped %llu MiB of never-written guest "
+@@ -1112,6 +1112,7 @@ void StagingBufferPool::LogLoadMemory(Clock::time_point now) {
+         "memory %s\n",
+         state, seconds, rss >> 10, anon >> 10, file >> 10, shmem >> 10, swap >> 10,
+         mib(BbStats::vk_image_bytes.load(std::memory_order_relaxed)),
++        static_cast<unsigned long long>(BbStats::live_images.load(std::memory_order_relaxed)), // DS3 port (0544)
+         mib(BbStats::residency_alloc_bytes.load(std::memory_order_relaxed)),
+         mib(RingBytes() + DedicatedBytes()), mib(frame_staged), mib(new_memory_total - load_log_new),
+         mib(memory_window.Add(now, 0)), mib(new_memory_total),
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index 059703f..8ce97b6 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -1143,13 +1143,15 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
+ 
+         // Inherit image usage
+         auto& new_image = slot_images[new_image_id];
+-        new_image.usage = cache_image.usage;
++        // DS3 port (0544): taken again, the insert may have moved the images (cache_image is stale here).
++        auto& old_image = slot_images[cache_image_id];
++        new_image.usage = old_image.usage;
+         new_image.flags &= ~ImageFlagBits::Dirty;
+         // When creating a depth buffer through overlap resolution don't clear it on first use.
+         new_image.info.meta_info.htile_clear_mask = 0;
+         const Ds3PassAudit::CallerScope audit_caller{"ResolveDepthOverlap"}; // DS3 port (0259)
+         const Ds3CopyCensus::Scope census_site{Ds3CopyCensus::Site::DepthOverlap}; // DS3 port (0412)
+-        runtime.CopyColorAndDepth(&cache_image, &new_image);
++        runtime.CopyColorAndDepth(&old_image, &new_image);
+ 
+         // Free the cache image.
+         FreeImage(cache_image_id);
+@@ -1594,7 +1596,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt, bool may_pace)
+             view_mip = -1;
+             view_slice = -1;
+ 
+-            const auto& merged_info = image_id ? slot_images[image_id].info : info;
++            // DS3 port (0544): a copy, not a reference into slot_images: ResolveOverlap may insert (ExpandImage).
++            const ImageInfo merged_info = image_id ? slot_images[image_id].info : info;
+             auto [overlap_image_id, overlap_view_mip, overlap_view_slice] =
+                 ResolveOverlap(merged_info, desc.type, cache_id, image_id);
+             if (overlap_image_id) {
+@@ -1825,6 +1828,9 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
+ 
+     // If there is a stencil attachment, link depth and stencil.
+     if (desc.info.stencil_addr != 0) {
++        // DS3 port (0544): the cache's lock, as FindImage holds it for the same steps (the fault handlers of the
++        // guest threads walk the page table). UpdateImage above takes it too, so no caller holds it here.
++        std::scoped_lock lock{mutex};
+         ImageId stencil_id{};
+         ForEachImageInRegion(desc.info.stencil_addr, desc.info.stencil_size,
+                              [&](ImageId image_id, Image& image) {
+@@ -1842,10 +1848,12 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
+         }
+         Image& stencil_image = slot_images[stencil_id];
+         TouchImage(stencil_image);
+-        stencil_image.AssociateDepth(image_id, image.image_uid);
++        // DS3 port (0544, public issue #37): the image taken again, not through `image`: the insert above moves every
++        // image when the list has to grow, and the old memory is gone (a host fault right here).
++        stencil_image.AssociateDepth(image_id, slot_images[image_id].image_uid);
+     }
+ 
+-    return image.FindView(desc.view_info, false);
++    return slot_images[image_id].FindView(desc.view_info, false);
+ }
+ 
+ // DS3 port: "Image refreshes:" every ~5 s with frame stats (BB_FRAME_STATS) or BB_IMAGE_SYNC_LOG:
+@@ -2137,6 +2145,15 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
+     return it->second.Handle();
+ }
+ 
++std::size_t TextureCache::Ds3ImageSlots() {
++    static const std::size_t slots = [] {
++        const char* env = std::getenv("BB_IMAGE_SLOTS");
++        const long n = env ? std::strtol(env, nullptr, 10) : 0;
++        return n >= 64 && n <= 65536 ? std::size_t(n) : std::size_t(8192);
++    }();
++    return slots;
++}
++
+ void TextureCache::RegisterImage(ImageId image_id) {
+     BbStats::images_registered.fetch_add(1, std::memory_order_relaxed);
+     Image& image = slot_images[image_id];
+@@ -2147,7 +2164,19 @@ void TextureCache::RegisterImage(ImageId image_id) {
+     total_used_memory += Common::AlignUp(image.info.guest_size, 1024);
+     BbStats::live_image_bytes.fetch_add(Common::AlignUp(image.info.guest_size, 1024),
+                                         std::memory_order_relaxed);
+-    BbStats::live_images.fetch_add(1, std::memory_order_relaxed);
++    const u64 live = BbStats::live_images.fetch_add(1, std::memory_order_relaxed) + 1;
++    // DS3 port (0544): the list's room at the start and at each growth, and once when the game passes 2048 images.
++    if (const std::size_t slots = slot_images.capacity(); slots != ds3_slots_logged) [[unlikely]] {
++        std::printf("Image list: room for %zu images (was %zu), %llu in use\n", slots, ds3_slots_logged,
++                    static_cast<unsigned long long>(live));
++        std::fflush(stdout);
++        ds3_slots_logged = slots;
++    }
++    if (live > 2048 && !ds3_past_2048_logged) [[unlikely]] {
++        std::printf("Image list: past 2048 images\n");
++        std::fflush(stdout);
++        ds3_past_2048_logged = true;
++    }
+     image.lru_id = lru_cache.Insert(image_id, gc_tick);
+     image.lru_touched_tick = gc_tick;
+     ForEachPage(image.info.guest_address, image.info.guest_size,
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.h b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+index 588db79..65de693 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.h
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+@@ -645,8 +645,13 @@ private:
+     PageManager& tracker;
+     BlitHelper blit_helper;
+     TileManager tile_manager;
+-    Common::SlotVector<Image> slot_images;
+-    Common::SlotVector<ImageView> slot_image_views;
++    /// DS3 port (0544, public issue #37): room for the images (and twice as many views) from the start: 8192,
++    /// BB_IMAGE_SLOTS (64 to 65536) for tests. The game passes 2048 images, where the list grew and moved.
++    static std::size_t Ds3ImageSlots();
++    Common::SlotVector<Image> slot_images{Ds3ImageSlots()};
++    Common::SlotVector<ImageView> slot_image_views{Ds3ImageSlots() * 2};
++    std::size_t ds3_slots_logged = 0;  ///< 0544: the capacity last reported
++    bool ds3_past_2048_logged = false; ///< 0544
+     tsl::robin_map<u64, Sampler> samplers;
+     std::unordered_set<ImageId> download_images;
+     u64 total_used_memory = 0;
