@@ -5,7 +5,7 @@
 # and environment, and checks the exported variables of each case against the expected ones below.
 # With --base <run-bionic.sh before 0416> (e.g. the APK 0413b's), every case marked "same" must also export exactly
 # what the base script exports: the claim that nothing changes outside the Adreno 6xx class.
-# COPY_DEST: 0419 (DS3_COPY_DEST_IMAGE=1 on an Adreno 7xx only); a script without 0419 exports none, so its 7xx cases
+# COPY_DEST: 0419 (DS3_COPY_DEST_IMAGE=1 on an Adreno 7xx only; 0547 adds the Adreno 8xx); a script without 0419 exports none, so its 7xx cases
 # fail on that field alone.
 # PRESET: 0422's performance preset in effect (ds3_preset: low, medium, high or other; unset before 0422). Its Auto keeps
 # every class's values of before 0422 except an Adreno 8xx's (high: the frame-rate unlock on). COPY_DEST and PRESET are
@@ -79,6 +79,9 @@ HAS0480=0; grep -q 'medium) ds3_p_scene=960x540 ds3_p_upscaler=temporal' "$RB" &
 # bb-android 0527 (the owner, 2026-12-12): an Adreno 8xx's Auto is medium, not high (the 8 Elite's sustained GPU clock,
 # s25pw_1211e). check() turns the 8xx cases' high Auto into medium before 0480's rewrite gives medium's values.
 HAS0527=0; grep -q '8) ds3_preset_auto=medium' "$RB" && HAS0527=1
+# bb-android 0547 (2026-12-28): the copy destinations and the cull on more shaders on by default on an Adreno 8xx too.
+# check() turns the two fields of the 8xx cases on; the 0547-only cases are skipped without it.
+HAS0547=0; grep -q 'DS3 port (0547)' "$RB" && HAS0547=1
 OLD_OTHER="SCENE=unset UPSCALER=off CULL_MORE=unset LOD_GEN=unset PX=unset CHARS=unset LOD_CULL=unset LOD_MB=32 GSR2=unset FOLIAGE=unset ARENA=8 UNLOCK=unset COPY_DEST=unset PRESET=other"
 
 # run SCRIPT NAME GPU SOC MEM INI ENVS: the case's output in $T/NAME.SCRIPT.out, the exit status returned.
@@ -109,8 +112,13 @@ check() {
     esac
     state=$(printf '%s' "$state" | sed 's/ctrl_preset_medium=scene:1280x720,/ctrl_preset_medium=scene:native,/; s/ctrl_preset_high=scene:1280x720,/ctrl_preset_high=scene:native,/')
   fi
+  if [ $HAS0547 = 0 ]; then
+    case $name in adreno830_by_hand_off|adreno840_12gb) echo "skip $name (needs 0547 in the script)"; return ;; esac
+  else
+    case $name in adreno830_12gb|soc_only_sm8750) want=$(printf '%s' "$want" | sed 's/ CULL_MORE=unset / CULL_MORE=1 /; s/ COPY_DEST=unset / COPY_DEST=1 /') ;; esac
+  fi
   if [ $HAS0527 = 1 ]; then
-    case $name in adreno830_12gb|soc_only_sm8750)
+    case $name in adreno830_12gb|soc_only_sm8750|adreno830_by_hand_off|adreno840_12gb)
       want=$(printf '%s' "$want" | sed 's/ PRESET=high$/ PRESET=medium/')
       state=$(printf '%s' "$state" | sed 's/ctrl_perf_preset_auto=high ctrl_perf_preset_active=high /ctrl_perf_preset_auto=medium ctrl_perf_preset_active=medium /') ;;
     esac
@@ -220,6 +228,11 @@ check adreno830_12gb Adreno830v2 SM8750 11300 "" "" new \
 # an Adreno 650 keeps the 6xx class (its Turnip sysmem is in TU_DEBUG, not in these variables).
 check soc_only_sm8750 "" SM8750 11300 "" "" new \
   "SCENE=1280x720 UPSCALER=off CULL_MORE=unset LOD_GEN=unset PX=unset CHARS=unset LOD_CULL=unset LOD_MB=32 GSR2=unset FOLIAGE=unset ARENA=unset UNLOCK=1 COPY_DEST=unset PRESET=high"
+# 0547: on an Adreno 8xx a value set by hand (0) wins over each of the two Autos; an Adreno 840 is the same class.
+check adreno830_by_hand_off Adreno830v2 SM8750 11300 "" "DS3_COPY_DEST_IMAGE=0;DS3_CLUSTER_CULL_MORE=0" new \
+  "SCENE=1280x720 UPSCALER=off CULL_MORE=0 LOD_GEN=unset PX=unset CHARS=unset LOD_CULL=unset LOD_MB=32 GSR2=unset FOLIAGE=unset ARENA=unset UNLOCK=1 COPY_DEST=0 PRESET=high"
+check adreno840_12gb Adreno840v1 SM8850 11300 "" "" new \
+  "SCENE=1280x720 UPSCALER=off CULL_MORE=1 LOD_GEN=unset PX=unset CHARS=unset LOD_CULL=unset LOD_MB=32 GSR2=unset FOLIAGE=unset ARENA=unset UNLOCK=1 COPY_DEST=1 PRESET=high"
 check adreno720_8gb Adreno720v1 SM7550 7600 "" "" new \
   "SCENE=640x360 UPSCALER=temporal CULL_MORE=1 LOD_GEN=1 PX=3.00 CHARS=1 LOD_CULL=1 LOD_MB=256 GSR2=720 FOLIAGE=unset ARENA=8 UNLOCK=unset COPY_DEST=1 PRESET=low"
 check soc_only_sm7550 "" SM7550 7600 "" "" new \
