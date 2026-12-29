@@ -1,0 +1,479 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Sun, 27 Dec 2026 00:00:00 +0000
+Subject: [PATCH] DS3 port (0546): CPU cuts found by the Galaxy S25's profile, each behind its own switch (on; 0 = as before)
+
+Five cuts; none changes what is drawn. Each says its state in one line at the start.
+
+BB_PREP_WAKE_ONE=1       The draw preparation's scanner and workers sleep on separate condition variables. A submission wakes the
+                         scanner, a scanned submission wakes one worker, and only when that thread is asleep (before: all five
+                         threads woken twice a submission; ~54 worker sleeps a frame on the S25).
+  No wake-up is lost: both conditions are tested, and everything that can make one true is done, under `mutex`. A thread counts
+  itself idle in the critical section in which it tests its condition and falls asleep. A producer that reads "not idle" ran
+  before that section (the thread then sees what it published) or while the thread is up (it tests again before it sleeps); one
+  that reads "idle" notifies after its section, and condition_variable_any gives up `mutex` only once the notify can reach the
+  sleeper. The scanner's condition is made true only by Enqueue and BeginSubmission, a worker's only by the scanner's
+  `scanned = true` (gpu_seq, tail_seq and claimed only take candidates away): one candidate, one wake. A worker takes one
+  candidate a round and tests again before it sleeps, so none is left while a worker sleeps and no other is on its way. And
+  nothing waits for these threads: a draw not prepared in time takes the regular path, a lagging scanner is restarted.
+BB_COPYFILTER_EXACT_DROP=1  A copy call that stage B finds unchecked drops its own destinations from the filter's history, not the
+                         whole history, and is not hashed when it was already taken (the argument: ExactDrop, vk_copy_filter.cpp).
+BB_MUTEX_SPIN_US=2       A contended guest lock is retried (trylock) for 2 us before pthread_mutex_lock, whose contended path in
+                         Android's libc writes two trace markers while the phone traces, then sleeps.
+BB_PACER_RET_DIRECT=1    The caller of gettimeofday is read from the guest stack directly, not with process_vm_readv.
+BB_PUSH_HASH_WORDS=1     The hash that counts repeated constant pushes takes words, not bytes. It is in only with the frame stats
+                         on (or DS3_PUSH_COST_TEST), so this makes measurements cheaper, not play. No push depends on it.
+On top of 0545.
+---
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_copy_filter.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_copy_filter.cpp
+index 9b76183..a2a15f3 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_copy_filter.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_copy_filter.cpp
+@@ -94,6 +94,30 @@ void BatchMinute(Batch& b) {
+                 (unsigned long long)unchecked);
+     std::fflush(stdout);
+ }
++
++/// DS3 port (0546): BB_COPYFILTER_EXACT_DROP=1 (the default; 0: the whole history starts again, as before): what stage
++/// B finding a job unchecked (Take) costs the history. The call then runs whole, with the sources as they are when
++/// stage B records it; the check of the job, still to come or running, may read later bytes, so what it would note of
++/// this job's destinations cannot be trusted. That is all the clear was for, and only these destinations are dropped:
++///  - the jobs are checked in packet order and this one is not checked, so no later job was judged yet against a
++///    history that holds it, and every later one is judged after its destinations were dropped (same thread);
++///  - every noted copy that the call's copies overlap goes too: seen abandoned before the check, by the overlap search
++///    below; seen after it, by the check's own (any older note under them became this job's, or was erased);
++///  - stage B may mark the job just after the check looked: every source was hashed before the mark then, as for a
++///    checked job, whose kept copies run later than their check in the same way (the fence in Check orders the reads).
++/// The other cases that restart the history (a call without a job or outside the filter, a source the GPU wrote, a
++/// destination uploaded over, the size limit) are as before.
++bool ExactDrop() {
++    static const bool on = [] {
++        const char* e = std::getenv("BB_COPYFILTER_EXACT_DROP");
++        const bool value = !(e && e[0] == '0' && e[1] == 0);
++        std::printf("GPU: copy filter: a call taken unchecked drops %s (BB_COPYFILTER_EXACT_DROP=%d)\n",
++                    value ? "its own destinations from the history" : "the whole history", value ? 1 : 0);
++        std::fflush(stdout);
++        return value;
++    }();
++    return on;
++}
+ } // namespace
+ 
+ bool CopyFilter::On() {
+@@ -173,7 +197,9 @@ CopyFilter::Job* CopyFilter::Take(u64 packet, bool& unchecked) {
+                 // The call runs whole; the check, still to come or running, must not record
+                 // what it finds in memory from now on.
+                 job.abandoned.store(true, std::memory_order_release);
+-                Invalidate();
++                if (!ExactDrop()) { // DS3 port (0546): else Check drops this job's destinations
++                    Invalidate();
++                }
+                 tail.store(at + 1, std::memory_order_release);
+                 ++unchecked_calls;
+                 return nullptr;
+@@ -218,6 +244,29 @@ void CopyFilter::Check(Job& job) {
+     }
+     job.epoch = now_epoch;
+     const auto& entries = job.entries;
++    // DS3 port (0546): every noted copy that overlaps the job's destinations.
++    const auto drop_destinations = [&] {
++        for (const auto& e : entries) {
++            auto lo = ranges.lower_bound(e.dst);
++            if (lo != ranges.begin()) {
++                const auto prev = std::prev(lo);
++                if (prev->first + prev->second > e.dst) {
++                    lo = prev;
++                }
++            }
++            while (lo != ranges.end() && lo->first < e.dst + e.size) {
++                last.erase(lo->first);
++                lo = ranges.erase(lo);
++            }
++        }
++    };
++    if (ExactDrop() && job.abandoned.load(std::memory_order_acquire)) {
++        // Stage B took it already and never looks at the result: nothing to hash.
++        drop_destinations();
++        total += entries.size();
++        ++calls;
++        return;
++    }
+     job.control.clear();
+     job.skipped_sources.clear();
+     job.skipped_destinations.clear();
+@@ -294,7 +343,15 @@ void CopyFilter::Check(Job& job) {
+     if (kept == 0) {
+         ++skipped_calls;
+     }
+-    if (last.size() > 200000 || job.abandoned.load(std::memory_order_acquire)) {
++    if (ExactDrop()) { // DS3 port (0546)
++        std::atomic_thread_fence(std::memory_order_acquire); // the sources were read before this look
++        if (job.abandoned.load(std::memory_order_acquire)) {
++            drop_destinations();
++        }
++        if (last.size() > 200000) {
++            Invalidate();
++        }
++    } else if (last.size() > 200000 || job.abandoned.load(std::memory_order_acquire)) {
+         Invalidate(); // (abandoned: the call ran whole, whichever came first)
+     }
+     const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_draw_prep.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_draw_prep.cpp
+index a701086..775eac4 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_draw_prep.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_draw_prep.cpp
+@@ -326,6 +326,10 @@ void PrepareVertexInputs(const Shader::Info& vs, const Shader::Gcn::FetchShaderD
+ DrawPreparation::DrawPreparation(PipelineCache& pipeline_cache_)
+     : pipeline_cache{pipeline_cache_} {
+     worker_count = DefaultWorkerCount();
++    { // DS3 port (0546), before the threads start
++        const char* e = std::getenv("BB_PREP_WAKE_ONE");
++        wake_one = !(e && e[0] == '0' && e[1] == 0);
++    }
+     if (worker_count) {
+         scanner = std::jthread([this](std::stop_token stop) { ScannerLoop(stop); });
+     }
+@@ -338,6 +342,19 @@ DrawPreparation::DrawPreparation(PipelineCache& pipeline_cache_)
+         std::printf("GPU: draw preparation: finished submissions recycled, up to %llu MiB kept "
+                     "(BB_PREP_POOL_MB; 0: freed)\n",
+                     static_cast<unsigned long long>(SubmissionPool::Get().budget >> 20));
++        std::printf("GPU: draw preparation wakes: %s (BB_PREP_WAKE_ONE=%d)\n",
++                    wake_one ? "the scanner per submission, one worker per scanned one, only when asleep"
++                             : "scanner and workers together",
++                    wake_one ? 1 : 0);
++    }
++}
++
++/// DS3 port (0546): after `mutex` is released; `idle`: scanner_idle as read under it.
++void DrawPreparation::WakeScanner(bool idle) {
++    if (!wake_one) {
++        cv.notify_all();
++    } else if (idle) {
++        cv.notify_one(); // only the scanner waits on it
+     }
+ }
+ 
+@@ -349,6 +366,7 @@ DrawPreparation::~DrawPreparation() {
+         scanner.request_stop();
+     }
+     cv.notify_all();
++    work_cv.notify_all(); // DS3 port (0546)
+     workers.clear();
+     scanner = {};
+ }
+@@ -426,11 +444,13 @@ void DrawPreparation::Enqueue(u64 seq, std::shared_ptr<Submission> submission) {
+         return;
+     }
+     submission->seq = seq;
++    bool idle;
+     {
+         std::scoped_lock lk{mutex};
+         submissions.push_back(std::move(submission));
++        idle = scanner_idle; // DS3 port (0546)
+     }
+-    cv.notify_all();
++    WakeScanner(idle);
+ }
+ 
+ void DrawPreparation::BeginSubmission(u64 seq, const AmdGpu::Regs& regs, u64 reg_checksum) {
+@@ -451,7 +471,7 @@ void DrawPreparation::BeginSubmission(u64 seq, const AmdGpu::Regs& regs, u64 reg
+         initial_checksum = tail_checksum = reg_checksum;
+         baseline_seq = tail_seq = seq;
+         baseline_ready = true;
+-        cv.notify_all();
++        WakeScanner(scanner_idle); // (the workers have nothing before the scanner's first)
+     }
+     // Idle helpers can starve on a busy CPU. Rather than queueing without bound, restart
+     // them from the GPU thread's own state (one register copy) once the scanner lags.
+@@ -465,7 +485,7 @@ void DrawPreparation::BeginSubmission(u64 seq, const AmdGpu::Regs& regs, u64 reg
+             submissions.pop_front();
+         }
+         ++rebases;
+-        cv.notify_all();
++        WakeScanner(scanner_idle);
+     }
+     if (!submissions.empty() && seq >= submissions.front()->seq &&
+         seq - submissions.front()->seq < submissions.size()) {
+@@ -525,7 +545,9 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
+     u64 next_seq = 0;
+     {
+         std::unique_lock lk{mutex};
++        scanner_idle = true; // DS3 port (0546)
+         cv.wait(lk, stop, [&] { return baseline_ready; });
++        scanner_idle = false;
+         if (stop.stop_requested()) {
+             return;
+         }
+@@ -538,10 +560,12 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
+         std::shared_ptr<Submission> submission;
+         {
+             std::unique_lock lk{mutex};
++            scanner_idle = true; // DS3 port (0546)
+             cv.wait(lk, stop, [&] {
+                 return next_seq < tail_seq ||
+                        (!submissions.empty() && submissions.back()->seq >= next_seq);
+             });
++            scanner_idle = false;
+             if (stop.stop_requested()) {
+                 return;
+             }
+@@ -562,12 +586,18 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
+         });
+         submission->delta.Capture(*regs, dirty);
+         submission->end_checksum = checksum;
++        u32 idle;
+         {
+             std::scoped_lock lk{mutex};
+             submission->scanned.store(true, std::memory_order_release);
++            idle = workers_idle; // DS3 port (0546)
+         }
+         ++next_seq;
+-        cv.notify_all();
++        if (!wake_one) {
++            cv.notify_all();
++        } else if (idle != 0) {
++            work_cv.notify_one(); // one submission more to claim: one worker
++        }
+     }
+ }
+ 
+@@ -603,10 +633,12 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
+         {
+             std::unique_lock lk{mutex};
+             // gpu_seq moves without the lock: keep the candidate the predicate found.
+-            cv.wait(lk, stop, [&] {
++            ++workers_idle; // DS3 port (0546)
++            WorkerCv().wait(lk, stop, [&] {
+                 target = baseline_ready ? claimable() : nullptr;
+                 return target != nullptr;
+             });
++            --workers_idle;
+             if (stop.stop_requested() || !target) {
+                 return;
+             }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_draw_prep.h b/gpu/shadps4/video_core/renderer_vulkan/vk_draw_prep.h
+index 44de9f2..e7ae31f 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_draw_prep.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_draw_prep.h
+@@ -152,6 +152,36 @@ private:
+     bool baseline_ready{}; ///< guarded by `mutex`
+     std::mutex mutex;
+     std::condition_variable_any cv;
++    /// DS3 port (0546): BB_PREP_WAKE_ONE=1 (the default; 0: one condition variable for the scanner and the workers, all
++    /// woken by every submission and again by every scanned one, as before). With the switch the scanner sleeps on
++    /// `cv`, the workers on `work_cv`; a submission wakes the scanner, a scanned one wakes one worker, and neither
++    /// makes a wake call when the thread it is for is not asleep.
++    ///
++    /// Why no wake-up is lost. Both waits test their condition under `mutex`, and everything that can make one true
++    /// happens under `mutex`:
++    ///  - scanner (`next_seq < tail_seq`, or a submission it has not scanned; at the start `baseline_ready`): the
++    ///    push_back in Enqueue, the rebase and the first call in BeginSubmission. (Collect moves tail_seq only past
++    ///    scanned submissions: never past the next_seq of a sleeping scanner.) Each reads `scanner_idle` in the same
++    ///    critical section and wakes the scanner after it.
++    ///  - worker (a submission scanned, not claimed, not behind the GPU thread or tail_seq): only `scanned = true` in
++    ///    the scanner, one submission at a time. gpu_seq and tail_seq only grow, `claimed` is only set: all three take
++    ///    candidates away. baseline_ready is set before the scanner has scanned anything.
++    /// A thread counts itself idle in the critical section in which it tests its condition and goes to sleep. So a
++    /// producer that reads 0 runs before that section (the thread then sees what it published), or while the thread
++    /// is up and will test again under `mutex` before it can sleep. A producer that reads more than 0 notifies; a
++    /// sleeping thread is woken, if there is still one. One wake per scanned submission is enough: each adds exactly
++    /// one candidate, a worker takes one per round and tests again before it sleeps, so a candidate can stay only
++    /// while every worker is up (they come back to it) or a notified one is on its way.
++    /// Nothing waits for these threads either: a draw not prepared in time takes the regular path (NextDraw), and a
++    /// scanner more than 64 submissions behind is restarted by BeginSubmission.
++    std::condition_variable_any work_cv;
++    bool wake_one = true;      ///< BB_PREP_WAKE_ONE, fixed before the threads start
++    bool scanner_idle = false; ///< the scanner sleeps or is about to (guarded by `mutex`)
++    u32 workers_idle = 0;      ///< workers that sleep or are about to (guarded by `mutex`)
++    void WakeScanner(bool idle);
++    [[nodiscard]] std::condition_variable_any& WorkerCv() {
++        return wake_one ? work_cv : cv;
++    }
+     std::deque<std::shared_ptr<Submission>> submissions; ///< ordered by seq
+     std::atomic<u64> gpu_seq{0};
+     std::shared_ptr<Submission> current;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+index 3097f3b..02859cf 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+@@ -260,6 +260,29 @@ u64 Fnv(u64 h, const void* data, size_t size) {
+     return h;
+ }
+ 
++/// DS3 port (0546): BB_PUSH_HASH_WORDS=1 (the default; 0: byte by byte, as before): the hash of a constant push, a word
++/// at a time (128 bytes: 16 steps instead of 128). A measurement only (0248): it tells whether a push repeats the
++/// command buffer's previous one, for the "Pushes" line; no push is ever left out by it, so another hash value changes
++/// nothing. Every byte, the length, the stages and the offset go in, as before. The hook is in only while measuring
++/// (frame stats or DS3_PUSH_COST_TEST).
++bool push_hash_words = true; ///< set before the hooks
++u64 HashConstants(VkShaderStageFlags stages, uint32_t offset, const void* data, uint32_t size) {
++    u64 h = Mix(14695981039346656037ull, u64(stages) << 32 | offset);
++    h = Mix(h, size);
++    const auto* b = static_cast<const unsigned char*>(data);
++    for (; size >= sizeof(u64); size -= sizeof(u64), b += sizeof(u64)) {
++        u64 word;
++        std::memcpy(&word, b, sizeof(word));
++        h = Mix(h, word);
++    }
++    if (size != 0) {
++        u64 word = 0;
++        std::memcpy(&word, b, size);
++        h = Mix(h, word);
++    }
++    return h;
++}
++
+ void Forget(VkCommandBuffer cmdbuf) {
+     std::scoped_lock lk{mutex};
+     bound.erase(cmdbuf);
+@@ -466,10 +489,15 @@ VKAPI_ATTR void VKAPI_CALL PushDescriptors(VkCommandBuffer cmdbuf, VkPipelineBin
+ VKAPI_ATTR void VKAPI_CALL PushConstants(VkCommandBuffer cmdbuf, VkPipelineLayout layout,
+                                          VkShaderStageFlags stages, uint32_t offset, uint32_t size,
+                                          const void* values) {
+-    u64 h = 14695981039346656037ull;
+-    h = Fnv(h, &stages, sizeof(stages));
+-    h = Fnv(h, &offset, sizeof(offset));
+-    h = Fnv(h, values, size);
++    u64 h;
++    if (push_hash_words) { // DS3 port (0546)
++        h = HashConstants(stages, offset, values, size);
++    } else {
++        h = 14695981039346656037ull;
++        h = Fnv(h, &stages, sizeof(stages));
++        h = Fnv(h, &offset, sizeof(offset));
++        h = Fnv(h, values, size);
++    }
+     bool repeat;
+     {
+         std::scoped_lock lk{mutex};
+@@ -789,6 +817,12 @@ void Install(Dispatcher& d) {
+     }
+     skip = on;
+     measure = BbStats::enabled || cost_test != 0; // 0288
++    { // DS3 port (0546)
++        const char* words = std::getenv("BB_PUSH_HASH_WORDS");
++        push_hash_words = !(words && words[0] == '0' && words[1] == 0);
++        std::printf("GPU: push constants hashed %s (BB_PUSH_HASH_WORDS=%d; a count for the Pushes line, only while "
++                    "measuring)\n", push_hash_words ? "a word at a time" : "byte by byte", push_hash_words ? 1 : 0);
++    }
+     std::printf("Pipeline bind measurements (push hashing, switches, segments): %s\n",
+                 measure ? "on (frame stats or DS3_PUSH_COST_TEST)" : "off (frame stats off)");
+ #define DS3_BIND_HOOK(member, hook, real)                                                          \
+diff --git a/src/runtime_mutex.c b/src/runtime_mutex.c
+index d8f8f5d..5633b05 100644
+--- a/src/runtime_mutex.c
++++ b/src/runtime_mutex.c
+@@ -111,6 +111,56 @@ static int32_t ensure_mutex(GuestMutex **mutex) {
+ }
+ /* bb-android 0444: mutex_lock, mutex_trylock, mutex_unlock and their posix_ wrappers are bound integer-only
+  * (runtime_mutex_int_only): keep them at most six integer or pointer arguments and an integer result. */
++/* DS3 port (0546): BB_MUTEX_SPIN_US=2 (the default; 0: straight to pthread_mutex_lock, as before). A guest lock that
++ * pthread_mutex_trylock finds held is tried again for up to this long before pthread_mutex_lock. Android's
++ * pthread_mutex_lock writes two trace markers (system calls) for every contended lock while the phone traces its libc,
++ * before it even tries again, and a sleeper costs the holder a wake; most guest locks are held for less than that.
++ * Lock semantics are pthread's own: only trylock and lock are called, a lock the thread itself holds stays EBUSY for
++ * trylock (error-check and normal types) and gets its answer from pthread_mutex_lock (EDEADLK or the deadlock), and
++ * any other error ends the tries and is returned as before. */
++static uint64_t mutex_ticks(void) {
++#if defined(__aarch64__)
++    uint64_t v; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v)); return v;
++#else
++    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
++#endif
++}
++static uint64_t mutex_spin_ticks(void) {
++    static uint64_t budget __attribute__((aligned(64))) = UINT64_MAX; /* read once, on its own cache line */
++    uint64_t v = __atomic_load_n(&budget, __ATOMIC_RELAXED);
++    if (__builtin_expect(v != UINT64_MAX, 1)) return v;
++    const char *e = getenv("BB_MUTEX_SPIN_US");
++    long us = e && *e ? strtol(e, NULL, 10) : 2;
++    if (us < 0) us = 0;
++    if (us > 100) us = 100;
++#if defined(__aarch64__)
++    uint64_t hz; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
++#else
++    const uint64_t hz = 1000000000u;
++#endif
++    v = (uint64_t)us * hz / 1000000u;
++    if (__atomic_exchange_n(&budget, v, __ATOMIC_RELAXED) == UINT64_MAX)
++        printf("Runtime: a contended guest lock is retried for %ld us before it blocks (BB_MUTEX_SPIN_US=%ld)\n", us, us);
++    return v;
++}
++static int mutex_lock_contended(pthread_mutex_t *m) {
++    const uint64_t budget = mutex_spin_ticks();
++    if (budget) {
++        const uint64_t start = mutex_ticks();
++        do {
++            for (int i = 0; i < 16; ++i) {
++#if defined(__aarch64__)
++                __asm__ volatile("yield");
++#elif defined(__x86_64__)
++                __asm__ volatile("pause");
++#endif
++            }
++            const int r = pthread_mutex_trylock(m);
++            if (r != EBUSY) return r;
++        } while (mutex_ticks() - start < budget);
++    }
++    return pthread_mutex_lock(m);
++}
+ static ABI int32_t mutex_lock(GuestMutex **mutex) {
+     int32_t e = ensure_mutex(mutex);
+     if (e) return e;
+@@ -118,7 +168,7 @@ static ABI int32_t mutex_lock(GuestMutex **mutex) {
+     if (r == EBUSY) { /* contended: timed for the wait profile (BB_WAIT_PROFILE) */
+         const int profile = runtime_wait_profiling();
+         const uint64_t start = profile ? runtime_wait_clock() : 0;
+-        r = pthread_mutex_lock(&(*mutex)->native);
++        r = mutex_lock_contended(&(*mutex)->native);
+         if (profile) runtime_wait_note(1, runtime_wait_clock() - start);
+     }
+     e = orbis_error(r);
+diff --git a/src/runtime_pacer.c b/src/runtime_pacer.c
+index 7a6b1f2..7338561 100755
+--- a/src/runtime_pacer.c
++++ b/src/runtime_pacer.c
+@@ -61,6 +61,20 @@ static uint64_t watch_last_start, watch_seq, watch_work_us; /* main thread write
+ #define PACER_RET_SPIN  0x17fedf8u            /* after the poll in the loop without sleep */
+ #define PACER_RET_SLEEP 0x17feec1u            /* after the poll in the loop with sceKernelUsleep */
+ 
++/* 0546: BB_PACER_RET_DIRECT=1 (the default; 0: guest_cpu_return_address, as before). While runtime_pacer_nap_on is set, every
++ * gettimeofday of every guest thread asks who called, and guest_cpu_return_address reads that one word of the guest
++ * stack with process_vm_readv, a system call. The word is read directly instead: it is the return address that the
++ * guest's call to this very function pushed, on the calling thread's own stack, and the word the recompiled CPU's HostCall
++ * has just read the same way before it called this function, so it is readable. guest_cpu_stack_pointer has the same conditions (0: no guest
++ * code on this thread). Only with the recompiled CPU: a native guest's return address is the argument. */
++static int pacer_ret_direct;
++static void pacer_ret_setup(void) {
++    const char *e = getenv("BB_PACER_RET_DIRECT");
++    pacer_ret_direct = !guest_cpu_is_native() && !(e && e[0] == '0' && !e[1]);
++    printf("Pacer: the caller of gettimeofday is read %s (BB_PACER_RET_DIRECT=%d)\n",
++           pacer_ret_direct ? "from the guest stack directly" : "as before (a system call a poll with the recompiled CPU)",
++           pacer_ret_direct);
++}
+ static unsigned char *pacer_image;
+ static uintptr_t pacer_ret[2];
+ static int64_t pacer_margin_us = 150;
+@@ -112,6 +126,7 @@ void runtime_pacer_nap_setup(unsigned char *image, uint64_t image_size) {
+     pacer_image = image;
+     pacer_ret[0] = (uintptr_t)image + ds3_at(PACER_RET_SPIN);
+     pacer_ret[1] = (uintptr_t)image + ds3_at(PACER_RET_SLEEP);
++    pacer_ret_setup(); /* 0546 */
+     __atomic_store_n(&runtime_pacer_nap_on, 1, __ATOMIC_RELEASE);
+     if (pacer_realtime)
+         printf("Game speed: real time down to 20 FPS (DS3_GAME_SPEED=realtime, the default): the frame pacer's VFR "
+@@ -140,7 +155,13 @@ static int64_t tv_now_us(void) {
+ /* Called first by the gettimeofday HLEs while the switch is on. `tv` is the guest's timeval pointer, `native_return`
+  * the HLE's __builtin_return_address(0) (the guest return address on hosts that run the guest natively). */
+ void runtime_pacer_nap(const void *tv, uintptr_t native_return) {
+-    const uintptr_t ret = guest_cpu_return_address(native_return);
++    uintptr_t ret;
++    if (pacer_ret_direct) { /* 0546 */
++        const uintptr_t sp = guest_cpu_stack_pointer();
++        uint64_t word = 0;
++        if (sp) memcpy(&word, (const void *)sp, sizeof(word));
++        ret = (uintptr_t)word;
++    } else ret = guest_cpu_return_address(native_return);
+     int site;
+     if (ret == pacer_ret[0]) site = 0;
+     else if (ret == pacer_ret[1]) site = 1;

@@ -8,11 +8,11 @@ It is not an emulator running the game in a loop of interpretation: the game's c
 
 ![Dark Souls III on the AYN Thor: Lothric Castle from the High Wall](media/thor_lothric_castle.jpg)
 
-> **v0.5.2: playable now, and getting better fast.** Grab the APK from [Releases](https://github.com/Lazaer-YZY/ds3-recomp/releases), give it a go on your phone, and tell us how it runs: every report from a new device helps the next build.
+> **v0.5.3: playable now, and getting better fast.** Grab the APK from [Releases](https://github.com/Lazaer-YZY/ds3-recomp/releases), give it a go on your phone, and tell us how it runs: every report from a new device helps the next build.
 >
 > **You need your own copy of the game.** This project contains no game files and never will. You supply your own PS4 dump or PKGs of Dark Souls III (CUSA07439, version 01.00, or 1.15 with the 01.03 update).
 
-## Install (v0.5.2)
+## Install (v0.5.3)
 
 1. On a phone with a Snapdragon (Adreno) GPU, install the APK from [Releases](https://github.com/Lazaer-YZY/ds3-recomp/releases). Android may warn that the app "was built for an older version of Android". That is expected (it targets API 28 on purpose); tap **Install anyway**. Updating from an earlier version keeps your saves and settings.
 2. Copy your own DS3 PKGs (base game, and the 01.03 update for game 1.15 if you want it) or an extracted dump folder (with `eboot.bin` and `sce_module/`) to the phone or to an SD card. A dump in `DS3/CUSA07439` at the top of the phone storage or the card is found by itself.
@@ -101,7 +101,7 @@ Every setting is in the Menu, which opens over the game and works with a control
 - **Install from PKG** in the app, or point it at an extracted dump folder, on the phone storage or an SD card.
 - **Game versions 01.00 and 1.15** (the 01.03 update), each with all the port's settings and fixes; any other build is named in a one-time message.
 - **Shaders prepared ahead:** bundled shader recipes (Adreno 740 and Adreno 640; other Adreno GPUs take the closest) let the phone build most of the game's shaders on the first start instead of mid-play.
-- **Low / Medium / High presets** chosen by GPU class (Adreno 6xx / 7xx / 8xx), with every setting adjustable in the in-game Menu: resolution, temporal upscaling, frame cap, shadows, ambient occlusion, reflections, bloom and glow (off on Low and Medium), half-resolution particles (Half on Low and Medium) and more.
+- **Low / Medium / High presets** chosen by GPU class (Adreno 6xx / 7xx / 8xx), with every setting adjustable in the in-game Menu: resolution, temporal upscaling, frame cap, shadows, torch and lamp shadows (off on Low and Medium), ambient occlusion, reflections, bloom and glow (off on Low and Medium), half-resolution particles (Half on Low and Medium) and more.
 - **Controller support** with menus that follow the game's own conventions, plus an on-screen touch controller.
 - **Dual-screen companion HUD** on two-screen handhelds.
 - **Bundled GPU drivers:** Turnip builds chosen per Adreno generation, installed automatically.
@@ -132,6 +132,7 @@ Rough edges we already know about and are working on: occasional short hitches a
 
 - Play-tested through the opening areas (Cemetery of Ash, Firelink Shrine, High Wall of Lothric) on the AYN Thor and the Galaxy S10.
 - Current work: performance toward the goals in the table above, and Adreno 8xx stability.
+- v0.5.3 (2026-12-29): a switch for the shadows of torches, lamps and bonfires, off by default on Low and Medium (Firelink Shrine 52 to 56 fps on the AYN Thor); lighter sun shadows by default (Middle on Medium and High, Low on Low), and Shadows can be turned off.
 - v0.5.2 (2026-12-28): on Adreno 8xx (Snapdragon 8 Elite), two GPU savings already on by default on Adreno 7xx are now on by default too: about 3% less GPU work per frame on the Galaxy S25, same picture.
 - v0.5.1 (2026-12-28): fixes a crash when very many textures are loaded, and a crash when two fingers touch the same on-screen stick.
 - v0.5 (2026-12-22): the right buttons on more controllers, our own app icon, Medium as the Auto preset on Adreno 8xx, optional drag-to-look camera, Fill screen on by default.

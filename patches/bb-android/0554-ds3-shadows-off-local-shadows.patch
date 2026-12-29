@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <noreply@ds3-recomp.invalid>
+Date: Tue, 29 Dec 2026 10:45:00 +0000
+Subject: [PATCH] DS3 port (0554): Shadows Off in the Menu, and a Torch and lamp shadows switch
+
+The owner, 2026-12-29. Shadows gets Off, the game's own level without shadows from the sun (DS3_Q_SHADOW=0).
+Torch and lamp shadows (ctrl_local_shadows, DS3_LOCAL_SHADOWS; on by default; at once): off, the shadow maps of the local
+lights are not drawn and their light stays. It writes localLightShadow (byte 4 of the lighting row, 0549, whose known rows
+and writer it uses) to 0 in the game's table and current settings, only over the known rows, and puts them back when on.
+
+Measured on the Thor, one run each: at the Cemetery bonfire local light shadows off 45.0 fps against 41.3 (q493t; its 1% low
+35.8 against 39.9, not explained yet). owner_1204b, Shadows Off 41.1 fps against 39.9 at Middle (q494t).
+On top of 0549, 0552 and 0553.
+---
+diff --git a/src/probe.c b/src/probe.c
+index df3acc3..2f06f7b 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -1416,6 +1416,46 @@ static int ds3_q_light_apply(const Ds3QState *s, int held) {
+            level, ds3_q_level_names[level], was, is, q->current);
+     return level;
+ }
++/* DS3 port (0554): DS3_LOCAL_SHADOWS=0 (the Menu's Torch and lamp shadows; 1 or missing: the game's own): localLightShadow
++ * (byte 4 of the lighting row, 0549) is 0 in every lighting level that has it, so the local lights' shadow maps are not
++ * drawn; their light stays. Changes while the game runs (ds3_ctrl_apply). Written once a poll, with the lighting level
++ * settled: the table's rows first, then the current settings. `ours`: 1 our rows are in, 0 the game's, -1 refused. */
++static int ds3_local_shadows_want = 1;
++static int ds3_local_shadows_ours;
++static void ds3_q_local_shadows(const Ds3QState *s) {
++    const Ds3QSetting *q = &ds3_q_settings[DS3_Q_LIGHTING_INDEX];
++    const int off = __atomic_load_n(&ds3_local_shadows_want, __ATOMIC_RELAXED) == 0, level = s->applied[DS3_Q_LIGHTING_INDEX];
++    if (ds3_local_shadows_ours < 0 || (!off && !ds3_local_shadows_ours)) return;
++    unsigned char rows[5][8];
++    memcpy(rows, ds3_q_light_known, sizeof(rows));
++    for (int k = 0; k < 5; ++k) {
++        const unsigned char *now = s->t + q->row + 8 * k;
++        unsigned char without[8];
++        memcpy(without, rows[k], 8);
++        without[4] = 0;
++        if (memcmp(now, rows[k], 8) && memcmp(now, without, 8)) {
++            printf("Quality: local light shadows: level %d's lighting row is not the known one: left as they are\n", k);
++            ds3_local_shadows_ours = -1;
++            return;
++        }
++        if (off) rows[k][4] = 0;
++    }
++    if (!ds3_q_renderer_ok(s->renderer)) return;
++    int wrote = 0;
++    for (int k = 0; k < 5; ++k)
++        if (memcmp(s->t + q->row + 8 * k, rows[k], 8)) {
++            ds3_q_light_store(s->table + q->row + 8u * (unsigned)k, rows[k]);
++            wrote = 1;
++        }
++    if (memcmp(s->c + q->current, rows[level], 8)) {
++        ds3_q_light_store(s->current + q->current, rows[level]);
++        wrote = 1;
++    }
++    if (wrote || off != ds3_local_shadows_ours)
++        printf("Quality: local light shadows %s (lighting level %d, %s; DS3_LOCAL_SHADOWS)\n", off ? "off" : "on, the game's own", level,
++               ds3_q_level_names[level]);
++    ds3_local_shadows_ours = off;
++}
+ static void *ds3_q_poller(void *arg) {
+     (void)arg;
+     int found = 0, waited = 0, byte_written = 0, light_held = -1;
+@@ -1508,6 +1548,9 @@ static void *ds3_q_poller(void *arg) {
+         if (ds3_q_light_set && pending[DS3_Q_LIGHTING_INDEX] < 0 && /* DS3 port (0549) */
+             s.requested[DS3_Q_LIGHTING_INDEX] == s.applied[DS3_Q_LIGHTING_INDEX])
+             light_held = ds3_q_light_apply(&s, light_held);
++        if (!ds3_q_light_set && light_held < 0 && pending[DS3_Q_LIGHTING_INDEX] < 0 && /* DS3 port (0554) */
++            s.requested[DS3_Q_LIGHTING_INDEX] == s.applied[DS3_Q_LIGHTING_INDEX])
++            ds3_q_local_shadows(&s);
+         if (wrote_now) {
+             struct timespec frame = {0, 50 * 1000 * 1000};
+             nanosleep(&frame, NULL);
+@@ -1554,6 +1597,9 @@ static void ds3_quality(uint64_t image_size) {
+     if (light && *light) ds3_q_light_set = ds3_q_light_parse(light);
+     const int light_on = ds3_q_light_set;
+     any |= light_on;
++    const char *local = getenv("DS3_LOCAL_SHADOWS"); /* DS3 port (0554) */
++    ds3_local_shadows_want = !(local && !strcmp(local, "0"));
++    any |= !ds3_local_shadows_want;
+     if (!any && !(live && *live)) return;
+     /* The build: the frame step's compare, the depth of field gate, the ambient occlusion pass's test, the PS4's
+      * levels at init and a relocated vtable entry of the renderer. */
+@@ -1574,14 +1620,15 @@ static void ds3_quality(uint64_t image_size) {
+     if (pthread_create(&thread, NULL, ds3_q_poller, NULL) != 0) return;
+     pthread_detach(thread);
+     ds3_q_ok = 1;
+-    char chosen[DS3_Q_COUNT * 24 + 24 + 24];
++    char chosen[DS3_Q_COUNT * 24 + 24 + 24 + 24];
+     size_t used = 0;
+     chosen[0] = 0;
+     for (int k = 0; k < DS3_Q_COUNT; ++k)
+         if (ds3_q_want[k] >= 0)
+             used += (size_t)snprintf(chosen + used, sizeof(chosen) - used, " %s=%d", ds3_q_settings[k].env, ds3_q_want[k]);
+     if (ds3_q_dof_byte == 0) used += (size_t)snprintf(chosen + used, sizeof(chosen) - used, " DS3_DOF_BYTE=0");
+-    if (light_on) snprintf(chosen + used, sizeof(chosen) - used, " DS3_Q_LIGHTING_RAW");
++    if (light_on) used += (size_t)snprintf(chosen + used, sizeof(chosen) - used, " DS3_Q_LIGHTING_RAW");
++    if (!ds3_local_shadows_want) snprintf(chosen + used, sizeof(chosen) - used, " DS3_LOCAL_SHADOWS=0");
+     if (any) printf("Quality:%s: written once the game's renderer exists (the PS4: High, the texture filter Middle)\n", chosen);
+     else puts("Quality: the PS4's levels; the CTRL menu can change them while the game runs");
+ }
+@@ -2106,6 +2153,13 @@ static void ds3_ctrl_apply(const char *text) {
+         }
+         if (byte != __atomic_exchange_n(&ds3_q_dof_byte, byte, __ATOMIC_RELAXED))
+             printf("CTRL: depth of field enabled byte %s (while the game runs)\n", byte == 0 ? "kept 0" : "the game's own");
++        /* DS3 port (0554): DS3_LOCAL_SHADOWS=0|1 (ds3_q_local_shadows writes it); no line: the game's own. */
++        int local = 1;
++        static const char shadows[] = "DS3_LOCAL_SHADOWS=0";
++        for (const char *line = text; line && *line; line = strchr(line, '\n') ? strchr(line, '\n') + 1 : NULL)
++            if (!strncmp(line, shadows, sizeof(shadows) - 1)) local = 0;
++        if (local != __atomic_exchange_n(&ds3_local_shadows_want, local, __ATOMIC_RELAXED))
++            printf("CTRL: local light shadows %s (while the game runs)\n", local ? "on" : "off");
+     }
+     ds3_cloth_apply(text); /* DS3 port (0483) */
+     ds3_bloom_apply(text); /* DS3 port (0497): the Bloom and glow row */
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java b/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
+index bd49d70..cecfd07 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/CtrlDialog.java
+@@ -532,6 +532,7 @@ final class CtrlDialog {
+         // and cluster culling.
+         page("Quality");
+         final CtrlRows.Choice[] quality = new CtrlRows.Choice[CtrlSettings.Q_MENU.length];
++        CtrlRows.Toggle localShadows = null; // 0554: below Shadows
+         for (int i = 0; i < quality.length; ++i) {
+             CtrlSettings.QualityItem item = CtrlSettings.Q_MENU[i];
+             int q = -1; // a level the menu does not offer (set in bbport.ini by hand): "Custom", kept unless chosen
+@@ -539,7 +540,10 @@ final class CtrlDialog {
+             String[] names = new String[item.names.length];
+             for (int j = 0; j < names.length; ++j) names[j] = item.names[j].replace(" (PS4)", "").replace(" (default)", "");
+             quality[i] = choice(item.label, q, "", names);
++            if (item.index == 5) localShadows = toggle("Torch and lamp shadows", start.localShadows,
++                "Off: faster near torches and bonfires. Their light stays.");
+         }
++        final CtrlRows.Toggle torchShadows = localShadows;
+         CtrlRows.Choice lod = choice("Level of detail", CtrlSettings.lodMenuIndex(start.lod), "", CtrlSettings.LOD_MENU_NAMES); // 0370
+         // 0221; 0416: Auto first (the GPU class's default); 0422: the preset's (autoShow): simpler meshes on Low.
+         CtrlRows.Choice lodGen = choice("Mesh simplification", start.lodGen + 1, "Simpler distant meshes; Auto follows the preset.",
+@@ -798,6 +802,7 @@ final class CtrlDialog {
+             s.lsfgFp16 = lsfgFp16.isChecked();
+             int cl = choice(cloth, CtrlSettings.CLOTH_VALUES.length); // 0483
+             if (cl >= 0) s.cloth = CtrlSettings.CLOTH_VALUES[cl];
++            s.localShadows = torchShadows.isChecked(); // 0554
+             int bl = choice(bloom, CtrlSettings.BLOOM_VALUES.length); // 0497: Auto is a choice of its own
+             if (bl >= 0) s.bloom = CtrlSettings.BLOOM_VALUES[bl];
+             int pt = choice(particles, CtrlSettings.PARTICLES_VALUES.length); // 0511
+@@ -922,7 +927,7 @@ final class CtrlDialog {
+             refresh[0].run();
+         }));
+         lodPx.setOnSeekBarChangeListener(onSeek(() -> refresh[0].run()));
+-        for (CtrlRows.Toggle t : new CtrlRows.Toggle[] {overlay, blur, fullBlur, cull, dynmask, cpu, lodChars, lsfgPerf, lsfgFp16, fill})
++        for (CtrlRows.Toggle t : new CtrlRows.Toggle[] {overlay, blur, fullBlur, cull, dynmask, cpu, lodChars, lsfgPerf, lsfgFp16, fill, torchShadows})
+             t.setOnCheckedChangeListener((b, on) -> refresh[0].run());
+ 
+         recommended.setOnClickListener(v -> {
+diff --git a/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java b/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
+index aa7d947..8982c48 100644
+--- a/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
++++ b/tools/android/frontend/src/com/lazaer/ds3/CtrlSettings.java
+@@ -35,6 +35,8 @@ import java.util.Map;
+  *   ctrl_particles      auto / full / half (0511; the owner, 2026-12-11): the Image section's Particles, half = smoke,
+  *                       fire and sparks drawn into the game's own 640x360 effects buffer (src/probe.c, DS3_PARTICLES=full /
+  *                       half, always written); auto is the preset's (Half on Low and Medium); at once (the live file)
++ *   ctrl_local_shadows  1 / 0 (0554): DS3_LOCAL_SHADOWS, the shadows that torches, lamps and bonfires cast (0: their light
++ *                       stays, their shadow maps are not drawn: 41.3 to 45.0 fps at a bonfire on the Thor); at once
+  *   ctrl_cloth          full / half (0483): DS3_CLOTH, the Havok cloth step's rate (Half: every other frame, less CPU); at
+  *                       once (probe.c follows the live file); missing is full
+  *   ctrl_motion_blur    1 / 0: DS3_MOTION_BLUR=1 / 0 (0197: the scene pipeline's motion blur, full screen); at once;
+@@ -284,7 +286,8 @@ final class CtrlSettings {
+     // forces 16x anisotropic filtering anyway, and a change rebuilds the game's samplers.
+     static final QualityItem[] Q_MENU = {
+         new QualityItem(3, "Depth of field", new int[] {0, 1, 2, 3}, new String[] {"Off (default)", "Low", "Middle", "High (PS4)"}),
+-        new QualityItem(5, "Shadows", new int[] {1, 2, 3}, new String[] {"Low", "Middle", "High (PS4)"}),
++        // 0554 (the owner, 2026-12-29): Off, the game's own level without shadows from the sun.
++        new QualityItem(5, "Shadows", new int[] {0, 1, 2, 3}, new String[] {"Off", "Low", "Middle", "High (PS4)"}),
+         new QualityItem(2, "Ambient occlusion", new int[] {0, 1, 2, 3}, new String[] {"Off", "Low", "Middle", "High (PS4)"}),
+         new QualityItem(7, "Effects", new int[] {1, 2, 3}, new String[] {"Low", "Middle", "High (PS4)"}),
+         new QualityItem(6, "Lighting", new int[] {1, 2, 3}, new String[] {"Low", "Middle", "High (PS4)"}),
+@@ -303,6 +306,7 @@ final class CtrlSettings {
+     boolean lodRemoved;  // 0370: bbport.ini held ctrl_lod=1, read as 0
+     boolean objectBlur;
+     boolean motionBlur;  // 0197: the full-screen motion blur
++    boolean localShadows = true; // DS3 port (0554)
+     String cloth = "full"; // DS3 port (0483): one of CLOTH_VALUES
+     String bloom = "auto"; // DS3 port (0497): one of BLOOM_VALUES (auto: the preset's)
+     static final String[] BLOOM_VALUES = {"auto", "on", "off"};
+@@ -358,6 +362,7 @@ final class CtrlSettings {
+         s.objectBlur = !"0".equals(value(ini, "ctrl_object_blur"));
+         s.motionBlur = "1".equals(value(ini, "ctrl_motion_blur")); // 0199: off unless chosen
+         s.cloth = "half".equals(value(ini, "ctrl_cloth")) ? "half" : "full"; // 0483
++        s.localShadows = !"0".equals(value(ini, "ctrl_local_shadows")); // 0554
+         String bloom = value(ini, "ctrl_bloom"); // 0497: anything else is auto
+         s.bloom = bloom != null && indexOfValue(BLOOM_VALUES, bloom) >= 0 ? bloom : "auto";
+         String particles = value(ini, "ctrl_particles"); // 0511: anything else is auto
+@@ -441,6 +446,7 @@ final class CtrlSettings {
+         s.perfPreset = perfPreset; // 0422
+         s.motionBlur = motionBlur;
+         s.cloth = cloth; // 0483
++        s.localShadows = localShadows; // 0554
+         s.bloom = bloom; // 0497
+         s.particles = particles; // 0511
+         s.upscaler = upscaler; s.sharpness = sharpness;
+@@ -468,6 +474,7 @@ final class CtrlSettings {
+         m.put("ctrl_object_blur", objectBlur ? "1" : "0");
+         m.put("ctrl_motion_blur", motionBlur ? "1" : "0");
+         m.put("ctrl_cloth", cloth); // 0483
++        m.put("ctrl_local_shadows", localShadows ? "1" : "0"); // 0554
+         m.put("ctrl_bloom", bloom); // 0497
+         m.put("ctrl_particles", particles); // 0511
+         m.put("ds3_upscaler", upscaler);
+@@ -563,6 +570,7 @@ final class CtrlSettings {
+             || !lodGenMb.equals(other.lodGenMb) // 0221
+             || !aaMode.equals(other.aaMode) // 0262
+             || !cloth.equals(other.cloth) // 0483
++            || localShadows != other.localShadows // 0554
+             || bloomInEffect() != other.bloomInEffect() // 0497
+             || particlesHalfInEffect() != other.particlesHalfInEffect(); // 0511
+     }
+@@ -594,6 +602,7 @@ final class CtrlSettings {
+         // 0262: Anti-aliasing, always (the renderer reads it at the start and from ctrl-live.state; run-bionic.sh
+         // checks it against DS3_Q_AA, which setAaMode keeps to match).
+         v.add(new String[] {"DS3_AA_MODE", aaMode});
++        v.add(new String[] {"DS3_LOCAL_SHADOWS", localShadows ? "1" : "0"}); // 0554: always
+         v.add(new String[] {"DS3_CLOTH", cloth}); // 0483: always (probe.c: the live file's line, none = full)
+         v.add(new String[] {"DS3_BLOOM", bloomInEffect() ? "1" : "0"}); // 0497: always, Auto resolved (the preset's)
+         v.add(new String[] {"DS3_PARTICLES", particlesHalfInEffect() ? "half" : "full"}); // 0511: likewise

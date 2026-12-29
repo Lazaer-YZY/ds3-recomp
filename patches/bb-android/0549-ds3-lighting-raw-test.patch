@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <ds3recomp@users.invalid>
+Date: Tue, 29 Dec 2026 00:00:00 +0000
+Subject: [PATCH] DS3 port (0549): DS3_Q_LIGHTING_RAW, the lighting level's 8 bytes from the environment (tests only; unset: nothing changes)
+
+Why: at Middle, High the game draws a 4096x4096 depth-only map (10 passes, 130 draws, 2.58 ms on the AYN Thor at one
+bonfire), at Low none. The switch is there to find which byte brings it.
+DS3_Q_LIGHTING_RAW=<exactly 16 hex digits, no spaces>: bytes 0 to 7 in memory order, in place of the bytes of the lighting
+level in effect (DS3_Q_LIGHTING, the CTRL menu, or the game's High). Bytes 4 and 5 are two separate values, not one flag.
+  bytes 0-3  float, little-endian  localLightDistFactor (refused outside 0..4); read at +0x2202bf6
+  byte 4     localLightShadow, tested against 0 at +0x2202d94
+  byte 5     forwardPassLighting, tested against 0 at +0x2217126
+  bytes 6-7  0 in every level
+(The names: the game's debug editor, docs/design/ds3_quality_controls.md. That byte 4 brings the 4096 map is a guess.)
+The levels, read from the executable's constants (+0x4049570, +0x4049580, +0x1636351); Low and Middle also seen in the log:
+  Disable 0000003f00000000  0.5   0 0
+  Low     0000003f00000000  0.5   0 0
+  Middle  0000403f01010000  0.75  1 1
+  High    0000803f01010000  1.0   1 1  (the PS4's)
+  Ultra   9a99993f01010000  1.2   1 1
+Tests: Low with byte 4: 0000003f01000000; with byte 5: 0000003f00010000; both (also Middle with the float at 0.5):
+0000003f01010000.
+The poller of 0201 writes the bytes into the level's row of the game's table and into the current settings, within about a
+second or two of the level being in effect (until then the level's own are), only over the known rows above. Log lines, all
+"Quality:": the value once at the start (or "refused: <why>", then nothing is written), and one per write, old -> new. Read
+at the start only; the CTRL menu's live file does not change it.
+On top of 0201 as it stands after 0521b.
+---
+diff --git a/src/probe.c b/src/probe.c
+index 67ef2c7..df3acc3 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -1294,6 +1294,47 @@ int ds3_q_temporal_aa(int level) {
+     }
+     return ds3_q_ok;
+ }
++/* DS3 port (0549): DS3_Q_LIGHTING_RAW=<16 hex digits> (a test; unset: nothing changes): the 8 bytes of the lighting
++ * setting for the level in effect, in memory order. The fields (docs/design/ds3_quality_controls.md in the DS3 repo, the names
++ * from the game's debug editor): bytes 0-3 a float, localLightDistFactor; byte 4 localLightShadow; byte 5
++ * forwardPassLighting (two separate values); bytes 6 and 7 are 0 in every level. The poller writes them into the level's
++ * row in the game's table (T+0x140+8*level), so that the copy the game makes at any level change brings them too, then
++ * into the current settings (C+0x40), which the lighting passes read (+0x2202bf6, +0x2202d8d, +0x2217114). When another
++ * level comes into effect, the one before gets its own row back. Only over the known rows below. */
++#define DS3_Q_LIGHTING_INDEX 6
++static const unsigned char ds3_q_light_known[5][8] = {
++    {0x00, 0x00, 0x00, 0x3f, 0, 0, 0, 0}, {0x00, 0x00, 0x00, 0x3f, 0, 0, 0, 0}, {0x00, 0x00, 0x40, 0x3f, 1, 1, 0, 0},
++    {0x00, 0x00, 0x80, 0x3f, 1, 1, 0, 0}, {0x9a, 0x99, 0x99, 0x3f, 1, 1, 0, 0}};
++static unsigned char ds3_q_light_raw[8]; /* set before the poller starts */
++static int ds3_q_light_set;              /* ds3_q_light_raw is to be written (the poller's own once it runs) */
++static int ds3_q_light_parse(const char *value) {
++    unsigned char raw[8] = {0};
++    const char *why = NULL;
++    float factor = 0.0f;
++    if (strlen(value) != 16 || strspn(value, "0123456789abcdefABCDEF") != 16) why = "not 16 hex digits";
++    for (int i = 0; !why && i < 8; ++i) {
++        const char pair[3] = {value[2 * i], value[2 * i + 1], 0};
++        raw[i] = (unsigned char)strtoul(pair, NULL, 16);
++    }
++    if (!why) {
++        memcpy(&factor, raw, sizeof(factor));
++        if (!(factor >= 0.0f && factor <= 4.0f)) why = "its float (bytes 0-3, little-endian) is not 0..4";
++    }
++    if (why) {
++        printf("Quality: DS3_Q_LIGHTING_RAW=%.40s refused: %s: the lighting level's own values stay\n", value, why);
++        return 0;
++    }
++    memcpy(ds3_q_light_raw, raw, sizeof(raw));
++    printf("Quality: DS3_Q_LIGHTING_RAW=%s (a test): float %.3f, byte 4 %u, byte 5 %u, bytes 6-7 %u %u in place of the "
++           "lighting level's own\n", value, (double)factor, raw[4], raw[5], raw[6], raw[7]);
++    return 1;
++}
++static void ds3_q_light_store(uint64_t at, const unsigned char *row) {
++    uint32_t words[2];
++    memcpy(words, row, sizeof(words));
++    __atomic_store_n((uint32_t *)(uintptr_t)at, words[0], __ATOMIC_RELAXED);
++    __atomic_store_n((uint32_t *)(uintptr_t)(at + 4), words[1], __ATOMIC_RELEASE);
++}
+ /* What the game does with a level that is not its usual kind (said with the write). */
+ static const char *ds3_q_note(int k, int level) {
+     if (level == 4) return " (Ultra: the PC's heaviest; shadows: 8192x8192 maps, 128 MiB)";
+@@ -1351,9 +1392,33 @@ static void ds3_q_said_applied(const Ds3QState *s, int k, const char *when) {
+     printf("Quality: %s: the game applied level %d (%s) %s (R+%#x); its current settings (+%#x): %s\n", q->name,
+            s->applied[k], ds3_q_level_names[s->applied[k]], when, DS3_Q_APPLIED + 4u * (unsigned)k, q->current, bytes);
+ }
++/* DS3 port (0549): once a poll, with the lighting level settled; `held`: the level whose row is ours, -1: none. */
++static int ds3_q_light_apply(const Ds3QState *s, int held) {
++    const Ds3QSetting *q = &ds3_q_settings[DS3_Q_LIGHTING_INDEX];
++    const int level = s->applied[DS3_Q_LIGHTING_INDEX];
++    const unsigned char *now = s->t + q->row + 8 * level;
++    if (held == level && !memcmp(now, ds3_q_light_raw, 8)) return held;
++    char was[32], is[32];
++    ds3_q_hex(now, 8, was, sizeof(was));
++    ds3_q_hex(ds3_q_light_raw, 8, is, sizeof(is));
++    if (memcmp(now, ds3_q_light_known[level], 8)) {
++        printf("Quality: lighting: level %d's row in the table is %s, not the known one: DS3_Q_LIGHTING_RAW not applied\n", level, was);
++        ds3_q_light_set = 0;
++        return held;
++    }
++    if (!ds3_q_renderer_ok(s->renderer)) return held;
++    if (held >= 0 && held != level && !memcmp(s->t + q->row + 8 * held, ds3_q_light_raw, 8))
++        ds3_q_light_store(s->table + q->row + 8u * (unsigned)held, ds3_q_light_known[held]);
++    /* The table first: a copy the game makes in between brings the new row. */
++    ds3_q_light_store(s->table + q->row + 8u * (unsigned)level, ds3_q_light_raw);
++    ds3_q_light_store(s->current + q->current, ds3_q_light_raw);
++    printf("Quality: lighting: level %d (%s): %s -> %s in the table and the current settings (+%#x; DS3_Q_LIGHTING_RAW)\n",
++           level, ds3_q_level_names[level], was, is, q->current);
++    return level;
++}
+ static void *ds3_q_poller(void *arg) {
+     (void)arg;
+-    int found = 0, waited = 0, byte_written = 0;
++    int found = 0, waited = 0, byte_written = 0, light_held = -1;
+     unsigned byte_writes = 0;
+     const char *said = NULL;
+     int32_t game[DS3_Q_COUNT];  /* the level before our first write */
+@@ -1440,6 +1505,9 @@ static void *ds3_q_poller(void *arg) {
+             }
+             byte_written = byte_want == 0;
+         }
++        if (ds3_q_light_set && pending[DS3_Q_LIGHTING_INDEX] < 0 && /* DS3 port (0549) */
++            s.requested[DS3_Q_LIGHTING_INDEX] == s.applied[DS3_Q_LIGHTING_INDEX])
++            light_held = ds3_q_light_apply(&s, light_held);
+         if (wrote_now) {
+             struct timespec frame = {0, 50 * 1000 * 1000};
+             nanosleep(&frame, NULL);
+@@ -1482,6 +1550,10 @@ static void ds3_quality(uint64_t image_size) {
+         else printf("Quality: DS3_DOF_BYTE=%s is not 0: not applied\n", byte);
+     }
+     any |= ds3_q_dof_byte == 0;
++    const char *light = getenv("DS3_Q_LIGHTING_RAW"); /* DS3 port (0549) */
++    if (light && *light) ds3_q_light_set = ds3_q_light_parse(light);
++    const int light_on = ds3_q_light_set;
++    any |= light_on;
+     if (!any && !(live && *live)) return;
+     /* The build: the frame step's compare, the depth of field gate, the ambient occlusion pass's test, the PS4's
+      * levels at init and a relocated vtable entry of the renderer. */
+@@ -1502,13 +1574,14 @@ static void ds3_quality(uint64_t image_size) {
+     if (pthread_create(&thread, NULL, ds3_q_poller, NULL) != 0) return;
+     pthread_detach(thread);
+     ds3_q_ok = 1;
+-    char chosen[DS3_Q_COUNT * 24 + 24];
++    char chosen[DS3_Q_COUNT * 24 + 24 + 24];
+     size_t used = 0;
+     chosen[0] = 0;
+     for (int k = 0; k < DS3_Q_COUNT; ++k)
+         if (ds3_q_want[k] >= 0)
+             used += (size_t)snprintf(chosen + used, sizeof(chosen) - used, " %s=%d", ds3_q_settings[k].env, ds3_q_want[k]);
+-    if (ds3_q_dof_byte == 0) snprintf(chosen + used, sizeof(chosen) - used, " DS3_DOF_BYTE=0");
++    if (ds3_q_dof_byte == 0) used += (size_t)snprintf(chosen + used, sizeof(chosen) - used, " DS3_DOF_BYTE=0");
++    if (light_on) snprintf(chosen + used, sizeof(chosen) - used, " DS3_Q_LIGHTING_RAW");
+     if (any) printf("Quality:%s: written once the game's renderer exists (the PS4: High, the texture filter Middle)\n", chosen);
+     else puts("Quality: the PS4's levels; the CTRL menu can change them while the game runs");
+ }
