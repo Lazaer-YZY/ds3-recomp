@@ -1,0 +1,402 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DS3 Recomp <noreply@ds3-recomp.invalid>
+Date: Wed, 30 Dec 2026 19:00:00 +0000
+Subject: [PATCH] DS3 port (0556): a recorder for the page of common shaders before the display buffer (public issue #40)
+
+A player's picture stood still while the game ran on: the programs at 0x106b900700 and 0x106b900e00 read 0xff000000, so every
+draw to the display was skipped. The Thor's log of 2026-12-11 has the same page as zeros once. Who writes there is not known.
+DS3_PAGE_GUARD (on by default at 0x106b900000+0x8000; =0 off) keeps the last writes our GPU emulation makes there and prints
+them, with a map of the page, when a program there is found overwritten: at most three reports. No change to the picture.
+Diagnostics only. On top of 1229f (0555).
+---
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index b4d818b..de9efbb 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -9,6 +9,7 @@
+ #include <bit>
+ #include <cstdlib>
+ #include <magic_enum/magic_enum.hpp>
++#include "ds3_page_guard.h" // DS3 port (0556)
+ #include "bbport_copy.h"
+ #include "bbport_toggles.h"
+ #include "bbport_sections.h"
+@@ -1481,6 +1482,7 @@ bool BufferCache::TryTwinLocally(VAddr addr, u64 size, bool assume_locks, SetCpu
+         fault_twins_binding.fetch_add(1, std::memory_order_relaxed);
+         return false;
+     }
++    Ds3PageGuard::Note("twin made on the fault", page_begin, page_end - page_begin, tick);
+     twin_faults.fetch_add(1, std::memory_order_relaxed);
+     fault_twins_local.fetch_add(1, std::memory_order_relaxed);
+     if (GpuWriteWatch().end != 0) {
+@@ -1490,6 +1492,7 @@ bool BufferCache::TryTwinLocally(VAddr addr, u64 size, bool assume_locks, SetCpu
+ }
+ 
+ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks) {
++    Ds3PageGuard::Note("CPU write fault", device_addr, size);
+     if (LayerMode()) {
+         LayerNoteCpuWrite(device_addr, size);
+     }
+@@ -1621,6 +1624,7 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
+                             });
+                         });
+                 }
++                Ds3PageGuard::Note("twin made on the GPU thread", page_begin, page_end - page_begin, tick);
+                 memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+                 twin_faults.fetch_add(1, std::memory_order_relaxed);
+                 if (GpuWriteWatch().end != 0) { // DS3 port (0246): DS3_GPU_WRITE_WATCH
+@@ -1835,6 +1839,7 @@ bool BufferCache::ReadbackMapped(VAddr arena_base, const vk::BufferCopy* copies,
+ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size) {
+     // DS3 port (0414, DS3_COPY_DEST_IMAGE): GPU data pending in a shadow over the range is tiled into the arena
+     // first (and its write tick moves to that tile, so the readback below waits for it).
++    Ds3PageGuard::Note("readback asked", device_addr, size);
+     Ds3Materialise(device_addr, size, Ds3CopyDestBy::Download);
+     boost::container::small_vector<vk::BufferCopy, 1> copies;
+     u64 total_size_bytes = 0;
+@@ -2300,6 +2305,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
+     }
+     if (is_written) {
+         gpu_modified_ranges.Add(device_addr, size);
++        Ds3PageGuard::Note("span marked GPU-written", device_addr, size, scheduler.CurrentTick());
+         WriteTicks().Note(device_addr, size, scheduler.CurrentTick());
+         if (Readbacks()) {
+             written_bindings[written_head.fetch_add(1) % written_bindings.size()] =
+@@ -3395,6 +3401,7 @@ bool BufferCache::EvictVramBlock(u64 block, bool idle) {
+             });
+         }
+     }
++    Ds3PageGuard::Note("block evicted", block << block_shift, block_size, idle ? 1 : 0);
+     resident_ranges.Subtract(block, block + 1);
+     NoteArenaReleased(block); // bbport BB_UMA
+     memory_tracker->UnmarkRegionAsGpuModified(address, block_size);
+@@ -6226,6 +6233,7 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
+                     for (const auto& copy : copies) {
+                         ForEachTwinRun(copy.dstOffset, copy.dstOffset + copy.size,
+                                        [&](VAddr from, VAddr to, TwinRun run) {
++                                           Ds3PageGuard::Note(run == TwinRun::Unchanged ? "upload skipped (twin)" : run == TwinRun::Changed ? "upload (guest changed the twin)" : "upload", from, to - from);
+                                            if (run == TwinRun::Unchanged) {
+                                                twin_kept_bytes.fetch_add(to - from);
+                                                return;
+@@ -6804,6 +6812,7 @@ void BufferCache::ReportArenaBinds() {
+ 
+ namespace VideoCore {
+ void BufferCache::NoteWriteTick(VAddr address, u64 size) {
++    Ds3PageGuard::Note("GPU write marked", address, size, scheduler.CurrentTick());
+     WriteTicks().Note(address, size, scheduler.CurrentTick());
+ }
+ } // namespace VideoCore
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 290f3aa..62b6cf4 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -18,6 +18,7 @@
+ #include <unordered_map>
+ #include <unordered_set>
+ 
++#include "ds3_page_guard.h" // DS3 port (0556)
+ #include "common/hash.h"
+ #include "common/io_file.h"
+ #include "common/path_util.h"
+@@ -849,6 +850,9 @@ bool PipelineCache::LooksLikeProgram(const u32* code, Shader::HwStage stage, boo
+             return true;
+         }
+     }
++    if (may_sync) {
++        Ds3PageGuard::Bad("the program", code, first); // DS3 port (0556)
++    }
+     static std::atomic<u32> reported{0};
+     if (may_sync && reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+         LOG_WARNING(Render_Vulkan,
+@@ -2141,8 +2145,12 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage
+     if (info.has_fetch_shader) {
+         const u32* fetch = Shader::Gcn::GetFetchShaderCode(info, info.fetch_shader_sgpr_base);
+         if (!Shader::Gcn::FetchShaderDecodes(fetch)) {
++            const u32 fetch_first = fetch ? fetch[0] : 0; // DS3 port (0556)
+             if (!fetch || !SyncProgramMemory(reinterpret_cast<VAddr>(fetch), 4096) ||
+                 !Shader::Gcn::FetchShaderDecodes(fetch)) {
++                if (fetch) {
++                    Ds3PageGuard::Bad("the fetch shader", fetch, fetch_first);
++                }
+                 static std::atomic<u32> reported{0};
+                 if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+                     LOG_WARNING(Render_Vulkan,
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index f8d91b1..947882d 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -13,6 +13,7 @@
+ #include <map>
+ #include <unordered_set>
+ #include <xxhash.h>
++#include "ds3_page_guard.h" // DS3 port (0556)
+ #include "video_core/renderer_vulkan/vk_ds3_pass_audit.h"
+ #include "video_core/renderer_vulkan/ui_composition.h"
+ #include "bbport_timeline.h"
+@@ -7908,6 +7909,9 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
+                 TraceShaderBinding(stage, vsharp.base_address, size, desc.is_written, buffer_cache);
+                 Ds3RangeWatch::Note(desc.is_written ? "buffer written" : "buffer read", stage.pgm_hash,
+                                     vsharp.base_address, size); // DS3 port (0322)
++                if (desc.is_written) {
++                    Ds3PageGuard::Note("shader write (src: its hash)", vsharp.base_address, size, stage.pgm_hash);
++                }
+                 const u64 offset_aligned = Common::AlignDown(offset, alignment);
+                 const u64 adjust = offset - offset_aligned;
+                 if (adjust % 4 != 0) {
+@@ -9150,6 +9154,7 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
+             u32* buffer = std::bit_cast<u32*>(address);
+             std::fill(buffer, buffer + (num_bytes / sizeof(u32)), value);
+             BbWriteLog::Note(address, buffer, num_bytes, BbWriteLog::Dma);
++            Ds3PageGuard::Note("DMA fill (CPU)", address, num_bytes, 0, buffer);
+             if (!VideoCore::WriteTracking()) {
+                 NoteAssetWrite(address, num_bytes);
+             }
+@@ -9168,6 +9173,9 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
+         }
+         return buffer_cache.ObtainBuffer(address, num_bytes, true);
+     }();
++    if (!is_gds) {
++        Ds3PageGuard::Note("DMA fill (GPU)", address, num_bytes, value);
++    }
+     runtime.FillBuffer(buffer, offset, num_bytes, value);
+ }
+ 
+@@ -9303,6 +9311,7 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
+             BbFreeCheck::Check(dst, num_bytes, std::bit_cast<const void*>(src), BbFreeCheck::DmaCopy);
+             std::memcpy(std::bit_cast<void*>(dst), std::bit_cast<void*>(src), num_bytes);
+             BbWriteLog::Note(dst, std::bit_cast<const void*>(dst), num_bytes, BbWriteLog::Dma);
++            Ds3PageGuard::Note("DMA copy (CPU)", dst, num_bytes, src, std::bit_cast<const void*>(dst));
+             if (!VideoCore::WriteTracking()) {
+                 NoteAssetWrite(dst, num_bytes);
+             }
+@@ -9321,6 +9330,9 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
+         BbUma::NoteSharedDma(dst, num_bytes, false, false);
+     }
+     VideoCore::GpuWriteSource::Set(VideoCore::GpuWriteSource::Kind::DmaCopy, src_gds ? 0 : src);
++    if (!dst_gds) {
++        Ds3PageGuard::Note("DMA copy (GPU)", dst, num_bytes, src);
++    }
+     texture_cache.InvalidateMemoryFromGPU(dst, num_bytes);
+     const auto* gds_buffer = buffer_cache.GetGdsBuffer();
+     const auto [src_buffer, src_offset] = [&] -> std::pair<const VideoCore::Buffer*, u64> {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_shader_hle.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_shader_hle.cpp
+index cf487ff..a62f42d 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_shader_hle.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_shader_hle.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include "ds3_page_guard.h" // DS3 port (0556)
+ #include "shader_recompiler/info.h"
+ #include "video_core/renderer_vulkan/vk_rasterizer.h"
+ #include "video_core/renderer_vulkan/vk_runtime.h"
+@@ -202,6 +203,13 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::Compute
+         const u32 local_src_offset = src_idx * buf_stride;
+         const u32 local_size = (end + 1) * buf_stride;
+         copies.emplace_back(local_src_offset, local_dst_offset, local_size);
++        if (const u64 dst = dst_buf_sharp.base_address + local_dst_offset; Ds3PageGuard::Hits(dst, local_size)) {
++            const u64 src = src_buf_sharp.base_address + local_src_offset;
++            Ds3PageGuard::Note("copy shader piece", dst, local_size, src,
++                               buffer_cache.IsRegionGpuModified(src, local_size)
++                                   ? nullptr // the GPU's data is newer: not read back for this
++                                   : reinterpret_cast<const void*>(src));
++        }
+     }
+ 
+     // bbport: 64 KiB instead of 64 MiB. The copies are a few KiB spread over up to 57 MiB, and
+diff --git a/gpu/shim/bbgpu.cpp b/gpu/shim/bbgpu.cpp
+index 5cdad0a..a86e082 100644
+--- a/gpu/shim/bbgpu.cpp
++++ b/gpu/shim/bbgpu.cpp
+@@ -1,3 +1,4 @@
++#include "ds3_page_guard.h" // DS3 port (0556)
+ #include "bbport_gaps.h"
+ #include "bbport_write_log.h"
+ #include "bbport_game_menu.h"
+@@ -262,6 +263,7 @@ void MemoryManager::ReadBacking(VAddr address, void* data, u64 size) {
+ }
+ bool MemoryManager::TryWriteBacking(void* address, const void* data, u64 size) {
+     BbWriteLog::Note(reinterpret_cast<uintptr_t>(address), data, size, BbWriteLog::Backing);
++    Ds3PageGuard::Note("write-back", reinterpret_cast<uintptr_t>(address), size, 0, data);
+     return runtime_memory_write_backing(reinterpret_cast<uintptr_t>(address), data, size) != 0;
+ }
+ void AddressSpace::Protect(VAddr virtual_addr, u64 size, MemoryPermission perms) {
+diff --git a/gpu/shim/ds3_page_guard.h b/gpu/shim/ds3_page_guard.h
+new file mode 100644
+index 0000000..1aa9a6b
+--- /dev/null
++++ b/gpu/shim/ds3_page_guard.h
+@@ -0,0 +1,173 @@
++// DS3 port (0556, public issue #40): a recorder for the page that holds the game's common shaders, right before its
++// display buffer (0x106b908000 in 1.00 and 1.15). Two logs show its programs overwritten (0xff000000, opaque black
++// pixels, on an Adreno 650; zeros on the Thor), after which every draw that uses them is skipped and the picture stands.
++// Every write our GPU emulation makes there goes into a ring; when a program there is found not to be one, the ring's
++// newest entries for that place, the newest large ones and a map of the page are printed (three times at most).
++// DS3_PAGE_GUARD=0 turns it off; =addr:size (hex) watches another range. It changes nothing in the picture.
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++
++#include "bbport_toggles.h"
++
++// The memory's own bytes, past any page protection (runtime_memory.c, as MemoryManager::ReadBacking).
++extern "C" void runtime_memory_read_backing(std::uintptr_t address, void* data, std::size_t size);
++
++namespace Ds3PageGuard {
++
++struct Range {
++    std::uint64_t begin = 0x106b900000ull, end = 0x106b908000ull;
++};
++
++inline const Range& Watched() {
++    static const Range range = [] {
++        Range r;
++        if (const char* env = std::getenv("DS3_PAGE_GUARD"); env && *env) {
++            char* end = nullptr;
++            const std::uint64_t addr = std::strtoull(env, &end, 16);
++            const std::uint64_t size = end && *end == ':' ? std::strtoull(end + 1, nullptr, 16) : 0x8000;
++            r = addr ? Range{addr, addr + size} : Range{0, 0};
++        }
++        if (r.begin != r.end) {
++            std::printf("Page guard (0556, DS3_PAGE_GUARD): %#llx+%#llx: its last writes are kept\n",
++                        (unsigned long long)r.begin, (unsigned long long)(r.end - r.begin));
++        }
++        return r;
++    }();
++    return range;
++}
++
++inline bool Hits(std::uint64_t addr, std::uint64_t size) {
++    const Range& r = Watched();
++    return addr < r.end && addr + size > r.begin;
++}
++
++struct Entry {
++    const char* what;
++    std::uint64_t addr, size, src;
++    std::uint32_t data[4], frame, seq;
++};
++inline std::array<Entry, 4096> ring;
++inline std::array<Entry, 256> large; // over 1 KiB: the small copies of every frame do not push these out
++inline std::atomic<std::uint32_t> ring_head{0}, large_head{0}, sequence{0};
++
++/// Four program starts of both logs: a change is printed at the next recorded event (24 at most), so a store the
++/// recorder does not see itself (the game's own, on a writable page) still shows between two sequence numbers.
++inline void CheckPrograms(const char* what, std::uint32_t seq) {
++    static std::mutex mutex;
++    static std::array<std::array<std::uint32_t, 4>, 4> seen{};
++    static std::uint32_t last_seq = 0;
++    static int printed = 0;
++    constexpr std::uint64_t at[4] = {0x200, 0x600, 0x700, 0xe00};
++    std::unique_lock lock{mutex, std::try_to_lock};
++    if (!lock.owns_lock() || printed >= 24 || Watched().end - Watched().begin < 0x1000) {
++        return;
++    }
++    for (int i = 0; i < 4; ++i) {
++        std::array<std::uint32_t, 4> now{};
++        runtime_memory_read_backing(Watched().begin + at[i], now.data(), 16);
++        if (now != seen[i]) {
++            ++printed;
++            std::printf("Page guard: %#llx changed from %08x %08x to %08x %08x between events #%u and #%u (%s), frame %u\n",
++                        (unsigned long long)(Watched().begin + at[i]), seen[i][0], seen[i][1], now[0], now[1], last_seq, seq,
++                        what, BbStats::frame_number.load(std::memory_order_relaxed));
++            seen[i] = now;
++        }
++    }
++    last_seq = seq;
++}
++
++/// `what`: a constant string. `data`: the bytes written, starting at addr (null: not known, a GPU write).
++inline void Note(const char* what, std::uint64_t addr, std::uint64_t size, std::uint64_t src = 0,
++                 const void* data = nullptr) {
++    if (!Hits(addr, size)) [[likely]] {
++        return;
++    }
++    Entry e{what, addr, size, src, {}, BbStats::frame_number.load(std::memory_order_relaxed),
++            sequence.fetch_add(1, std::memory_order_relaxed)};
++    if (data) {
++        // The first bytes that fall into the watched range.
++        const std::uint64_t skip = addr < Watched().begin ? Watched().begin - addr : 0;
++        const std::uint64_t left = size - skip;
++        std::memcpy(e.data, static_cast<const char*>(data) + skip, left < 16 ? left : 16);
++    }
++    ring[ring_head.fetch_add(1, std::memory_order_relaxed) % ring.size()] = e;
++    if (size > 1024) {
++        large[large_head.fetch_add(1, std::memory_order_relaxed) % large.size()] = e;
++    }
++    CheckPrograms(what, e.seq);
++}
++
++inline void Print(const char* list, const Entry& e) {
++    std::printf("Page guard:  %s #%u frame %u %s %#llx+%#llx src %#llx data %08x %08x %08x %08x\n", list, e.seq, e.frame,
++                e.what ? e.what : "?", (unsigned long long)e.addr, (unsigned long long)e.size,
++                (unsigned long long)e.src, e.data[0], e.data[1], e.data[2], e.data[3]);
++}
++
++/// A program (or fetch shader) at `code` is not one. `before`: its first dword before anything was read back for it.
++inline void Bad(const char* what, const void* code, std::uint32_t before) {
++    const std::uint64_t at = reinterpret_cast<std::uint64_t>(code);
++    if (!Hits(at, 4)) {
++        return;
++    }
++    static std::mutex mutex;
++    static int reports = 0;
++    static std::uint32_t last_frame = 0;
++    std::scoped_lock lock{mutex};
++    const std::uint32_t frame = BbStats::frame_number.load(std::memory_order_relaxed);
++    // The first, one 60 frames later and one 600 frames later: does it come back?
++    if (reports >= 3 || (reports == 1 && frame - last_frame < 60) || (reports == 2 && frame - last_frame < 600)) {
++        return;
++    }
++    ++reports;
++    last_frame = frame;
++    const Range& r = Watched();
++    std::uint32_t now;
++    std::memcpy(&now, code, 4);
++    std::printf("Page guard: %s at %#llx is overwritten, frame %u, write #%u: first dword %08x before the readback, "
++                "%08x after it\n", what, (unsigned long long)at, frame,
++                sequence.load(std::memory_order_relaxed), before, now);
++    // One letter a 256-byte block: . all zero, B all 0xff000000, F all ones, b partly 0xff000000, x anything else.
++    std::printf("Page guard: map from %#llx, 256 bytes a letter:\n", (unsigned long long)r.begin);
++    for (std::uint64_t row = r.begin; row < r.end && row < r.begin + 0x20000; row += 0x4000) {
++        char line[65] = {};
++        for (int i = 0; i < 64 && row + i * 256 < r.end; ++i) {
++            std::uint32_t words[64];
++            std::memcpy(words, reinterpret_cast<const void*>(row + i * 256), sizeof(words));
++            int zero = 0, black = 0, ones = 0;
++            for (const std::uint32_t w : words) {
++                zero += w == 0;
++                black += w == 0xff000000u;
++                ones += w == 0xffffffffu;
++            }
++            line[i] = zero == 64 ? '.' : black == 64 ? 'B' : ones == 64 ? 'F' : black > 8 ? 'b' : 'x';
++        }
++        std::printf("Page guard:  %#llx %s\n", (unsigned long long)row, line);
++    }
++    const std::uint32_t n = ring_head.load(std::memory_order_relaxed);
++    int near = 0, any = 0;
++    for (std::uint32_t i = n; i-- > (n > ring.size() ? n - std::uint32_t(ring.size()) : 0) && near < 24;) {
++        const Entry& e = ring[i % ring.size()];
++        if (e.addr < at + 256 && e.addr + e.size > at) {
++            Print("here", e);
++            ++near;
++        }
++    }
++    for (std::uint32_t i = n; i-- > 0 && any < 40; ++any) {
++        Print("last", ring[i % ring.size()]);
++    }
++    const std::uint32_t m = large_head.load(std::memory_order_relaxed);
++    any = 0;
++    for (std::uint32_t i = m; i-- > 0 && any < 24; ++any) {
++        Print("large", large[i % large.size()]);
++    }
++    std::fflush(stdout);
++}
++
++} // namespace Ds3PageGuard
